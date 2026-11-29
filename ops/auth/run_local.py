@@ -5,6 +5,7 @@ import getpass
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -287,7 +288,57 @@ def stop_lab(process):
             process.wait(timeout=15)
 
 
-def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None):
+def parse_integrated_role_attestation(line):
+    """Parse marker identity cố định do binary integrated lab đọc trực tiếp từ PgPool.
+
+    Param: line — một dòng stdout lifecycle, không chứa URL hoặc credential.
+    Output: role/database/backend PID đã đối chiếu chính xác.
+    Errors: ValueError nếu marker sai format, principal hoặc PID.
+    """
+    fields = line.split('|')
+    if len(fields) != 5 or fields[:4] != [
+            'AUTH_LAB_ROLE_ATTESTED', ROLE, ROLE, DATABASE]:
+        raise ValueError('Invalid integrated lab role attestation')
+    try:
+        backend_pid = int(fields[4])
+    except ValueError:
+        raise ValueError('Invalid integrated lab role attestation') from None
+    if backend_pid <= 0:
+        raise ValueError('Invalid integrated lab role attestation')
+    return {'currentUser': fields[1], 'sessionUser': fields[2],
+            'database': fields[3], 'backendPid': backend_pid}
+
+
+def parse_integrated_denial_attestation(line, role_attestation):
+    """Đọc receipt ACL cố định và ghép với backend PID đã được attestation.
+
+    Param: line — receipt startup cố định, không nhận nội dung request hay SQL.
+    Param: role_attestation — identity từ marker ngay trước đó.
+    Output: bằng chứng SQLSTATE/rollback gắn với cùng backend PID.
+    Errors: ValueError nếu thiếu, mở rộng hoặc sai identity bằng chứng.
+    """
+    fields = line.split('|')
+    if (len(fields) != 6 or fields[:5] != [
+            'AUTH_LAB_DENIAL_ACL_PASS', '42501', '42501',
+            'ROLLBACKS_CONFIRMED', 'ZERO_ROW_CONTROLS_CONFIRMED']):
+        raise ValueError('Invalid integrated lab denial attestation')
+    try:
+        backend_pid = int(fields[5])
+    except ValueError:
+        raise ValueError('Invalid integrated lab denial attestation') from None
+    if backend_pid <= 0 or backend_pid != role_attestation.get('backendPid'):
+        raise ValueError('Invalid integrated lab denial attestation')
+    return {
+        'excludedColumnSqlstate': fields[1],
+        'snapshotWriteSqlstate': fields[2],
+        'rollbacksConfirmed': True,
+        'zeroRowControlsConfirmed': True,
+        'backendPid': backend_pid,
+    }
+
+
+def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None,
+              binary_path=None, role_attestation=None, denial_attestation=None):
     """Mở một child và chỉ bàn giao quyền sở hữu khi nhận đúng READY, dọn child khi startup lỗi.
 
     Input
@@ -295,11 +346,13 @@ def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None
     Param: pool_budget — opt-in verify riêng giữ framed stdin mở; normal vẫn đóng sau JSON tới EOF.
     Param: capture_sink — primary/peer khi verify muốn capture stdout/stderr từ lúc Popen.
     Param: output_captures — list nội bộ nhận cặp handle/capture để scan sau khi child terminal.
+    Param: binary_path — binary build riêng; mặc định giữ nguyên target hiện hành của IAM lab.
+    Param: role_attestation — dict nhận identity đã validate từ PgPool marker của integrated lab.
     Output: handle child sẵn sàng, caller bắt buộc stop trước DB cleanup.
     Errors: lỗi startup/timeout chỉ mang thông báo cố định, không stderr/config nhạy cảm.
     """
     # Chỉ chạy output Cargo đã build; không mở/list thư mục build và không kế thừa env máy.
-    binary = ROOT / 'backend/target/x86_64-pc-windows-gnu/debug/auth-lab.exe'
+    binary = Path(binary_path) if binary_path is not None else ROOT / 'backend/target/x86_64-pc-windows-gnu/debug/auth-lab.exe'
     arguments = [str(binary), '--pool-budget'] if pool_budget else [str(binary)]
     process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', env={'SystemRoot': r'C:\Windows'}, creationflags=subprocess.CREATE_NO_WINDOW)
     reader = None
@@ -325,7 +378,10 @@ def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None
             output_captures.append((process, capture))
         else:
             ready = []
-            reader = threading.Thread(target=read_ready, args=(process, ready))
+            reader = threading.Thread(
+                target=read_ready,
+                args=(process, ready, role_attestation, denial_attestation),
+            )
             reader.start()
             while not ready and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(.1)
@@ -566,8 +622,28 @@ def run(verify=False, port=3000, operation_holders=None):
 
 
 # Đọc đúng một marker lifecycle từ stdout, không đọc hoặc phát tán stderr/config.
-def read_ready(process, output):
-    """Input: process server do launcher tạo, output list dùng báo ready; không có credential trong marker."""
+def read_ready(process, output, role_attestation=None, denial_attestation=None):
+    """Đọc lifecycle marker do launcher sở hữu; marker identity không chứa credential.
+
+    Param: process — process server vừa khởi chạy.
+    Param: output — list nhận READY hoặc lỗi marker cố định.
+    Param: role_attestation — dict tùy chọn nhận PgPool identity sau validation.
+    Param: denial_attestation — dict tùy chọn nhận receipt ACL gắn cùng backend PID.
+    """
+    if role_attestation is not None:
+        try:
+            role_attestation.update(parse_integrated_role_attestation(process.stdout.readline().strip()))
+        except (ValueError, OSError):
+            output.append('AUTH_LAB_INVALID_ROLE_ATTESTATION')
+            return
+    if denial_attestation is not None:
+        try:
+            denial_attestation.update(parse_integrated_denial_attestation(
+                process.stdout.readline().strip(), role_attestation or {},
+            ))
+        except (ValueError, OSError):
+            output.append('AUTH_LAB_INVALID_DENIAL_ATTESTATION')
+            return
     output.append(process.stdout.readline().strip())
 
 
@@ -594,15 +670,59 @@ def recover(journal_path):
 
 
 # Entrypoint không tự kết nối ngoài canonical hoặc bật listen LAN.
-def main():
-    """Parse tùy chọn không secret; Errors: chỉ in lỗi cố định của launcher, không traceback chứa config."""
+def main(argv=None):
+    """Parse tùy chọn không secret và dispatch lab được chọn.
+
+    Param: argv — arguments test; None giữ nguyên sys.argv cho entrypoint.
+    Errors: chỉ in lỗi cố định, không traceback chứa config.
+    """
     parser = argparse.ArgumentParser(description="Local IAM lab, no .env, no database reset")
+    parser.add_argument("--integrated-lab", action="store_true",
+                        help="run the disposable integrated template/device lab")
+    parser.add_argument("--picker-smoke", action="store_true",
+                        help="run one isolated integrated-lab browser picker check")
+    parser.add_argument("--workbench-smoke", action="store_true",
+                        help="run one integrated-lab browser Workbench check")
+    parser.add_argument("--denial-smoke", action="store_true",
+                        help="verify documented authorization denials in the disposable integrated lab")
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--port", type=int, default=3000)
     parser.add_argument("--cleanup-journal")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not 1024 <= args.port <= 65535:
         parser.error("port must be 1024–65535")
+    if args.picker_smoke and (not args.integrated_lab or not args.verify):
+        parser.error("picker-smoke requires integrated-lab and verify")
+    if args.workbench_smoke and (not args.integrated_lab or not args.verify):
+        parser.error("workbench-smoke requires integrated-lab and verify")
+    if args.denial_smoke and (not args.integrated_lab or not args.verify or args.port != 3000):
+        parser.error("denial-smoke requires integrated-lab, verify, and port 3000")
+    selected_smokes = sum((args.picker_smoke, args.workbench_smoke, args.denial_smoke))
+    if selected_smokes > 1:
+        parser.error("picker-smoke, workbench-smoke, and denial-smoke are mutually exclusive")
+    if args.integrated_lab:
+        if args.cleanup_journal:
+            parser.error("cleanup-journal is only available for the default IAM lab")
+        try:
+            from run_integrated_lab import run as run_integrated_lab
+            if args.denial_smoke:
+                return run_integrated_lab(args.verify, args.port, False, False, True)
+            if args.workbench_smoke:
+                return run_integrated_lab(args.verify, args.port, False, True)
+            return run_integrated_lab(args.verify, args.port, args.picker_smoke)
+        except RuntimeError as error:
+            message = str(error)
+            if re.fullmatch(
+                    r'INTEGRATED_LAB_[A-Z0-9_]+(?::[A-Za-z0-9_.=,+|-]+)?', message):
+                print(message, file=sys.stderr)
+            else:
+                print("INTEGRATED_LAB_FAILED: no shared database reset; check retained ownership journal.",
+                      file=sys.stderr)
+            return 1
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            print("INTEGRATED_LAB_FAILED: no shared database reset; check retained ownership journal.",
+                  file=sys.stderr)
+            return 1
     try:
         if args.cleanup_journal:
             if args.verify:
@@ -619,4 +739,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

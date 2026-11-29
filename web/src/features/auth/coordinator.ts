@@ -157,9 +157,17 @@ export class AuthCoordinator {
     this.publish(this.state);
   }
 
-  /** Xử lý lỗi auth theo outcome; lỗi mạng không tự revoke hoặc replay login. */
+  /**
+   * Xử lý lỗi auth theo outcome; lỗi mạng không tự revoke hoặc replay login.
+   * Input
+   * Param: error — ngoại lệ từ API/storage, được chuẩn hóa thành AuthError an toàn cho UI.
+   * Param: recovery — bật khóa về màn recovery và xóa metadata phiên RAM khi không thể sửa tại chỗ.
+   * Side effects: cập nhật AuthState; xóa `this.session` khi chuyển sang recovery.
+   */
   private fail(error: unknown, recovery = false): void {
     const failure = error instanceof AuthError ? error : new AuthError('PROTOCOL_ERROR');
+    // Chuyển sang recovery phải xóa session trong RAM để thao tác cũ không còn dùng metadata phiên trước.
+    if (recovery) this.session = undefined;
     this.update({
       phase: recovery ? 'recovery' : this.state.phase, busy: false, error: failure.code,
       retryAt: failure.retryAfter ? Date.now() + failure.retryAfter * 1000 : 0,
@@ -170,6 +178,7 @@ export class AuthCoordinator {
 
   /** Phục hồi accepted marker bằng /me có context; pending/unknown chỉ hiện recovery khóa. */
   private async executeRestore(): Promise<void> {
+    const generation = this.generation;
     this.session = undefined;
     this.update({ ...INITIAL_STATE, phase: 'loading', busy: true });
     try {
@@ -185,6 +194,7 @@ export class AuthCoordinator {
       }
       await this.bootstrap(marker.intentId, marker.contextId);
     } catch (error) {
+      if (generation !== this.generation) return;
       this.fail(error, true);
     }
   }
@@ -246,13 +256,18 @@ export class AuthCoordinator {
       const rejected = !credentialIssued && error instanceof AuthError
         && [400, 401, 403, 413, 415, 422, 429].includes(error.status);
       try {
-        if (intentId && this.readMarker()?.intentId === intentId) {
+        // Không hạ cấp marker đã accepted hoặc ghi đè marker của tab/intent khác khi /workspaces lỗi hoặc bị invalidate.
+        const currentMarker = intentId ? this.readMarker() : null;
+        if (intentId && currentMarker?.intentId === intentId && currentMarker.phase !== 'accepted') {
           this.writeMarker(rejected ? null : { intentId, phase: 'loginUnknown' });
         }
       } catch {
+        if (generation !== this.generation) return;
         this.fail(new AuthError('STORAGE_ERROR'), true);
         return;
       }
+      // Operation cũ bị invalidate trong lúc chờ /login, /me hoặc /workspaces không được ghi đè state mới.
+      if (generation !== this.generation) return;
       if (rejected) this.update({ phase: 'login' });
       this.fail(error, !rejected);
     }
@@ -267,8 +282,9 @@ export class AuthCoordinator {
         || (result.kind === 'full' && result.me.id !== expected.id)))) {
       throw new AuthError('AUTH_CONTEXT_MISMATCH', 409);
     }
-    this.session = { contextId: result.contextId, csrfToken: result.csrfToken };
+    // Ghi accepted trước khi giữ session RAM để lỗi storage không để lại session metadata mồ côi.
     this.writeMarker({ intentId, phase: 'accepted', contextId });
+    this.session = { contextId: result.contextId, csrfToken: result.csrfToken };
     if (result.kind === 'limited') {
       this.update({ phase: 'limited', busy: false, candidate: undefined, error: '' });
       return;
@@ -321,6 +337,7 @@ export class AuthCoordinator {
   /** Chỉ thao tác xác nhận chủ động mới chấp nhận context lấy từ discovery UNKNOWN. */
   private async executeAcceptCandidate(): Promise<void> {
     if (!this.state.candidate || this.state.busy) return;
+    const generation = this.generation;
     try {
       const marker = this.readMarker();
       if (marker?.phase === 'logoutPending') throw new AuthError('LOGOUT_PENDING');
@@ -331,6 +348,7 @@ export class AuthCoordinator {
       this.update({ phase: 'loading', busy: true });
       await this.bootstrap(intentId, contextId);
     } catch (error) {
+      if (generation !== this.generation) return;
       this.fail(error, true);
     }
   }
@@ -415,6 +433,7 @@ export class AuthCoordinator {
   /** Logout khóa ngay và giữ marker khi network UNKNOWN; không mở lại cache phiên cũ. */
   private async executeSignOut(): Promise<void> {
     if (!this.session) return;
+    const generation = this.generation;
     const session = this.session;
     const intentId = this.currentIntent;
     try {
@@ -426,6 +445,7 @@ export class AuthCoordinator {
       this.session = undefined;
       this.update({ ...INITIAL_STATE });
     } catch (error) {
+      if (generation !== this.generation) return;
       this.fail(error, true);
     }
   }
@@ -433,6 +453,7 @@ export class AuthCoordinator {
   /** Đổi password bằng limited session; server revoke mọi phiên và bắt đăng nhập mới. */
   private async executeChangePassword(currentPassword: string, newPassword: string): Promise<void> {
     if (!this.session || this.state.busy || this.state.retryAt > Date.now()) return;
+    const generation = this.generation;
     const intentId = this.currentIntent;
     this.update({ busy: true, error: '' });
     try {
@@ -442,6 +463,7 @@ export class AuthCoordinator {
       this.session = undefined;
       this.update({ ...INITIAL_STATE, error: 'PASSWORD_CHANGED' });
     } catch (error) {
+      if (generation !== this.generation) return;
       const canCorrect = error instanceof AuthError
         && ((error.status === 401 && error.code === 'AUTH_INVALID') || [422, 429].includes(error.status));
       this.fail(error, !canCorrect);

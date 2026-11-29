@@ -11,9 +11,11 @@ import {
   hasLegacyNumericEnum,
   normalizeStreamInput,
   parseTemplateDto,
+  parseTemplateJsonText,
   parseTemplatePublishedDto,
   parseTemplateVersionDto,
   parseTemplateVersionPageDto,
+  serializeTemplateRequestJson,
 } from '../src/features/templates/templateContract.ts';
 import {
   cloneTemplateDraftApi,
@@ -740,5 +742,139 @@ test('INT-0508-ENUM-JSON-PRECISION: token-aware template decode preserves 2^53 v
     await patchTemplateDraftApi(CTX, TEMPLATE_ID, 1, { streams: [streamOut], commands: [cmdOut] });
     assert.equal(capturedRawPatch.includes('"default":9007199254740993'), true);
     assert.equal(capturedRawPatch.includes('"safeValue":9007199254740993'), true);
+  },
+);
+
+test(
+  'INT-0508-ENUM-JSON-PRECISION (1e309): accepts historical out-of-float64 decimal literals without Infinity normalization and rejects duplicates/nonnumeric inputs',
+  /** Hồi quy cho token số lịch sử vượt biên float64 như 1e309: vẫn giữ danh tính decimal exact và từ chối ký hiệu trùng 10e308 hoặc input không phải số. */
+  async () => {
+    const rawDraftLargeExpJson = `{
+      "id": "${TEMPLATE_ID}",
+      "workspaceId": "${WORKSPACE_ID}",
+      "status": "DRAFT",
+      "schemaVersion": 1,
+      "revision": 1,
+      "latestPublishedVersionId": null,
+      "name": "Large Exponent Draft",
+      "model": "G1_TEST_MODEL",
+      "streams": [
+        {
+          "key": "enum_exp",
+          "type": "ENUM",
+          "channelKind": "STATE",
+          "direction": "READ_WRITE",
+          "enumValues": [1e309, "1e309", 2e309],
+          "default": 1e309
+        }
+      ],
+      "commands": [
+        { "type": "SET_VALUE", "stream": "enum_exp", "safeValue": 1e309 }
+      ],
+      "createdAt": "2026-11-27T04:00:00Z",
+      "updatedAt": "2026-11-27T05:00:00Z"
+    }`;
+    const rawVersionLargeExpJson = `{
+      "id": "${VERSION_V1_ID}",
+      "workspaceId": "${WORKSPACE_ID}",
+      "templateId": "${TEMPLATE_ID}",
+      "version": 1,
+      "schemaVersion": 1,
+      "status": "PUBLISHED",
+      "name": "Large Exponent Draft",
+      "model": "G1_TEST_MODEL",
+      "streams": [
+        {
+          "key": "enum_exp",
+          "type": "ENUM",
+          "channelKind": "STATE",
+          "direction": "READ_WRITE",
+          "enumValues": [1e309, "1e309", 2e309],
+          "default": 1e309
+        }
+      ],
+      "commands": [
+        { "type": "SET_VALUE", "stream": "enum_exp", "safeValue": 1e309 }
+      ],
+      "sourceRevision": null,
+      "publishedAt": "2026-11-27T04:30:00Z"
+    }`;
+
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async (url) => {
+      if (url === '/api/v1/templates') {
+        return new Response(`{"items":[${rawDraftLargeExpJson}],"nextCursor":null}`, { status: 200 });
+      }
+      if (url === `/api/v1/templates/${TEMPLATE_ID}`) {
+        return new Response(rawDraftLargeExpJson, { status: 200 });
+      }
+      if (url === `/api/v1/templates/${TEMPLATE_ID}/versions`) {
+        return new Response(`{"items":[${rawVersionLargeExpJson}],"nextCursor":null}`, { status: 200 });
+      }
+      if (url === `/api/v1/templates/${TEMPLATE_ID}/versions/${VERSION_V1_ID}`) {
+        return new Response(rawVersionLargeExpJson, { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const page = await listTemplatesApi(CTX);
+    const detail = await getTemplateApi(CTX, TEMPLATE_ID);
+    const versionsPage = await listTemplateVersionsApi(CTX, TEMPLATE_ID);
+    const versionDetail = await getTemplateVersionApi(CTX, TEMPLATE_ID, VERSION_V1_ID);
+
+    for (const entry of [page.items[0], detail, versionsPage.items[0], versionDetail]) {
+      assert.equal(hasLegacyNumericEnum(entry), true);
+      const descs = getStreamEnumDescriptors(entry.streams[0]);
+      assert.deepEqual(descs.map((d) => d.kind), ['number', 'string', 'number']);
+      assert.deepEqual(descs.map((d) => d.identity), ['n:1e309', 's:1e309', 'n:2e309']);
+      assert.deepEqual(descs.map((d) => d.display), ['1e309', '1e309', '2e309']);
+      assert.equal(descs[0].kind === 'number' ? descs[0].value : 'bad', undefined);
+      assert.equal(descs[2].kind === 'number' ? descs[2].value : 'bad', undefined);
+      assert.equal(entry.streams[0].enumValues.includes(Infinity), false);
+      assert.equal(getStreamDefaultDescriptor(entry.streams[0])?.identity, 'n:1e309');
+      assert.equal(getCommandSafeValueDescriptor(entry.commands[0]).identity, 'n:1e309');
+    }
+
+    // Các bản trùng ký hiệu (1e309 vs 10e308, 0 vs -0e309), vượt biên numeric PG (1e131072), giá trị nonnumeric hoặc min/max vô hạn vẫn bị từ chối.
+    const invalidPayloads = [
+      rawDraftLargeExpJson.replace('[1e309, "1e309", 2e309]', '[1e309, 10e308]'),
+      rawDraftLargeExpJson.replace('[1e309, "1e309", 2e309]', '[0, -0e309]'),
+      rawDraftLargeExpJson.replace('[1e309, "1e309", 2e309]', '[1e131072]'),
+      rawDraftLargeExpJson.replace('[1e309, "1e309", 2e309]', '[1e309, NaN]'),
+      rawDraftLargeExpJson.replace('[1e309, "1e309", 2e309]', '[1e309, Infinity]'),
+      rawDraftLargeExpJson.replace('"default": 1e309', '"min": 1e309, "default": 1e309'),
+    ];
+    for (const badBody of invalidPayloads) {
+      globalThis.fetch = async () => new Response(badBody, { status: 200 });
+      await assert.rejects(
+        () => listTemplatesApi(CTX),
+        (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+      );
+    }
+
+    // Read token hoặc Infinity không thể rò vào serialize request ghi.
+    const decodedRead = parseTemplateJsonText(rawDraftLargeExpJson);
+    assert.throws(
+      () => serializeTemplateRequestJson(decodedRead),
+      (err) => err instanceof WorkspaceApiError && err.code === 'VALIDATION_ERROR',
+    );
+    assert.throws(
+      () => serializeTemplateRequestJson({ name: 'x', model: 'm', streams: [{ min: Infinity }], commands: [] }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'VALIDATION_ERROR',
+    );
+
+    // Đổi tên thuần túy bản nháp chứa 1e309 chỉ gửi {"name":...} với If-Match và đọc lại nguyên vẹn.
+    let capturedRenameBody = null;
+    let capturedIfMatch = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedRenameBody = JSON.parse(init.body);
+      capturedIfMatch = init.headers['if-match'] ?? init.headers['If-Match'];
+      return new Response(rawDraftLargeExpJson.replace('"Large Exponent Draft"', '"Renamed 1e309 Draft"').replace('"revision": 1', '"revision": 2'), { status: 200 });
+    };
+    const renamed = await patchTemplateDraftApi(CTX, TEMPLATE_ID, 1, { name: 'Renamed 1e309 Draft' });
+    assert.equal(capturedIfMatch, '"1"');
+    assert.deepEqual(capturedRenameBody, { name: 'Renamed 1e309 Draft' });
+    assert.equal(renamed.revision, 2);
+    assert.deepEqual(getStreamEnumDescriptors(renamed.streams[0]).map((d) => d.identity), ['n:1e309', 's:1e309', 'n:2e309']);
   },
 );

@@ -1206,3 +1206,144 @@ test(
     expect(fetchedVersionPaths).not.toContain(`/api/v1/templates/${TEMPLATE_ARCHIVED_ID}/versions`);
   },
 );
+
+test(
+  'INT-0508-ENUM-JSON-PRECISION (1e309): loads list, detail, and version history containing 1e309/"1e309"/2e309, locks structure read-only, and renames via { name } PATCH',
+  /** Hồi quy trình duyệt cho ENUM số lịch sử vượt biên float64 (1e309): không làm hỏng trang template/version, phân biệt rõ số vs chuỗi, khóa sửa cấu trúc và chỉ gửi {name} khi đổi tên. */
+  async ({ page }) => {
+    await installG1MockApi(page);
+
+    let savedRevision = 1;
+    let savedName = 'Cảm biến 1e309 Lịch sử';
+    /** Tạo raw JSON template mang ENUM 1e309 và 2e309 chưa làm tròn. */
+    function buildRawDraft() {
+      return `{
+        "id": "${TEMPLATE_ID}",
+        "workspaceId": "${WORKSPACE_ID}",
+        "status": "DRAFT",
+        "schemaVersion": 1,
+        "revision": ${savedRevision},
+        "latestPublishedVersionId": "${VERSION_V1_ID}",
+        "name": ${JSON.stringify(savedName)},
+        "model": "FAN_LEGACY_EXP",
+        "streams": [
+          {
+            "key": "exp_mode",
+            "type": "ENUM",
+            "channelKind": "STATE",
+            "direction": "READ",
+            "enumValues": [1e309, "1e309", 2e309],
+            "default": 1e309
+          }
+        ],
+        "commands": [],
+        "createdAt": "2026-11-26T00:00:00Z",
+        "updatedAt": "2026-11-26T01:00:00Z"
+      }`;
+    }
+
+    const rawHistoricalVersion = `{
+      "id": "${VERSION_V1_ID}",
+      "workspaceId": "${WORKSPACE_ID}",
+      "templateId": "${TEMPLATE_ID}",
+      "version": 1,
+      "schemaVersion": 1,
+      "status": "PUBLISHED",
+      "name": "Cảm biến 1e309 Lịch sử",
+      "model": "FAN_LEGACY_EXP",
+      "streams": [
+        {
+          "key": "exp_mode",
+          "type": "ENUM",
+          "channelKind": "STATE",
+          "direction": "READ",
+          "enumValues": [1e309, "1e309", 2e309],
+          "default": 1e309
+        }
+      ],
+      "commands": [],
+      "sourceRevision": null,
+      "publishedAt": "2026-11-25T10:00:00Z"
+    }`;
+
+    const capturedPatches = [];
+    await page.route('**/api/v1/templates**',
+      /** Cung cấp JSON thô có literal 1e309/2e309 và ghi nhận PATCH body. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: `{"items":[${buildRawDraft()}],"nextCursor":null}`,
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: `"${savedRevision}"` },
+            body: buildRawDraft(),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}` && req.method() === 'PATCH') {
+          const patchBody = req.postDataJSON();
+          capturedPatches.push({ headers: req.headers(), body: patchBody });
+          savedRevision += 1;
+          if (typeof patchBody.name === 'string') savedName = patchBody.name;
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: `"${savedRevision}"` },
+            body: buildRawDraft(),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}/versions` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: `{"items":[${rawHistoricalVersion}],"nextCursor":null}`,
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}/versions/${VERSION_V1_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: rawHistoricalVersion,
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+    await page.getByRole('button', { name: 'Mở bản nháp' }).click();
+
+    await expect(page.locator('#tpl-stream-0-enumValues-0')).toHaveValue('1e309');
+    await expect(page.locator('#tpl-stream-0-enumValues-1')).toHaveValue('1e309');
+    await expect(page.locator('#tpl-stream-0-enumValues-2')).toHaveValue('2e309');
+    await expect(page.locator('#tpl-stream-0-default')).toHaveValue('1e309');
+    await expect(page.locator('.tpl-version-detail')).toContainText('1e309, "1e309", 2e309');
+    await expect(page.locator('#tpl-legacy-enum-lock-notice')).toBeVisible();
+    await expect(page.locator('#tpl-field-name')).toBeEditable();
+    await expect(page.locator('#tpl-field-model')).not.toBeEditable();
+    await expect(page.locator('#tpl-streams-add')).toBeDisabled();
+
+    await page.locator('#tpl-field-name').fill('Cảm biến 1e309 Đã đổi tên');
+    await page.getByRole('button', { name: 'Lưu cập nhật nháp' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Đã lưu bản nháp trên máy chủ.' })).toContainText('Revision #2');
+
+    expect(capturedPatches).toHaveLength(1);
+    expect(capturedPatches[0].headers['if-match']).toBe('"1"');
+    expect(capturedPatches[0].body).toEqual({ name: 'Cảm biến 1e309 Đã đổi tên' });
+  },
+);

@@ -26,6 +26,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use sqlx::PgPool;
+#[cfg(feature = "integrated-lab")]
+use sqlx::Row;
+#[cfg(feature = "integrated-lab")]
+use sqlx::{Connection, PgConnection};
 use std::{
     io::{self, Read},
     sync::Arc,
@@ -83,6 +87,287 @@ fn integrated_lab_state(state: HttpState) -> Result<HttpState, ApplicationError>
     let models = ApprovedDeviceModels::new(vec!["G1_TEST_MODEL".to_owned()])
         .map_err(|_| ApplicationError::Unavailable)?;
     Ok(state.with_approved_device_models(models))
+}
+
+/**
+ * Đọc identity trên đúng checkout runtime được giữ bởi PgPool của `HttpState`.
+ *
+ * # Input
+ * Param: `connection` — checkout từ pool runtime, không phải kết nối owner.
+ *
+ * # Output
+ * Tuple role/session/database/backend PID để caller đối chiếu.
+ *
+ * # Errors
+ * `Unavailable` nếu query hoặc decode identity thất bại.
+ *
+ * # Side effects
+ * Một SELECT chỉ đọc identity; không in URL, password hay connection options.
+ */
+#[cfg(feature = "integrated-lab")]
+async fn integrated_pool_identity(
+    connection: &mut PgConnection,
+) -> Result<(String, String, String, i32), ApplicationError> {
+    // Raw SQL chỉ đọc identity trên checkout hiện được dùng bởi PgPool của HttpState.
+    let row = sqlx::query(
+        "SELECT current_user::text AS current_user, session_user::text AS session_user, \
+         current_database()::text AS current_database, pg_backend_pid() AS backend_pid",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|_| ApplicationError::Unavailable)?;
+    Ok((
+        row.try_get("current_user")
+            .map_err(|_| ApplicationError::Unavailable)?,
+        row.try_get("session_user")
+            .map_err(|_| ApplicationError::Unavailable)?,
+        row.try_get("current_database")
+            .map_err(|_| ApplicationError::Unavailable)?,
+        row.try_get("backend_pid")
+            .map_err(|_| ApplicationError::Unavailable)?,
+    ))
+}
+
+#[cfg(feature = "integrated-lab")]
+/// Chỉ xác nhận mã từ chối đúng sau rollback thành công.
+fn denial_probe_passed(sqlstate: Option<&str>, rollback_confirmed: bool) -> bool {
+    rollback_confirmed && sqlstate == Some("42501")
+}
+
+#[cfg(feature = "integrated-lab")]
+/// Trích SQLSTATE từ lỗi DB mà không chuyển thông tin lỗi thô ra ngoài.
+fn database_error_code(error: &sqlx::Error) -> Option<String> {
+    error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+        .map(|code| code.into_owned())
+}
+
+#[cfg(feature = "integrated-lab")]
+/**
+ * Xác nhận quyền SELECT trên cột bị loại bằng query trong transaction riêng.
+ *
+ * # Input
+ * Param: `connection` — checkout runtime đã được attest.
+ * Param: `statement` — literal SQL cố định của ACL probe.
+ *
+ * # Output
+ * `Ok(())` chỉ khi SQLSTATE là 42501 và rollback thành công.
+ *
+ * # Errors
+ * `Unavailable` nếu query thành công, mã khác hoặc rollback lỗi.
+ */
+async fn expect_denied_select(
+    connection: &mut PgConnection,
+    statement: &'static str,
+) -> Result<(), ApplicationError> {
+    // Raw SQL probe chỉ chọn cột timestamp ngoài allowlist, không đọc row hoặc dữ liệu secret.
+    let mut transaction = connection
+        .begin()
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+    let result = sqlx::query(statement)
+        .fetch_optional(&mut *transaction)
+        .await;
+    let code = result.as_ref().err().and_then(database_error_code);
+    let rollback_confirmed = transaction.rollback().await.is_ok();
+    if !denial_probe_passed(code.as_deref(), rollback_confirmed) {
+        return Err(ApplicationError::Unavailable);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "integrated-lab")]
+/**
+ * Xác nhận snapshot không cho UPDATE bằng câu lệnh zero-row trong transaction riêng.
+ *
+ * # Input
+ * Param: `connection` — checkout runtime đã được attest.
+ * Param: `statement` — literal SQL cố định của ACL probe.
+ *
+ * # Output
+ * `Ok(())` chỉ khi SQLSTATE là 42501 và rollback thành công.
+ *
+ * # Errors
+ * `Unavailable` nếu query thành công, mã khác hoặc rollback lỗi.
+ */
+async fn expect_denied_update(
+    connection: &mut PgConnection,
+    statement: &'static str,
+) -> Result<(), ApplicationError> {
+    // Raw SQL zero-row UPDATE xác nhận snapshot bất biến; transaction luôn rollback.
+    let mut transaction = connection
+        .begin()
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+    let result = sqlx::query(statement).execute(&mut *transaction).await;
+    let code = result.as_ref().err().and_then(database_error_code);
+    let rollback_confirmed = transaction.rollback().await.is_ok();
+    if !denial_probe_passed(code.as_deref(), rollback_confirmed) {
+        return Err(ApplicationError::Unavailable);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "integrated-lab")]
+/**
+ * Xác nhận các cột SELECT được phép trả về đúng zero row trong transaction rollback.
+ *
+ * # Input
+ * Param: `connection` — checkout runtime đã được attest.
+ * Param: `statement` — literal SELECT cột allowlist với điều kiện FALSE.
+ *
+ * # Output
+ * `Ok(())` nếu query được phép, không có row và rollback thành công.
+ *
+ * # Errors
+ * `Unavailable` nếu quyền đọc, số row hoặc rollback không đúng.
+ */
+async fn verify_empty_read_control(
+    connection: &mut PgConnection,
+    statement: &'static str,
+) -> Result<(), ApplicationError> {
+    // Raw SQL chỉ chọn cột allowlist với điều kiện FALSE; control phải trả đúng zero row.
+    let mut transaction = connection
+        .begin()
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+    let result = sqlx::query(statement)
+        .fetch_optional(&mut *transaction)
+        .await;
+    let empty = matches!(&result, Ok(None));
+    let rollback_confirmed = transaction.rollback().await.is_ok();
+    if !empty || !rollback_confirmed {
+        return Err(ApplicationError::Unavailable);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "integrated-lab")]
+/**
+ * Chạy hai phép thử ACL cố định và đối chiếu lại cùng session sau rollback.
+ *
+ * # Input
+ * Param: `connection` — checkout runtime đang được giữ từ PgPool của HttpState.
+ * Param: `expected_pid` — PID đã được attest trước probes.
+ *
+ * # Output
+ * Marker cố định sau hai SQLSTATE, hai control zero-row và cùng backend PID.
+ *
+ * # Errors
+ * `Unavailable` khi bất kỳ assertion hoặc rollback nào không khớp.
+ */
+async fn verify_integrated_denial_acl(
+    connection: &mut PgConnection,
+    expected_pid: i32,
+) -> Result<(), ApplicationError> {
+    expect_denied_select(
+        connection,
+        "SELECT intent_at FROM public.provisioning_operations WHERE FALSE",
+    )
+    .await?;
+    expect_denied_update(
+        connection,
+        "UPDATE public.template_versions SET version_number=version_number WHERE FALSE",
+    )
+    .await?;
+    verify_empty_read_control(
+        connection,
+        "SELECT state FROM public.provisioning_operations WHERE FALSE",
+    )
+    .await?;
+    verify_empty_read_control(
+        connection,
+        "SELECT version_number FROM public.template_versions WHERE FALSE",
+    )
+    .await?;
+    let identity = integrated_pool_identity(connection).await?;
+    if identity.0 != "iot_repository_probe"
+        || identity.1 != "iot_repository_probe"
+        || identity.2 != "iot_platform_lab"
+        || identity.3 != expected_pid
+    {
+        return Err(ApplicationError::Unavailable);
+    }
+    println!(
+        "AUTH_LAB_DENIAL_ACL_PASS|42501|42501|ROLLBACKS_CONFIRMED|ZERO_ROW_CONTROLS_CONFIRMED|{}",
+        identity.3
+    );
+    Ok(())
+}
+
+#[cfg(feature = "integrated-lab")]
+/**
+ * Giữ attestation hiện tại cho mode thường, hoặc ghim một checkout cho denial mode.
+ *
+ * # Input
+ * Param: `pool` — PgPool đã được clone vào `HttpState`.
+ * Param: `denial_smoke` — chỉ true từ config stdin của opt-in integrated runner.
+ *
+ * # Output
+ * Marker role hiện có; denial mode thêm marker ACL sau khi probe hoàn tất.
+ *
+ * # Errors
+ * `Unavailable` nếu identity/runtime ACL không khớp; READY sẽ không phát.
+ */
+async fn attest_integrated_pool(
+    pool: &PgPool,
+    denial_smoke: bool,
+) -> Result<(), ApplicationError> {
+    if !denial_smoke {
+        // Giữ nguyên attestation pool query hiện hành cho các mode integrated khác.
+        let row = sqlx::query(
+            "SELECT current_user::text AS current_user, session_user::text AS session_user, \
+             current_database()::text AS current_database, pg_backend_pid() AS backend_pid",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+        let current_user: String = row
+            .try_get("current_user")
+            .map_err(|_| ApplicationError::Unavailable)?;
+        let session_user: String = row
+            .try_get("session_user")
+            .map_err(|_| ApplicationError::Unavailable)?;
+        let current_database: String = row
+            .try_get("current_database")
+            .map_err(|_| ApplicationError::Unavailable)?;
+        let backend_pid: i32 = row
+            .try_get("backend_pid")
+            .map_err(|_| ApplicationError::Unavailable)?;
+        if current_user != "iot_repository_probe"
+            || session_user != "iot_repository_probe"
+            || current_database != "iot_platform_lab"
+            || backend_pid <= 0
+        {
+            return Err(ApplicationError::Unavailable);
+        }
+        println!(
+            "AUTH_LAB_ROLE_ATTESTED|{current_user}|{session_user}|{current_database}|{backend_pid}"
+        );
+        return Ok(());
+    }
+    // Checkout từ đúng pool clone vào HttpState và được giữ xuyên suốt các ACL probe.
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+    let identity = integrated_pool_identity(&mut connection).await?;
+    if identity.0 != "iot_repository_probe"
+        || identity.1 != "iot_repository_probe"
+        || identity.2 != "iot_platform_lab"
+        || identity.3 <= 0
+    {
+        return Err(ApplicationError::Unavailable);
+    }
+    println!(
+        "AUTH_LAB_ROLE_ATTESTED|{}|{}|{}|{}",
+        identity.0, identity.1, identity.2, identity.3
+    );
+    if denial_smoke {
+        verify_integrated_denial_acl(&mut connection, identity.3).await?;
+    }
+    Ok(())
 }
 
 /**
@@ -256,6 +541,9 @@ struct Config {
     enable_measurements: bool,
     #[serde(default)]
     measurement_key: Option<[u8; 32]>,
+    // Chỉ startup loopback được launcher opt-in mới chạy các probe ACL an toàn.
+    #[serde(default)]
+    denial_smoke: bool,
 }
 
 /** Seed đúng UUID mới của launcher; Input: pool probe, config không secret log. Errors: SQL/crypto đã lọc. */
@@ -362,7 +650,14 @@ async fn run() -> Result<(), ApplicationError> {
     if config.enable_measurements != config.measurement_key.is_some() {
         return Err(ApplicationError::InvalidInput);
     }
+    if config.denial_smoke && (config.enable_measurements || config.skip_fixture_seed) {
+        return Err(ApplicationError::InvalidInput);
+    }
     if special && !config.enable_measurements {
+        return Err(ApplicationError::InvalidInput);
+    }
+    #[cfg(not(feature = "integrated-lab"))]
+    if config.denial_smoke {
         return Err(ApplicationError::InvalidInput);
     }
     iot_platform_backend::domain::input::validate_new_password(
@@ -407,6 +702,8 @@ async fn run() -> Result<(), ApplicationError> {
         diagnostics,
     )
     .await?;
+    #[cfg(feature = "integrated-lab")]
+    attest_integrated_pool(&pool, config.denial_smoke).await?;
     #[cfg(feature = "integrated-lab")]
     let state = integrated_lab_state(state)?;
     if !config.skip_fixture_seed {
@@ -528,8 +825,67 @@ mod lab_router_tests {
 }
 
 #[cfg(all(test, feature = "integrated-lab"))]
+mod integrated_fixture_digest_tests {
+    use super::*;
+    use iot_platform_backend::domain::template::{
+        ChannelKind, StreamDirection, StreamDraft, StreamType, StreamValue, TemplateDraft,
+    };
+    use sha2::Digest;
+
+    /** Kiểm digest literal của Python seed bằng canonical encoder và SHA256 production. */
+    #[test]
+    fn int0508_published_fixture_digest_matches_canonical_encoder() {
+        let content = TemplateDraft {
+            name: "INT-0508 Published G1 Fixture".to_owned(),
+            model: "G1_TEST_MODEL".to_owned(),
+            description: Some("Disposable integrated-lab fixture".to_owned()),
+            streams: vec![StreamDraft {
+                key: "fan".to_owned(),
+                display_name: "Fan".to_owned(),
+                channel_kind: ChannelKind::State,
+                data_type: StreamType::Boolean,
+                direction: StreamDirection::ReadWrite,
+                unit: None,
+                minimum: None,
+                maximum: None,
+                string_max_length: None,
+                enum_values: vec![],
+                default_value: Some(StreamValue::Boolean(true)),
+                safe_value: Some(StreamValue::Boolean(false)),
+            }],
+        }
+        .validate()
+        .expect("INT-0508 canonical fixture hợp lệ");
+        let digest: [u8; 32] = Sha256::digest(content.canonical_bytes()).into();
+        let actual = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+
+        assert_eq!(
+            actual,
+            "a71f5eb9a300535bdea7b8261896ae285f9117dc69e6725707ff5d8398dbc591"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "integrated-lab"))]
 #[path = "auth_lab/integrated_policy_tests.rs"]
 mod integrated_policy_tests;
+
+#[cfg(all(test, feature = "integrated-lab"))]
+mod integrated_denial_probe_tests {
+    use super::denial_probe_passed;
+
+    /// Chỉ chấp nhận SQLSTATE bị từ chối chính xác sau khi transaction rollback thành công.
+    #[test]
+    fn denial_probe_requires_exact_sqlstate_and_confirmed_rollback() {
+        assert!(denial_probe_passed(Some("42501"), true));
+        assert!(!denial_probe_passed(Some("42501"), false));
+        assert!(!denial_probe_passed(Some("23505"), true));
+        assert!(!denial_probe_passed(None, true));
+    }
+}
 
 #[cfg(test)]
 mod measurement_tests {

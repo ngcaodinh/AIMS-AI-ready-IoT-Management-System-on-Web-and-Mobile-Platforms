@@ -951,3 +951,154 @@ test('stale cursor clears cached memberships and restarts only after explicit co
       (call) => call.path.startsWith('/api/v1/workspaces/')), false);
   },
 );
+
+test('non-racy sign-in reaches picker with accepted marker as control for focus resume race',
+  /** Ca đối chứng không có invalidate giữa chừng phải đi qua login -> /me -> /workspaces tới picker/accepted. */
+  async () => {
+    const harness = setup(fullReplies());
+    await harness.coordinator.restore();
+    await harness.coordinator.signIn('member@example.test', 'synthetic-password-123');
+    assert.deepEqual(
+      {
+        phase: harness.getState().phase,
+        markerPhase: JSON.parse(harness.storage.get('nexa-auth-intent')).phase,
+      },
+      { phase: 'picker', markerPhase: 'accepted' },
+    );
+    assert.deepEqual(harness.getState().workspaces, [workspace]);
+  },
+);
+
+test('focus resume invalidation during pending workspaces preserves accepted marker and restores to picker',
+  /** Tái hiện QA #164: invalidate đồng bộ + restore xếp hàng khi /workspaces đang chờ sau marker accepted vẫn phải về picker/accepted. */
+  async () => {
+    const pendingWorkspaces = deferred();
+    const workspacesStarted = deferred();
+    const initial = fullReplies();
+    const restoreReplies = fullReplies().slice(1);
+    const harness = setup([initial[0], initial[1], pendingWorkspaces.promise, ...restoreReplies]);
+    const baseFetch = globalThis.fetch;
+    /** Bắt đúng thời điểm request /workspaces đầu tiên được gửi sau khi marker accepted đã ghi vào storage. */
+    globalThis.fetch = async (path, init = {}) => {
+      if (path === '/api/v1/workspaces' && !workspacesStarted.settled) {
+        workspacesStarted.settled = true;
+        workspacesStarted.resolve();
+      }
+      return baseFetch(path, init);
+    };
+
+    await harness.coordinator.restore();
+    const signInPromise = harness.coordinator.signIn('member@example.test', 'synthetic-password-123');
+    await workspacesStarted.promise;
+    assert.equal(JSON.parse(harness.storage.get('nexa-auth-intent')).phase, 'accepted');
+
+    // Mô phỏng AuthPage focus/visibilitychange: khóa state hiện tại rồi xếp hàng restore dưới Web Lock.
+    harness.coordinator.invalidate();
+    const restorePromise = harness.coordinator.restore();
+    assert.equal(harness.getState().phase, 'recovery');
+    assert.equal(harness.getState().error, 'AUTH_INTENT_CHANGED');
+
+    pendingWorkspaces.resolve(initial[2]);
+    await Promise.all([signInPromise, restorePromise]);
+
+    assert.deepEqual(
+      {
+        phase: harness.getState().phase,
+        markerPhase: JSON.parse(harness.storage.get('nexa-auth-intent')).phase,
+      },
+      { phase: 'picker', markerPhase: 'accepted' },
+    );
+    assert.equal(harness.getState().error, '');
+    assert.equal(harness.getState().busy, false);
+    assert.deepEqual(harness.getState().workspaces, [workspace]);
+    assert.equal(harness.calls.filter(
+      /** Phục hồi hợp lệ chỉ đối soát GET /me và /workspaces, không replay POST login. */
+      (call) => call.path === '/api/v1/auth/login',
+    ).length, 1);
+  },
+);
+
+test('focus resume during pending workspaces still fails closed when server returns 401 on restore',
+  /** Không che 401 thật từ server: nếu /me khi restore trả SESSION_EXPIRED thì phiên vẫn phải khóa ở recovery. */
+  async () => {
+    const pendingWorkspaces = deferred();
+    const workspacesStarted = deferred();
+    const initial = fullReplies();
+    const harness = setup([
+      initial[0],
+      initial[1],
+      pendingWorkspaces.promise,
+      response({ error: { code: 'SESSION_EXPIRED' } }, 401, {}),
+    ]);
+    const baseFetch = globalThis.fetch;
+    /** Chờ request /workspaces đầu tiên bắt đầu sau khi marker accepted được ghi. */
+    globalThis.fetch = async (path, init = {}) => {
+      if (path === '/api/v1/workspaces' && !workspacesStarted.settled) {
+        workspacesStarted.settled = true;
+        workspacesStarted.resolve();
+      }
+      return baseFetch(path, init);
+    };
+
+    await harness.coordinator.restore();
+    const signInPromise = harness.coordinator.signIn('member@example.test', 'synthetic-password-123');
+    await workspacesStarted.promise;
+
+    harness.coordinator.invalidate();
+    const restorePromise = harness.coordinator.restore();
+    pendingWorkspaces.resolve(initial[2]);
+    await Promise.all([signInPromise, restorePromise]);
+
+    assert.equal(harness.getState().phase, 'recovery');
+    assert.equal(harness.getState().error, 'SESSION_EXPIRED');
+    assert.equal(harness.coordinator.getSessionMetadata(), undefined);
+    assert.deepEqual(harness.getState().workspaces, []);
+  },
+);
+
+test('cross-tab storage replacement or intentional invalidation during pending workspaces stays locked',
+  /** Đổi marker ở tab khác hoặc invalidate chủ đích không kèm restore không được ghi đè marker mới hay mở picker. */
+  async () => {
+    for (const crossTabReplace of [true, false]) {
+      const pendingWorkspaces = deferred();
+      const workspacesStarted = deferred();
+      const initial = fullReplies();
+      const harness = setup([initial[0], initial[1], pendingWorkspaces.promise]);
+      const baseFetch = globalThis.fetch;
+      /** Đồng bộ hóa ngay khi request /workspaces bắt đầu sau bước accepted. */
+      globalThis.fetch = async (path, init = {}) => {
+        if (path === '/api/v1/workspaces' && !workspacesStarted.settled) {
+          workspacesStarted.settled = true;
+          workspacesStarted.resolve();
+        }
+        return baseFetch(path, init);
+      };
+
+      await harness.coordinator.restore();
+      const signInPromise = harness.coordinator.signIn('member@example.test', 'synthetic-password-123');
+      await workspacesStarted.promise;
+
+      const tabBMarker = JSON.stringify({ intentId: crypto.randomUUID(), phase: 'accepted', contextId: otherContextId });
+      if (crossTabReplace) {
+        harness.storage.set('nexa-auth-intent', tabBMarker);
+      }
+      harness.coordinator.invalidate();
+
+      pendingWorkspaces.resolve(
+        crossTabReplace
+          ? response({ error: { code: 'SERVICE_UNAVAILABLE' } }, 503, {})
+          : initial[2],
+      );
+      await signInPromise;
+
+      assert.equal(harness.getState().phase, 'recovery');
+      assert.equal(harness.getState().error, 'AUTH_INTENT_CHANGED');
+      assert.equal(harness.coordinator.getSessionMetadata(), undefined);
+      if (crossTabReplace) {
+        assert.equal(harness.storage.get('nexa-auth-intent'), tabBMarker);
+      } else {
+        assert.equal(JSON.parse(harness.storage.get('nexa-auth-intent')).phase, 'accepted');
+      }
+    }
+  },
+);

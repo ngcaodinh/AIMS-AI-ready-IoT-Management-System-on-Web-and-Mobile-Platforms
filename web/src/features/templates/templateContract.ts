@@ -18,7 +18,7 @@ export type StreamScalarValue = number | boolean | string;
 export type ExactScalarDescriptor =
   | { kind: 'string'; value: string; identity: string; display: string }
   | { kind: 'boolean'; value: boolean; identity: string; display: string }
-  | { kind: 'number'; value: number; rawToken: string; identity: string; display: string };
+  | { kind: 'number'; value?: number; rawToken: string; identity: string; display: string };
 
 interface ExactStreamMeta {
   enumDescriptors?: ExactScalarDescriptor[];
@@ -41,7 +41,7 @@ const MAX_TEMPLATE_JSON_DEPTH = 64;
 class ExactJsonNumberToken {
   constructor(
     public readonly raw: string,
-    public readonly value: number,
+    public readonly value: number | undefined,
     public readonly canonicalDecimal: string,
   ) {}
 }
@@ -87,7 +87,7 @@ function toScalarDescriptor(value: unknown): ExactScalarDescriptor | null {
   if (value instanceof ExactJsonNumberToken) {
     return {
       kind: 'number',
-      value: value.value,
+      ...(value.value !== undefined ? { value: value.value } : {}),
       rawToken: value.raw,
       identity: `n:${value.canonicalDecimal}`,
       display: value.raw,
@@ -200,10 +200,14 @@ export function parseTemplateJsonText(rawText: string): unknown {
     const num = Number(token);
     if (preserveExactToken) {
       const canonical = canonicalDecimalIdentity(token);
-      if (!canonical || !Number.isFinite(num)) {
+      if (!canonical) {
         throw new WorkspaceApiError('PROTOCOL_ERROR');
       }
-      return new ExactJsonNumberToken(token, Object.is(num, -0) ? 0 : num, canonical);
+      // Dùng canonicalDecimalIdentity kiểm tra miền hợp lệ (như 1e309), chỉ gắn projection number hữu hạn khi không tràn float64.
+      const finiteValue = Number.isFinite(num) && (num !== 0 || canonical === '0')
+        ? (Object.is(num, -0) ? 0 : num)
+        : undefined;
+      return new ExactJsonNumberToken(token, finiteValue, canonical);
     }
     return num;
   }
@@ -336,7 +340,7 @@ export function parseTemplateJsonText(rawText: string): unknown {
  * Side effects: lưu ánh xạ nội bộ để `serializeTemplateRequestJson` xuất nguyên văn số khi gửi wire.
  */
 export function attachExactDefaultNumberToken(stream: StreamInputDto, rawToken: string): void {
-  if (canonicalDecimalIdentity(rawToken) !== null) {
+  if (canonicalDecimalIdentity(rawToken) !== null && Number.isFinite(Number(rawToken))) {
     EXACT_INPUT_DEFAULT_TOKEN.set(stream, rawToken);
   }
 }
@@ -348,7 +352,7 @@ export function attachExactDefaultNumberToken(stream: StreamInputDto, rawToken: 
  * Param: rawToken — chuỗi số hợp lệ theo RFC 8259.
  */
 export function attachExactSafeValueNumberToken(command: TemplateCommandDto, rawToken: string): void {
-  if (canonicalDecimalIdentity(rawToken) !== null) {
+  if (canonicalDecimalIdentity(rawToken) !== null && Number.isFinite(Number(rawToken))) {
     EXACT_INPUT_SAFE_VALUE_TOKEN.set(command, rawToken);
   }
 }
@@ -367,6 +371,9 @@ export function serializeTemplateRequestJson(payload: object): string {
 
   /** Chuyển đổi đệ quy từng nút JSON, ưu tiên token exact gắn kèm cho `default` / `safeValue`. */
   function encodeNode(node: unknown): string {
+    if (node instanceof ExactJsonNumberToken || (typeof node === 'number' && !Number.isFinite(node))) {
+      throw new WorkspaceApiError('VALIDATION_ERROR', 422);
+    }
     if (node === null || typeof node !== 'object') {
       return JSON.stringify(node);
     }
@@ -864,7 +871,7 @@ export function parseStreamOutput(raw: unknown): StreamOutputDto {
       }
       seen.add(descriptor.identity);
       descriptors.push(descriptor);
-      values.push(descriptor.kind === 'number' ? descriptor.value : descriptor.value);
+      values.push(descriptor.kind === 'number' ? (descriptor.value ?? descriptor.rawToken) : descriptor.value);
     }
     parsed.enumValues = values;
     exactMeta.enumDescriptors = descriptors;
@@ -874,7 +881,9 @@ export function parseStreamOutput(raw: unknown): StreamOutputDto {
     if (!defaultDescriptor) {
       throw new WorkspaceApiError('PROTOCOL_ERROR');
     }
-    parsed.default = defaultDescriptor.kind === 'number' ? defaultDescriptor.value : defaultDescriptor.value;
+    parsed.default = defaultDescriptor.kind === 'number'
+      ? (defaultDescriptor.value ?? defaultDescriptor.rawToken)
+      : defaultDescriptor.value;
     exactMeta.defaultDescriptor = defaultDescriptor;
   }
   if (exactMeta.enumDescriptors || exactMeta.defaultDescriptor) {
@@ -908,7 +917,9 @@ export function parseTemplateCommand(raw: unknown): TemplateCommandDto {
   const parsed: TemplateCommandDto = {
     type: 'SET_VALUE',
     stream: raw.stream,
-    safeValue: safeValueDescriptor.value,
+    safeValue: safeValueDescriptor.kind === 'number'
+      ? (safeValueDescriptor.value ?? safeValueDescriptor.rawToken)
+      : safeValueDescriptor.value,
   };
   COMMAND_EXACT_META.set(parsed, safeValueDescriptor);
   const exactInputSafeValue = EXACT_INPUT_SAFE_VALUE_TOKEN.get(raw);
@@ -1096,8 +1107,13 @@ export function buildTemplateCreatePayload(input: TemplateCreateInput): Template
     (stream, index) => normalizeStreamInput(stream, index),
   );
   const commands = input.commands.map(
-    /** Kiểm tra cấu trúc capability `SET_VALUE` trước khi gửi lên server. */
-    (command) => parseTemplateCommand(command),
+    /** Kiểm tra cấu trúc capability `SET_VALUE` trước khi gửi lên server, chặn token read-only rò vào request. */
+    (command) => {
+      if (command && (command as { safeValue?: unknown }).safeValue instanceof ExactJsonNumberToken) {
+        throw new WorkspaceApiError('STREAM_INVALID', 422);
+      }
+      return parseTemplateCommand(command);
+    },
   );
   return {
     name: input.name.normalize('NFC').trim(),

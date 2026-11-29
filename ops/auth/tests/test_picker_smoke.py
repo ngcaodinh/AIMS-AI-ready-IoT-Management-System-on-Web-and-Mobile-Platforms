@@ -787,7 +787,10 @@ class PickerEntrypointTests(unittest.TestCase):
 
     def test_picker_smoke_requires_default_vite_proxy_port(self):
         """Picker chỉ chấp nhận cổng API 3000 của web/vite.config.ts."""
-        with self.assertRaisesRegex(ValueError, '^Integrated picker requires verified mode'):
+        with self.assertRaisesRegex(
+            ValueError,
+            '^Integrated browser smoke requires verified mode on the Vite proxy port$',
+        ):
             integrated.run(True, 3001, True)
 
 

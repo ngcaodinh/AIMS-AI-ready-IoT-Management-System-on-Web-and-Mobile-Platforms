@@ -2658,3 +2658,532 @@ test(
     await expect(page.locator('.tpl-version-detail')).toHaveCount(0);
   },
 );
+
+test(
+  'PR7 regression (main template list - duplicate clicks, dedupe, cursor chain, cycle stop, append error retry)',
+  /** Hồi quy PR7 main template list: click đúp cùng tick chỉ gửi 1 GET cursor c1, giữ rows khi append lỗi và retry thủ công, khử trùng UUID, đi tiếp cursor c2 và dừng an toàn khi lặp cursor. */
+  async ({ page }) => {
+    const TPL_1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb001';
+    const TPL_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb002';
+    const TPL_3 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb003';
+    const TPL_4 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb004';
+
+    /** Tạo TemplateDto hợp lệ thuộc workspace hiện hành cho bài kiểm phân trang danh sách chính. */
+    function makeMainTpl(id, name, revision = 1) {
+      return {
+        id,
+        workspaceId: WORKSPACE_ID,
+        name,
+        model: 'FAN_LAB_V1',
+        status: 'DRAFT',
+        schemaVersion: 1,
+        revision,
+        latestPublishedVersionId: null,
+        streams: [BASE_STREAM],
+        commands: [BASE_COMMAND],
+        createdAt: '2026-11-26T00:00:00Z',
+        updatedAt: '2026-11-26T01:00:00Z',
+      };
+    }
+
+    await installG1MockApi(page);
+
+    const mainListCursors = [];
+    let c1Calls = 0;
+    let c1Mode = 'fail_first';
+    let releaseC1;
+    let c1Gate = new Promise((resolve) => {
+      releaseC1 = resolve;
+    });
+
+    await page.route('**/api/v1/templates**',
+      /** Phục vụ main list (không có status/limit) qua các trang c1 -> c2 -> cycle c1 và phân biệt probe limit=1. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          if (url.searchParams.get('limit') === '1') {
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ items: [], nextCursor: null }),
+            });
+            return;
+          }
+          if (url.searchParams.get('status') === 'DRAFT') {
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ items: [], nextCursor: null }),
+            });
+            return;
+          }
+          const cursor = url.searchParams.get('cursor');
+          mainListCursors.push(cursor);
+          if (!cursor) {
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                items: [makeMainTpl(TPL_1, 'Mẫu chính 1'), makeMainTpl(TPL_2, 'Mẫu chính 2')],
+                nextCursor: 'c1',
+              }),
+            });
+            return;
+          }
+          if (cursor === 'c1') {
+            c1Calls += 1;
+            await c1Gate;
+            if (c1Mode === 'fail_first' && c1Calls === 1) {
+              await route.fulfill({ status: 503, body: '{}' });
+              return;
+            }
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              // Trả trùng TPL_2 ở ranh giới trang để kiểm tra khử trùng UUID.
+              body: JSON.stringify({
+                items: [makeMainTpl(TPL_2, 'Mẫu chính 2 (Trùng không hạ cấp)', 9), makeMainTpl(TPL_3, 'Mẫu chính 3')],
+                nextCursor: 'c2',
+              }),
+            });
+            return;
+          }
+          if (cursor === 'c2') {
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              // Trả nextCursor='c1' (đã tiêu thụ) để kiểm chứng dừng vòng lặp cursor.
+              body: JSON.stringify({
+                items: [makeMainTpl(TPL_4, 'Mẫu chính 4')],
+                nextCursor: 'c1',
+              }),
+            });
+            return;
+          }
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+
+    await expect(page.locator('.tpl-list-item')).toHaveCount(2);
+    const loadMoreBtn = page.getByRole('button', { name: 'Tải thêm template' });
+    await expect(loadMoreBtn).toBeVisible();
+
+    // Đưa 2 click liên tiếp trong cùng tick JS trước khi React re-render -> chỉ được gửi đúng 1 GET cursor=c1.
+    await loadMoreBtn.evaluate((el) => {
+      el.focus();
+      el.click();
+      el.click();
+    });
+    await expect(page.getByRole('status').filter({ hasText: 'Đang tải thêm danh sách template' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Đang tải thêm template…' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Tải lại danh sách' })).toBeEnabled();
+    await expect(page.locator('.tpl-list-item')).toHaveCount(2);
+    expect(mainListCursors.filter((c) => c !== null)).toEqual(['c1']);
+
+    // Release lỗi 503 ở trang c1 -> giữ nguyên rows đã tải, hiện alert scoped và giữ cursor c1 cho lần retry thủ công.
+    releaseC1();
+    await expect(page.getByRole('alert')).toContainText('Không thể tải thêm template');
+    await expect(page.locator('.tpl-list-item')).toHaveCount(2);
+    await expect(loadMoreBtn).toBeEnabled();
+
+    // Retry thủ công 1 lần -> nối thêm TPL_3 (không nhân đôi TPL_2) và cập nhật cursor sang c2.
+    c1Mode = 'ok';
+    c1Gate = Promise.resolve();
+    await loadMoreBtn.click();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.locator('.tpl-list-item')).toHaveCount(3);
+    await expect(page.getByText('Mẫu chính 2 (Trùng không hạ cấp)')).toHaveCount(0);
+    await expect(page.getByText('Mẫu chính 3')).toBeVisible();
+    expect(mainListCursors.filter((c) => c !== null)).toEqual(['c1', 'c1']);
+
+    // Bấm tiếp với cursor c2 -> nhận TPL_4 và nextCursor='c1' (lặp) -> dừng Load More an toàn, không tự lặp GET.
+    await loadMoreBtn.click();
+    await expect(page.locator('.tpl-list-item')).toHaveCount(4);
+    await expect(page.getByText('Mẫu chính 4')).toBeVisible();
+    await expect(page.getByRole('alert')).toContainText('con trỏ lặp');
+    await expect(page.getByRole('button', { name: /Tải thêm template/ })).toHaveCount(0);
+    expect(mainListCursors.filter((c) => c !== null)).toEqual(['c1', 'c1', 'c2']);
+  },
+);
+
+test(
+  'PR7 regression (main template list - refresh supersede with AbortSignal-ignoring shim)',
+  /** Hồi quy PR7 main template list: giữ append c1-stale bằng barrier và bỏ qua AbortSignal trong shim, bấm Tải lại danh sách -> stale append hoàn tất sau không trộn rows hay khôi phục cursor cũ. */
+  async ({ page }) => {
+    const TPL_OLD_1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb101';
+    const TPL_STALE_P2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb102';
+    const TPL_FRESH_1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb201';
+    const TPL_FRESH_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb202';
+
+    /** Tạo TemplateDto hợp lệ cho bài kiểm refresh supersede. */
+    function makeTpl(id, name) {
+      return {
+        id,
+        workspaceId: WORKSPACE_ID,
+        name,
+        model: 'FAN_LAB_V1',
+        status: 'DRAFT',
+        schemaVersion: 1,
+        revision: 1,
+        latestPublishedVersionId: null,
+        streams: [BASE_STREAM],
+        commands: [BASE_COMMAND],
+        createdAt: '2026-11-26T00:00:00Z',
+        updatedAt: '2026-11-26T01:00:00Z',
+      };
+    }
+
+    // Shim test-only scoped cho `cursor=c1-stale`: bỏ qua AbortSignal để chứng minh owner/epoch fence vẫn chặn stale response.
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+        if (urlStr.includes('/api/v1/templates') && urlStr.includes('cursor=c1-stale') && init) {
+          const nextInit = { ...init };
+          delete nextInit.signal;
+          return origFetch(input, nextInit);
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    await installG1MockApi(page);
+
+    let refreshed = false;
+    const listCursors = [];
+    let releaseStaleAppend;
+    const staleAppendGate = new Promise((resolve) => {
+      releaseStaleAppend = resolve;
+    });
+
+    await page.route('**/api/v1/templates**',
+      /** Phục vụ trang đầu trước/sau refresh và giữ c1-stale sau refresh để kiểm chứng fence không dựa vào AbortSignal. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          if (url.searchParams.get('limit') === '1') {
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ items: [], nextCursor: null }),
+            });
+            return;
+          }
+          const cursor = url.searchParams.get('cursor');
+          listCursors.push(cursor);
+          if (!cursor) {
+            if (!refreshed) {
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ items: [makeTpl(TPL_OLD_1, 'Bản cũ Trang 1')], nextCursor: 'c1-stale' }),
+              });
+              return;
+            }
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ items: [makeTpl(TPL_FRESH_1, 'Bản mới Sau Refresh')], nextCursor: 'c2-fresh' }),
+            });
+            return;
+          }
+          if (cursor === 'c1-stale') {
+            await staleAppendGate;
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ items: [makeTpl(TPL_STALE_P2, 'Dữ liệu cũ rò sau refresh')], nextCursor: 'c1-restored' }),
+            });
+            return;
+          }
+          if (cursor === 'c2-fresh') {
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ items: [makeTpl(TPL_FRESH_2, 'Bản mới Trang 2')], nextCursor: null }),
+            });
+            return;
+          }
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+
+    await expect(page.getByText('Bản cũ Trang 1')).toBeVisible();
+    await page.getByRole('button', { name: 'Tải thêm template' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Đang tải thêm danh sách template' })).toBeVisible();
+
+    // Bấm Tải lại danh sách trong khi c1-stale đang treo -> nạp trang đầu mới (c2-fresh).
+    refreshed = true;
+    await page.getByRole('button', { name: 'Tải lại danh sách' }).click();
+    await expect(page.getByText('Bản mới Sau Refresh')).toBeVisible();
+    await expect(page.getByText('Bản cũ Trang 1')).toHaveCount(0);
+
+    // Thả response cũ c1-stale (AbortSignal bị bỏ qua) -> tuyệt đối không trộn rows cũ hay ghi đè cursor c2-fresh.
+    releaseStaleAppend();
+    await page.getByRole('button', { name: 'Tải thêm template' }).click();
+    await expect(page.getByText('Bản mới Trang 2')).toBeVisible();
+    await expect(page.getByText('Dữ liệu cũ rò sau refresh')).toHaveCount(0);
+    expect(listCursors.filter((c) => c !== null)).toEqual(['c1-stale', 'c2-fresh']);
+  },
+);
+
+test(
+  'PR7 regression (main template list - stale error/finally, workspace switch A->B, root open and back-to-list fresh reload)',
+  /** Hồi quy PR7 main template list: stale 401/finally ở workspace A khi workspace B đang tải không kích hoạt auth boundary hay tắt skeleton B; mở template khi append đang treo và quay lại danh sách nạp lại dữ liệu mới nhất. */
+  async ({ page }) => {
+    const WORKSPACE_B_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab';
+    const TPL_A1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb301';
+    const TPL_B1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb401';
+    const TPL_B_STALE_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb402';
+
+    /** Tạo TemplateDto hợp lệ theo workspace đích để kiểm tra cô lập A -> B. */
+    function makeScopedTpl(wsId, id, name) {
+      return {
+        id,
+        workspaceId: wsId,
+        name,
+        model: 'FAN_LAB_V1',
+        status: 'DRAFT',
+        schemaVersion: 1,
+        revision: 1,
+        latestPublishedVersionId: null,
+        streams: [BASE_STREAM],
+        commands: [BASE_COMMAND],
+        createdAt: '2026-11-26T00:00:00Z',
+        updatedAt: '2026-11-26T01:00:00Z',
+      };
+    }
+
+    // Shim test-only bỏ qua AbortSignal cho cA-stale và cB-pend để kiểm tra fence khi response/lỗi cũ vẫn về.
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+        if (
+          urlStr.includes('/api/v1/templates')
+          && (urlStr.includes('cursor=cA-stale') || urlStr.includes('cursor=cB-pend'))
+          && init
+        ) {
+          const nextInit = { ...init };
+          delete nextInit.signal;
+          return origFetch(input, nextInit);
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    await installG1MockApi(page);
+
+    let releaseAlphaAppend;
+    const alphaAppendGate = new Promise((resolve) => {
+      releaseAlphaAppend = resolve;
+    });
+    let releaseBetaInitial;
+    const betaInitialGate = new Promise((resolve) => {
+      releaseBetaInitial = resolve;
+    });
+    let releaseBetaAppend;
+    const betaAppendGate = new Promise((resolve) => {
+      releaseBetaAppend = resolve;
+    });
+    let betaPhase = 'initial';
+
+    await page.route('**/api/v1/workspaces**',
+      /** Hỗ trợ chuyển đổi workspace từ Lab Alpha sang Lab Beta. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === '/api/v1/workspaces' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              items: [
+                { id: WORKSPACE_ID, name: 'Lab Alpha', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+                { id: WORKSPACE_B_ID, name: 'Lab Beta', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+              ],
+              nextCursor: null,
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              id: WORKSPACE_B_ID,
+              name: 'Lab Beta',
+              status: 'ACTIVE',
+              membershipStatus: 'ACTIVE',
+              role: 'ADMIN',
+              revision: 1,
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}/members` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.route('**/api/v1/templates**',
+      /** Điều phối danh sách Lab Alpha (cA-stale lỗi 401), Lab Beta (giữ initial + append) và mở/quay lại root. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const wsId = req.headers()['x-workspace-id'];
+
+        if (url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          if (url.searchParams.get('limit') === '1') {
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ items: [], nextCursor: null }),
+            });
+            return;
+          }
+          const cursor = url.searchParams.get('cursor');
+          if (wsId === WORKSPACE_ID) {
+            if (!cursor) {
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ items: [makeScopedTpl(WORKSPACE_ID, TPL_A1, 'Mẫu Alpha 1')], nextCursor: 'cA-stale' }),
+              });
+              return;
+            }
+            if (cursor === 'cA-stale') {
+              await alphaAppendGate;
+              await route.fulfill({
+                status: 401,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  error: {
+                    code: 'SESSION_EXPIRED',
+                    message: 'Synthetic stale 401',
+                    details: {},
+                    correlationId: 'corr-stale-alpha-401',
+                  },
+                }),
+              });
+              return;
+            }
+          }
+          if (wsId === WORKSPACE_B_ID) {
+            if (!cursor) {
+              if (betaPhase === 'initial') {
+                await betaInitialGate;
+                await route.fulfill({
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ items: [makeScopedTpl(WORKSPACE_B_ID, TPL_B1, 'Mẫu Beta 1')], nextCursor: 'cB-pend' }),
+                });
+                return;
+              }
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ items: [makeScopedTpl(WORKSPACE_B_ID, TPL_B1, 'Mẫu Beta Sau Reload')], nextCursor: null }),
+              });
+              return;
+            }
+            if (cursor === 'cB-pend') {
+              await betaAppendGate;
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ items: [makeScopedTpl(WORKSPACE_B_ID, TPL_B_STALE_2, 'Mẫu Beta Cũ Trang 2')], nextCursor: null }),
+              });
+              return;
+            }
+          }
+        }
+        if (wsId === WORKSPACE_B_ID && url.pathname === `/api/v1/templates/${TPL_B1}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: '"1"' },
+            body: JSON.stringify(makeScopedTpl(WORKSPACE_B_ID, TPL_B1, 'Mẫu Beta 1')),
+          });
+          return;
+        }
+        if (wsId === WORKSPACE_B_ID && url.pathname === `/api/v1/templates/${TPL_B1}/versions` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+
+    await expect(page.getByText('Mẫu Alpha 1')).toBeVisible();
+    await page.getByRole('button', { name: 'Tải thêm template' }).click();
+
+    // Đổi sang Lab Beta trong khi cA-stale đang chờ -> Lab Beta đang loading skeleton, không thấy row Alpha.
+    await page.getByRole('button', { name: 'Chuyển workspace' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Beta/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+    const betaLoadingStatus = page.getByRole('status').filter({ hasText: 'Đang tải danh sách template từ API…' });
+    await expect(betaLoadingStatus).toBeVisible();
+    await expect(page.getByText('Mẫu Alpha 1')).toHaveCount(0);
+
+    // Thả lỗi 401 + finally từ Alpha khi Beta đang pending -> không logout, không alert, không tắt skeleton Beta.
+    releaseAlphaAppend();
+    await expect(betaLoadingStatus).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: /Templates \(WB-03/i })).toBeVisible();
+
+    // Thả danh sách đầu tiên của Lab Beta -> chỉ hiện Mẫu Beta 1.
+    releaseBetaInitial();
+    await expect(page.getByText('Mẫu Beta 1')).toBeVisible();
+    await expect(page.getByText('Mẫu Alpha 1')).toHaveCount(0);
+
+    // Bấm Tải thêm trên Beta (cB-pend đang giữ), rồi bấm Mở bản nháp -> hủy owner append và mở editor sạch.
+    await page.getByRole('button', { name: 'Tải thêm template' }).click();
+    await page.locator(`button[data-template-id="${TPL_B1}"]`).click();
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Mẫu Beta 1');
+
+    // Thả response cũ cB-pend lúc đang ở editor -> quay lại danh sách luôn tải lại bản mới nhất, không rò trang cũ.
+    betaPhase = 'reloaded';
+    releaseBetaAppend();
+    await page.getByRole('button', { name: 'Quay lại danh sách' }).click();
+    await expect(page.getByText('Mẫu Beta Sau Reload')).toBeVisible();
+    await expect(page.getByText('Mẫu Beta Cũ Trang 2')).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  },
+);

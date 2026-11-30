@@ -58,6 +58,40 @@ interface SaveOwnerToken {
   controller: AbortController;
 }
 
+interface MainListScope {
+  generation: number;
+  workspaceId: string;
+  contextId: string;
+  workspaceRole: 'ADMIN' | 'USER';
+  queryStatus: undefined;
+  queryLimit: undefined;
+  epoch: number;
+}
+
+interface MainListOwner {
+  id: number;
+  mode: 'replace' | 'append';
+  scope: MainListScope;
+  cursor: string | null;
+  controller: AbortController;
+}
+
+interface MainListDataset {
+  scopeKey: string;
+  items: LiveTemplateDto[];
+  nextCursor: string | null;
+  consumedCursors: string[];
+  hasLoaded: boolean;
+}
+
+interface RootOpenOwner {
+  id: number;
+  generation: number;
+  workspaceId: string;
+  templateId: string;
+  controller: AbortController;
+}
+
 interface VersionScope {
   id: number;
   generation: number;
@@ -457,6 +491,31 @@ function toFieldErrors(error: WorkspaceApiError): FieldErrorItem[] {
 }
 
 /**
+ * Gộp danh sách template theo thứ tự giữ nguyên bản ghi đã có và loại trùng UUID khi nối trang cursor.
+ * Input
+ * Param: existing — các template đã được chấp nhận trong dataset hiện tại.
+ * Param: incoming — trang template mới nhận từ API.
+ * Output: mảng `LiveTemplateDto[]` đã khử trùng theo `id` mà không hạ cấp bản ghi cũ.
+ */
+function mergeUniqueTemplates(
+  existing: readonly LiveTemplateDto[],
+  incoming: readonly LiveTemplateDto[],
+): LiveTemplateDto[] {
+  const seenIds = new Set(existing.map(
+    /** Thu thập UUID đã có để giữ nguyên thứ tự và chống trùng qua ranh giới phân trang. */
+    (item) => item.id,
+  ));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seenIds.has(item.id)) {
+      seenIds.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+/**
  * Chuyển đổi workspace Workbench cho FEAT-TN-005 T4 (WB-03 draft editor) và FEAT-TN-006 V4 (publish/diff/clone/recovery),
  * nối trực tiếp các endpoint G1 thật và cô lập hoàn toàn dữ liệu khi đổi `workspaceId`.
  * Input
@@ -470,11 +529,23 @@ export function TemplatesWorkbench({
   session,
   onAuthError,
 }: TemplatesWorkbenchProps) {
+  const currentScopeKey = `${workspaceId}:${session.contextId}:${workspaceRole}`;
+
   const [view, setView] = useState<'list' | 'editor'>('list');
-  const [templates, setTemplates] = useState<LiveTemplateDto[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [listDataset, setListDataset] = useState<{
+    scopeKey: string;
+    items: LiveTemplateDto[];
+    nextCursor: string | null;
+  }>(() => ({
+    scopeKey: currentScopeKey,
+    items: [],
+    nextCursor: null,
+  }));
   const [isLoadingList, setIsLoadingList] = useState<boolean>(true);
+  const [isLoadingMoreList, setIsLoadingMoreList] = useState<boolean>(false);
+  const [isOpeningTemplate, setIsOpeningTemplate] = useState<boolean>(false);
   const [listError, setListError] = useState<string>('');
+  const [listMoreError, setListMoreError] = useState<string>('');
   const [reloadNonce, setReloadNonce] = useState<number>(0);
 
   const [currentRoot, setCurrentRoot] = useState<LiveTemplateDto | null>(null);
@@ -499,6 +570,7 @@ export function TemplatesWorkbench({
   const [publishOutcome, setPublishOutcome] = useState<PublishOutcomeState>(null);
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const isMountedRef = useRef<boolean>(true);
   const generationRef = useRef<number>(0);
   const abortRef = useRef<AbortController | null>(null);
   const saveOwnerRef = useRef<SaveOwnerToken | null>(null);
@@ -506,6 +578,22 @@ export function TemplatesWorkbench({
   const recoveryOwnerRef = useRef<number>(0);
   const recoveryInFlightRef = useRef<AbortController | null>(null);
   const recoveryStateRef = useRef<CreateRecoveryState>(EMPTY_CREATE_RECOVERY_STATE);
+  // Owner riêng cho main template list (replace/append) và mở chi tiết template, tách khỏi `abortRef` dùng cho save lock.
+  const activeScopeKeyRef = useRef<string>(currentScopeKey);
+  activeScopeKeyRef.current = currentScopeKey;
+  const mainListEpochRef = useRef<number>(0);
+  const nextMainListOwnerIdRef = useRef<number>(0);
+  const mainListOwnerRef = useRef<MainListOwner | null>(null);
+  const isReplacingListRef = useRef<boolean>(false);
+  const mainListDatasetRef = useRef<MainListDataset>({
+    scopeKey: currentScopeKey,
+    items: [],
+    nextCursor: null,
+    consumedCursors: [],
+    hasLoaded: false,
+  });
+  const nextRootOpenOwnerIdRef = useRef<number>(0);
+  const rootOpenOwnerRef = useRef<RootOpenOwner | null>(null);
   // Scope cục bộ cho danh sách/chi tiết version và recovery/clone theo cặp (generation, templateId, epoch), tách khỏi save lock toàn cục.
   const nextVersionScopeIdRef = useRef<number>(0);
   const versionScopeRef = useRef<VersionScope>({
@@ -645,10 +733,191 @@ export function TemplatesWorkbench({
     return false;
   }
 
-  /** Hủy mọi yêu cầu đang chờ và xóa toàn bộ dữ liệu workspace cũ ngay khi `workspaceId` thay đổi. */
+  /** Theo dõi trạng thái mount để tránh cập nhật state sau unmount trong callback bất đồng bộ. */
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  /**
+   * Kiểm tra `MainListOwner` vẫn là chủ sở hữu hợp lệ của danh sách template chính theo generation, epoch, scope và signal.
+   * Input
+   * Param: owner — token sở hữu request `replace` hoặc `append`.
+   * Output: true khi owner còn hiệu lực và chưa bị supersede hoặc abort.
+   */
+  function isCurrentMainListOwner(owner: MainListOwner): boolean {
+    const ownerScopeKey = `${owner.scope.workspaceId}:${owner.scope.contextId}:${owner.scope.workspaceRole}`;
+    return (
+      isMountedRef.current
+      && mainListOwnerRef.current === owner
+      && generationRef.current === owner.scope.generation
+      && mainListEpochRef.current === owner.scope.epoch
+      && activeScopeKeyRef.current === ownerScopeKey
+      && !owner.controller.signal.aborted
+    );
+  }
+
+  /**
+   * Kiểm tra `RootOpenOwner` có còn khớp generation, workspace và signal trước khi áp dụng chi tiết root hoặc báo lỗi.
+   * Input
+   * Param: owner — token sở hữu thao tác mở chi tiết một template từ danh sách chính.
+   * Output: true khi thao tác mở chưa bị hủy bởi refresh, đổi workspace hoặc lượt mở mới hơn.
+   */
+  function isCurrentRootOpenOwner(owner: RootOpenOwner): boolean {
+    return (
+      isMountedRef.current
+      && rootOpenOwnerRef.current === owner
+      && generationRef.current === owner.generation
+      && activeScopeKeyRef.current.startsWith(`${owner.workspaceId}:`)
+      && !owner.controller.signal.aborted
+    );
+  }
+
+  /**
+   * Hủy đồng bộ mọi request `replace`/`append` đang bay trên main list (không xóa rows đang giữ nếu chỉ chuyển sang tạo/mở template).
+   */
+  function retireMainListOwnerOnly(): void {
+    mainListEpochRef.current += 1;
+    mainListOwnerRef.current?.controller.abort();
+    mainListOwnerRef.current = null;
+    isReplacingListRef.current = false;
+    setIsLoadingList(false);
+    setIsLoadingMoreList(false);
+  }
+
+  /**
+   * Hủy đồng bộ owner của main list/open và đặt lại dataset rỗng trước khi kích hoạt refresh hoặc đổi scope.
+   * Input
+   * Param: loadingReplace — true khi chuẩn bị bắt đầu lượt nạp trang đầu mới (hiển thị skeleton).
+   */
+  function resetMainListDataset(loadingReplace: boolean): void {
+    mainListEpochRef.current += 1;
+    mainListOwnerRef.current?.controller.abort();
+    mainListOwnerRef.current = null;
+    rootOpenOwnerRef.current?.controller.abort();
+    rootOpenOwnerRef.current = null;
+    mainListDatasetRef.current = {
+      scopeKey: currentScopeKey,
+      items: [],
+      nextCursor: null,
+      consumedCursors: [],
+      hasLoaded: false,
+    };
+    setListDataset({
+      scopeKey: currentScopeKey,
+      items: [],
+      nextCursor: null,
+    });
+    setIsOpeningTemplate(false);
+    setIsLoadingList(loadingReplace);
+    setIsLoadingMoreList(false);
+    setListError('');
+    setListMoreError('');
+  }
+
+  /**
+   * Thực thi nạp trang đầu (`replace`) cho main template list dưới `mainListOwnerRef` riêng biệt.
+   * Mọi kết quả đến trễ khi epoch/scope/owner đã đổi đều bị chặn ở `success`, `catch` và `finally`.
+   */
+  async function loadMainTemplateListReplace(): Promise<void> {
+    if (workspaceRole !== 'ADMIN' || !isMountedRef.current) return;
+
+    mainListEpochRef.current += 1;
+    mainListOwnerRef.current?.controller.abort();
+    nextMainListOwnerIdRef.current += 1;
+    const controller = new AbortController();
+    const scope: MainListScope = {
+      generation: generationRef.current,
+      workspaceId,
+      contextId: session.contextId,
+      workspaceRole,
+      queryStatus: undefined,
+      queryLimit: undefined,
+      epoch: mainListEpochRef.current,
+    };
+    const owner: MainListOwner = {
+      id: nextMainListOwnerIdRef.current,
+      mode: 'replace',
+      scope,
+      cursor: null,
+      controller,
+    };
+    mainListOwnerRef.current = owner;
+    isReplacingListRef.current = true;
+    mainListDatasetRef.current = {
+      scopeKey: currentScopeKey,
+      items: [],
+      nextCursor: null,
+      consumedCursors: [],
+      hasLoaded: false,
+    };
+    setListDataset({
+      scopeKey: currentScopeKey,
+      items: [],
+      nextCursor: null,
+    });
+    setIsLoadingList(true);
+    setIsLoadingMoreList(false);
+    setListError('');
+    setListMoreError('');
+
+    try {
+      const page = await listTemplatesApi(ctx, { signal: controller.signal });
+      if (!isCurrentMainListOwner(owner)) return;
+      const hasWorkspaceMismatch = page.items.some(
+        /** Từ chối fail-closed nếu danh sách chính nhận bản ghi thuộc workspace khác. */
+        (item) => item.workspaceId !== owner.scope.workspaceId,
+      );
+      if (hasWorkspaceMismatch) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+      }
+      const dedupedItems = mergeUniqueTemplates([], page.items);
+      mainListDatasetRef.current = {
+        scopeKey: currentScopeKey,
+        items: dedupedItems,
+        nextCursor: page.nextCursor,
+        consumedCursors: [],
+        hasLoaded: true,
+      };
+      setListDataset({
+        scopeKey: currentScopeKey,
+        items: dedupedItems,
+        nextCursor: page.nextCursor,
+      });
+      setListError('');
+      setListMoreError('');
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isCurrentMainListOwner(owner)) return;
+      if (forwardAuthBoundary(error)) return;
+      setListError(
+        error instanceof WorkspaceApiError
+          ? `Không thể tải danh sách template (${error.code}).`
+          : 'Không thể kết nối API template.',
+      );
+    } finally {
+      if (mainListOwnerRef.current === owner) {
+        mainListOwnerRef.current = null;
+        isReplacingListRef.current = false;
+        if (
+          isMountedRef.current
+          && generationRef.current === owner.scope.generation
+          && mainListEpochRef.current === owner.scope.epoch
+          && !owner.controller.signal.aborted
+        ) {
+          setIsLoadingList(false);
+        }
+      }
+    }
+  }
+
+  /** Hủy mọi yêu cầu đang chờ và xóa toàn bộ dữ liệu workspace cũ ngay khi `workspaceId` hoặc ngữ cảnh thay đổi. */
   useEffect(() => {
     generationRef.current += 1;
     abortRef.current?.abort();
+    abortRef.current = null;
     saveOwnerRef.current?.controller.abort();
     saveOwnerRef.current = null;
     rootActionAbortRef.current?.abort();
@@ -657,14 +926,7 @@ export function TemplatesWorkbench({
     resetCreateRecovery();
     resetVersionScope(null);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const generation = generationRef.current;
-
     setView('list');
-    setTemplates([]);
-    setNextCursor(null);
-    setListError('');
     setCurrentRoot(null);
     const empty = createEmptyTemplateForm();
     setEditorForm(empty);
@@ -674,38 +936,29 @@ export function TemplatesWorkbench({
     setPublishOutcome(null);
 
     if (workspaceRole !== 'ADMIN') {
-      setIsLoadingList(false);
+      isReplacingListRef.current = false;
+      resetMainListDataset(false);
       setListError('Tài khoản vai trò USER không có quyền quản trị template (WB-03).');
-      return () => controller.abort();
+      return () => {
+        mainListEpochRef.current += 1;
+        mainListOwnerRef.current?.controller.abort();
+        mainListOwnerRef.current = null;
+        isReplacingListRef.current = false;
+        rootOpenOwnerRef.current?.controller.abort();
+        rootOpenOwnerRef.current = null;
+      };
     }
 
-    setIsLoadingList(true);
-    /** Tải trang đầu danh sách template đúng scope workspace hiện hành. */
-    async function loadInitial(): Promise<void> {
-      try {
-        const page = await listTemplatesApi(ctx, { signal: controller.signal });
-        if (generation !== generationRef.current || controller.signal.aborted) return;
-        setTemplates(page.items);
-        setNextCursor(page.nextCursor);
-        setListError('');
-      } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') return;
-        if (generation !== generationRef.current) return;
-        if (forwardAuthBoundary(error)) return;
-        setListError(
-          error instanceof WorkspaceApiError
-            ? `Không thể tải danh sách template (${error.code}).`
-            : 'Không thể kết nối API template.',
-        );
-      } finally {
-        if (generation === generationRef.current && !controller.signal.aborted) {
-          setIsLoadingList(false);
-        }
-      }
-    }
-    void loadInitial();
+    resetMainListDataset(true);
+    void loadMainTemplateListReplace();
     return () => {
-      controller.abort();
+      mainListEpochRef.current += 1;
+      mainListOwnerRef.current?.controller.abort();
+      mainListOwnerRef.current = null;
+      isReplacingListRef.current = false;
+      rootOpenOwnerRef.current?.controller.abort();
+      rootOpenOwnerRef.current = null;
+      abortRef.current?.abort();
       saveOwnerRef.current?.controller.abort();
       saveOwnerRef.current = null;
       rootActionAbortRef.current?.abort();
@@ -895,9 +1148,17 @@ export function TemplatesWorkbench({
     void loadVersionsForTemplate(nextScope, dto.id, dto.latestPublishedVersionId);
   }
 
-  /** Mở trình soạn thảo bản nháp mới khi actor là ADMIN và không có lưu đang bay. */
+  /** Mở trình soạn thảo bản nháp mới khi actor là ADMIN và không có lưu/mở root đang bay. */
   function handleCreateNew(): void {
-    if (workspaceRole !== 'ADMIN' || saveOwnerRef.current !== null || isSubmitting) return;
+    if (
+      workspaceRole !== 'ADMIN'
+      || saveOwnerRef.current !== null
+      || isSubmitting
+      || rootOpenOwnerRef.current !== null
+    ) {
+      return;
+    }
+    retireMainListOwnerOnly();
     resetCreateRecovery();
     resetVersionScope(null);
     const empty = createEmptyTemplateForm();
@@ -910,25 +1171,169 @@ export function TemplatesWorkbench({
     setView('editor');
   }
 
-  /** Mở chi tiết template theo ID từ danh sách scope hiện hành. */
+  /**
+   * Làm mới danh sách template chính từ trang đầu: hủy đồng bộ owner `append`/`open` và cursor cũ trước khi tăng `reloadNonce`,
+   * ngăn click `Tải thêm` trong cùng tick hoặc response cũ xen vào dataset mới.
+   */
+  function handleRefreshMainList(): void {
+    if (
+      workspaceRole !== 'ADMIN'
+      || isReplacingListRef.current
+      || saveOwnerRef.current !== null
+      || isSubmitting
+    ) {
+      return;
+    }
+    isReplacingListRef.current = true;
+    resetMainListDataset(true);
+    setReloadNonce((n) => n + 1);
+  }
+
+  /**
+   * Tải thêm một trang của danh sách template chính theo `nextCursor` đã cam kết dưới khóa single-flight `mainListOwnerRef`.
+   * Giữ nguyên rows đã tải khi đang tải hoặc khi lỗi phân trang; phát hiện con trỏ lặp và sai workspace để fail closed.
+   */
+  async function handleLoadMoreTemplates(): Promise<void> {
+    if (
+      workspaceRole !== 'ADMIN'
+      || view !== 'list'
+      || mainListOwnerRef.current !== null
+      || isReplacingListRef.current
+      || rootOpenOwnerRef.current !== null
+      || saveOwnerRef.current !== null
+      || isSubmitting
+    ) {
+      return;
+    }
+    const dataset = mainListDatasetRef.current;
+    if (!dataset.hasLoaded || dataset.scopeKey !== currentScopeKey || !dataset.nextCursor) {
+      return;
+    }
+    const cursorToFetch = dataset.nextCursor;
+    if (dataset.consumedCursors.includes(cursorToFetch)) {
+      mainListDatasetRef.current = { ...dataset, nextCursor: null };
+      setListDataset((prev) => (prev.scopeKey === currentScopeKey ? { ...prev, nextCursor: null } : prev));
+      setListMoreError('Danh sách phân trang trả về con trỏ lặp; đã dừng tải thêm để tránh vòng lặp.');
+      return;
+    }
+
+    nextMainListOwnerIdRef.current += 1;
+    const controller = new AbortController();
+    const scope: MainListScope = {
+      generation: generationRef.current,
+      workspaceId,
+      contextId: session.contextId,
+      workspaceRole,
+      queryStatus: undefined,
+      queryLimit: undefined,
+      epoch: mainListEpochRef.current,
+    };
+    const owner: MainListOwner = {
+      id: nextMainListOwnerIdRef.current,
+      mode: 'append',
+      scope,
+      cursor: cursorToFetch,
+      controller,
+    };
+    // Khóa đồng bộ trước await để chặn hai click/Enter cùng tick gửi hai GET trùng cursor.
+    mainListOwnerRef.current = owner;
+    setIsLoadingMoreList(true);
+    setListMoreError('');
+
+    try {
+      const page = await listTemplatesApi(ctx, { cursor: cursorToFetch, signal: controller.signal });
+      if (!isCurrentMainListOwner(owner)) return;
+      const hasWorkspaceMismatch = page.items.some(
+        /** Từ chối fail-closed nếu trang tiếp theo chứa template thuộc workspace khác. */
+        (item) => item.workspaceId !== owner.scope.workspaceId,
+      );
+      if (hasWorkspaceMismatch) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+      }
+
+      const latestDataset = mainListDatasetRef.current;
+      const nextConsumed = latestDataset.consumedCursors.includes(cursorToFetch)
+        ? latestDataset.consumedCursors
+        : [...latestDataset.consumedCursors, cursorToFetch];
+      const mergedItems = mergeUniqueTemplates(latestDataset.items, page.items);
+      const hasCycle =
+        page.nextCursor !== null
+        && (page.nextCursor === cursorToFetch || nextConsumed.includes(page.nextCursor));
+      const nextCursorValue = hasCycle ? null : page.nextCursor;
+
+      mainListDatasetRef.current = {
+        scopeKey: latestDataset.scopeKey,
+        items: mergedItems,
+        nextCursor: nextCursorValue,
+        consumedCursors: nextConsumed,
+        hasLoaded: true,
+      };
+      setListDataset({
+        scopeKey: latestDataset.scopeKey,
+        items: mergedItems,
+        nextCursor: nextCursorValue,
+      });
+      setListMoreError(
+        hasCycle ? 'Danh sách phân trang trả về con trỏ lặp; đã dừng tải thêm để tránh vòng lặp.' : '',
+      );
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isCurrentMainListOwner(owner)) return;
+      if (forwardAuthBoundary(error)) return;
+      setListMoreError(
+        error instanceof WorkspaceApiError
+          ? `Không thể tải thêm template (${error.code}). Bạn có thể thử tải lại trang này.`
+          : 'Không thể tải thêm template. Bạn có thể thử lại.',
+      );
+    } finally {
+      if (mainListOwnerRef.current === owner) {
+        mainListOwnerRef.current = null;
+        if (
+          isMountedRef.current
+          && generationRef.current === owner.scope.generation
+          && mainListEpochRef.current === owner.scope.epoch
+          && !owner.controller.signal.aborted
+        ) {
+          setIsLoadingMoreList(false);
+        }
+      }
+    }
+  }
+
+  /** Mở chi tiết template theo ID từ danh sách scope hiện hành dưới owner mở root riêng biệt. */
   async function handleOpenTemplate(event: MouseEvent<HTMLButtonElement>): Promise<void> {
-    if (saveOwnerRef.current !== null || isSubmitting) return;
+    if (workspaceRole !== 'ADMIN' || saveOwnerRef.current !== null || isSubmitting) return;
     const templateId = event.currentTarget.dataset.templateId;
     if (!templateId) return;
+
+    retireMainListOwnerOnly();
     resetCreateRecovery();
-    const generation = generationRef.current;
-    abortRef.current?.abort();
+    rootOpenOwnerRef.current?.controller.abort();
+    nextRootOpenOwnerIdRef.current += 1;
     const controller = new AbortController();
-    abortRef.current = controller;
-    setIsLoadingList(true);
+    const openOwner: RootOpenOwner = {
+      id: nextRootOpenOwnerIdRef.current,
+      generation: generationRef.current,
+      workspaceId,
+      templateId,
+      controller,
+    };
+    rootOpenOwnerRef.current = openOwner;
+    setListError('');
+    setListMoreError('');
+    setIsOpeningTemplate(true);
+
     try {
       const detail = await getTemplateApi(ctx, templateId, controller.signal);
-      if (generation !== generationRef.current || controller.signal.aborted) return;
+      if (!isCurrentRootOpenOwner(openOwner)) return;
+      if (detail.workspaceId !== openOwner.workspaceId || detail.id !== openOwner.templateId) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+      }
       setPublishOutcome(null);
       applyLiveRootToEditor(detail);
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (generation !== generationRef.current) return;
+      if (!isCurrentRootOpenOwner(openOwner)) return;
       if (!forwardAuthBoundary(error)) {
         setListError(
           error instanceof WorkspaceApiError
@@ -937,8 +1342,15 @@ export function TemplatesWorkbench({
         );
       }
     } finally {
-      if (generation === generationRef.current && !controller.signal.aborted) {
-        setIsLoadingList(false);
+      if (rootOpenOwnerRef.current === openOwner) {
+        rootOpenOwnerRef.current = null;
+        if (
+          isMountedRef.current
+          && generationRef.current === openOwner.generation
+          && !openOwner.controller.signal.aborted
+        ) {
+          setIsOpeningTemplate(false);
+        }
       }
     }
   }
@@ -1627,6 +2039,17 @@ export function TemplatesWorkbench({
     }
     : undefined;
 
+  const isScopeAligned = listDataset.scopeKey === currentScopeKey;
+  const visibleTemplates = isScopeAligned ? listDataset.items : [];
+  const visibleNextCursor = isScopeAligned ? listDataset.nextCursor : null;
+  const visibleIsLoadingList = isScopeAligned ? isLoadingList : workspaceRole === 'ADMIN';
+  const visibleIsLoadingMoreList = isScopeAligned ? isLoadingMoreList : false;
+  const visibleIsOpeningTemplate = isScopeAligned ? isOpeningTemplate : false;
+  const visibleListError = isScopeAligned
+    ? listError
+    : (workspaceRole !== 'ADMIN' ? 'Tài khoản vai trò USER không có quyền quản trị template (WB-03).' : '');
+  const visibleListMoreError = isScopeAligned ? listMoreError : '';
+
   return (
     <div className="tpl-workbench">
       {view === 'list' ? (
@@ -1644,11 +2067,8 @@ export function TemplatesWorkbench({
               <button
                 type="button"
                 className="tpl-btn"
-                disabled={isLoadingList}
-                onClick={
-                  /** Kích hoạt tải lại danh sách template thuộc workspace hiện tại. */
-                  () => setReloadNonce((n) => n + 1)
-                }
+                disabled={visibleIsLoadingList || visibleIsOpeningTemplate}
+                onClick={handleRefreshMainList}
               >
                 Tải lại danh sách
               </button>
@@ -1656,7 +2076,7 @@ export function TemplatesWorkbench({
                 <button
                   type="button"
                   className="tpl-btn tpl-btn-primary"
-                  disabled={isLoadingList}
+                  disabled={visibleIsLoadingList || visibleIsOpeningTemplate}
                   onClick={handleCreateNew}
                 >
                   Tạo template
@@ -1665,25 +2085,31 @@ export function TemplatesWorkbench({
             </div>
           </div>
 
-          {isLoadingList ? (
+          {visibleIsOpeningTemplate ? (
+            <p className="tpl-hint" role="status" aria-live="polite">
+              Đang mở chi tiết template…
+            </p>
+          ) : null}
+
+          {visibleIsLoadingList ? (
             <div className="tpl-skeleton-list" aria-busy="true" aria-label="Đang tải danh sách template">
               <div className="tpl-skeleton-row" aria-hidden="true" />
               <p className="tpl-hint" role="status">Đang tải danh sách template từ API…</p>
             </div>
-          ) : listError ? (
+          ) : visibleListError ? (
             <div className="tpl-notice tpl-notice-error" role="alert">
               <div className="tpl-notice-body">
-                <p><strong>{listError}</strong></p>
+                <p><strong>{visibleListError}</strong></p>
               </div>
             </div>
-          ) : templates.length === 0 ? (
+          ) : visibleTemplates.length === 0 ? (
             <div className="tpl-state-box" role="status">
               <h3>Workspace này chưa có template nào</h3>
               <p>Tạo bản nháp template để khai báo datastream chuẩn G1 và công bố snapshot bất biến.</p>
             </div>
           ) : (
             <ul className="tpl-list-grid">
-              {templates.map(
+              {visibleTemplates.map(
                 /** Hiển thị từng dòng template với trạng thái root, model và revision hiện hành. */
                 (item) => (
                   <li key={item.id} className="tpl-list-item">
@@ -1707,6 +2133,7 @@ export function TemplatesWorkbench({
                       type="button"
                       className="tpl-btn"
                       data-template-id={item.id}
+                      disabled={visibleIsOpeningTemplate}
                       onClick={handleOpenTemplate}
                     >
                       {item.status === 'PUBLISHED' ? 'Xem & Công bố / Tạo draft' : 'Mở bản nháp'}
@@ -1717,24 +2144,29 @@ export function TemplatesWorkbench({
             </ul>
           )}
 
-          {nextCursor ? (
+          {visibleListMoreError ? (
+            <div className="tpl-notice tpl-notice-error" role="alert">
+              <div className="tpl-notice-body">
+                <p><strong>{visibleListMoreError}</strong></p>
+              </div>
+            </div>
+          ) : null}
+
+          {visibleNextCursor ? (
             <div className="tpl-actions-row">
               <button
                 type="button"
                 className="tpl-btn"
-                disabled={isLoadingList}
-                onClick={
-                  /** Tải trang template kế tiếp theo cursor hiện tại. */
-                  async () => {
-                    if (!nextCursor) return;
-                    const page = await listTemplatesApi(ctx, { cursor: nextCursor, signal: abortRef.current?.signal });
-                    setTemplates((prev) => [...prev, ...page.items]);
-                    setNextCursor(page.nextCursor);
-                  }
-                }
+                disabled={visibleIsLoadingList || visibleIsLoadingMoreList || visibleIsOpeningTemplate}
+                onClick={handleLoadMoreTemplates}
               >
-                Tải thêm template
+                {visibleIsLoadingMoreList ? 'Đang tải thêm template…' : 'Tải thêm template'}
               </button>
+              {visibleIsLoadingMoreList ? (
+                <span className="tpl-hint" role="status" aria-live="polite">
+                  Đang tải thêm danh sách template…
+                </span>
+              ) : null}
             </div>
           ) : null}
         </section>
@@ -1757,13 +2189,15 @@ export function TemplatesWorkbench({
           onChangeForm={handleChangeEditorForm}
           onSubmit={handleSubmitDraft}
           onBackToList={
-            /** Quay lại danh sách template, hủy recovery và scope phiên bản đang mở rồi tải lại trạng thái mới nhất. */
+            /** Quay lại danh sách template, hủy recovery/scope phiên bản/main list cũ rồi tải lại trang đầu mới nhất. */
             () => {
               if (saveOwnerRef.current !== null || isSubmitting) return;
               rootActionAbortRef.current?.abort();
               rootActionAbortRef.current = null;
               resetCreateRecovery();
               resetVersionScope(null);
+              isReplacingListRef.current = true;
+              resetMainListDataset(true);
               setCurrentRoot(null);
               setPublishOutcome(null);
               setView('list');

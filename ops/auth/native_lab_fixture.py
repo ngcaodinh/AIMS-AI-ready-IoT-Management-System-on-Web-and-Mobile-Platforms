@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import io
 import json
+import os
 import re
 import sys
 import threading
@@ -653,14 +654,27 @@ class DiscardOutput(io.TextIOBase):
         return len(value)
 
 
+def validate_disposable_session():
+    """Từ chối mode disposable nếu session chưa có nhãn ownership hợp lệ trước khi gọi Docker.
+
+    Errors: ValueError cố định nếu thiếu hoặc sai định dạng AO_SESSION_ID; không in giá trị môi trường.
+    """
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', os.environ.get('AO_SESSION_ID', '')):
+        raise ValueError('NATIVE_DISPOSABLE_SESSION_INVALID')
+
+
 def main():
     """Chạy launcher thật qua adapter riêng; STOP/EOF luôn yêu cầu finally trước fixed STOPPED marker.
 
-    Side effects: canonical role1h/5users/2workspaces như launcher đã được duyệt; không đổi SQL/grants.
+    Side effects: giữ nguyên mode mặc định; opt-in dùng đúng PostgreSQL disposable và custody hiện có.
     Errors: chỉ fixed FAILED, không traceback, packet hoặc subprocess output nhạy cảm.
     """
-    if len(sys.argv) != 1:
+    arguments = sys.argv[1:]
+    disposable_postgres = arguments == ['--disposable-postgres']
+    if arguments not in ([], ['--disposable-postgres']):
         raise ValueError('INVALID_NATIVE_LAB_ARGUMENTS')
+    if disposable_postgres:
+        validate_disposable_session()
     # Pipe raw không giữ buffered-reader lock khi daemon đang chờ; startup lỗi phải thoát sạch trước host EOF.
     # Dùng raw ngay từ packet đầu để buffered prefetch không nuốt STOP đã gửi liền sau JSON.
     input_stream = sys.stdin.buffer.raw
@@ -669,6 +683,10 @@ def main():
     packet = json.loads(raw_packet)
     scenario = packet.get('scenario', 'default')
     expired_session_token = packet.get('expiredSessionToken')
+    if disposable_postgres and scenario != 'default':
+        raise ValueError('NATIVE_DISPOSABLE_SCENARIO_INVALID')
+    if disposable_postgres:
+        from run_integrated_lab import disposable_database, ensure_denial_port_closed
     if 'expiredSessionToken' in packet:
         packet['expiredSessionToken'] = ''
     packet = None
@@ -702,18 +720,51 @@ def main():
 
     original_start = launcher.start_lab
     original_getpass = launcher.getpass.getpass
+    command_thread = threading.Thread(target=control.read_commands, args=(input_stream,), daemon=True)
+    watchdog_thread = threading.Thread(target=control.watchdog, daemon=True)
     try:
         launcher.start_lab = control.start_lab
         launcher.getpass.getpass = fixture_password
-        threading.Thread(target=control.read_commands, args=(input_stream,), daemon=True).start()
-        threading.Thread(target=control.watchdog, daemon=True).start()
+        command_thread.start()
+        watchdog_thread.start()
         with contextlib.redirect_stdout(DiscardOutput()):
-            if scenario in ('membership-stale', 'offline-login', 'offline-expired'):
+            if disposable_postgres:
+                original_container = launcher.lab.CONTAINER
+                custody = {'runtimeTouched': False, 'safeToRemove': False}
+                cleanup = None
+                companions_drained = False
+                try:
+                    with disposable_database(uuid4(), custody):
+                        container_id = custody.get('containerId')
+                        if (not isinstance(container_id, str) or not re.fullmatch(r'[0-9a-f]{64}', container_id)
+                                or launcher.lab.CONTAINER != container_id):
+                            raise RuntimeError('NATIVE_DISPOSABLE_CONTAINER_UNCONFIRMED')
+                        custody['runtimeTouched'] = True
+                        launcher.run(False, 3000)
+                        if not control.ready.is_set() or not control.stopping.is_set():
+                            raise RuntimeError('NATIVE_DISPOSABLE_RUNTIME_UNCONFIRMED')
+                        command_thread.join(timeout=5)
+                        watchdog_thread.join(timeout=5)
+                        if command_thread.is_alive() or watchdog_thread.is_alive():
+                            raise RuntimeError('NATIVE_DISPOSABLE_COMPANION_DRAIN_UNCONFIRMED')
+                        companions_drained = True
+                        if control.process is None or control.process.poll() is None:
+                            raise RuntimeError('NATIVE_DISPOSABLE_BACKEND_CLEANUP_UNCONFIRMED')
+                        cleanup = control.verify_cleanup()
+                        ensure_denial_port_closed(3000)
+                        custody['safeToRemove'] = True
+                finally:
+                    if companions_drained:
+                        launcher.lab.CONTAINER = original_container
+            elif scenario in ('membership-stale', 'offline-login', 'offline-expired'):
                 # Registry cố định trước run để cả child chết sớm vẫn drain control trước graph cleanup.
                 launcher.run(False, 3000, operation_holders=[control])
             else:
                 launcher.run(False, 3000)
-        emit({'kind': 'STOPPED', 'cleanup': control.verify_cleanup()})
+        if disposable_postgres:
+            emit({'kind': 'STOPPED', 'cleanup': cleanup})
+        else:
+            emit({'kind': 'STOPPED', 'cleanup': control.verify_cleanup()})
     finally:
         try:
             # Run có thể lỗi trước registry-drain của launcher, membership vẫn phải giữ trách nhiệm owned operation.
@@ -721,6 +772,8 @@ def main():
                 control.stop()
             else:
                 control.stopping.set()
+                if disposable_postgres:
+                    control.ready.set()
         finally:
             launcher.start_lab = original_start
             launcher.getpass.getpass = original_getpass

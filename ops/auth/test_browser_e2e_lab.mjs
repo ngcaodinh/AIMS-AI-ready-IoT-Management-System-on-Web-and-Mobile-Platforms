@@ -177,7 +177,18 @@ async function pendingHandoffOwnership(publicKey) {
  */
 async function originalFactoryIntegration(publicKey) {
   const runId = 'aaaaaaaa-1111-4111-8111-111111111111';
-  for (const earlyExit of [false, true]) {
+  const cleanupKeys = ['role', 'hba', 'users', 'sessions', 'workspaces', 'memberships', 'auditActor', 'limiterBuckets',
+    'pushInstallations', 'websocketTickets', 'outboxEvents', 'outboxConsumptions', 'globalIdempotencyRecords'];
+  const cases = [
+    { disposable: false, cleanup: 'valid', earlyExit: false, expectedPass: true },
+    { disposable: true, cleanup: 'valid', earlyExit: false, expectedPass: true },
+    { disposable: false, cleanup: 'missing', earlyExit: false, expectedPass: false },
+    { disposable: false, cleanup: 'extra', earlyExit: false, expectedPass: false },
+    { disposable: false, cleanup: 'nonzero', earlyExit: false, expectedPass: false },
+    { disposable: false, cleanup: 'valid', earlyExit: true, expectedPass: false },
+  ];
+  for (const testCase of cases) {
+    const earlyExit = testCase.earlyExit;
     const controller = new AbortController(); const frames = []; const child = new EventEmitter(); child.pid = 4245;
     child.stdin = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
     child.stdin.write = /** Trả original READY qua byte protocol, không output credential nhận được. */
@@ -187,17 +198,24 @@ async function originalFactoryIntegration(publicKey) {
           emails: Array.from({ length: 5 }, /** Email tại index0–4 thuộc cùng fixture. */
             (_, index) => `probe-${runId}-${index}@example.invalid`) }) + '\n'));
       };
-    child.stdin.end = /** Normal STOP trả exact8zero và actual child exit event của boundary giả. */
+    child.stdin.end = /** Normal STOP trả exact13zero và actual child exit event của boundary giả. */
       (value) => {
         assert.equal(value, 'STOP\n');
-        const cleanup = Object.fromEntries(['role', 'hba', 'users', 'sessions', 'workspaces', 'memberships', 'auditActor', 'limiterBuckets'].map(
+        const cleanup = Object.fromEntries(cleanupKeys.map(
           /** Mỗi cleanup scope fake có đúng count nguyên0. */ (key) => [key, 0]));
+        if (testCase.cleanup === 'missing') delete cleanup.globalIdempotencyRecords;
+        if (testCase.cleanup === 'extra') cleanup.unexpected = 0;
+        if (testCase.cleanup === 'nonzero') cleanup.outboxEvents = 1;
         child.stdout.emit('data', Buffer.from(JSON.stringify({ kind: 'STOPPED', cleanup }) + '\n'));
         child.emit('exit', 0);
       };
     for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy = /** Không đóng OS resource trong host test. */ () => {};
     const operation = runBrowserLab(publicKey, controller.signal, {
-      spawnFixtureProcess: /** Original factory nhận đúng child giả, không spawn Python hoặc DB. */ () => child,
+      env: testCase.disposable ? { AUTH_LOGOUT_DISPOSABLE_PG: '1' } : {},
+      spawnFixtureProcess: /** Chỉ quan sát argv, không spawn Python hoặc DB. */ (_command, arguments_) => {
+        assert.equal(arguments_.filter((argument) => argument === '--disposable-postgres').length, testCase.disposable ? 1 : 0);
+        return child;
+      },
       writeFrame: /** Exit1 sau handoff phải phát unavailable và không được cleanup PASS. */
         (frame) => {
           frames.push(frame);
@@ -207,14 +225,19 @@ async function originalFactoryIntegration(publicKey) {
           }
         },
     });
-    if (earlyExit) await assert.rejects(/** Child chết sớm luôn giữ helper failure. */
+    if (testCase.expectedPass) await operation;
+    else await assert.rejects(/** Cleanup sai hoặc child chết sớm luôn giữ helper failure. */
       () => operation, { message: 'BROWSER_LAB_FAILED' });
-    else await operation;
-    assert.equal(frames.some(/** Scope marker chỉ có sau original8zero/exit0. */
-      (frame) => frame.kind === 'BROWSER_LAB_OWNED_CLEANUP_PASS'), !earlyExit);
+    assert.equal(frames.some(/** Scope marker chỉ có sau original13zero/exit0. */
+      (frame) => frame.kind === 'BROWSER_LAB_OWNED_CLEANUP_PASS'), testCase.expectedPass);
     if (earlyExit) assert.ok(frames.some(/** Root nhận public unavailable trước khi có thể làm browser intent mới. */
       (frame) => frame.kind === 'BROWSER_LAB_UNAVAILABLE'));
   }
+  const invalid = setup('success');
+  await assert.rejects(/** Giá trị khác literal1 bị từ chối trước khi tạo fixture. */
+    () => runBrowserLab(publicKey, invalid.controller.signal,
+      { ...invalid.runtime, env: { AUTH_LOGOUT_DISPOSABLE_PG: 'true' } }), { message: 'BROWSER_LAB_CONFIG_INVALID' });
+  assert.equal(invalid.state.creates, 0);
 }
 
 try { await main(); } catch (error) {

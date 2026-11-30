@@ -34,6 +34,9 @@ function writeBrowserLabFrame(frame) {
  */
 export async function runBrowserLab(encodedRecipient, signal, runtime = {}) {
   const recipient = parseBrowserRecipient(encodedRecipient);
+  const disposableConfig = (runtime.env ?? process.env).AUTH_LOGOUT_DISPOSABLE_PG;
+  assert.ok(disposableConfig === undefined || disposableConfig === '1', 'BROWSER_LAB_CONFIG_INVALID');
+  const disposablePostgres = disposableConfig === '1';
   assert.ok(signal && typeof signal.addEventListener === 'function' && !signal.aborted, 'BROWSER_LAB_FAILED');
   const now = runtime.now ?? performance.now.bind(performance);
   const setTimer = runtime.setTimeout ?? setTimeout;
@@ -87,7 +90,8 @@ export async function runBrowserLab(encodedRecipient, signal, runtime = {}) {
    * Output: chính owned child cho original fixture tiếp tục quản lý protocol/cleanup.
    */
   function spawnOwnedFixture(command, arguments_, options) {
-    const child = (runtime.spawnFixtureProcess ?? spawn)(command, arguments_, options);
+    const fixtureArguments = disposablePostgres ? [...arguments_, '--disposable-postgres'] : arguments_;
+    const child = (runtime.spawnFixtureProcess ?? spawn)(command, fixtureArguments, options);
     child.once('exit', /** Fixture chết sớm khóa browser admission; STOP đã chốt vẫn giữ reason gốc. */
       () => requestStop('UNAVAILABLE'));
     child.once('error', /** Spawn/child error không được giữ một READY đã cũ. */

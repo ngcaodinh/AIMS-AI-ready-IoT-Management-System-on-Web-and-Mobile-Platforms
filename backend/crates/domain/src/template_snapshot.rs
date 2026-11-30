@@ -24,10 +24,12 @@ impl TemplateStatus {
     }
 }
 
-/// Ý định thay draft hoặc publish quyết định state guard; không dùng bool khó phân biệt ở caller.
+/// Replacement, patch and publish require a draft; cloning opens a new draft from a published root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemplateMutation {
     ReplaceDraft,
+    /// Mở draft từ root published mà không thay đổi snapshot hoặc pin cũ.
+    CloneDraft,
     PatchDraft,
     Publish,
 }
@@ -58,7 +60,7 @@ impl TemplateSnapshot {
      * Kiểm CAS trước state để publish cạnh tranh cùng revision vẫn trả stale sau winner commit.
      * Input
      * Param: expected — revision từ request, không tự refresh khi stale.
-     * Param: mutation — replace draft cho root chưa archived, publish chỉ từ DRAFT.
+     * Param: mutation — replace/patch/publish chỉ trên DRAFT; clone mở draft mới từ root đã published.
      * Output: revision kế tiếp.
      * # Errors
      * Stale, immutable state hoặc bigint overflow; không tự cấp revision khác để retry.
@@ -74,7 +76,9 @@ impl TemplateSnapshot {
         if self.status == TemplateStatus::Archived
             || (matches!(
                 mutation,
-                TemplateMutation::PatchDraft | TemplateMutation::Publish
+                TemplateMutation::ReplaceDraft
+                    | TemplateMutation::PatchDraft
+                    | TemplateMutation::Publish
             ) && self.status != TemplateStatus::Draft)
         {
             return Err(TemplateTransitionFailure::Immutable);

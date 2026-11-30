@@ -550,7 +550,7 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
         let (mut transaction, locked) = self.open(proof, workspace_id).await?;
         let before = transaction.lock_template(workspace_id, template_id).await?;
         Self::current(&mut transaction, &locked, proof).await?;
-        let revision = before.next_revision(expected_revision, TemplateMutation::ReplaceDraft)?;
+        let revision = before.next_revision(expected_revision, TemplateMutation::CloneDraft)?;
         if before.status == TemplateStatus::Draft {
             return Err(ApplicationError::TemplateDraftExists);
         }

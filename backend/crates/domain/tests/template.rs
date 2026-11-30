@@ -249,12 +249,24 @@ fn template_transitions_preserve_revision_and_publication_state() {
         Err(TemplateTransitionFailure::Immutable)
     );
     assert_eq!(
+        snapshot.next_revision(1, TemplateMutation::ReplaceDraft),
+        Err(TemplateTransitionFailure::StaleRevision)
+    );
+    assert_eq!(
         snapshot.next_revision(2, TemplateMutation::ReplaceDraft),
+        Err(TemplateTransitionFailure::Immutable)
+    );
+    assert_eq!(
+        snapshot.next_revision(2, TemplateMutation::CloneDraft),
         Ok(3)
     );
     snapshot.status = TemplateStatus::Archived;
     assert_eq!(
         snapshot.next_revision(2, TemplateMutation::ReplaceDraft),
+        Err(TemplateTransitionFailure::Immutable)
+    );
+    assert_eq!(
+        snapshot.next_revision(2, TemplateMutation::CloneDraft),
         Err(TemplateTransitionFailure::Immutable)
     );
     snapshot.status = TemplateStatus::Draft;

@@ -30,8 +30,12 @@ interface TemplatePublishPanelProps {
   isBusy: boolean;
   versions: TemplateVersionDto[];
   versionsNextCursor: string | null;
+  requestedVersionId: string | null;
   selectedVersion: TemplateVersionDto | null;
-  isLoadingVersions: boolean;
+  isLoadingVersionList: boolean;
+  isLoadingVersionDetail: boolean;
+  versionListError: string;
+  versionDetailError: string;
   publishOutcome: PublishOutcomeState;
   onReloadRoot: () => void;
   onSelectVersion: (versionId: string) => void;
@@ -52,8 +56,12 @@ export function TemplatePublishPanel({
   isBusy,
   versions,
   versionsNextCursor,
+  requestedVersionId,
   selectedVersion,
-  isLoadingVersions,
+  isLoadingVersionList,
+  isLoadingVersionDetail,
+  versionListError,
+  versionDetailError,
   publishOutcome,
   onReloadRoot,
   onSelectVersion,
@@ -61,8 +69,25 @@ export function TemplatePublishPanel({
   onCloneFromVersion,
   onRecoverUnknownPublish,
 }: TemplatePublishPanelProps) {
-  const diff: TemplateSchemaDiff | null = selectedVersion
-    ? computeTemplateSchemaDiff(selectedVersion, template)
+  // Chỉ render chi tiết, diff và nút Clone khi snapshot đã xác nhận khớp đúng intent và root hiện tại.
+  const verifiedSelectedVersion =
+    selectedVersion
+    && requestedVersionId !== null
+    && selectedVersion.id === requestedVersionId
+    && selectedVersion.templateId === template.id
+    && selectedVersion.workspaceId === template.workspaceId
+    && !isLoadingVersionDetail
+      ? selectedVersion
+      : null;
+
+  const hasRequestedOptionInList = requestedVersionId !== null
+    && versions.some(
+      /** Kiểm tra `requestedVersionId` đã có trong các trang phiên bản đã tải hay chưa. */
+      (item) => item.id === requestedVersionId,
+    );
+
+  const diff: TemplateSchemaDiff | null = verifiedSelectedVersion
+    ? computeTemplateSchemaDiff(verifiedSelectedVersion, template)
     : null;
 
   /** Nạp chi tiết một snapshot bất biến khi người dùng đổi lựa chọn version. */
@@ -71,10 +96,11 @@ export function TemplatePublishPanel({
     if (versionId) onSelectVersion(versionId);
   }
 
-  /** Nhân bản một snapshot đã công bố thành bản nháp mới thông qua `POST /draft`. */
+  /** Nhân bản snapshot đã xác nhận khớp intent hiện tại thành bản nháp mới thông qua `POST /draft`. */
   function handleCloneClick(event: MouseEvent<HTMLButtonElement>): void {
     const versionId = event.currentTarget.dataset.versionId;
-    if (versionId) onCloneFromVersion(versionId);
+    if (!versionId || !verifiedSelectedVersion || verifiedSelectedVersion.id !== versionId) return;
+    onCloneFromVersion(versionId);
   }
 
   /** Gửi truy vấn đối soát theo `sourceRevision` sau khi mất phản hồi publish. */
@@ -229,12 +255,20 @@ export function TemplatePublishPanel({
       <div className="tpl-subcard tpl-publish-box">
         <div className="tpl-section-head">
           <strong>Phiên bản đã công bố &amp; Đối chiếu khác biệt (Diff)</strong>
-          {isLoadingVersions ? <span className="tpl-hint" role="status">Đang tải phiên bản…</span> : null}
+          {isLoadingVersionList ? <span className="tpl-hint" role="status">Đang tải danh sách phiên bản…</span> : null}
         </div>
 
-        {versions.length === 0 ? (
-          <p className="tpl-hint">Template này chưa có snapshot nào được công bố.</p>
-        ) : (
+        {versionListError ? (
+          <div className="tpl-notice tpl-notice-error" role="alert">
+            <div className="tpl-notice-body">
+              <p><strong>{versionListError}</strong></p>
+            </div>
+          </div>
+        ) : null}
+
+        {!isLoadingVersionList && !versionListError && versions.length === 0 && !requestedVersionId ? (
+          <p className="tpl-hint" role="status">Template này chưa có snapshot nào được công bố.</p>
+        ) : versions.length > 0 || requestedVersionId ? (
           <div className="tpl-editor-main">
             <div className="tpl-form-grid">
               <div className="tpl-field tpl-field-full">
@@ -244,11 +278,18 @@ export function TemplatePublishPanel({
                   name="selectedPublishedVersion"
                   autoComplete="off"
                   className="tpl-select tpl-mono"
-                  value={selectedVersion?.id ?? ''}
+                  value={requestedVersionId ?? ''}
                   disabled={isBusy}
                   onChange={handleVersionSelectChange}
                 >
                   <option value="">-- Chọn một TemplateVersion --</option>
+                  {requestedVersionId && !hasRequestedOptionInList ? (
+                    <option value={requestedVersionId}>
+                      {verifiedSelectedVersion
+                        ? `v${verifiedSelectedVersion.version} · ${verifiedSelectedVersion.id} (${verifiedSelectedVersion.sourceRevision !== null ? `từ revision #${verifiedSelectedVersion.sourceRevision}` : 'chưa rõ revision gốc'})`
+                        : `${requestedVersionId} (phiên bản chỉ định · ngoài trang đã tải)`}
+                    </option>
+                  ) : null}
                   {versions.map(renderVersionOption)}
                 </select>
               </div>
@@ -256,28 +297,47 @@ export function TemplatePublishPanel({
 
             {versionsNextCursor ? (
               <div className="tpl-actions-row">
-                <button type="button" className="tpl-btn" disabled={isBusy} onClick={onLoadMoreVersions}>
-                  Tải thêm phiên bản cũ hơn
+                <button
+                  type="button"
+                  className="tpl-btn"
+                  disabled={isBusy || isLoadingVersionList}
+                  onClick={onLoadMoreVersions}
+                >
+                  {isLoadingVersionList ? 'Đang tải thêm phiên bản…' : 'Tải thêm phiên bản cũ hơn'}
                 </button>
               </div>
             ) : null}
 
-            {selectedVersion ? (
+            {isLoadingVersionDetail && requestedVersionId ? (
+              <p className="tpl-hint" role="status" aria-live="polite">
+                Đang tải chi tiết phiên bản <span className="tpl-mono">{requestedVersionId}</span>…
+              </p>
+            ) : null}
+
+            {!isLoadingVersionDetail && versionDetailError ? (
+              <div className="tpl-notice tpl-notice-error" role="alert">
+                <div className="tpl-notice-body">
+                  <p><strong>{versionDetailError}</strong></p>
+                </div>
+              </div>
+            ) : null}
+
+            {verifiedSelectedVersion ? (
               <div className="tpl-version-detail">
                 <div className="tpl-meta-line">
-                  <span>Phiên bản: <strong>v{selectedVersion.version}</strong></span>
-                  <span>UUID pin: <span className="tpl-mono">{selectedVersion.id}</span></span>
+                  <span>Phiên bản: <strong>v{verifiedSelectedVersion.version}</strong></span>
+                  <span>UUID pin: <span className="tpl-mono">{verifiedSelectedVersion.id}</span></span>
                   <span>
                     sourceRevision:{' '}
-                    {selectedVersion.sourceRevision !== null
-                      ? `#${selectedVersion.sourceRevision}`
+                    {verifiedSelectedVersion.sourceRevision !== null
+                      ? `#${verifiedSelectedVersion.sourceRevision}`
                       : 'Chưa ghi (bản lịch sử)'}
                   </span>
-                  <span>Công bố lúc: {selectedVersion.publishedAt}</span>
+                  <span>Công bố lúc: {verifiedSelectedVersion.publishedAt}</span>
                 </div>
 
                 <ul className="tpl-hint tpl-g1-notes" aria-label="Chi tiết datastream của phiên bản đã chọn">
-                  {selectedVersion.streams.map(
+                  {verifiedSelectedVersion.streams.map(
                     /** Hiển thị exact token của enumValues và default trên snapshot đã chọn. */
                     (stream) => {
                       const enumLabels = getStreamEnumDescriptors(stream).map(
@@ -301,18 +361,18 @@ export function TemplatePublishPanel({
                     <button
                       type="button"
                       className="tpl-btn"
-                      data-version-id={selectedVersion.id}
-                      disabled={isBusy}
+                      data-version-id={verifiedSelectedVersion.id}
+                      disabled={isBusy || isLoadingVersionDetail}
                       onClick={handleCloneClick}
                     >
-                      Mở bản nháp mới từ v{selectedVersion.version}
+                      Mở bản nháp mới từ v{verifiedSelectedVersion.version}
                     </button>
                   </div>
                 ) : null}
 
                 {diff ? (
                   <div className="tpl-diff-box" aria-label="Đối chiếu schema với bản hiện hành">
-                    <strong>So sánh v{selectedVersion.version} (đã công bố) với bản hiện hành (#{template.revision} · {template.status})</strong>
+                    <strong>So sánh v{verifiedSelectedVersion.version} (đã công bố) với bản hiện hành (#{template.revision} · {template.status})</strong>
                     {!diff.hasChanges ? (
                       <p className="tpl-hint">Không có khác biệt schema giữa phiên bản này và bản hiện hành.</p>
                     ) : (
@@ -330,7 +390,7 @@ export function TemplatePublishPanel({
               </div>
             ) : null}
           </div>
-        )}
+        ) : null}
       </div>
     </section>
   );

@@ -815,3 +815,80 @@ test('device registration and serial recovery receipts preserve exact numeric sa
     }
   },
 );
+
+test('registerDeviceApi classifies interrupted 201 response body as NETWORK_ERROR(0) without retrying POST, preserves AbortError, 403/422, and malformed complete 201 PROTOCOL_ERROR',
+  /** Hồi quy PR7 interrupted body cho registerDeviceApi: lỗi đọc stream sau header 201 thành NETWORK_ERROR(0), không gọi lại POST/decoder/fallback, giữ nguyên abort và protocol errors. */
+  async () => {
+    globalThis.window = { setTimeout, clearTimeout };
+    const input = {
+      serial: 'synthetic-room-001',
+      name: 'Room device',
+      model: 'SYNTHETIC-ROOM',
+      templateVersionId: VERSION_UUID,
+      ownerId: OWNER_UUID,
+    };
+
+    // 1. Stream reset sau khi đã nhận header 201 -> NETWORK_ERROR(0), chỉ 1 POST, không đọc lại body.
+    let postCount = 0;
+    let jsonFallbackCalls = 0;
+    globalThis.fetch = async () => {
+      postCount += 1;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`{"id":"${DEVICE_UUID}"`));
+          controller.error(new TypeError('connection reset mid-body'));
+        },
+      });
+      const res = new Response(stream, { status: 201, headers: { 'Content-Type': 'application/json' } });
+      const origJson = res.json.bind(res);
+      res.json = async () => {
+        jsonFallbackCalls += 1;
+        return origJson();
+      };
+      return res;
+    };
+
+    await assert.rejects(
+      () => registerDeviceApi(CTX, input),
+      (err) => err instanceof WorkspaceApiError && err.code === 'NETWORK_ERROR' && err.status === 0,
+    );
+    assert.equal(postCount, 1);
+    assert.equal(jsonFallbackCalls, 0);
+
+    // 2. External owner abort sau 201 headers (kể cả DOM trả TypeError hoặc AbortError) -> AbortError.
+    const abortController = new AbortController();
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 201,
+      text: async () => {
+        abortController.abort();
+        throw new TypeError('stream aborted by caller');
+      },
+      json: async () => {
+        jsonFallbackCalls += 1;
+        return {};
+      },
+    });
+    await assert.rejects(
+      () => registerDeviceApi(CTX, input, abortController.signal),
+      (err) => err instanceof DOMException && err.name === 'AbortError',
+    );
+    assert.equal(jsonFallbackCalls, 0);
+
+    // 3. Body 201 đầy đủ nhưng sai JSON/contract -> PROTOCOL_ERROR.
+    globalThis.fetch = async () => new Response('{"id":', { status: 201, headers: { 'Content-Type': 'application/json' } });
+    await assert.rejects(
+      () => registerDeviceApi(CTX, input),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+
+    // 4. Lỗi 403 giữ nguyên status 403.
+    globalThis.fetch = async () => jsonResponse({
+      error: { code: 'FORBIDDEN', message: 'Forbidden', details: {} },
+    }, 403);
+    await assert.rejects(
+      () => registerDeviceApi(CTX, input),
+      (err) => err instanceof WorkspaceApiError && err.status === 403 && err.code === 'FORBIDDEN',
+    );
+  },
+);

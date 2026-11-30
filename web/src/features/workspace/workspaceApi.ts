@@ -268,14 +268,32 @@ export async function workspaceRequest(
       }
       throw parseErrorEnvelope(response.status, errorBody);
     }
+    if (options.parseResponseText) {
+      // Đọc raw text trước khối try/catch giải mã để lỗi ngắt stream sau header 201 giữ phân loại transport/abort thay vì PROTOCOL_ERROR.
+      let rawText: string;
+      try {
+        rawText = await response.text();
+      } catch (readError) {
+        if (options.signal?.aborted) {
+          if (readError instanceof DOMException && readError.name === 'AbortError') {
+            throw readError;
+          }
+          throw new DOMException('Yêu cầu đã bị hủy do đổi ngữ cảnh workspace.', 'AbortError');
+        }
+        throw new WorkspaceApiError('NETWORK_ERROR', 0);
+      }
+      let parsedBody: unknown;
+      try {
+        parsedBody = options.parseResponseText(rawText);
+      } catch (parseError) {
+        if (parseError instanceof WorkspaceApiError) throw parseError;
+        throw new WorkspaceApiError('PROTOCOL_ERROR', response.status);
+      }
+      return { status: response.status, body: parsedBody };
+    }
     let parsedBody: unknown;
     try {
-      if (options.parseResponseText) {
-        const rawText = await response.text();
-        parsedBody = options.parseResponseText(rawText);
-      } else {
-        parsedBody = await response.json();
-      }
+      parsedBody = await response.json();
     } catch (parseError) {
       if (parseError instanceof WorkspaceApiError) throw parseError;
       throw new WorkspaceApiError('PROTOCOL_ERROR', response.status);

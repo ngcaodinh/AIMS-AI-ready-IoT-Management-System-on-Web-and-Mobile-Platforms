@@ -1397,6 +1397,14 @@ test(
           });
           return;
         }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}/members` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
         await route.fallback();
       },
     );
@@ -1684,6 +1692,14 @@ test(
           });
           return;
         }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}/members` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
         await route.fallback();
       },
     );
@@ -1925,5 +1941,720 @@ test(
     await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
     await expect(page.getByText('Workspace này chưa có template nào')).toBeVisible();
     await expect(page.getByRole('alert')).toHaveCount(0);
+  },
+);
+
+test(
+  'PR7 regression (interrupted 201 body after headers): classifies mid-stream body loss as UNKNOWN for template create and device register without POST retry, and fences device lookup on workspace switch',
+  /** Hồi quy PR7 mất body sau header 201: dùng ReadableStream lỗi sau header 201 cho cả create template và register device, xác minh UNKNOWN + single GET scoped + không POST lại + không rò PENDING khi đổi workspace. */
+  async ({ page }) => {
+    const WORKSPACE_B_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab';
+    // Shim fetch chỉ dùng trong test để làm gãy ReadableStream sau khi browser đã nhận response header 201.
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const res = await origFetch(input, init);
+        if (res.headers.get('x-test-interrupt-body') === 'stream-reset') {
+          const brokenStream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"id":"00000000'));
+              controller.error(new TypeError('synthetic stream reset after 201 headers'));
+            },
+          });
+          return new Response(brokenStream, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers,
+          });
+        }
+        return res;
+      };
+    });
+
+    const tracker = await installG1MockApi(page, {
+      initialStatus: 'PUBLISHED',
+      initialLatestPublishedVersionId: VERSION_V1_ID,
+    });
+
+    let templatePostCalls = 0;
+    let templateDraftGetCalls = 0;
+    let devicePostCalls = 0;
+    const deviceLookupCalls = [];
+    let holdDeviceLookup = false;
+    let releaseDeviceLookup;
+    const deviceLookupGate = new Promise((resolve) => {
+      releaseDeviceLookup = resolve;
+    });
+
+    const committedTemplate2 = {
+      id: TEMPLATE_2_ID,
+      workspaceId: WORKSPACE_ID,
+      name: 'Quạt Lab Mất Body 201',
+      model: 'FAN_LAB_V1',
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      streams: [],
+      commands: [],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    };
+    let committedDevice = null;
+
+    await page.route('**/api/v1/workspaces**',
+      /** Mở thêm workspace Lab Beta để kiểm chứng đổi scope khi lookup device recovery đang treo. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === '/api/v1/workspaces' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              items: [
+                { id: WORKSPACE_ID, name: 'Lab Alpha', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+                { id: WORKSPACE_B_ID, name: 'Lab Beta', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+              ],
+              nextCursor: null,
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              id: WORKSPACE_B_ID,
+              name: 'Lab Beta',
+              status: 'ACTIVE',
+              membershipStatus: 'ACTIVE',
+              role: 'ADMIN',
+              revision: 1,
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}/members` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.route('**/api/v1/templates**',
+      /** Mô phỏng POST /templates trả header 201 nhưng stream body bị reset ngay sau header, và GET DRAFT scoped theo workspace. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const wsId = req.headers()['x-workspace-id'];
+        if (wsId === WORKSPACE_B_ID && url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        if (url.pathname === '/api/v1/templates' && req.method() === 'POST') {
+          templatePostCalls += 1;
+          await route.fulfill({
+            status: 201,
+            headers: {
+              'content-type': 'application/json',
+              'x-test-interrupt-body': 'stream-reset',
+            },
+            body: JSON.stringify(committedTemplate2),
+          });
+          return;
+        }
+        if (url.pathname === '/api/v1/templates' && req.method() === 'GET' && url.searchParams.get('status') === 'DRAFT') {
+          templateDraftGetCalls += 1;
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [committedTemplate2], nextCursor: null }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_2_ID}` && req.method() === 'PATCH') {
+          const patchBody = req.postDataJSON();
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: '"2"' },
+            body: JSON.stringify({
+              ...committedTemplate2,
+              name: patchBody.name ?? committedTemplate2.name,
+              revision: 2,
+              updatedAt: '2026-11-27T05:10:00Z',
+            }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.route('**/api/v1/devices**',
+      /** Mô phỏng POST /devices mất body sau header 201 và exact serial recovery GET theo workspace. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const wsId = req.headers()['x-workspace-id'];
+        if (url.pathname === '/api/v1/devices' && req.method() === 'POST') {
+          devicePostCalls += 1;
+          const body = req.postDataJSON();
+          committedDevice = makeDevice(body.serial, body.name, body.model, body.templateVersionId, body.ownerId);
+          await route.fulfill({
+            status: 201,
+            headers: {
+              'content-type': 'application/json',
+              'x-test-interrupt-body': 'stream-reset',
+            },
+            body: JSON.stringify({
+              ...committedDevice,
+              nextStep: { type: 'SELECT_SETUP_METHOD', methods: ['USB', 'QR_BLE'] },
+            }),
+          });
+          return;
+        }
+        if (url.pathname === '/api/v1/devices' && req.method() === 'GET') {
+          const serial = url.searchParams.get('serial');
+          if (serial !== 'runtime-availability-probe') {
+            deviceLookupCalls.push({ wsId, serial });
+            if (holdDeviceLookup) {
+              await deviceLookupGate;
+              await route.fulfill({ status: 503, body: '{}' });
+              return;
+            }
+          }
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              items: committedDevice && serial === committedDevice.serial && wsId === WORKSPACE_ID
+                ? [committedDevice]
+                : [],
+              nextCursor: null,
+            }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+
+    // 1. Template create mất body sau 201 -> UNKNOWN + đúng 1 scoped DRAFT GET, chặn Enter/POST lại, giữ form và mở được candidate.
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+    await page.getByRole('button', { name: 'Tạo template' }).click();
+    await page.locator('#tpl-field-name').fill('Quạt Lab Mất Body 201');
+    await page.locator('#tpl-field-model').fill('FAN_LAB_V1');
+    await page.getByRole('button', { name: 'Tạo bản nháp' }).click();
+
+    const tplUnknownAlert = page.getByRole('alert');
+    await expect(tplUnknownAlert).toContainText('Chưa nhận được xác nhận sau khi tạo template');
+    await expect(tplUnknownAlert.locator('li')).toHaveCount(1);
+    await expect(tplUnknownAlert.locator('li')).toContainText(TEMPLATE_2_ID);
+    expect(templatePostCalls).toBe(1);
+    expect(templateDraftGetCalls).toBe(1);
+
+    await page.locator('#tpl-field-name').press('Enter');
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Quạt Lab Mất Body 201');
+    expect(templatePostCalls).toBe(1);
+
+    await tplUnknownAlert.locator('li').filter({ hasText: TEMPLATE_2_ID }).getByRole('button', { name: 'Mở bản nháp này' }).click();
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Quạt Lab Mất Body 201');
+    await page.locator('#tpl-field-name').fill('Quạt Lab Mất Body 201 (Đã sửa)');
+    await page.getByRole('button', { name: 'Lưu cập nhật nháp' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Đã lưu bản nháp trên máy chủ.' })).toContainText('Revision #2');
+    expect(templatePostCalls).toBe(1);
+
+    // 2. Device register mất body sau 201 -> đúng 1 POST, 1 exact serial GET cùng workspace, không provisioning.
+    await page.getByRole('button', { name: 'Thiết bị & USB (WB-04)' }).click();
+    await page.locator('#dev-field-serial').fill('synthetic-lost-body-01');
+    await page.locator('#dev-field-name').fill('Thiết bị mất body 201');
+    await page.locator('#dev-field-version').selectOption(VERSION_V1_ID);
+    await page.locator('#dev-field-owner').selectOption(OWNER_ID);
+    await page.getByRole('button', { name: 'Đăng ký thiết bị' }).click();
+
+    await expect(page.getByRole('alert')).toContainText('đã đối soát bằng exact serial trong workspace hiện tại');
+    await expect(page.getByRole('alert')).toContainText('synthetic-lost-body-01');
+    expect(devicePostCalls).toBe(1);
+    expect(deviceLookupCalls).toEqual([{ wsId: WORKSPACE_ID, serial: 'synthetic-lost-body-01' }]);
+    expect(tracker.requests.filter((r) => r.path.endsWith('/credentials') || r.path.endsWith('/claim-credential'))).toHaveLength(0);
+
+    // 3. Đổi workspace khi recovery lookup của body interruption đang treo -> không dựng PENDING cho workspace mới.
+    holdDeviceLookup = true;
+    await page.locator('#dev-field-serial').fill('synthetic-lost-body-02');
+    await page.locator('#dev-field-name').fill('Thiết bị race scope');
+    await page.getByRole('button', { name: 'Đăng ký thiết bị' }).click();
+    await expect.poll(() => deviceLookupCalls.length).toBe(2);
+
+    await page.getByRole('button', { name: 'Chuyển workspace' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Beta/i }).click();
+    await page.getByRole('button', { name: 'Thiết bị & USB (WB-04)' }).click();
+    releaseDeviceLookup();
+    await expect(page.getByRole('heading', { name: /Đăng ký thiết bị mới/i })).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  },
+);
+
+test(
+  'PR7 regression (out-of-order version detail reads): keeps latest user intent across out-of-order responses, stale error/finally, off-page preferred ID, pagination, identity mismatch, and root/workspace switch',
+  /** Hồi quy PR7 race đọc chi tiết version: latest intent giữ đúng requested/confirmed/diff/Clone UUID khi v1 trả sau v2 hoặc lỗi v1 đến khi v2 pending, tách spinner list/detail, phân trang và fail-closed khi sai UUID/family hoặc đổi root/workspace. */
+  async ({ page }) => {
+    const WORKSPACE_B_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab';
+    const TEMPLATE_B_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc';
+    const VERSION_V2_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc2';
+    const VERSION_V3_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc3';
+    const WRONG_FAMILY_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb99';
+
+    await installG1MockApi(page, {
+      initialStatus: 'PUBLISHED',
+      initialLatestPublishedVersionId: VERSION_V1_ID,
+    });
+
+    const versionV1 = makeVersionV1('2026-11-26T02:00:00Z', 1);
+    const versionV2 = {
+      ...versionV1,
+      id: VERSION_V2_ID,
+      version: 2,
+      name: 'Quạt Lab V2 Mới',
+      streams: [{ ...BASE_STREAM, default: 55 }],
+      sourceRevision: 2,
+      publishedAt: '2026-11-26T03:00:00Z',
+    };
+    const versionV3 = {
+      ...versionV1,
+      id: VERSION_V3_ID,
+      version: 3,
+      name: 'Quạt Lab V3 Trang 1',
+      streams: [{ ...BASE_STREAM, default: 75 }],
+      sourceRevision: 3,
+      publishedAt: '2026-11-26T04:00:00Z',
+    };
+
+    const templateRoot1 = {
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      name: 'Quạt Lab Chuẩn',
+      model: 'FAN_LAB_V1',
+      status: 'PUBLISHED',
+      schemaVersion: 1,
+      revision: 4,
+      latestPublishedVersionId: VERSION_V1_ID,
+      streams: [BASE_STREAM],
+      commands: [BASE_COMMAND],
+      createdAt: '2026-11-26T00:00:00Z',
+      updatedAt: '2026-11-26T04:00:00Z',
+    };
+    const templateRoot2 = {
+      ...templateRoot1,
+      id: TEMPLATE_2_ID,
+      name: 'Cảm biến Nhiệt Ẩm T2',
+      model: 'TEMP_LAB_V2',
+      status: 'DRAFT',
+      revision: 1,
+      latestPublishedVersionId: null,
+    };
+    const templateBeta = {
+      ...templateRoot1,
+      id: TEMPLATE_B_ID,
+      workspaceId: WORKSPACE_B_ID,
+      name: 'Template Lab Beta',
+      model: 'BETA_LAB_V1',
+      status: 'DRAFT',
+      revision: 1,
+      latestPublishedVersionId: null,
+    };
+
+    let releaseV1Detail = null;
+    let holdV1Detail = false;
+    let v1DetailMode = 'ok';
+    let v1DetailGate = Promise.resolve();
+    let releaseV2Detail = null;
+    let holdV2Detail = false;
+    let v2DetailMode = 'ok';
+    let v2DetailGate = Promise.resolve();
+    let listVersionsMode = 'normal_two';
+    let cloneMode = 'conflict_409_then_ok';
+    let cloneCalls = 0;
+    const capturedCloneBodies = [];
+
+    /** Tạo barrier điều khiển thứ tự trả lời GET detail của một phiên bản bất biến. */
+    function armV1Gate(mode = 'ok') {
+      holdV1Detail = true;
+      v1DetailMode = mode;
+      v1DetailGate = new Promise((resolve) => {
+        releaseV1Detail = resolve;
+      });
+    }
+
+    /** Tạo barrier điều khiển thứ tự trả lời GET detail cho phiên bản V2. */
+    function armV2Gate(mode = 'ok') {
+      holdV2Detail = true;
+      v2DetailMode = mode;
+      v2DetailGate = new Promise((resolve) => {
+        releaseV2Detail = resolve;
+      });
+    }
+
+    await page.route('**/api/v1/workspaces**',
+      /** Hỗ trợ hai workspace Lab Alpha và Lab Beta để kiểm chứng race đổi workspace khi GET detail đang chờ. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === '/api/v1/workspaces' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              items: [
+                { id: WORKSPACE_ID, name: 'Lab Alpha', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+                { id: WORKSPACE_B_ID, name: 'Lab Beta', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+              ],
+              nextCursor: null,
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              id: WORKSPACE_B_ID,
+              name: 'Lab Beta',
+              status: 'ACTIVE',
+              membershipStatus: 'ACTIVE',
+              role: 'ADMIN',
+              revision: 1,
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}/members` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.route('**/api/v1/templates**',
+      /** Điều phối các ca race GET version list/detail, mismatch family/UUID, off-page preferred ID và clone. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const wsId = req.headers()['x-workspace-id'];
+
+        if (wsId === WORKSPACE_B_ID && url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [templateBeta], nextCursor: null }),
+          });
+          return;
+        }
+        if (wsId === WORKSPACE_B_ID && url.pathname === `/api/v1/templates/${TEMPLATE_B_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: '"1"' },
+            body: JSON.stringify(templateBeta),
+          });
+          return;
+        }
+        if (wsId === WORKSPACE_B_ID && url.pathname === `/api/v1/templates/${TEMPLATE_B_ID}/versions` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+
+        if (url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [templateRoot1, templateRoot2], nextCursor: null }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: '"4"' },
+            body: JSON.stringify(templateRoot1),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_2_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: '"1"' },
+            body: JSON.stringify(templateRoot2),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_2_ID}/versions` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}/versions` && req.method() === 'GET') {
+          const cursor = url.searchParams.get('cursor');
+          if (listVersionsMode === 'wrong_family_on_load_more') {
+            if (!cursor) {
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ items: [versionV3, versionV2], nextCursor: 'ver-p2' }),
+              });
+              return;
+            }
+            if (cursor === 'ver-p2') {
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  items: [{ ...versionV1, templateId: WRONG_FAMILY_ID }],
+                  nextCursor: null,
+                }),
+              });
+              return;
+            }
+          }
+          if (listVersionsMode === 'offpage_preferred') {
+            if (!cursor) {
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ items: [versionV3, versionV2], nextCursor: 'ver-p2' }),
+              });
+              return;
+            }
+            if (cursor === 'ver-p2') {
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ items: [versionV1], nextCursor: null }),
+              });
+              return;
+            }
+          }
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [versionV1, versionV2], nextCursor: null }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}/versions/${VERSION_V1_ID}` && req.method() === 'GET') {
+          if (holdV1Detail) {
+            await v1DetailGate;
+          }
+          if (v1DetailMode === 'error_500') {
+            await route.fulfill({ status: 500, body: '{}' });
+            return;
+          }
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(versionV1),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}/versions/${VERSION_V2_ID}` && req.method() === 'GET') {
+          if (holdV2Detail) {
+            await v2DetailGate;
+          }
+          if (v2DetailMode === 'wrong_identity') {
+            await route.fulfill({
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ ...versionV2, templateId: WRONG_FAMILY_ID }),
+            });
+            return;
+          }
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(versionV2),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_ID}/draft` && req.method() === 'POST') {
+          cloneCalls += 1;
+          capturedCloneBodies.push({ headers: req.headers(), body: req.postDataJSON() });
+          if (cloneMode === 'conflict_409_then_ok' && cloneCalls === 1) {
+            await route.fulfill({
+              status: 409,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                error: {
+                  code: 'DRAFT_EXISTS',
+                  message: 'Draft already exists.',
+                  details: {},
+                  correlationId: 'corr-clone-409',
+                },
+              }),
+            });
+            return;
+          }
+          await route.fulfill({
+            status: 201,
+            headers: { 'content-type': 'application/json', etag: '"5"' },
+            body: JSON.stringify({
+              ...templateRoot1,
+              status: 'DRAFT',
+              revision: 5,
+              streams: versionV2.streams,
+              updatedAt: '2026-11-26T05:00:00Z',
+            }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+
+    // 1. Default v1 bị giữ bởi barrier -> user chọn v2 -> v2 trả trước -> v1 trả muộn: giữ nguyên requested/confirmed v2, diff & Clone v2.
+    armV1Gate('ok');
+    await page.locator(`button[data-template-id="${TEMPLATE_ID}"]`).click();
+    const versionSelect = page.locator('#tpl-version-select');
+    await expect(versionSelect).toHaveValue(VERSION_V1_ID);
+    await expect(versionSelect).toBeEnabled();
+    await expect(page.getByRole('status').filter({ hasText: `Đang tải chi tiết phiên bản ${VERSION_V1_ID}` })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Mở bản nháp mới từ/ })).toHaveCount(0);
+
+    await versionSelect.selectOption(VERSION_V2_ID);
+    await expect(versionSelect).toHaveValue(VERSION_V2_ID);
+    const detailBox = page.locator('.tpl-version-detail');
+    await expect(detailBox).toContainText(`UUID pin: ${VERSION_V2_ID}`);
+    await expect(detailBox).toContainText('default=55');
+    await expect(page.getByRole('button', { name: 'Mở bản nháp mới từ v2' })).toBeVisible();
+
+    // Thả v1 về muộn -> tuyệt đối không overwrite v2, không đổi select/detail/diff/clone.
+    holdV1Detail = false;
+    releaseV1Detail?.();
+    await expect(versionSelect).toHaveValue(VERSION_V2_ID);
+    await expect(detailBox).toContainText(`UUID pin: ${VERSION_V2_ID}`);
+    await expect(detailBox).toContainText('default=55');
+    await expect(page.getByRole('button', { name: 'Mở bản nháp mới từ v2' })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: 'Đang tải chi tiết phiên bản' })).toHaveCount(0);
+
+    // 2. Explicit v1 -> v2 với stale v1 lỗi 500 + finally khi v2 đang chờ: không lộ stale error, không tắt spinner v2, không mở clone cũ.
+    armV1Gate('error_500');
+    armV2Gate('ok');
+    await versionSelect.selectOption(VERSION_V1_ID);
+    await expect(versionSelect).toHaveValue(VERSION_V1_ID);
+    await versionSelect.selectOption(VERSION_V2_ID);
+    await expect(versionSelect).toHaveValue(VERSION_V2_ID);
+    const v2LoadingStatus = page.getByRole('status').filter({ hasText: `Đang tải chi tiết phiên bản ${VERSION_V2_ID}` });
+    await expect(v2LoadingStatus).toBeVisible();
+    await expect(page.getByRole('button', { name: /Mở bản nháp mới từ/ })).toHaveCount(0);
+
+    holdV1Detail = false;
+    releaseV1Detail?.();
+    await expect(v2LoadingStatus).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Mở bản nháp mới từ/ })).toHaveCount(0);
+
+    holdV2Detail = false;
+    releaseV2Detail?.();
+    await expect(v2LoadingStatus).toHaveCount(0);
+    await expect(detailBox).toContainText(`UUID pin: ${VERSION_V2_ID}`);
+    await expect(page.getByRole('button', { name: 'Mở bản nháp mới từ v2' })).toBeVisible();
+
+    // 3. Clone 409 DRAFT_EXISTS giữ panel an toàn, sau đó clone thành công gửi đúng exact sourceVersionId v2 + If-Match.
+    await page.getByRole('button', { name: 'Mở bản nháp mới từ v2' }).click();
+    await expect(page.getByRole('alert')).toContainText('409 DRAFT_EXISTS');
+    await page.getByRole('button', { name: 'Mở bản nháp mới từ v2' }).click();
+    await expect(page.getByText('Công bố bản nháp hiện hành (Revision #5)')).toBeVisible();
+    expect(capturedCloneBodies[1]?.headers['if-match']).toBe('"4"');
+    expect(capturedCloneBodies[1]?.body).toEqual({ sourceVersionId: VERSION_V2_ID });
+
+    // 4. Đổi root cùng workspace khi GET detail đang treo -> payload root cũ không rò vào root mới.
+    await page.getByRole('button', { name: 'Quay lại danh sách' }).click();
+    v1DetailMode = 'ok';
+    armV1Gate('ok');
+    await page.locator(`button[data-template-id="${TEMPLATE_ID}"]`).click();
+    await expect(page.getByRole('status').filter({ hasText: `Đang tải chi tiết phiên bản ${VERSION_V1_ID}` })).toBeVisible();
+    await page.getByRole('button', { name: 'Quay lại danh sách' }).click();
+    await page.locator(`button[data-template-id="${TEMPLATE_2_ID}"]`).click();
+    holdV1Detail = false;
+    releaseV1Detail?.();
+    await expect(page.getByText('Template này chưa có snapshot nào được công bố.')).toBeVisible();
+    await expect(page.locator('.tpl-version-detail')).toHaveCount(0);
+
+    // 5. Off-page preferred ID + pagination fail-closed khi sai family + pagination ghép đúng root + wrong response family fail-closed.
+    await page.getByRole('button', { name: 'Quay lại danh sách' }).click();
+    listVersionsMode = 'wrong_family_on_load_more';
+    await page.locator(`button[data-template-id="${TEMPLATE_ID}"]`).click();
+    await expect(versionSelect).toHaveValue(VERSION_V1_ID);
+    await expect(detailBox).toContainText(`UUID pin: ${VERSION_V1_ID}`);
+    await page.getByRole('button', { name: 'Tải thêm phiên bản cũ hơn' }).click();
+    await expect(page.getByRole('alert')).toContainText('không khớp workspace hoặc template hiện tại');
+    await expect(versionSelect.locator(`option[value="${VERSION_V1_ID}"]`)).toHaveCount(1);
+
+    await page.getByRole('button', { name: 'Quay lại danh sách' }).click();
+    listVersionsMode = 'offpage_preferred';
+    await page.locator(`button[data-template-id="${TEMPLATE_ID}"]`).click();
+    await expect(versionSelect).toHaveValue(VERSION_V1_ID);
+    await expect(detailBox).toContainText(`UUID pin: ${VERSION_V1_ID}`);
+
+    // Bấm Tải thêm phiên bản cũ hơn -> ghép thêm V1 vào list mà không nhân đôi option và giữ nguyên selection.
+    await page.getByRole('button', { name: 'Tải thêm phiên bản cũ hơn' }).click();
+    await expect(versionSelect.locator(`option[value="${VERSION_V1_ID}"]`)).toHaveCount(1);
+    await expect(versionSelect).toHaveValue(VERSION_V1_ID);
+
+    // Wrong templateId trên GET detail -> fail closed, không render detail/clone giả.
+    v2DetailMode = 'wrong_identity';
+    await versionSelect.selectOption(VERSION_V2_ID);
+    await expect(page.getByRole('alert')).toContainText('không khớp đúng template hoặc phiên bản đã chọn');
+    await expect(page.locator('.tpl-version-detail')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Mở bản nháp mới từ/ })).toHaveCount(0);
+
+    // Đổi workspace khi GET detail đang treo -> Lab Beta sạch, không rò payload hay spinner của Lab Alpha.
+    v1DetailMode = 'ok';
+    armV1Gate('ok');
+    await versionSelect.selectOption(VERSION_V1_ID);
+    await expect(page.getByRole('status').filter({ hasText: `Đang tải chi tiết phiên bản ${VERSION_V1_ID}` })).toBeVisible();
+    await page.getByRole('button', { name: 'Chuyển workspace' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Beta/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+    await page.locator(`button[data-template-id="${TEMPLATE_B_ID}"]`).click();
+    holdV1Detail = false;
+    releaseV1Detail?.();
+    await expect(page.getByText('Template này chưa có snapshot nào được công bố.')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.locator('.tpl-version-detail')).toHaveCount(0);
   },
 );

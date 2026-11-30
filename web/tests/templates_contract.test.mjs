@@ -28,7 +28,7 @@ import {
   publishTemplateApi,
   recoverPublishBySourceRevisionApi,
 } from '../src/features/templates/templateApi.ts';
-import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
+import { workspaceRequest, WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const WORKSPACE_ID = '00000000-0000-4000-8000-000000000001';
 const TEMPLATE_ID = '00000000-0000-4000-8000-000000000002';
@@ -876,5 +876,163 @@ test(
     assert.deepEqual(capturedRenameBody, { name: 'Renamed 1e309 Draft' });
     assert.equal(renamed.revision, 2);
     assert.deepEqual(getStreamEnumDescriptors(renamed.streams[0]).map((d) => d.identity), ['n:1e309', 's:1e309', 'n:2e309']);
+  },
+);
+
+test('createTemplateDraftApi classifies mid-stream 201 body read failure as NETWORK_ERROR(0) without retrying POST or calling decoder, while preserving AbortError and PROTOCOL_ERROR',
+  /** Hồi quy PR7 interrupted body: stream/text lỗi sau header 201 phải thành NETWORK_ERROR(0), external abort vẫn là AbortError, lỗi decode/422 giữ nguyên và không POST lại. */
+  async () => {
+    globalThis.window = { setTimeout, clearTimeout };
+
+    // 1. Stream reset sau khi đã nhận header 201 -> NETWORK_ERROR(0), chỉ 1 POST, không đọc body lần hai.
+    let postCount = 0;
+    let jsonFallbackCalls = 0;
+    globalThis.fetch = async () => {
+      postCount += 1;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`{"id":"${TEMPLATE_ID}"`));
+          controller.error(new TypeError('stream reset after 201 headers'));
+        },
+      });
+      const res = new Response(stream, { status: 201, headers: { 'Content-Type': 'application/json' } });
+      const origJson = res.json.bind(res);
+      res.json = async () => {
+        jsonFallbackCalls += 1;
+        return origJson();
+      };
+      return res;
+    };
+
+    const validInput = buildTemplateCreatePayload({
+      name: 'Room demo',
+      model: 'SYNTHETIC-ROOM',
+      streams: [{ key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ' }],
+      commands: [],
+    });
+
+    await assert.rejects(
+      () => createTemplateDraftApi(CTX, validInput),
+      (err) => err instanceof WorkspaceApiError && err.code === 'NETWORK_ERROR' && err.status === 0,
+    );
+    assert.equal(postCount, 1);
+    assert.equal(jsonFallbackCalls, 0);
+
+    // 2. External signal abort sau khi nhận 201 headers, kể cả khi body stream reject bằng TypeError -> AbortError.
+    const externalController = new AbortController();
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 201,
+      text: async () => {
+        externalController.abort();
+        throw new TypeError('aborted stream read');
+      },
+      json: async () => {
+        jsonFallbackCalls += 1;
+        return {};
+      },
+    });
+
+    await assert.rejects(
+      () => createTemplateDraftApi(CTX, validInput, externalController.signal),
+      (err) => err instanceof DOMException && err.name === 'AbortError',
+    );
+    assert.equal(jsonFallbackCalls, 0);
+
+    // 3. Nội bộ timeout (external signal KHÔNG aborted) khi đọc body sau 201 -> NETWORK_ERROR(0).
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 201,
+      text: async () => {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      },
+      json: async () => ({}),
+    });
+
+    await assert.rejects(
+      () => createTemplateDraftApi(CTX, validInput),
+      (err) => err instanceof WorkspaceApiError && err.code === 'NETWORK_ERROR' && err.status === 0,
+    );
+
+    // 4. Body 201 đầy đủ nhưng malformed JSON -> vẫn là PROTOCOL_ERROR với status 201 (hoặc PROTOCOL_ERROR từ parser).
+    globalThis.fetch = async () => new Response('{"id":', { status: 201, headers: { 'Content-Type': 'application/json' } });
+    await assert.rejects(
+      () => createTemplateDraftApi(CTX, validInput),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+
+    // 5. Phản hồi lỗi HTTP 422 giữ nguyên phân loại lỗi contract.
+    globalThis.fetch = async () => jsonResponse({
+      error: {
+        code: 'STREAM_INVALID',
+        message: 'Invalid stream.',
+        details: { fieldErrors: [{ path: '/name', code: 'FORMAT' }] },
+      },
+    }, 422);
+    await assert.rejects(
+      () => createTemplateDraftApi(CTX, validInput),
+      (err) => err instanceof WorkspaceApiError && err.status === 422 && err.code === 'STREAM_INVALID',
+    );
+
+    // 6. Kiểm tra trực tiếp workspaceRequest: decoder không được gọi khi đọc stream lỗi và 204 không đọc body.
+    let decoderCalls = 0;
+    let bodyReads204 = 0;
+    globalThis.fetch = async (url) => {
+      if (url === '/api/v1/noop-204') {
+        return {
+          ok: true,
+          status: 204,
+          text: async () => {
+            bodyReads204 += 1;
+            return '';
+          },
+          json: async () => {
+            bodyReads204 += 1;
+            return null;
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 201,
+        text: async () => {
+          throw new TypeError('connection dropped mid-body');
+        },
+        json: async () => {
+          jsonFallbackCalls += 1;
+          return {};
+        },
+      };
+    };
+
+    await assert.rejects(
+      () => workspaceRequest('/templates', {
+        method: 'POST',
+        workspaceId: WORKSPACE_ID,
+        session: CTX.session,
+        body: { ok: true },
+        parseResponseText: (raw) => {
+          decoderCalls += 1;
+          return JSON.parse(raw);
+        },
+      }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'NETWORK_ERROR' && err.status === 0,
+    );
+    assert.equal(decoderCalls, 0);
+    assert.equal(jsonFallbackCalls, 0);
+
+    const noContent = await workspaceRequest('/noop-204', {
+      method: 'POST',
+      workspaceId: WORKSPACE_ID,
+      session: CTX.session,
+      parseResponseText: (raw) => {
+        decoderCalls += 1;
+        return JSON.parse(raw);
+      },
+    });
+    assert.equal(noContent.status, 204);
+    assert.equal(noContent.body, null);
+    assert.equal(bodyReads204, 0);
+    assert.equal(decoderCalls, 0);
   },
 );

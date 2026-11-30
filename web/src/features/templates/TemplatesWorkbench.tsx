@@ -58,6 +58,28 @@ interface SaveOwnerToken {
   controller: AbortController;
 }
 
+interface VersionScope {
+  id: number;
+  generation: number;
+  workspaceId: string;
+  templateId: string | null;
+  controller: AbortController;
+}
+
+interface VersionListOwner {
+  id: number;
+  mode: 'initial' | 'more';
+  scope: VersionScope;
+  controller: AbortController;
+}
+
+interface VersionDetailOwner {
+  id: number;
+  scope: VersionScope;
+  requestedVersionId: string;
+  controller: AbortController;
+}
+
 interface CreateRecoveryState {
   active: boolean;
   candidates: LiveTemplateDto[];
@@ -468,8 +490,12 @@ export function TemplatesWorkbench({
 
   const [versions, setVersions] = useState<TemplateVersionDto[]>([]);
   const [versionsNextCursor, setVersionsNextCursor] = useState<string | null>(null);
+  const [requestedVersionId, setRequestedVersionId] = useState<string | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<TemplateVersionDto | null>(null);
-  const [isLoadingVersions, setIsLoadingVersions] = useState<boolean>(false);
+  const [isLoadingVersionList, setIsLoadingVersionList] = useState<boolean>(false);
+  const [isLoadingVersionDetail, setIsLoadingVersionDetail] = useState<boolean>(false);
+  const [versionListError, setVersionListError] = useState<string>('');
+  const [versionDetailError, setVersionDetailError] = useState<string>('');
   const [publishOutcome, setPublishOutcome] = useState<PublishOutcomeState>(null);
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
@@ -480,6 +506,21 @@ export function TemplatesWorkbench({
   const recoveryOwnerRef = useRef<number>(0);
   const recoveryInFlightRef = useRef<AbortController | null>(null);
   const recoveryStateRef = useRef<CreateRecoveryState>(EMPTY_CREATE_RECOVERY_STATE);
+  // Scope cục bộ cho danh sách/chi tiết version và recovery/clone theo cặp (generation, templateId, epoch), tách khỏi save lock toàn cục.
+  const nextVersionScopeIdRef = useRef<number>(0);
+  const versionScopeRef = useRef<VersionScope>({
+    id: 0,
+    generation: 0,
+    workspaceId: '',
+    templateId: null,
+    controller: new AbortController(),
+  });
+  const nextVersionListOwnerIdRef = useRef<number>(0);
+  const versionListOwnerRef = useRef<VersionListOwner | null>(null);
+  const nextVersionDetailOwnerIdRef = useRef<number>(0);
+  const versionDetailOwnerRef = useRef<VersionDetailOwner | null>(null);
+  const detailIntentSeqRef = useRef<number>(0);
+  const rootActionAbortRef = useRef<AbortController | null>(null);
   const ctx = useMemo(
     /** Gói cặp `workspaceId` và `session` hiện hành để truyền cho API client. */
     () => ({ workspaceId, session }),
@@ -521,6 +562,79 @@ export function TemplatesWorkbench({
     setCreateRecovery(EMPTY_CREATE_RECOVERY_STATE);
   }
 
+  /**
+   * Kiểm tra `VersionScope` có còn khớp workspace, generation và root template đang mở hay không.
+   * Input
+   * Param: scope — scope phiên bản đã tạo khi mở/reload/clone template root.
+   * Output: true khi scope còn hiệu lực và chưa bị hủy.
+   */
+  function isActiveVersionScope(scope: VersionScope): boolean {
+    return (
+      versionScopeRef.current === scope
+      && generationRef.current === scope.generation
+      && scope.workspaceId === workspaceId
+      && !scope.controller.signal.aborted
+    );
+  }
+
+  /**
+   * Hủy mọi request version list/detail/recovery đang bay và mở một `VersionScope` sạch cho `templateId` mới (hoặc `null` khi thoát editor).
+   * Input
+   * Param: templateId — UUID root template đang mở, hoặc `null` khi quay về danh sách / tạo nháp mới.
+   * Output: `VersionScope` mới gắn với epoch hiện hành.
+   */
+  function resetVersionScope(templateId: string | null): VersionScope {
+    versionListOwnerRef.current?.controller.abort();
+    versionListOwnerRef.current = null;
+    versionDetailOwnerRef.current?.controller.abort();
+    versionDetailOwnerRef.current = null;
+    versionScopeRef.current.controller.abort();
+
+    nextVersionScopeIdRef.current += 1;
+    const nextScope: VersionScope = {
+      id: nextVersionScopeIdRef.current,
+      generation: generationRef.current,
+      workspaceId,
+      templateId,
+      controller: new AbortController(),
+    };
+    versionScopeRef.current = nextScope;
+
+    setVersions([]);
+    setVersionsNextCursor(null);
+    setRequestedVersionId(null);
+    setSelectedVersion(null);
+    setIsLoadingVersionList(false);
+    setIsLoadingVersionDetail(false);
+    setVersionListError('');
+    setVersionDetailError('');
+    return nextScope;
+  }
+
+  /**
+   * Xác thực danh tính `workspaceId` / `templateId` trước khi ghi snapshot `TemplateVersion` đã xác nhận vào UI,
+   * đảm bảo mọi đường cập nhật (detail read hoặc publish recovery) dùng chung một ranh giới an toàn.
+   * Input
+   * Param: scope — scope root template đang hiệu lực.
+   * Param: detail — snapshot `TemplateVersionDto` đã parse từ API.
+   * Output: true nếu snapshot hợp lệ và đã được áp dụng vào state.
+   */
+  function commitVerifiedVersionDetail(scope: VersionScope, detail: TemplateVersionDto): boolean {
+    if (
+      !isActiveVersionScope(scope)
+      || !scope.templateId
+      || detail.workspaceId !== scope.workspaceId
+      || detail.templateId !== scope.templateId
+    ) {
+      return false;
+    }
+    setRequestedVersionId(detail.id);
+    setSelectedVersion(detail);
+    setVersionDetailError('');
+    setIsLoadingVersionDetail(false);
+    return true;
+  }
+
   /** Kiểm tra lỗi xác thực hoặc context mismatch để trả quyền điều phối lại cho `AuthCoordinator`. */
   function forwardAuthBoundary(error: unknown): boolean {
     if (error instanceof WorkspaceApiError && [401, 409].includes(error.status)
@@ -537,8 +651,11 @@ export function TemplatesWorkbench({
     abortRef.current?.abort();
     saveOwnerRef.current?.controller.abort();
     saveOwnerRef.current = null;
+    rootActionAbortRef.current?.abort();
+    rootActionAbortRef.current = null;
     setIsSubmitting(false);
     resetCreateRecovery();
+    resetVersionScope(null);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -554,9 +671,6 @@ export function TemplatesWorkbench({
     setStreamDefaults({});
     setBaselineKey(serializeDraftStateKey(empty, {}));
     setSaveOutcome(null);
-    setVersions([]);
-    setVersionsNextCursor(null);
-    setSelectedVersion(null);
     setPublishOutcome(null);
 
     if (workspaceRole !== 'ADMIN') {
@@ -594,38 +708,182 @@ export function TemplatesWorkbench({
       controller.abort();
       saveOwnerRef.current?.controller.abort();
       saveOwnerRef.current = null;
+      rootActionAbortRef.current?.abort();
+      rootActionAbortRef.current = null;
       recoveryInFlightRef.current?.abort();
+      versionListOwnerRef.current?.controller.abort();
+      versionListOwnerRef.current = null;
+      versionDetailOwnerRef.current?.controller.abort();
+      versionDetailOwnerRef.current = null;
+      versionScopeRef.current.controller.abort();
     };
   }, [ctx, workspaceRole, reloadNonce]);
 
-  /** Nạp danh sách phiên bản bất biến cho template root đang mở ở màn editor. */
-  async function loadVersionsForTemplate(templateId: string, preferredVersionId?: string | null): Promise<void> {
-    const generation = generationRef.current;
-    setIsLoadingVersions(true);
+  /**
+   * Kiểm tra owner danh sách version có còn là chủ sở hữu hợp lệ trong scope hiện tại hay không.
+   * Input
+   * Param: listOwner — token sở hữu request list/pagination.
+   * Output: true nếu listOwner vẫn là chủ sở hữu mới nhất và chưa bị abort.
+   */
+  function isCurrentVersionListOwner(listOwner: VersionListOwner): boolean {
+    return (
+      versionListOwnerRef.current === listOwner
+      && isActiveVersionScope(listOwner.scope)
+      && !listOwner.controller.signal.aborted
+    );
+  }
+
+  /**
+   * Đọc chính xác chi tiết một `TemplateVersion` theo UUID dưới cơ chế latest-intent single-owner:
+   * hủy request chi tiết cũ, chỉ áp dụng khi response khớp đúng `(workspaceId, templateId, requestedVersionId)` và không cho stale finally tắt spinner mới.
+   * Input
+   * Param: scope — scope root template đang hiệu lực.
+   * Param: templateId — UUID family template đích.
+   * Param: versionId — UUID snapshot bất biến cần đọc.
+   */
+  async function loadVersionDetail(
+    scope: VersionScope,
+    templateId: string,
+    versionId: string,
+  ): Promise<void> {
+    if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+
+    detailIntentSeqRef.current += 1;
+    versionDetailOwnerRef.current?.controller.abort();
+    nextVersionDetailOwnerIdRef.current += 1;
+    const controller = new AbortController();
+    const owner: VersionDetailOwner = {
+      id: nextVersionDetailOwnerIdRef.current,
+      scope,
+      requestedVersionId: versionId,
+      controller,
+    };
+    versionDetailOwnerRef.current = owner;
+
+    // Cập nhật ngay requestedVersionId và xóa snapshot cũ đang hiển thị để tránh lệch selection với diff/clone.
+    setRequestedVersionId(versionId);
+    setSelectedVersion(null);
+    setVersionDetailError('');
+    setIsLoadingVersionDetail(true);
+
+    /** Xác nhận callback sau await vẫn thuộc đúng latest detail intent và scope root hiện tại. */
+    function isCurrentDetailOwner(): boolean {
+      return (
+        versionDetailOwnerRef.current === owner
+        && isActiveVersionScope(owner.scope)
+        && owner.scope.templateId === templateId
+        && !owner.controller.signal.aborted
+      );
+    }
+
     try {
-      const page = await listTemplateVersionsApi(ctx, templateId, { signal: abortRef.current?.signal });
-      if (generation !== generationRef.current) return;
-      setVersions(page.items);
-      setVersionsNextCursor(page.nextCursor);
-      const pickId = preferredVersionId ?? page.items[0]?.id;
-      if (pickId) {
-        const exact = await getTemplateVersionApi(ctx, templateId, pickId, abortRef.current?.signal);
-        if (generation !== generationRef.current) return;
-        setSelectedVersion(exact);
-      } else {
-        setSelectedVersion(null);
+      const detail = await getTemplateVersionApi(ctx, templateId, versionId, controller.signal);
+      if (!isCurrentDetailOwner()) return;
+      if (
+        detail.workspaceId !== owner.scope.workspaceId
+        || detail.templateId !== templateId
+        || detail.id !== owner.requestedVersionId
+      ) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
       }
+      commitVerifiedVersionDetail(owner.scope, detail);
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (generation === generationRef.current) forwardAuthBoundary(error);
+      if (!isCurrentDetailOwner()) return;
+      if (forwardAuthBoundary(error)) return;
+      setSelectedVersion(null);
+      setVersionDetailError(
+        error instanceof WorkspaceApiError && error.code === 'PROTOCOL_ERROR'
+          ? 'Phản hồi chi tiết phiên bản không khớp đúng template hoặc phiên bản đã chọn.'
+          : 'Không thể tải chi tiết phiên bản đã công bố.',
+      );
     } finally {
-      if (generation === generationRef.current) setIsLoadingVersions(false);
+      if (versionDetailOwnerRef.current === owner) {
+        versionDetailOwnerRef.current = null;
+        if (isActiveVersionScope(owner.scope) && !owner.controller.signal.aborted) {
+          setIsLoadingVersionDetail(false);
+        }
+      }
     }
   }
 
-  /** Đưa bản ghi `LiveTemplateDto` vào state editor và làm mới danh sách version kèm snapshot. */
+  /**
+   * Nạp danh sách phiên bản bất biến cho template root đang mở và tự nạp chi tiết bản mặc định
+   * khi chưa có lựa chọn thủ công mới phát sinh trong lúc tải danh sách.
+   * Input
+   * Param: scope — scope root template vừa kích hoạt.
+   * Param: templateId — UUID root template.
+   * Param: preferredVersionId — UUID `latestPublishedVersionId` ưu tiên chọn mặc định nếu có.
+   */
+  async function loadVersionsForTemplate(
+    scope: VersionScope,
+    templateId: string,
+    preferredVersionId?: string | null,
+  ): Promise<void> {
+    if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+
+    versionListOwnerRef.current?.controller.abort();
+    nextVersionListOwnerIdRef.current += 1;
+    const controller = new AbortController();
+    const listOwner: VersionListOwner = {
+      id: nextVersionListOwnerIdRef.current,
+      mode: 'initial',
+      scope,
+      controller,
+    };
+    versionListOwnerRef.current = listOwner;
+    const initialDetailIntentSeq = detailIntentSeqRef.current;
+
+    setIsLoadingVersionList(true);
+    setVersionListError('');
+    try {
+      const page = await listTemplateVersionsApi(ctx, templateId, { signal: controller.signal });
+      if (!isCurrentVersionListOwner(listOwner)) return;
+      const hasIdentityMismatch = page.items.some(
+        /** Từ chối fail-closed nếu danh sách phiên bản có phần tử thuộc workspace hoặc family khác. */
+        (item) => item.workspaceId !== listOwner.scope.workspaceId || item.templateId !== templateId,
+      );
+      if (hasIdentityMismatch) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+      }
+      setVersions(page.items);
+      setVersionsNextCursor(page.nextCursor);
+      setVersionListError('');
+
+      if (detailIntentSeqRef.current !== initialDetailIntentSeq) {
+        return;
+      }
+      const pickId = preferredVersionId ?? page.items[0]?.id ?? null;
+      if (pickId) {
+        void loadVersionDetail(listOwner.scope, templateId, pickId);
+      } else {
+        setRequestedVersionId(null);
+        setSelectedVersion(null);
+        setVersionDetailError('');
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isCurrentVersionListOwner(listOwner)) return;
+      if (forwardAuthBoundary(error)) return;
+      setVersionListError(
+        error instanceof WorkspaceApiError && error.code === 'PROTOCOL_ERROR'
+          ? 'Danh sách phiên bản trả về không khớp workspace hoặc template hiện tại.'
+          : 'Không thể tải danh sách phiên bản đã công bố.',
+      );
+    } finally {
+      if (versionListOwnerRef.current === listOwner) {
+        versionListOwnerRef.current = null;
+        if (isActiveVersionScope(listOwner.scope) && !listOwner.controller.signal.aborted) {
+          setIsLoadingVersionList(false);
+        }
+      }
+    }
+  }
+
+  /** Đưa bản ghi `LiveTemplateDto` vào state editor và làm mới scope phiên bản kèm snapshot mặc định. */
   function applyLiveRootToEditor(dto: LiveTemplateDto): void {
     resetCreateRecovery();
+    const nextScope = resetVersionScope(dto.id);
     const nextForm = liveDtoToForm(dto);
     const nextDefaults = extractStreamDefaults(dto);
     setCurrentRoot(dto);
@@ -634,22 +892,20 @@ export function TemplatesWorkbench({
     setBaselineKey(serializeDraftStateKey(nextForm, nextDefaults));
     setSaveOutcome(null);
     setView('editor');
-    void loadVersionsForTemplate(dto.id, dto.latestPublishedVersionId);
+    void loadVersionsForTemplate(nextScope, dto.id, dto.latestPublishedVersionId);
   }
 
   /** Mở trình soạn thảo bản nháp mới khi actor là ADMIN và không có lưu đang bay. */
   function handleCreateNew(): void {
     if (workspaceRole !== 'ADMIN' || saveOwnerRef.current !== null || isSubmitting) return;
     resetCreateRecovery();
+    resetVersionScope(null);
     const empty = createEmptyTemplateForm();
     setCurrentRoot(null);
     setEditorForm(empty);
     setStreamDefaults({});
     setBaselineKey(serializeDraftStateKey(empty, {}));
     setSaveOutcome(null);
-    setVersions([]);
-    setVersionsNextCursor(null);
-    setSelectedVersion(null);
     setPublishOutcome(null);
     setView('editor');
   }
@@ -911,6 +1167,9 @@ export function TemplatesWorkbench({
         : await createTemplateDraftApi(ctx, editorFormToWirePayload(editorForm, streamDefaults), controller.signal);
       if (!isCurrentSaveOwner()) return;
       resetCreateRecovery();
+      if (!currentRoot || currentRoot.id !== saved.id) {
+        resetVersionScope(saved.id);
+      }
       const syncedForm = liveDtoToForm(saved);
       const syncedDefaults = extractStreamDefaults(saved);
       setCurrentRoot(saved);
@@ -1038,36 +1297,61 @@ export function TemplatesWorkbench({
     await executeDraftSave('explicit_create_after_unknown');
   }
 
-  /** Đối soát kết quả công bố bằng `sourceRevision` khi HTTP 200 bị mất (WEB-PUBLISH-005). */
+  /** Đối soát kết quả công bố bằng `sourceRevision` khi HTTP 200 bị mất (WEB-PUBLISH-005), giữ latest detail intent nếu có chọn mới xen giữa. */
   async function handleRecoverUnknownPublish(submittedRevision: number): Promise<void> {
     if (!currentRoot) return;
-    const generation = generationRef.current;
+    const scope = versionScopeRef.current;
+    const templateId = currentRoot.id;
+    if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+    const startDetailIntentSeq = detailIntentSeqRef.current;
+    const hadInFlightDetail = versionDetailOwnerRef.current !== null;
     try {
       const recovery = await recoverPublishBySourceRevisionApi(
         ctx,
-        currentRoot.id,
+        templateId,
         submittedRevision,
-        abortRef.current?.signal,
+        scope.controller.signal,
       );
-      if (generation !== generationRef.current) return;
+      if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+      if (
+        recovery.rootTemplate.workspaceId !== scope.workspaceId
+        || recovery.rootTemplate.id !== templateId
+      ) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+      }
+      const verifiedMatchedVersion =
+        recovery.matchedVersion
+        && recovery.matchedVersion.workspaceId === scope.workspaceId
+        && recovery.matchedVersion.templateId === templateId
+        && recovery.matchedVersion.sourceRevision === submittedRevision
+          ? recovery.matchedVersion
+          : null;
       const syncedForm = liveDtoToForm(recovery.rootTemplate);
       const syncedDefaults = extractStreamDefaults(recovery.rootTemplate);
       setCurrentRoot(recovery.rootTemplate);
       setEditorForm(syncedForm);
       setStreamDefaults(syncedDefaults);
       setBaselineKey(serializeDraftStateKey(syncedForm, syncedDefaults));
-      if (recovery.matchedVersion) {
-        setSelectedVersion(recovery.matchedVersion);
+      // Chỉ seed detail khi không có GET detail đang chạy hoặc ý định chọn phiên bản mới xen giữa lúc đối soát.
+      if (
+        verifiedMatchedVersion
+        && !hadInFlightDetail
+        && detailIntentSeqRef.current === startDetailIntentSeq
+        && versionDetailOwnerRef.current === null
+      ) {
+        commitVerifiedVersionDetail(scope, verifiedMatchedVersion);
       }
       setPublishOutcome({
         kind: 'unknown_publish',
         submittedRevision,
-        matchedVersion: recovery.matchedVersion,
+        matchedVersion: verifiedMatchedVersion,
         rootTemplate: recovery.rootTemplate,
         message: 'Chưa xác nhận phản hồi công bố. Đã đối soát theo sourceRevision trên máy chủ.',
       });
     } catch (error) {
-      if (generation !== generationRef.current || forwardAuthBoundary(error)) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+      if (forwardAuthBoundary(error)) return;
       setPublishOutcome({
         kind: 'unknown_publish',
         submittedRevision,
@@ -1081,76 +1365,145 @@ export function TemplatesWorkbench({
   /** Nạp lại snapshot gốc từ máy chủ cho template hiện hành. */
   async function handleReloadRoot(): Promise<void> {
     if (!currentRoot || saveOwnerRef.current !== null || isSubmitting) return;
-    const generation = generationRef.current;
+    const scope = versionScopeRef.current;
+    const templateId = currentRoot.id;
+    if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+    rootActionAbortRef.current?.abort();
+    const controller = new AbortController();
+    rootActionAbortRef.current = controller;
     setIsSubmitting(true);
     try {
-      const fresh = await getTemplateApi(ctx, currentRoot.id, abortRef.current?.signal);
-      if (generation !== generationRef.current) return;
+      const fresh = await getTemplateApi(ctx, templateId, controller.signal);
+      if (!isActiveVersionScope(scope) || scope.templateId !== templateId || controller.signal.aborted) return;
+      if (fresh.workspaceId !== scope.workspaceId || fresh.id !== templateId) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+      }
       setPublishOutcome(null);
       applyLiveRootToEditor(fresh);
     } catch (error) {
-      if (generation !== generationRef.current || forwardAuthBoundary(error)) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isActiveVersionScope(scope) || scope.templateId !== templateId || controller.signal.aborted) return;
+      if (forwardAuthBoundary(error)) return;
       setPublishOutcome({ kind: 'error', message: 'Không thể tải lại template từ máy chủ.' });
     } finally {
-      if (generation === generationRef.current) setIsSubmitting(false);
+      if (rootActionAbortRef.current === controller) {
+        rootActionAbortRef.current = null;
+      }
+      if (generationRef.current === scope.generation && !controller.signal.aborted) {
+        setIsSubmitting(false);
+      }
     }
   }
 
   /** Tải chính xác một snapshot `TemplateVersion` theo UUID khi người dùng chọn trong lịch sử. */
   async function handleSelectVersion(versionId: string): Promise<void> {
-    if (!currentRoot) return;
-    const generation = generationRef.current;
-    setIsLoadingVersions(true);
-    try {
-      const detail = await getTemplateVersionApi(ctx, currentRoot.id, versionId, abortRef.current?.signal);
-      if (generation !== generationRef.current) return;
-      setSelectedVersion(detail);
-    } catch (error) {
-      if (generation !== generationRef.current || forwardAuthBoundary(error)) return;
-      setPublishOutcome({ kind: 'error', message: 'Không thể tải chi tiết phiên bản đã công bố.' });
-    } finally {
-      if (generation === generationRef.current) setIsLoadingVersions(false);
-    }
+    if (!currentRoot || !versionId) return;
+    const scope = versionScopeRef.current;
+    if (!isActiveVersionScope(scope) || scope.templateId !== currentRoot.id) return;
+    await loadVersionDetail(scope, currentRoot.id, versionId);
   }
 
-  /** Tải thêm các phiên bản đã công bố cũ hơn theo cursor. */
+  /** Tải thêm các phiên bản đã công bố cũ hơn theo cursor mà không làm gián đoạn detail intent hiện tại. */
   async function handleLoadMoreVersions(): Promise<void> {
-    if (!currentRoot || !versionsNextCursor || isLoadingVersions) return;
-    const generation = generationRef.current;
-    setIsLoadingVersions(true);
+    if (!currentRoot || !versionsNextCursor || versionListOwnerRef.current !== null || isLoadingVersionList) return;
+    const scope = versionScopeRef.current;
+    const templateId = currentRoot.id;
+    if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+
+    nextVersionListOwnerIdRef.current += 1;
+    const controller = new AbortController();
+    const listOwner: VersionListOwner = {
+      id: nextVersionListOwnerIdRef.current,
+      mode: 'more',
+      scope,
+      controller,
+    };
+    versionListOwnerRef.current = listOwner;
+    setIsLoadingVersionList(true);
+    setVersionListError('');
     try {
-      const page = await listTemplateVersionsApi(ctx, currentRoot.id, {
+      const page = await listTemplateVersionsApi(ctx, templateId, {
         cursor: versionsNextCursor,
-        signal: abortRef.current?.signal,
+        signal: controller.signal,
       });
-      if (generation !== generationRef.current) return;
-      setVersions((prev) => [...prev, ...page.items]);
+      if (!isCurrentVersionListOwner(listOwner)) return;
+      const hasIdentityMismatch = page.items.some(
+        /** Chặn fail-closed nếu trang tiếp theo chứa phiên bản thuộc workspace hoặc template family khác. */
+        (item) => item.workspaceId !== listOwner.scope.workspaceId || item.templateId !== templateId,
+      );
+      if (hasIdentityMismatch) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+      }
+      setVersions((prev) => {
+        const seenIds = new Set(prev.map(
+          /** Thu thập UUID đã có để chống trùng qua ranh giới phân trang phiên bản. */
+          (item) => item.id,
+        ));
+        return [...prev, ...page.items.filter((item) => !seenIds.has(item.id))];
+      });
       setVersionsNextCursor(page.nextCursor);
     } catch (error) {
-      if (generation !== generationRef.current || forwardAuthBoundary(error)) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isCurrentVersionListOwner(listOwner)) return;
+      if (forwardAuthBoundary(error)) return;
+      setVersionListError(
+        error instanceof WorkspaceApiError && error.code === 'PROTOCOL_ERROR'
+          ? 'Trang phiên bản tiếp theo không khớp workspace hoặc template hiện tại.'
+          : 'Không thể tải thêm phiên bản cũ hơn.',
+      );
     } finally {
-      if (generation === generationRef.current) setIsLoadingVersions(false);
+      if (versionListOwnerRef.current === listOwner) {
+        versionListOwnerRef.current = null;
+        if (isActiveVersionScope(listOwner.scope) && !listOwner.controller.signal.aborted) {
+          setIsLoadingVersionList(false);
+        }
+      }
     }
   }
 
-  /** Mở bản nháp mới từ `sourceVersionId` thông qua `POST /templates/{id}/draft` với `If-Match`. */
+  /** Mở bản nháp mới từ snapshot đã xác nhận khớp intent hiện tại thông qua `POST /templates/{id}/draft` với `If-Match`. */
   async function handleCloneFromVersion(sourceVersionId: string): Promise<void> {
-    if (!currentRoot || saveOwnerRef.current !== null || isSubmitting) return;
-    const generation = generationRef.current;
+    if (
+      !currentRoot
+      || currentRoot.status !== 'PUBLISHED'
+      || saveOwnerRef.current !== null
+      || isSubmitting
+      || isLoadingVersionDetail
+      || versionDetailOwnerRef.current !== null
+      || requestedVersionId !== sourceVersionId
+      || !selectedVersion
+      || selectedVersion.id !== sourceVersionId
+      || selectedVersion.templateId !== currentRoot.id
+      || selectedVersion.workspaceId !== workspaceId
+    ) {
+      return;
+    }
+    const scope = versionScopeRef.current;
+    const templateId = currentRoot.id;
+    if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+
+    rootActionAbortRef.current?.abort();
+    const controller = new AbortController();
+    rootActionAbortRef.current = controller;
     setIsSubmitting(true);
     setPublishOutcome(null);
     try {
       const cloned = await cloneTemplateDraftApi(
         ctx,
-        currentRoot.id,
+        templateId,
         currentRoot.revision,
         sourceVersionId,
-        abortRef.current?.signal,
+        controller.signal,
       );
-      if (generation !== generationRef.current) return;
+      if (!isActiveVersionScope(scope) || scope.templateId !== templateId || controller.signal.aborted) return;
+      if (cloned.workspaceId !== scope.workspaceId || cloned.id !== templateId) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+      }
       applyLiveRootToEditor(cloned);
     } catch (error) {
-      if (generation !== generationRef.current || forwardAuthBoundary(error)) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!isActiveVersionScope(scope) || scope.templateId !== templateId || controller.signal.aborted) return;
+      if (forwardAuthBoundary(error)) return;
       if (error instanceof WorkspaceApiError) {
         if (error.status === 409 && error.code === 'DRAFT_EXISTS') {
           setPublishOutcome({
@@ -1170,7 +1523,12 @@ export function TemplatesWorkbench({
         setPublishOutcome({ kind: 'error', message: `Không thể mở bản nháp mới (${error.code}).` });
       }
     } finally {
-      if (generation === generationRef.current) setIsSubmitting(false);
+      if (rootActionAbortRef.current === controller) {
+        rootActionAbortRef.current = null;
+      }
+      if (generationRef.current === scope.generation && !controller.signal.aborted) {
+        setIsSubmitting(false);
+      }
     }
   }
 
@@ -1399,10 +1757,15 @@ export function TemplatesWorkbench({
           onChangeForm={handleChangeEditorForm}
           onSubmit={handleSubmitDraft}
           onBackToList={
-            /** Quay lại danh sách template, hủy recovery đang mở và tải lại trạng thái mới nhất. */
+            /** Quay lại danh sách template, hủy recovery và scope phiên bản đang mở rồi tải lại trạng thái mới nhất. */
             () => {
               if (saveOwnerRef.current !== null || isSubmitting) return;
+              rootActionAbortRef.current?.abort();
+              rootActionAbortRef.current = null;
               resetCreateRecovery();
+              resetVersionScope(null);
+              setCurrentRoot(null);
+              setPublishOutcome(null);
               setView('list');
               setReloadNonce((n) => n + 1);
             }
@@ -1417,8 +1780,12 @@ export function TemplatesWorkbench({
               isBusy={isSubmitting}
               versions={versions}
               versionsNextCursor={versionsNextCursor}
+              requestedVersionId={requestedVersionId}
               selectedVersion={selectedVersion}
-              isLoadingVersions={isLoadingVersions}
+              isLoadingVersionList={isLoadingVersionList}
+              isLoadingVersionDetail={isLoadingVersionDetail}
+              versionListError={versionListError}
+              versionDetailError={versionDetailError}
               publishOutcome={publishOutcome}
               onReloadRoot={handleReloadRoot}
               onSelectVersion={handleSelectVersion}

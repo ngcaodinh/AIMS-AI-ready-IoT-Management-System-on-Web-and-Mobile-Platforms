@@ -189,7 +189,11 @@ export function DevicesPage({
               message: 'Chưa nhận được phản hồi tạo thiết bị; đã đối soát bằng exact serial trong workspace hiện tại.',
             });
             return;
-          } catch {
+          } catch (recoveryError) {
+            // Chặn cập nhật PENDING nếu thao tác đối soát bị hủy hoặc workspace đã đổi sang ngữ cảnh khác.
+            if (recoveryError instanceof DOMException && recoveryError.name === 'AbortError') return;
+            if (generation !== generationRef.current || controller.signal.aborted) return;
+            if (forwardAuthBoundary(recoveryError)) return;
             setOutcome({
               kind: 'unknown_recovery',
               intent: input,

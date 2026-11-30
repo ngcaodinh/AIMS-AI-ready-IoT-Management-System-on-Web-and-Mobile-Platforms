@@ -1,0 +1,16 @@
+# Disposable PostgreSQL repository probe
+
+Chạy `ProbePhase::Template` bằng binary `repository-probe` của checkout hiện hành. Cần Windows, Python 3.13, pinned Rust GNU toolchain của `backend`, GCC UCRT tại `C:\msys64\ucrt64\bin`, cache Cargo offline và Docker Desktop chạy Linux containers. Docker phải có sẵn image local `postgres@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27`.
+
+Từ root của checkout chứa backend cần kiểm:
+
+```powershell
+python -B -E -S -W error -m unittest discover -s ops/database -p 'test_*.py'
+python -B -E -S ops/database/run_repository_probe.py --disposable --phase template
+```
+
+Runner build offline với `--locked --features repository-probe --bin repository-probe` vào target mới. Container có nhãn run, `network=none`, tmpfs, Docker port bindings rỗng và PostgreSQL chỉ mở Unix socket. Migrations nguồn áp theo số, checksum đọc lại từ ledger. Hai workspace và ba tài khoản thuộc run do owner seed. Role probe có PostgreSQL SCRAM và ACL dành riêng cho Template. Binary đọc JSON từ stdin qua pipe riêng, kết nối `127.0.0.1` qua bridge do runner giữ. Relay chạy dưới OS user `nobody`, còn session quản trị cần peer `postgres` trong container.
+
+Exit `0` yêu cầu đủ năm check của binary, đọc lại hai published version và xác nhận device vẫn pin v1, cùng proof cleanup. Receipt JSON ở thư mục temp ghi image, daemon, run/container ID, role OID, cổng, PID đã reap, migration checksums và trạng thái. Password, key và raw output chỉ tồn tại trong bộ nhớ hoặc pipe. Build target và Docker config tạm được dọn khi custody đã xác minh.
+
+Nếu `cleanup` là `retained` hoặc `pending`, giữ receipt và dùng đúng daemon, full container ID, nhãn run, role OID/marker và port từ receipt khi điều tra. Runner dừng khi chưa có bằng chứng sở hữu hoặc teardown. Không chạy lại để thay thế proof của lượt trước. `probe=notRun` cùng `build=passed` chỉ xác nhận build. Phase audit fault, các phase repository khác và HTTP/browser acceptance có test entry point riêng.

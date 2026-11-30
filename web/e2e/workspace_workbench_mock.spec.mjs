@@ -1347,3 +1347,583 @@ test(
     expect(capturedPatches[0].body).toEqual({ name: 'Cảm biến 1e309 Đã đổi tên' });
   },
 );
+
+test(
+  'PR7 regression (edits during save): locks live editor mutations and prevents double submit while PATCH is pending, preserves local edits on 422/412, and resets cleanly on workspace switch',
+  /** Hồi quy PR7 edits mất khi save: giữ PATCH bằng barrier, kiểm khóa toàn bộ control sửa + single-flight + 422/412 + đổi workspace khi request treo. */
+  async ({ page }) => {
+    const WORKSPACE_B_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab';
+    const TEMPLATE_B_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc';
+    const tracker = await installG1MockApi(page);
+
+    let patchMode = 'hold_success';
+    let releasePendingPatch;
+    let patchPendingGate = new Promise((resolve) => {
+      releasePendingPatch = resolve;
+    });
+    let patchCallCount = 0;
+
+    await page.route('**/api/v1/workspaces**',
+      /** Hỗ trợ hai workspace Lab Alpha và Lab Beta để kiểm chứng chuyển ngữ cảnh khi save đang treo. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === '/api/v1/workspaces' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              items: [
+                { id: WORKSPACE_ID, name: 'Lab Alpha', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+                { id: WORKSPACE_B_ID, name: 'Lab Beta', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+              ],
+              nextCursor: null,
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              id: WORKSPACE_B_ID,
+              name: 'Lab Beta',
+              status: 'ACTIVE',
+              membershipStatus: 'ACTIVE',
+              role: 'ADMIN',
+              revision: 1,
+            }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    let revisionState = 1;
+    let nameState = 'Quạt Lab Chuẩn';
+    await page.route('**/api/v1/templates**',
+      /** Điều phối dữ liệu hai workspace và giữ PATCH ACK theo barrier có kiểm soát. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const wsId = req.headers()['x-workspace-id'];
+        if (wsId === WORKSPACE_B_ID && url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              items: [{
+                id: TEMPLATE_B_ID,
+                workspaceId: WORKSPACE_B_ID,
+                name: 'Template Beta Riêng',
+                model: 'BETA_MODEL_V1',
+                status: 'DRAFT',
+                schemaVersion: 1,
+                revision: 1,
+                latestPublishedVersionId: null,
+                streams: [BASE_STREAM],
+                commands: [BASE_COMMAND],
+                createdAt: '2026-11-26T00:00:00Z',
+                updatedAt: '2026-11-26T01:00:00Z',
+              }],
+              nextCursor: null,
+            }),
+          });
+          return;
+        }
+        if (wsId === WORKSPACE_B_ID && url.pathname === `/api/v1/templates/${TEMPLATE_B_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: '"1"' },
+            body: JSON.stringify({
+              id: TEMPLATE_B_ID,
+              workspaceId: WORKSPACE_B_ID,
+              name: 'Template Beta Riêng',
+              model: 'BETA_MODEL_V1',
+              status: 'DRAFT',
+              schemaVersion: 1,
+              revision: 1,
+              latestPublishedVersionId: null,
+              streams: [BASE_STREAM],
+              commands: [BASE_COMMAND],
+              createdAt: '2026-11-26T00:00:00Z',
+              updatedAt: '2026-11-26T01:00:00Z',
+            }),
+          });
+          return;
+        }
+        if (wsId === WORKSPACE_B_ID && url.pathname === `/api/v1/templates/${TEMPLATE_B_ID}/versions` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        if (wsId === WORKSPACE_ID && url.pathname === `/api/v1/templates/${TEMPLATE_ID}` && req.method() === 'PATCH') {
+          patchCallCount += 1;
+          const body = req.postDataJSON();
+          await patchPendingGate;
+          if (patchMode === 'error_422') {
+            await route.fulfill({
+              status: 422,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                error: {
+                  code: 'STREAM_INVALID',
+                  message: 'Invalid template.',
+                  details: { fieldErrors: [{ path: '/name', code: 'FORMAT' }] },
+                  correlationId: 'corr-422-edit-lock',
+                },
+              }),
+            });
+            return;
+          }
+          if (patchMode === 'error_412') {
+            revisionState = 2;
+            nameState = 'Bản trên server #2';
+            await route.fulfill({
+              status: 412,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                error: {
+                  code: 'VERSION_CONFLICT',
+                  message: 'Stale revision.',
+                  details: { currentRevision: 2 },
+                  correlationId: 'corr-412-edit-lock',
+                },
+              }),
+            });
+            return;
+          }
+          revisionState += 1;
+          nameState = body.name ?? nameState;
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: `"${revisionState}"` },
+            body: JSON.stringify({
+              id: TEMPLATE_ID,
+              workspaceId: WORKSPACE_ID,
+              name: nameState,
+              model: body.model ?? 'FAN_LAB_V1',
+              status: 'DRAFT',
+              schemaVersion: 1,
+              revision: revisionState,
+              latestPublishedVersionId: null,
+              streams: body.streams ?? [BASE_STREAM],
+              commands: body.commands ?? [BASE_COMMAND],
+              createdAt: '2026-11-26T00:00:00Z',
+              updatedAt: '2026-11-27T06:00:00Z',
+            }),
+          });
+          return;
+        }
+        if (wsId === WORKSPACE_ID && url.pathname === `/api/v1/templates/${TEMPLATE_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: `"${revisionState}"` },
+            body: JSON.stringify({
+              id: TEMPLATE_ID,
+              workspaceId: WORKSPACE_ID,
+              name: nameState,
+              model: 'FAN_LAB_V1',
+              status: 'DRAFT',
+              schemaVersion: 1,
+              revision: revisionState,
+              latestPublishedVersionId: null,
+              streams: [BASE_STREAM],
+              commands: [BASE_COMMAND],
+              createdAt: '2026-11-26T00:00:00Z',
+              updatedAt: '2026-11-27T06:00:00Z',
+            }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+    await page.getByRole('button', { name: 'Mở bản nháp' }).click();
+
+    await page.locator('#tpl-field-name').fill('Tên đã lưu v2');
+    const saveBtn = page.getByRole('button', { name: 'Lưu cập nhật nháp' });
+    // Nhấn lưu và Enter liên tiếp trước khi server ACK -> chỉ được gửi 1 PATCH.
+    await saveBtn.click();
+    await page.locator('#tpl-field-name').press('Enter');
+
+    expect(patchCallCount).toBe(1);
+    await expect(page.getByRole('status').filter({ hasText: 'Đang lưu bản nháp' })).toBeVisible();
+    await expect(page.locator('#tpl-field-name')).not.toBeEditable();
+    await expect(page.locator('#tpl-field-model')).not.toBeEditable();
+    await expect(page.locator('#tpl-stream-0-key')).not.toBeEditable();
+    await expect(page.locator('#tpl-stream-0-type')).toBeDisabled();
+    await expect(page.locator('#tpl-stream-0-channelKind')).toBeDisabled();
+    await expect(page.locator('#tpl-stream-0-direction')).toBeDisabled();
+    await expect(page.locator('#tpl-stream-0-default')).toBeDisabled();
+    await expect(page.locator('#tpl-command-0-stream')).toBeDisabled();
+    await expect(page.locator('#tpl-command-0-safeValue')).not.toBeEditable();
+    await expect(page.locator('#tpl-streams-add')).toBeDisabled();
+    await expect(page.locator('#tpl-commands-add')).toBeDisabled();
+    await expect(page.getByRole('button', { name: /Xóa kênh 1/i })).toBeDisabled();
+    await expect(page.getByRole('button', { name: /Xóa capability SET_VALUE 1/i })).toBeDisabled();
+
+    // Thử gửi sự kiện gõ phím trực tiếp khi đang khóa: giá trị không thay đổi.
+    await page.locator('#tpl-field-name').press('KeyX');
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Tên đã lưu v2');
+
+    // Mở barrier -> form mở khóa, baseline khớp response.
+    releasePendingPatch();
+    await expect(page.getByRole('status').filter({ hasText: 'Đã lưu bản nháp trên máy chủ.' })).toContainText('Revision #2');
+    await expect(page.locator('#tpl-field-name')).toBeEditable();
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Tên đã lưu v2');
+    await expect(page.locator('#tpl-streams-add')).toBeEnabled();
+
+    // Biến thể 422 giữ nguyên dữ liệu vừa sửa và focus error summary.
+    patchMode = 'error_422';
+    patchPendingGate = new Promise((resolve) => {
+      releasePendingPatch = resolve;
+    });
+    await page.locator('#tpl-field-name').fill('Tên giữ lại sau 422');
+    await page.getByRole('button', { name: 'Lưu cập nhật nháp' }).click();
+    releasePendingPatch();
+    await expect(page.locator('#tpl-error-summary')).toBeVisible();
+    await expect(page.locator('#tpl-error-summary')).toBeFocused();
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Tên giữ lại sau 422');
+
+    // Biến thể 412 giữ nguyên bản cục bộ để reapply.
+    patchMode = 'error_412';
+    patchPendingGate = new Promise((resolve) => {
+      releasePendingPatch = resolve;
+    });
+    await page.getByRole('button', { name: 'Lưu cập nhật nháp' }).click();
+    releasePendingPatch();
+    const conflictAlert = page.getByRole('alert').filter({ hasText: '412 VERSION_CONFLICT' });
+    await expect(conflictAlert).toBeVisible();
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Tên giữ lại sau 422');
+
+    // Chuyển workspace trong khi PATCH ở workspace A đang treo -> không kẹt busy hoặc rò dữ liệu A vào workspace B.
+    patchMode = 'hold_success';
+    patchPendingGate = new Promise((resolve) => {
+      releasePendingPatch = resolve;
+    });
+    await page.getByRole('button', { name: /Giữ bản cục bộ/i }).click();
+    await page.getByRole('button', { name: 'Lưu cập nhật nháp' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Đang lưu bản nháp' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Chuyển workspace' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Beta/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+    await expect(page.getByText('Template Beta Riêng')).toBeVisible();
+    await expect(page.getByText('Quạt Lab Chuẩn')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Mở bản nháp' }).click();
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Template Beta Riêng');
+    await expect(page.locator('#tpl-field-name')).toBeEditable();
+    await expect(page.getByRole('button', { name: 'Lưu cập nhật nháp' })).toBeEnabled();
+
+    releasePendingPatch();
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Template Beta Riêng');
+    expect(tracker.requests.some((r) => r.headers['x-workspace-id'] === WORKSPACE_B_ID)).toBe(true);
+  },
+);
+
+test(
+  'PR7 regression (lost-create recovery pagination): loads next pages only via explicit button, dedupes UUIDs, blocks implicit submit/Enter, handles errors/cycles/scope switch, and keeps explicit create separate',
+  /** Hồi quy PR7 lost-create recovery nhiều trang: phân trang theo cursor do người dùng bấm, chặn Enter/submit ngầm, dedupe UUID, xử lý lỗi/cycle/đổi scope và tách biệt CTA tạo mới chủ động. */
+  async ({ page }) => {
+    const WORKSPACE_B_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab';
+    const TEMPLATE_3_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3';
+    const tracker = await installG1MockApi(page);
+
+    let postCalls = 0;
+    let page2Mode = 'fail_once_then_match';
+    let page2Attempt = 0;
+    let releaseHeldPage2;
+    const heldPage2Gate = new Promise((resolve) => {
+      releaseHeldPage2 = resolve;
+    });
+
+    await page.route('**/api/v1/workspaces**',
+      /** Mở thêm workspace Lab Beta cho kiểm thử đổi scope khi page 2 đang chờ. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === '/api/v1/workspaces' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              items: [
+                { id: WORKSPACE_ID, name: 'Lab Alpha', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+                { id: WORKSPACE_B_ID, name: 'Lab Beta', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+              ],
+              nextCursor: null,
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/workspaces/${WORKSPACE_B_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              id: WORKSPACE_B_ID,
+              name: 'Lab Beta',
+              status: 'ACTIVE',
+              membershipStatus: 'ACTIVE',
+              role: 'ADMIN',
+              revision: 1,
+            }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    const committedDraft2 = {
+      id: TEMPLATE_2_ID,
+      workspaceId: WORKSPACE_ID,
+      name: 'Quạt Lab Chuẩn',
+      model: 'FAN_LAB_V1',
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      streams: [],
+      commands: [],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    };
+    const existingDraft1 = {
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      name: 'Quạt Lab Chuẩn',
+      model: 'FAN_LAB_V1',
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      streams: [BASE_STREAM],
+      commands: [BASE_COMMAND],
+      createdAt: '2026-11-26T00:00:00Z',
+      updatedAt: '2026-11-26T01:00:00Z',
+    };
+    const committedDraft3 = {
+      ...committedDraft2,
+      id: TEMPLATE_3_ID,
+      name: 'Bản nháp mới khác',
+      model: 'FAN_LAB_V2',
+    };
+
+    const draftListQueries = [];
+    const capturedPatches = [];
+    await page.route('**/api/v1/templates**',
+      /** Mô phỏng POST mất ACK, danh sách DRAFT phân trang cursor (page 1/2/cycle/empty) và PATCH cho draft trang 2. */
+      async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const wsId = req.headers()['x-workspace-id'];
+        if (wsId === WORKSPACE_B_ID && url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        if (url.pathname === '/api/v1/templates' && req.method() === 'POST') {
+          postCalls += 1;
+          if (postCalls === 1) {
+            await route.abort('connectionreset');
+            return;
+          }
+          await route.fulfill({
+            status: 201,
+            headers: { 'content-type': 'application/json', etag: '"1"' },
+            body: JSON.stringify(committedDraft3),
+          });
+          return;
+        }
+        if (url.pathname === '/api/v1/templates' && req.method() === 'GET') {
+          const status = url.searchParams.get('status');
+          const cursor = url.searchParams.get('cursor');
+          if (status === 'DRAFT') {
+            draftListQueries.push({ status, cursor });
+            if (!cursor) {
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  items: page2Mode === 'exhausted_empty' ? [] : [existingDraft1],
+                  nextCursor: page2Mode === 'exhausted_empty' ? null : 'draft-p2',
+                }),
+              });
+              return;
+            }
+            if (cursor === 'draft-p2') {
+              page2Attempt += 1;
+              if (page2Mode === 'fail_once_then_match' && page2Attempt === 1) {
+                await route.fulfill({ status: 503, body: '{}' });
+                return;
+              }
+              if (page2Mode === 'cursor_cycle') {
+                await route.fulfill({
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ items: [existingDraft1], nextCursor: 'draft-p2' }),
+                });
+                return;
+              }
+              if (page2Mode === 'hold_for_switch') {
+                await heldPage2Gate;
+              }
+              await route.fulfill({
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                // Trả trùng TEMPLATE_ID từ trang 1 cùng với TEMPLATE_2_ID mới ở trang 2 để kiểm tra dedupe.
+                body: JSON.stringify({ items: [existingDraft1, committedDraft2], nextCursor: null }),
+              });
+              return;
+            }
+          }
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [existingDraft1], nextCursor: null }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_2_ID}` && req.method() === 'PATCH') {
+          const body = req.postDataJSON();
+          capturedPatches.push({ path: url.pathname, headers: req.headers(), body });
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json', etag: '"2"' },
+            body: JSON.stringify({
+              ...committedDraft2,
+              name: body.name ?? committedDraft2.name,
+              revision: 2,
+              updatedAt: '2026-11-27T05:10:00Z',
+            }),
+          });
+          return;
+        }
+        if (url.pathname === `/api/v1/templates/${TEMPLATE_2_ID}/versions` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+
+    await page.getByRole('button', { name: 'Tạo template' }).click();
+    await page.locator('#tpl-field-name').fill('Quạt Lab Chuẩn');
+    await page.locator('#tpl-field-model').fill('FAN_LAB_V1');
+    await page.getByRole('button', { name: 'Tạo bản nháp' }).click();
+
+    const unknownAlert = page.getByRole('alert');
+    await expect(unknownAlert).toContainText('Chưa nhận được xác nhận sau khi tạo template');
+    await expect(unknownAlert.locator('li')).toHaveCount(1);
+    await expect(unknownAlert.locator('li')).toContainText(TEMPLATE_ID);
+
+    // Không tự GET trang 2, không tự POST lại; Enter hoặc nút submit thường bị chặn trong UNKNOWN.
+    expect(draftListQueries).toEqual([{ status: 'DRAFT', cursor: null }]);
+    expect(postCalls).toBe(1);
+    await page.locator('#tpl-field-name').press('Enter');
+    await expect(page.getByRole('button', { name: 'Tạo bản nháp', exact: true })).toBeDisabled();
+    expect(postCalls).toBe(1);
+
+    // Lỗi ở trang 2 giữ nguyên kết quả trang 1 và cung cấp nút thử tải lại GET (không phải POST).
+    await page.getByRole('button', { name: 'Tải thêm bản nháp' }).click();
+    await expect(unknownAlert.locator('li')).toHaveCount(1);
+    await expect(unknownAlert).toContainText('Không thể tải thêm bản nháp');
+    expect(postCalls).toBe(1);
+
+    await page.getByRole('button', { name: 'Thử tải lại danh sách bản nháp' }).click();
+    await expect(unknownAlert.locator('li')).toHaveCount(2);
+    await expect(unknownAlert.locator('li').filter({ hasText: TEMPLATE_2_ID })).toHaveCount(1);
+    expect(draftListQueries).toEqual([
+      { status: 'DRAFT', cursor: null },
+      { status: 'DRAFT', cursor: 'draft-p2' },
+      { status: 'DRAFT', cursor: 'draft-p2' },
+    ]);
+    expect(postCalls).toBe(1);
+
+    // Chọn đúng UUID trang 2 để mở editor và PATCH thành công với If-Match "1".
+    await unknownAlert.locator('li').filter({ hasText: TEMPLATE_2_ID }).getByRole('button', { name: 'Mở bản nháp này' }).click();
+    await expect(page.locator('#tpl-field-name')).toHaveValue('Quạt Lab Chuẩn');
+    await page.locator('#tpl-field-name').fill('Quạt Lab Trang 2 Đã Sửa');
+    await page.getByRole('button', { name: 'Lưu cập nhật nháp' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Đã lưu bản nháp trên máy chủ.' })).toContainText('Revision #2');
+    const patchReq = capturedPatches.find((r) => r.path === `/api/v1/templates/${TEMPLATE_2_ID}`);
+    expect(patchReq?.headers['if-match']).toBe('"1"');
+    expect(postCalls).toBe(1);
+
+    // Kiểm tra cursor lặp dừng an toàn + exhausted pages giữ UNKNOWN + CTA tạo mới chỉ gửi 1 POST.
+    await page.getByRole('button', { name: 'Quay lại danh sách' }).click();
+    await page.getByRole('button', { name: 'Tạo template' }).click();
+    postCalls = 0;
+    page2Mode = 'cursor_cycle';
+    await page.locator('#tpl-field-name').fill('Bản nháp kiểm tra cycle');
+    await page.locator('#tpl-field-model').fill('FAN_LAB_V2');
+    await page.getByRole('button', { name: 'Tạo bản nháp' }).click();
+    await expect(unknownAlert).toBeVisible();
+    await page.getByRole('button', { name: 'Tải thêm bản nháp' }).click();
+    await expect(unknownAlert).toContainText('con trỏ lặp');
+    expect(postCalls).toBe(1);
+
+    // Bấm CTA "Chủ động tạo bản nháp mới khác" gửi đúng 1 POST mới (không publish).
+    await page.getByRole('button', { name: 'Chủ động tạo bản nháp mới khác' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Đã lưu bản nháp trên máy chủ.' })).toContainText(TEMPLATE_3_ID);
+    expect(postCalls).toBe(2);
+    expect(tracker.requests.filter((r) => r.path.endsWith('/publish'))).toHaveLength(0);
+
+    // Hết trang với 0 ứng viên vẫn giữ UNKNOWN và thông báo thận trọng (không suy workspace trống hoàn toàn).
+    await page.getByRole('button', { name: 'Quay lại danh sách' }).click();
+    await page.getByRole('button', { name: 'Tạo template' }).click();
+    postCalls = 0;
+    page2Mode = 'exhausted_empty';
+    await page.locator('#tpl-field-name').fill('Bản nháp hết trang rỗng');
+    await page.locator('#tpl-field-model').fill('FAN_LAB_V2');
+    await page.getByRole('button', { name: 'Tạo bản nháp' }).click();
+    await expect(unknownAlert).toContainText('Chưa nhận được xác nhận sau khi tạo template');
+    await expect(unknownAlert).toContainText('Chưa thấy bản nháp ứng viên nào trong các kết quả đã tải');
+    await expect(unknownAlert).not.toContainText('không có draft trong workspace');
+    expect(postCalls).toBe(1);
+
+    // Đổi workspace trong khi page 2 đang giữ -> bỏ qua completion trang 2, không rò vào workspace B.
+    await page.getByRole('button', { name: 'Quay lại danh sách' }).click();
+    await page.getByRole('button', { name: 'Tạo template' }).click();
+    postCalls = 0;
+    page2Mode = 'hold_for_switch';
+    await page.locator('#tpl-field-name').fill('Bản nháp giữ trang 2');
+    await page.locator('#tpl-field-model').fill('FAN_LAB_V2');
+    await page.getByRole('button', { name: 'Tạo bản nháp' }).click();
+    await page.getByRole('button', { name: 'Tải thêm bản nháp' }).click();
+    await page.getByRole('button', { name: 'Chuyển workspace' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Beta/i }).click();
+    releaseHeldPage2();
+    await page.getByRole('button', { name: 'Templates (WB-03)' }).click();
+    await expect(page.getByText('Workspace này chưa có template nào')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  },
+);

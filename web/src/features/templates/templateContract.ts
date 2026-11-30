@@ -124,15 +124,27 @@ function toScalarDescriptor(value: unknown): ExactScalarDescriptor | null {
   return null;
 }
 
+type JsonScanProfile = 'template' | 'device_registered' | 'device_recovery_page';
+type JsonScanContext =
+  | 'root'
+  | 'stream'
+  | 'enumValues'
+  | 'command'
+  | 'device_root'
+  | 'device_capability'
+  | 'device_page_root'
+  | 'other';
+
 /**
- * Giải mã JSON response của API template bằng parser RFC 8259 trực tiếp trên chuỗi thô
- * trước khi `response.json()` / `JSON.parse` làm tròn token số ở `enumValues`, `default` hoặc `safeValue`.
+ * Bộ quét JSON RFC 8259 dùng chung trên chuỗi UTF-8 thô để giữ nguyên `ExactJsonNumberToken`
+ * chỉ tại các đường dẫn scalar được chỉ định bởi `profile`, trước khi JS `Number` làm tròn.
  * Input
- * Param: rawText — chuỗi UTF-8 nguyên bản từ HTTP body của response template.
- * Output: cây dữ liệu kèm `ExactJsonNumberToken` tại các slot scalar cần độ chính xác decimal.
+ * Param: rawText — chuỗi JSON UTF-8 nguyên bản từ HTTP response body.
+ * Param: profile — hồ sơ hình dạng JSON (`template`, `device_registered` hoặc `device_recovery_page`).
+ * Output: cây dữ liệu kèm `ExactJsonNumberToken` tại các slot scalar được phép.
  * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu JSON sai cú pháp, trùng key hoặc vượt độ sâu.
  */
-export function parseTemplateJsonText(rawText: string): unknown {
+function parseContractJsonText(rawText: string, profile: JsonScanProfile): unknown {
   let pos = 0;
   const len = rawText.length;
 
@@ -174,7 +186,13 @@ export function parseTemplateJsonText(rawText: string): unknown {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
 
-  /** Đọc token số RFC 8259 nguyên bản và giữ `ExactJsonNumberToken` tại các slot scalar của template. */
+  /**
+   * Đọc token số RFC 8259 nguyên bản và tạo `ExactJsonNumberToken` cho các slot scalar cần độ chính xác.
+   * Input
+   * Param: preserveExactToken — true khi vị trí hiện tại thuộc profile cần giữ token số gốc.
+   * Output: JS `number` thông thường hoặc `ExactJsonNumberToken` mang chuỗi gốc và danh tính decimal.
+   * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu cú pháp số sai hoặc vượt giới hạn numeric.
+   */
   function readNumber(preserveExactToken: boolean): number | ExactJsonNumberToken {
     RFC8259_NUMBER_PREFIX_PATTERN.lastIndex = pos;
     const match = RFC8259_NUMBER_PREFIX_PATTERN.exec(rawText);
@@ -203,25 +221,84 @@ export function parseTemplateJsonText(rawText: string): unknown {
       if (!canonical) {
         throw new WorkspaceApiError('PROTOCOL_ERROR');
       }
-      // Dùng canonicalDecimalIdentity kiểm tra miền hợp lệ (như 1e309), chỉ gắn projection number hữu hạn khi không tràn float64.
-      const finiteValue = Number.isFinite(num) && (num !== 0 || canonical === '0')
-        ? (Object.is(num, -0) ? 0 : num)
-        : undefined;
+      let finiteValue: number | undefined;
+      if (profile === 'template') {
+        // Giữ nguyên hành vi projection của template (dùng canonicalDecimalIdentity cho miền hợp lệ như 1e309).
+        finiteValue = Number.isFinite(num) && (num !== 0 || canonical === '0')
+          ? (Object.is(num, -0) ? 0 : num)
+          : undefined;
+      } else {
+        // Với receipt thiết bị, chỉ project `safeValue` sang JS number khi hữu hạn, không phải unsafe integer và round-trip decimal khớp nguyên vẹn.
+        const normalizedNum = Object.is(num, -0) ? 0 : num;
+        if (
+          Number.isFinite(normalizedNum)
+          && (normalizedNum !== 0 || canonical === '0')
+          && (!Number.isInteger(normalizedNum) || Number.isSafeInteger(normalizedNum))
+          && canonicalDecimalIdentity(String(normalizedNum)) === canonical
+        ) {
+          finiteValue = normalizedNum;
+        }
+      }
       return new ExactJsonNumberToken(token, finiteValue, canonical);
     }
     return num;
   }
 
-  /** Kiểm tra xem slot số hiện tại có thuộc danh sách đường dẫn scalar cần giữ token exact không. */
-  function shouldPreservePrecision(contextKind: 'root' | 'stream' | 'enumValues' | 'command' | 'other', keyName: string): boolean {
-    if (contextKind === 'enumValues') return true;
-    if (contextKind === 'stream' && keyName === 'default') return true;
-    if (contextKind === 'command' && keyName === 'safeValue') return true;
-    return false;
+  /**
+   * Kiểm tra vị trí hiện tại có thuộc danh sách đường dẫn scalar cần giữ token số nguyên bản theo `profile`.
+   * Input
+   * Param: contextKind — ngữ cảnh nút hiện hành trong cây JSON.
+   * Param: keyName — tên khóa thuộc tính hiện tại (rỗng khi là phần tử mảng).
+   * Output: true nếu cần tạo `ExactJsonNumberToken`.
+   */
+  function shouldPreservePrecision(contextKind: JsonScanContext, keyName: string): boolean {
+    if (profile === 'template') {
+      if (contextKind === 'enumValues') return true;
+      if (contextKind === 'stream' && keyName === 'default') return true;
+      if (contextKind === 'command' && keyName === 'safeValue') return true;
+      return false;
+    }
+    return contextKind === 'device_capability' && keyName === 'safeValue';
   }
 
-  /** Giải mã đệ quy một giá trị JSON theo ngữ cảnh cha để cô lập chính xác phạm vi scalar template. */
-  function parseValue(depth: number, contextKind: 'root' | 'stream' | 'enumValues' | 'command' | 'other', keyName: string): unknown {
+  /**
+   * Xác định ngữ cảnh cho phần tử bên trong mảng JSON theo `profile` và khóa cha.
+   * Input
+   * Param: contextKind — ngữ cảnh object chứa mảng.
+   * Param: keyName — tên khóa mảng đang mở.
+   * Output: `JsonScanContext` gán cho từng phần tử mảng.
+   */
+  function resolveArrayElementContext(contextKind: JsonScanContext, keyName: string): JsonScanContext {
+    if (profile === 'template') {
+      if (keyName === 'streams') return 'stream';
+      if (keyName === 'commands') return 'command';
+      if (contextKind === 'stream' && keyName === 'enumValues') return 'enumValues';
+      return 'other';
+    }
+    if (profile === 'device_recovery_page' && contextKind === 'device_page_root' && keyName === 'items') {
+      return 'device_root';
+    }
+    if (contextKind === 'device_root' && keyName === 'capabilities') {
+      return 'device_capability';
+    }
+    return 'other';
+  }
+
+  /**
+   * Giải mã đệ quy một giá trị JSON theo ngữ cảnh cha để cô lập chính xác phạm vi scalar được bảo toàn.
+   * Input
+   * Param: depth — độ sâu lồng nhau hiện tại (giới hạn `MAX_TEMPLATE_JSON_DEPTH`).
+   * Param: contextKind — ngữ cảnh đường dẫn hiện hành theo `profile`.
+   * Param: keyName — tên khóa thuộc tính hiện tại.
+   * Param: fromArrayElement — true khi giá trị đang đọc là phần tử trực tiếp của một mảng.
+   * Output: giá trị JS đã parse (kèm `ExactJsonNumberToken` tại đúng slot hợp lệ).
+   */
+  function parseValue(
+    depth: number,
+    contextKind: JsonScanContext,
+    keyName: string,
+    fromArrayElement: boolean,
+  ): unknown {
     if (depth > MAX_TEMPLATE_JSON_DEPTH) {
       throw new WorkspaceApiError('PROTOCOL_ERROR');
     }
@@ -241,6 +318,9 @@ export function parseTemplateJsonText(rawText: string): unknown {
         pos += 1;
         return obj;
       }
+      // Trong hồ sơ device, chỉ object ở gốc hoặc phần tử mảng mục tiêu mới giữ nguyên context; object lồng sâu khác rơi về 'other'.
+      const objectContext: JsonScanContext =
+        profile === 'template' || depth === 0 || fromArrayElement ? contextKind : 'other';
       while (pos < len) {
         skipWs();
         if (pos >= len || rawText.charCodeAt(pos) !== 0x22) {
@@ -255,7 +335,7 @@ export function parseTemplateJsonText(rawText: string): unknown {
           throw new WorkspaceApiError('PROTOCOL_ERROR');
         }
         pos += 1;
-        const val = parseValue(depth + 1, contextKind, propKey);
+        const val = parseValue(depth + 1, objectContext, propKey, false);
         Object.defineProperty(obj, propKey, {
           value: val,
           enumerable: true,
@@ -283,16 +363,9 @@ export function parseTemplateJsonText(rawText: string): unknown {
         pos += 1;
         return arr;
       }
-      const elemContext: 'root' | 'stream' | 'enumValues' | 'command' | 'other' =
-        keyName === 'streams'
-          ? 'stream'
-          : keyName === 'commands'
-            ? 'command'
-            : (contextKind === 'stream' && keyName === 'enumValues')
-              ? 'enumValues'
-              : 'other';
+      const elemContext = resolveArrayElementContext(contextKind, keyName);
       while (pos < len) {
-        arr.push(parseValue(depth + 1, elemContext, ''));
+        arr.push(parseValue(depth + 1, elemContext, '', true));
         skipWs();
         if (pos < len && rawText.charCodeAt(pos) === 0x2c) {
           pos += 1;
@@ -324,12 +397,54 @@ export function parseTemplateJsonText(rawText: string): unknown {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
 
-  const root = parseValue(0, 'root', '');
+  const initialContext: JsonScanContext =
+    profile === 'template'
+      ? 'root'
+      : profile === 'device_registered'
+        ? 'device_root'
+        : 'device_page_root';
+  const root = parseValue(0, initialContext, '', false);
   skipWs();
   if (pos !== len) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
   return root;
+}
+
+/**
+ * Giải mã JSON response của API template bằng parser RFC 8259 trực tiếp trên chuỗi thô
+ * trước khi `response.json()` / `JSON.parse` làm tròn token số ở `enumValues`, `default` hoặc `safeValue`.
+ * Input
+ * Param: rawText — chuỗi UTF-8 nguyên bản từ HTTP body của response template.
+ * Output: cây dữ liệu kèm `ExactJsonNumberToken` tại các slot scalar cần độ chính xác decimal.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu JSON sai cú pháp, trùng key hoặc vượt độ sâu.
+ */
+export function parseTemplateJsonText(rawText: string): unknown {
+  return parseContractJsonText(rawText, 'template');
+}
+
+/**
+ * Giải mã JSON response của `POST /api/v1/devices` trên chuỗi UTF-8 thô để bảo toàn token số
+ * tại `capabilities[*].safeValue` trước khi JS `Number` làm tròn.
+ * Input
+ * Param: rawText — chuỗi UTF-8 nguyên bản từ HTTP body của response đăng ký thiết bị.
+ * Output: cây dữ liệu kèm `ExactJsonNumberToken` chỉ tại `capabilities[*].safeValue`.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu JSON sai cú pháp, trùng key hoặc vượt độ sâu.
+ */
+export function parseDeviceRegisteredJsonText(rawText: string): unknown {
+  return parseContractJsonText(rawText, 'device_registered');
+}
+
+/**
+ * Giải mã JSON response của `GET /api/v1/devices?serial=...` trên chuỗi UTF-8 thô để bảo toàn token số
+ * tại `items[*].capabilities[*].safeValue` trước khi JS `Number` làm tròn.
+ * Input
+ * Param: rawText — chuỗi UTF-8 nguyên bản từ HTTP body của response đối soát thiết bị theo serial.
+ * Output: cây dữ liệu kèm `ExactJsonNumberToken` chỉ tại `items[*].capabilities[*].safeValue`.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu JSON sai cú pháp, trùng key hoặc vượt độ sâu.
+ */
+export function parseDeviceRecoveryPageJsonText(rawText: string): unknown {
+  return parseContractJsonText(rawText, 'device_recovery_page');
 }
 
 /**

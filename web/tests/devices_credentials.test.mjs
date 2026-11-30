@@ -22,6 +22,7 @@ import {
   recoverDeviceBySerialApi,
   registerDeviceApi,
 } from '../src/features/devices/deviceApi.ts';
+import { getCommandSafeValueDescriptor } from '../src/features/templates/templateContract.ts';
 import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const WORKSPACE_ID = '00000000-0000-4000-8000-000000000001';
@@ -651,5 +652,166 @@ test('registration dependency loaders follow cursor pagination across later page
 
     const owners = await listActiveOwnersForRegistrationApi(CTX);
     assert.deepEqual(owners.map((o) => o.userId), [OWNER_UUID, OWNER_P2]);
+  },
+);
+
+test('device registration and serial recovery receipts preserve exact numeric safeValue tokens without float64 rounding or extra POST retries',
+  /** Hồi quy PR7 numeric precision trong device receipts: đọc raw JSON text cho 201 POST /devices và 200 GET /devices?serial=. */
+  async () => {
+    const rawCapabilities = `[
+      {"type":"SET_VALUE","stream":"cap_a","safeValue":9007199254740992},
+      {"type":"SET_VALUE","stream":"cap_b","safeValue":9007199254740993},
+      {"type":"SET_VALUE","stream":"cap_str","safeValue":"9007199254740993"},
+      {"type":"SET_VALUE","stream":"cap_dec","safeValue":0.1234567890123456789012345},
+      {"type":"SET_VALUE","stream":"cap_exp","safeValue":1e309},
+      {"type":"SET_VALUE","stream":"cap_underflow","safeValue":1e-400},
+      {"type":"SET_VALUE","stream":"cap_zero","safeValue":0},
+      {"type":"SET_VALUE","stream":"cap_bool","safeValue":false}
+    ]`;
+    const baseDeviceBody = `{
+      "id":"${DEVICE_UUID}",
+      "workspaceId":"${WORKSPACE_ID}",
+      "ownerId":"${OWNER_UUID}",
+      "templateVersionId":"${VERSION_UUID}",
+      "serial":"synthetic-room-001",
+      "name":"Room device",
+      "model":"SYNTHETIC-ROOM",
+      "room":null,
+      "tags":[],
+      "lifecycle":"REGISTERED",
+      "connectivity":"UNKNOWN",
+      "lastSeen":null,
+      "firmwareVersion":null,
+      "firmwareDigest":null,
+      "hardwareRevision":null,
+      "credentialStatus":"PROVISIONING",
+      "maintenance":"NONE",
+      "capabilities":${rawCapabilities},
+      "revision":1,
+      "createdAt":"2026-11-27T05:00:00Z",
+      "updatedAt":"2026-11-27T05:00:00Z"
+    }`;
+    const registeredRaw = `{
+      ${baseDeviceBody.slice(1, -1)},
+      "nextStep":{"type":"SELECT_SETUP_METHOD","methods":["USB","QR_BLE"]}
+    }`;
+    const recoveryRaw = `{"items":[${baseDeviceBody}],"nextCursor":null}`;
+
+    let postCount = 0;
+    let getCount = 0;
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async (url, init) => {
+      if (init.method === 'POST' && url === '/api/v1/devices') {
+        postCount += 1;
+        return new Response(registeredRaw, {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (init.method === 'GET' && url === '/api/v1/devices?serial=synthetic-room-001') {
+        getCount += 1;
+        return new Response(recoveryRaw, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected ${init.method} ${url}`);
+    };
+
+    const registered = await registerDeviceApi(CTX, {
+      serial: 'synthetic-room-001',
+      name: 'Room device',
+      model: 'SYNTHETIC-ROOM',
+      templateVersionId: VERSION_UUID,
+      ownerId: OWNER_UUID,
+    });
+    const recoveredPage = await recoverDeviceBySerialApi(CTX, 'synthetic-room-001');
+
+    assert.equal(postCount, 1);
+    assert.equal(getCount, 1);
+
+    for (const receipt of [registered, recoveredPage.items[0]]) {
+      assert.equal(receipt.templateVersionId, VERSION_UUID);
+      assert.equal(receipt.lifecycle, 'REGISTERED');
+      assert.equal(receipt.connectivity, 'UNKNOWN');
+      assert.equal(Number.isSafeInteger(receipt.revision), true);
+      assert.equal(receipt.revision, 1);
+
+      const dA = getCommandSafeValueDescriptor(receipt.capabilities[0]);
+      const dB = getCommandSafeValueDescriptor(receipt.capabilities[1]);
+      const dStr = getCommandSafeValueDescriptor(receipt.capabilities[2]);
+      const dDec = getCommandSafeValueDescriptor(receipt.capabilities[3]);
+      const dExp = getCommandSafeValueDescriptor(receipt.capabilities[4]);
+      const dUnder = getCommandSafeValueDescriptor(receipt.capabilities[5]);
+      const dZero = getCommandSafeValueDescriptor(receipt.capabilities[6]);
+      const dBool = getCommandSafeValueDescriptor(receipt.capabilities[7]);
+
+      assert.equal(dA.kind, 'number');
+      assert.equal(dA.display, '9007199254740992');
+      assert.equal(dA.identity, 'n:9007199254740992');
+      assert.equal('value' in dA, false);
+
+      assert.equal(dB.kind, 'number');
+      assert.equal(dB.display, '9007199254740993');
+      assert.equal(dB.identity, 'n:9007199254740993');
+      assert.notEqual(dA.identity, dB.identity);
+      assert.equal('value' in dB, false);
+
+      assert.equal(dStr.kind, 'string');
+      assert.equal(dStr.value, '9007199254740993');
+      assert.equal(dStr.identity, 's:9007199254740993');
+      assert.notEqual(dStr.identity, dB.identity);
+
+      assert.equal(dDec.kind, 'number');
+      assert.equal(dDec.display, '0.1234567890123456789012345');
+      assert.equal(dDec.identity, 'n:1234567890123456789012345e-25');
+      assert.equal('value' in dDec, false);
+
+      assert.equal(dExp.kind, 'number');
+      assert.equal(dExp.display, '1e309');
+      assert.equal(dExp.identity, 'n:1e309');
+      assert.equal('value' in dExp, false);
+
+      assert.equal(dUnder.kind, 'number');
+      assert.equal(dUnder.display, '1e-400');
+      assert.equal(dUnder.identity, 'n:1e-400');
+      assert.equal('value' in dUnder, false);
+
+      assert.equal(dZero.kind, 'number');
+      assert.equal(dZero.value, 0);
+      assert.equal(dZero.display, '0');
+      assert.equal(dZero.identity, 'n:0');
+
+      assert.equal(dBool.kind, 'boolean');
+      assert.equal(dBool.value, false);
+      assert.equal(dBool.display, 'false');
+      assert.equal(dBool.identity, 'b:false');
+    }
+
+    // Các payload sai cấu trúc, trùng key, field lạ hoặc revision ngoài safe-integer phải trả PROTOCOL_ERROR và không tự POST lại.
+    const invalidPayloads = [
+      registeredRaw.replace('"revision":1', '"revision":1,"revision":2'),
+      registeredRaw.replace('"revision":1', '"revision":9007199254740993'),
+      registeredRaw.replace('"safeValue":false', '"safeValue":false,"extra":1'),
+      registeredRaw.replace('"safeValue":0', '"safeValue":01'),
+    ];
+    for (const badBody of invalidPayloads) {
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls += 1;
+        return new Response(badBody, { status: 201, headers: { 'Content-Type': 'application/json' } });
+      };
+      await assert.rejects(
+        () => registerDeviceApi(CTX, {
+          serial: 'synthetic-room-001',
+          name: 'Room device',
+          model: 'SYNTHETIC-ROOM',
+          templateVersionId: VERSION_UUID,
+          ownerId: OWNER_UUID,
+        }),
+        (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+      );
+      assert.equal(calls, 1);
+    }
   },
 );

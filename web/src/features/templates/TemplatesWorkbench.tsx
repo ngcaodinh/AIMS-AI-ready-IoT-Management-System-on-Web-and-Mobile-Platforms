@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
 import { WorkspaceApiError } from '../workspace/workspaceApi.ts';
-import { TemplateEditor, type StreamDefaultInputState } from './TemplateEditor.tsx';
+import {
+  TemplateEditor,
+  type StreamDefaultInputState,
+  type UnknownCandidatePaginationState,
+} from './TemplateEditor.tsx';
 import { TemplatePublishPanel, type PublishOutcomeState } from './TemplatePublishPanel.tsx';
 import {
   createTemplateDraftApi,
@@ -46,6 +50,39 @@ interface TemplatesWorkbenchProps {
   session: SessionMetadata;
   onAuthError: (code: string) => void;
 }
+
+interface SaveOwnerToken {
+  id: number;
+  generation: number;
+  workspaceId: string;
+  controller: AbortController;
+}
+
+interface CreateRecoveryState {
+  active: boolean;
+  candidates: LiveTemplateDto[];
+  nextCursor: string | null;
+  failedCursor: string | null | undefined;
+  consumedCursors: string[];
+  isLoading: boolean;
+  hasLoadedAtLeastOnce: boolean;
+  isIncomplete: boolean;
+  errorMessage: string;
+  statusMessage: string;
+}
+
+const EMPTY_CREATE_RECOVERY_STATE: CreateRecoveryState = {
+  active: false,
+  candidates: [],
+  nextCursor: null,
+  failedCursor: undefined,
+  consumedCursors: [],
+  isLoading: false,
+  hasLoadedAtLeastOnce: false,
+  isIncomplete: false,
+  errorMessage: '',
+  statusMessage: '',
+};
 
 /**
  * Chuyển `TemplateDto` chuẩn G1 sang cấu trúc `EditorTemplateDto` của trình chỉnh sửa WB-03
@@ -425,7 +462,7 @@ export function TemplatesWorkbench({
     () => serializeDraftStateKey(createEmptyTemplateForm(), {}),
   );
   const [saveOutcome, setSaveOutcome] = useState<TemplateSaveOutcome | null>(null);
-  const [pendingCandidates, setPendingCandidates] = useState<LiveTemplateDto[]>([]);
+  const [createRecovery, setCreateRecovery] = useState<CreateRecoveryState>(EMPTY_CREATE_RECOVERY_STATE);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorFocusNonce, setErrorFocusNonce] = useState<number>(0);
 
@@ -438,6 +475,11 @@ export function TemplatesWorkbench({
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const generationRef = useRef<number>(0);
   const abortRef = useRef<AbortController | null>(null);
+  const saveOwnerRef = useRef<SaveOwnerToken | null>(null);
+  const nextSaveOwnerIdRef = useRef<number>(0);
+  const recoveryOwnerRef = useRef<number>(0);
+  const recoveryInFlightRef = useRef<AbortController | null>(null);
+  const recoveryStateRef = useRef<CreateRecoveryState>(EMPTY_CREATE_RECOVERY_STATE);
   const ctx = useMemo(
     /** Gói cặp `workspaceId` và `session` hiện hành để truyền cho API client. */
     () => ({ workspaceId, session }),
@@ -455,9 +497,29 @@ export function TemplatesWorkbench({
   );
   const editorPendingCandidates = useMemo(
     /** Chuyển danh sách ứng viên khôi phục `LiveTemplateDto[]` sang `EditorTemplateDto[]` tại ranh giới truyền props cho `TemplateEditor`. */
-    () => pendingCandidates.map(liveTemplateToEditorDto),
-    [pendingCandidates],
+    () => createRecovery.candidates.map(liveTemplateToEditorDto),
+    [createRecovery.candidates],
   );
+
+  /**
+   * Đồng bộ ref và state cho trạng thái khôi phục create UNKNOWN để khóa thao tác lặp ngay trước lần re-render kế tiếp.
+   * Input
+   * Param: updater — hàm biến đổi dựa trên snapshot `CreateRecoveryState` mới nhất.
+   */
+  function updateCreateRecovery(updater: (prev: CreateRecoveryState) => CreateRecoveryState): void {
+    const next = updater(recoveryStateRef.current);
+    recoveryStateRef.current = next;
+    setCreateRecovery(next);
+  }
+
+  /** Hủy mọi GET đối chiếu ứng viên đang bay và đưa trạng thái khôi phục create UNKNOWN về sạch. */
+  function resetCreateRecovery(): void {
+    recoveryOwnerRef.current += 1;
+    recoveryInFlightRef.current?.abort();
+    recoveryInFlightRef.current = null;
+    recoveryStateRef.current = EMPTY_CREATE_RECOVERY_STATE;
+    setCreateRecovery(EMPTY_CREATE_RECOVERY_STATE);
+  }
 
   /** Kiểm tra lỗi xác thực hoặc context mismatch để trả quyền điều phối lại cho `AuthCoordinator`. */
   function forwardAuthBoundary(error: unknown): boolean {
@@ -473,6 +535,11 @@ export function TemplatesWorkbench({
   useEffect(() => {
     generationRef.current += 1;
     abortRef.current?.abort();
+    saveOwnerRef.current?.controller.abort();
+    saveOwnerRef.current = null;
+    setIsSubmitting(false);
+    resetCreateRecovery();
+
     const controller = new AbortController();
     abortRef.current = controller;
     const generation = generationRef.current;
@@ -487,7 +554,6 @@ export function TemplatesWorkbench({
     setStreamDefaults({});
     setBaselineKey(serializeDraftStateKey(empty, {}));
     setSaveOutcome(null);
-    setPendingCandidates([]);
     setVersions([]);
     setVersionsNextCursor(null);
     setSelectedVersion(null);
@@ -524,7 +590,12 @@ export function TemplatesWorkbench({
       }
     }
     void loadInitial();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      saveOwnerRef.current?.controller.abort();
+      saveOwnerRef.current = null;
+      recoveryInFlightRef.current?.abort();
+    };
   }, [ctx, workspaceRole, reloadNonce]);
 
   /** Nạp danh sách phiên bản bất biến cho template root đang mở ở màn editor. */
@@ -554,6 +625,7 @@ export function TemplatesWorkbench({
 
   /** Đưa bản ghi `LiveTemplateDto` vào state editor và làm mới danh sách version kèm snapshot. */
   function applyLiveRootToEditor(dto: LiveTemplateDto): void {
+    resetCreateRecovery();
     const nextForm = liveDtoToForm(dto);
     const nextDefaults = extractStreamDefaults(dto);
     setCurrentRoot(dto);
@@ -561,21 +633,20 @@ export function TemplatesWorkbench({
     setStreamDefaults(nextDefaults);
     setBaselineKey(serializeDraftStateKey(nextForm, nextDefaults));
     setSaveOutcome(null);
-    setPendingCandidates([]);
     setView('editor');
     void loadVersionsForTemplate(dto.id, dto.latestPublishedVersionId);
   }
 
-  /** Mở trình soạn thảo bản nháp mới khi actor là ADMIN. */
+  /** Mở trình soạn thảo bản nháp mới khi actor là ADMIN và không có lưu đang bay. */
   function handleCreateNew(): void {
-    if (workspaceRole !== 'ADMIN') return;
+    if (workspaceRole !== 'ADMIN' || saveOwnerRef.current !== null || isSubmitting) return;
+    resetCreateRecovery();
     const empty = createEmptyTemplateForm();
     setCurrentRoot(null);
     setEditorForm(empty);
     setStreamDefaults({});
     setBaselineKey(serializeDraftStateKey(empty, {}));
     setSaveOutcome(null);
-    setPendingCandidates([]);
     setVersions([]);
     setVersionsNextCursor(null);
     setSelectedVersion(null);
@@ -585,8 +656,10 @@ export function TemplatesWorkbench({
 
   /** Mở chi tiết template theo ID từ danh sách scope hiện hành. */
   async function handleOpenTemplate(event: MouseEvent<HTMLButtonElement>): Promise<void> {
+    if (saveOwnerRef.current !== null || isSubmitting) return;
     const templateId = event.currentTarget.dataset.templateId;
     if (!templateId) return;
+    resetCreateRecovery();
     const generation = generationRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -614,9 +687,166 @@ export function TemplatesWorkbench({
     }
   }
 
-  /** Gửi POST/PATCH bản nháp lên API thật và xử lý 422, 412, 409 hoặc POST unknown theo hợp đồng G1. */
-  async function handleSubmitDraft(): Promise<void> {
-    if (isSubmitting) return;
+  /**
+   * Tải một trang danh sách bản nháp `DRAFT` thuộc scope workspace hiện hành để phục vụ đối chiếu sau tạo mới UNKNOWN.
+   * Chỉ chạy một request GET tại một thời điểm, chống vòng lặp cursor, giữ trang đã tải khi lỗi và không bao giờ tự gửi lại POST.
+   * Input
+   * Param: fetchMode — `'initial'` cho trang đầu sau UNKNOWN, `'more'` cho trang kế tiếp theo cursor, hoặc `'retry'` cho cursor vừa lỗi.
+   */
+  async function loadCreateRecoveryPage(fetchMode: 'initial' | 'more' | 'retry'): Promise<void> {
+    if (recoveryInFlightRef.current !== null || workspaceRole !== 'ADMIN') return;
+    const current = recoveryStateRef.current;
+    let cursorToFetch: string | null = null;
+    if (fetchMode === 'more') {
+      if (!current.nextCursor || current.isIncomplete) return;
+      cursorToFetch = current.nextCursor;
+    } else if (fetchMode === 'retry') {
+      if (current.failedCursor === undefined || current.isIncomplete) return;
+      cursorToFetch = current.failedCursor;
+    }
+
+    if (cursorToFetch !== null && current.consumedCursors.includes(cursorToFetch)) {
+      updateCreateRecovery((prev) => ({
+        ...prev,
+        nextCursor: null,
+        failedCursor: undefined,
+        isLoading: false,
+        isIncomplete: true,
+        errorMessage: 'Danh sách phân trang trả về con trỏ lặp; đã dừng tải thêm để tránh vòng lặp. Kết quả kiểm tra có thể chưa đầy đủ.',
+        statusMessage: '',
+      }));
+      return;
+    }
+
+    const ownerId = recoveryOwnerRef.current;
+    const generation = generationRef.current;
+    const ownerWorkspaceId = workspaceId;
+    const controller = new AbortController();
+    recoveryInFlightRef.current = controller;
+
+    updateCreateRecovery((prev) => ({
+      ...prev,
+      active: true,
+      isLoading: true,
+      errorMessage: '',
+      statusMessage: '',
+    }));
+
+    try {
+      const listPage = await listTemplatesApi(ctx, {
+        status: 'DRAFT',
+        ...(cursorToFetch !== null ? { cursor: cursorToFetch } : {}),
+        signal: controller.signal,
+      });
+      if (
+        recoveryOwnerRef.current !== ownerId
+        || generationRef.current !== generation
+        || controller.signal.aborted
+      ) {
+        return;
+      }
+
+      updateCreateRecovery((prev) => {
+        const nextConsumed =
+          cursorToFetch !== null && !prev.consumedCursors.includes(cursorToFetch)
+            ? [...prev.consumedCursors, cursorToFetch]
+            : prev.consumedCursors;
+        const seenIds = new Set(prev.candidates.map(
+          /** Thu thập UUID đã có để chống trùng bản ghi qua ranh giới phân trang. */
+          (item) => item.id,
+        ));
+        const appended: LiveTemplateDto[] = [];
+        for (const item of listPage.items) {
+          if (item.status === 'DRAFT' && item.workspaceId === ownerWorkspaceId && !seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            appended.push(item);
+          }
+        }
+        const merged = [...prev.candidates, ...appended];
+        const returnedCursor = listPage.nextCursor;
+        const hasCycle =
+          returnedCursor !== null
+          && (returnedCursor === cursorToFetch || nextConsumed.includes(returnedCursor));
+        const nextCursorValue = hasCycle ? null : returnedCursor;
+
+        let nextStatus = '';
+        if (fetchMode !== 'initial' && !hasCycle) {
+          if (appended.length > 0) {
+            nextStatus = `Đã tải thêm ${appended.length} bản nháp (tổng ${merged.length} ứng viên đã tải).`;
+          } else if (nextCursorValue === null) {
+            nextStatus = 'Đã tải hết các trang bản nháp hiện có; nếu chưa thấy bản nháp vừa gửi, kết quả tạo vẫn chưa xác định.';
+          } else {
+            nextStatus = `Không có thêm bản nháp mới ở trang vừa tải (tổng ${merged.length} ứng viên đã tải).`;
+          }
+        }
+
+        return {
+          active: true,
+          candidates: merged,
+          nextCursor: nextCursorValue,
+          failedCursor: undefined,
+          consumedCursors: nextConsumed,
+          isLoading: false,
+          hasLoadedAtLeastOnce: true,
+          isIncomplete: hasCycle,
+          errorMessage: hasCycle
+            ? 'Danh sách phân trang trả về con trỏ lặp; đã dừng tải thêm để tránh vòng lặp. Kết quả kiểm tra có thể chưa đầy đủ.'
+            : '',
+          statusMessage: nextStatus,
+        };
+      });
+    } catch (listError) {
+      if (listError instanceof DOMException && listError.name === 'AbortError') return;
+      if (
+        recoveryOwnerRef.current !== ownerId
+        || generationRef.current !== generation
+        || controller.signal.aborted
+      ) {
+        return;
+      }
+      if (forwardAuthBoundary(listError)) return;
+      updateCreateRecovery((prev) => ({
+        ...prev,
+        active: true,
+        isLoading: false,
+        failedCursor: cursorToFetch,
+        errorMessage: 'Không thể tải thêm bản nháp để đối chiếu. Bạn có thể thử tải lại danh sách (chỉ GET, không gửi lại POST).',
+        statusMessage: '',
+      }));
+    } finally {
+      if (recoveryInFlightRef.current === controller) {
+        recoveryInFlightRef.current = null;
+      }
+      if (
+        recoveryOwnerRef.current === ownerId
+        && generationRef.current === generation
+        && !controller.signal.aborted
+        && recoveryStateRef.current.isLoading
+      ) {
+        updateCreateRecovery((prev) => ({ ...prev, isLoading: false }));
+      }
+    }
+  }
+
+  /**
+   * Thực thi lưu POST/PATCH bản nháp dưới khóa sở hữu đơn luồng đồng bộ (`saveOwnerRef`),
+   * đảm bảo không cho mutate form hoặc gửi request song song trong lúc chờ server ACK.
+   * Input
+   * Param: intent — `'save'` cho lưu thông thường hoặc `'explicit_create_after_unknown'` khi người dùng bấm CTA tạo mới rõ ràng.
+   */
+  async function executeDraftSave(intent: 'save' | 'explicit_create_after_unknown'): Promise<void> {
+    if (saveOwnerRef.current !== null || isSubmitting) return;
+    if (
+      intent === 'save'
+      && !editorForm.id
+      && saveOutcome
+      && !saveOutcome.ok
+      && saveOutcome.kind === 'unknown_outcome'
+    ) {
+      // Chặn mọi submit thường (kể cả phím Enter) khi tạo mới đang ở trạng thái UNKNOWN chưa đối chiếu.
+      return;
+    }
+
     if (isLegacyNumericEnumDraft && currentRoot) {
       const baselineForm = liveDtoToForm(currentRoot);
       const baselineDefaults = extractStreamDefaults(currentRoot);
@@ -639,12 +869,33 @@ export function TemplatesWorkbench({
       }
     }
 
+    if (intent === 'explicit_create_after_unknown') {
+      resetCreateRecovery();
+    }
+
+    nextSaveOwnerIdRef.current += 1;
     const generation = generationRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const owner: SaveOwnerToken = {
+      id: nextSaveOwnerIdRef.current,
+      generation,
+      workspaceId,
+      controller,
+    };
+    saveOwnerRef.current = owner;
     setIsSubmitting(true);
     setPublishOutcome(null);
+
+    /** Xác nhận callback sau await vẫn thuộc đúng thao tác lưu và workspace còn hiệu lực. */
+    function isCurrentSaveOwner(): boolean {
+      return (
+        saveOwnerRef.current === owner
+        && generationRef.current === owner.generation
+        && !owner.controller.signal.aborted
+      );
+    }
 
     try {
       const saved = editorForm.id && editorForm.revision !== null
@@ -658,14 +909,14 @@ export function TemplatesWorkbench({
           controller.signal,
         )
         : await createTemplateDraftApi(ctx, editorFormToWirePayload(editorForm, streamDefaults), controller.signal);
-      if (generation !== generationRef.current || controller.signal.aborted) return;
+      if (!isCurrentSaveOwner()) return;
+      resetCreateRecovery();
       const syncedForm = liveDtoToForm(saved);
       const syncedDefaults = extractStreamDefaults(saved);
       setCurrentRoot(saved);
       setEditorForm(syncedForm);
       setStreamDefaults(syncedDefaults);
       setBaselineKey(serializeDraftStateKey(syncedForm, syncedDefaults));
-      setPendingCandidates([]);
       setSaveOutcome({
         ok: true,
         template: liveTemplateToEditorDto(saved),
@@ -673,7 +924,7 @@ export function TemplatesWorkbench({
       });
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (generation !== generationRef.current) return;
+      if (!isCurrentSaveOwner()) return;
       if (forwardAuthBoundary(error)) return;
       if (error instanceof WorkspaceApiError) {
         if (error.status === 422 || error.status === 413) {
@@ -691,7 +942,7 @@ export function TemplatesWorkbench({
         if (error.status === 412 && editorForm.id) {
           try {
             const latest = await getTemplateApi(ctx, editorForm.id, controller.signal);
-            if (generation !== generationRef.current) return;
+            if (!isCurrentSaveOwner()) return;
             setSaveOutcome({
               ok: false,
               kind: 'conflict_412',
@@ -701,7 +952,10 @@ export function TemplatesWorkbench({
               serverTemplate: liveTemplateToEditorDto(latest),
             });
             return;
-          } catch {
+          } catch (latestError) {
+            if (latestError instanceof DOMException && latestError.name === 'AbortError') return;
+            if (!isCurrentSaveOwner()) return;
+            if (forwardAuthBoundary(latestError)) return;
             // Tiếp tục rơi xuống thông báo lỗi chung nếu không tải được bản mới nhất.
           }
         }
@@ -717,8 +971,9 @@ export function TemplatesWorkbench({
           return;
         }
         if (!editorForm.id && (error.status === 0 || error.status >= 500)) {
-          // Không tự POST lại khi response create bị mất; truy vấn danh sách scoped để người dùng tự đối chiếu.
-          setPendingCandidates([]);
+          // Không tự POST lại khi response create bị mất; mở recovery state và tải trang đầu DRAFT theo scope workspace.
+          resetCreateRecovery();
+          updateCreateRecovery((prev) => ({ ...prev, active: true }));
           setSaveOutcome({
             ok: false,
             kind: 'unknown_outcome',
@@ -726,22 +981,7 @@ export function TemplatesWorkbench({
             code: 'CREATE_OUTCOME_UNKNOWN',
             message: 'Chưa nhận được xác nhận sau khi tạo template. Không tự gửi lại POST; chọn bản nháp phù hợp hoặc chủ động tạo mới.',
           });
-          try {
-            const listPage = await listTemplatesApi(ctx, { status: 'DRAFT', signal: controller.signal });
-            if (generation === generationRef.current && !controller.signal.aborted) {
-              setPendingCandidates(
-                listPage.items.filter(
-                  /** Chỉ giữ ứng viên ở trạng thái DRAFT thuộc đúng workspace hiện hành. */
-                  (item) => item.status === 'DRAFT' && item.workspaceId === workspaceId,
-                ),
-              );
-            }
-          } catch (listError) {
-            if (listError instanceof DOMException && listError.name === 'AbortError') return;
-            if (generation !== generationRef.current || controller.signal.aborted) return;
-            if (forwardAuthBoundary(listError)) return;
-            // Bỏ qua lỗi phụ khi list candidate không tải được ngay lập tức.
-          }
+          void loadCreateRecoveryPage('initial');
           return;
         }
         if (error.status === 404) {
@@ -769,12 +1009,33 @@ export function TemplatesWorkbench({
             message: `Không thể lưu bản nháp (${error.code}).`,
           });
         }
+      } else {
+        setSaveOutcome({
+          ok: false,
+          kind: 'network',
+          status: 0,
+          code: 'NETWORK_ERROR',
+          message: 'Không thể lưu bản nháp do lỗi ngoài dự kiến.',
+        });
       }
     } finally {
-      if (generation === generationRef.current && !controller.signal.aborted) {
+      if (saveOwnerRef.current === owner) {
+        saveOwnerRef.current = null;
+      }
+      if (generationRef.current === owner.generation && !owner.controller.signal.aborted) {
         setIsSubmitting(false);
       }
     }
+  }
+
+  /** Gửi lưu bản nháp theo thao tác submit/retry thông thường. */
+  async function handleSubmitDraft(): Promise<void> {
+    await executeDraftSave('save');
+  }
+
+  /** Chỉ cho phép tạo mới bản nháp khác sau khi người dùng bấm CTA rõ ràng ở notice UNKNOWN. */
+  async function handleCreateNewAfterUnknown(): Promise<void> {
+    await executeDraftSave('explicit_create_after_unknown');
   }
 
   /** Đối soát kết quả công bố bằng `sourceRevision` khi HTTP 200 bị mất (WEB-PUBLISH-005). */
@@ -819,7 +1080,7 @@ export function TemplatesWorkbench({
 
   /** Nạp lại snapshot gốc từ máy chủ cho template hiện hành. */
   async function handleReloadRoot(): Promise<void> {
-    if (!currentRoot) return;
+    if (!currentRoot || saveOwnerRef.current !== null || isSubmitting) return;
     const generation = generationRef.current;
     setIsSubmitting(true);
     try {
@@ -874,7 +1135,7 @@ export function TemplatesWorkbench({
 
   /** Mở bản nháp mới từ `sourceVersionId` thông qua `POST /templates/{id}/draft` với `If-Match`. */
   async function handleCloneFromVersion(sourceVersionId: string): Promise<void> {
-    if (!currentRoot || isSubmitting) return;
+    if (!currentRoot || saveOwnerRef.current !== null || isSubmitting) return;
     const generation = generationRef.current;
     setIsSubmitting(true);
     setPublishOutcome(null);
@@ -915,6 +1176,7 @@ export function TemplatesWorkbench({
 
   /** Áp dụng hòa giải 412 khi sửa bản nháp. */
   function handleApplyServerRevision(serverTemplate: EditorTemplateDto, keepLocalChanges: boolean): void {
+    if (saveOwnerRef.current !== null || isSubmitting) return;
     if (!keepLocalChanges) {
       void handleReloadRoot();
       return;
@@ -933,9 +1195,9 @@ export function TemplatesWorkbench({
    * Param: candidate — bản ghi ứng viên được chọn theo UUID từ danh sách đối chiếu.
    */
   function handleSelectCandidate(candidate: EditorTemplateDto): void {
-    if (isSubmitting || workspaceRole !== 'ADMIN') return;
-    const match = pendingCandidates.find(
-      /** Tìm chính xác UUID trong `pendingCandidates` hiện hành và xác minh DRAFT thuộc đúng workspace. */
+    if (saveOwnerRef.current !== null || isSubmitting || workspaceRole !== 'ADMIN') return;
+    const match = createRecovery.candidates.find(
+      /** Tìm chính xác UUID trong danh sách đối chiếu hiện hành và xác minh DRAFT thuộc đúng workspace. */
       (item) =>
         item.id === candidate.id
         && item.status === 'DRAFT'
@@ -948,11 +1210,12 @@ export function TemplatesWorkbench({
 
   /**
    * Cập nhật form editor và dọn giá trị `default` mồ côi khi một datastream bị xóa khỏi form;
-   * khóa mọi thay đổi ngoài `name` nếu bản nháp mang ENUM số lịch sử.
+   * chặn mọi thay đổi khi thao tác lưu đang chạy và khóa sửa ngoài `name` nếu bản nháp mang ENUM số lịch sử.
    * Input
    * Param: nextForm — trạng thái biểu mẫu mới từ `TemplateEditor`.
    */
   function handleChangeEditorForm(nextForm: TemplateDraftForm): void {
+    if (saveOwnerRef.current !== null || isSubmitting) return;
     if (isLegacyNumericEnumDraft) {
       setEditorForm((prev) => ({ ...prev, name: nextForm.name }));
       return;
@@ -980,9 +1243,31 @@ export function TemplatesWorkbench({
    * Param: nextState — trạng thái `{ present, text }` cho `default`.
    */
   function handleChangeStreamDefault(localId: string, nextState: StreamDefaultInputState): void {
-    if (isLegacyNumericEnumDraft) return;
+    if (saveOwnerRef.current !== null || isSubmitting || isLegacyNumericEnumDraft) return;
     setStreamDefaults((prev) => ({ ...prev, [localId]: nextState }));
   }
+
+  /** Đóng gói trạng thái phân trang khôi phục `DRAFT` cho notice UNKNOWN của `TemplateEditor`. */
+  const candidatePagination: UnknownCandidatePaginationState | undefined = createRecovery.active
+    ? {
+      hasMore: createRecovery.nextCursor !== null,
+      isLoading: createRecovery.isLoading,
+      hasLoadedAtLeastOnce: createRecovery.hasLoadedAtLeastOnce,
+      isIncomplete: createRecovery.isIncomplete,
+      errorMessage: createRecovery.errorMessage,
+      statusMessage: createRecovery.statusMessage,
+      onLoadMore:
+        /** Tải thêm trang `DRAFT` kế tiếp bằng cursor hiện hành (chỉ GET). */
+        () => {
+          void loadCreateRecoveryPage('more');
+        },
+      onRetryLoad:
+        /** Thử tải lại trang `DRAFT` vừa lỗi bằng GET với đúng cursor chưa tiêu thụ. */
+        () => {
+          void loadCreateRecoveryPage('retry');
+        },
+    }
+    : undefined;
 
   return (
     <div className="tpl-workbench">
@@ -1114,15 +1399,18 @@ export function TemplatesWorkbench({
           onChangeForm={handleChangeEditorForm}
           onSubmit={handleSubmitDraft}
           onBackToList={
-            /** Quay lại danh sách template và tải lại trạng thái mới nhất. */
+            /** Quay lại danh sách template, hủy recovery đang mở và tải lại trạng thái mới nhất. */
             () => {
+              if (saveOwnerRef.current !== null || isSubmitting) return;
+              resetCreateRecovery();
               setView('list');
               setReloadNonce((n) => n + 1);
             }
           }
           onApplyServerRevision={handleApplyServerRevision}
           onSelectCandidate={handleSelectCandidate}
-          onCreateNewAfterUnknown={handleSubmitDraft}
+          onCreateNewAfterUnknown={handleCreateNewAfterUnknown}
+          candidatePagination={candidatePagination}
           publishPanel={currentRoot ? (
             <TemplatePublishPanel
               template={currentRoot}

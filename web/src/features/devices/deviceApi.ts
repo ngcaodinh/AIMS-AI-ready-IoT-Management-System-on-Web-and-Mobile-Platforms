@@ -1,7 +1,11 @@
 import type { SessionMetadata } from '../auth/api.ts';
 import { isContractUuid, workspaceRequest, WorkspaceApiError } from '../workspace/workspaceApi.ts';
 import { listTemplatesApi, listTemplateVersionsApi } from '../templates/templateApi.ts';
-import type { TemplateVersionDto } from '../templates/templateContract.ts';
+import {
+  parseDeviceRecoveryPageJsonText,
+  parseDeviceRegisteredJsonText,
+  type TemplateVersionDto,
+} from '../templates/templateContract.ts';
 import {
   buildDeviceCreatePayload,
   parseActiveMembersPageDto,
@@ -172,6 +176,8 @@ export async function registerDeviceApi(
     workspaceId: ctx.workspaceId,
     session: ctx.session,
     body: payload,
+    // Đọc từ JSON text thô để giữ nguyên độ chính xác số của `capabilities[*].safeValue` trong receipt.
+    parseResponseText: parseDeviceRegisteredJsonText,
     signal,
   });
   return parseDeviceRegisteredDto(body);
@@ -198,6 +204,8 @@ export async function recoverDeviceBySerialApi(
     method: 'GET',
     workspaceId: ctx.workspaceId,
     session: ctx.session,
+    // Đọc từ JSON text thô để giữ nguyên độ chính xác số của `items[*].capabilities[*].safeValue`.
+    parseResponseText: parseDeviceRecoveryPageJsonText,
     signal,
   });
   return parseDeviceRecoveryPageDto(body);

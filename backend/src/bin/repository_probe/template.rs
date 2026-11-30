@@ -263,7 +263,18 @@ impl TemplateProbe<'_> {
         let mut changed = cloned.draft.draft().clone();
         changed.name = format!("TEMPLATE_PROBE_CHANGED:{}", self.config.run_id);
         changed.description = Some("Root changed after immutable v1".into());
-        changed.streams[0].maximum = Some(150.0);
+        // PostgreSQL sắp xếp stream theo khóa; chỉ cập nhật stream số để giữ fixture hợp lệ.
+        let Some(temperature) = changed
+            .streams
+            .iter_mut()
+            .find(|stream| stream.key == "temperature")
+        else {
+            return Err(ApplicationError::Conflict);
+        };
+        if temperature.data_type != StreamType::Number {
+            return Err(ApplicationError::Conflict);
+        }
+        temperature.maximum = Some(150.0);
         let updated = self
             .first
             .replace(

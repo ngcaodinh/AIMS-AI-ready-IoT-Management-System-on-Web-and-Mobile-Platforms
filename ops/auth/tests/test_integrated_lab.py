@@ -1,7 +1,9 @@
 """Kiểm tra ACL, identity runtime và ownership của runner integrated lab."""
 
 import os
+import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -246,6 +248,161 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
         self.assertEqual(environment['CARGO_NET_OFFLINE'], 'true')
         self.assertIn('PATH', environment)
         self.assertNotIn('not-forwarded', environment['PATH'])
+
+
+class DisposableDatabaseCancellationTests(unittest.TestCase):
+    """Xác nhận checkpoint dùng fake Docker và cleanup theo đúng ownership."""
+
+    def _run_cancelled_context(self, cancel_at=None, pass_predicate=True):
+        """Chạy disposable context với adapter giả, trả các phase và bằng chứng remove."""
+        run_id = uuid4()
+        container_id = 'a' * 64
+        image_id = 'sha256:' + 'b' * 64
+        cancellation = threading.Event()
+        phases = []
+        cleanup = []
+        journals = []
+        result = {'error': None, 'yielded': False}
+
+        def record_phase(name):
+            """Ghi phase start và phát cancel đúng barrier được chọn."""
+            phases.append(name)
+            if cancel_at == name:
+                cancellation.set()
+
+        def fake_inspect_lab():
+            """Thay inspection local bằng phase có thể cancel, không kết nối Docker."""
+            record_phase('inspect')
+
+        def fake_bootstrap(*args, **kwargs):
+            """Mô phỏng bootstrap như một phase nguyên tử trước checkpoint kế tiếp."""
+            record_phase('bootstrap')
+
+        def fake_apply():
+            """Mô phỏng migration apply đã settle trước khi checkpoint dừng phase kế tiếp."""
+            record_phase('apply')
+
+        def fake_restrict(database):
+            """Mô phỏng revoke default trên DB disposable trước checkpoint trước yield."""
+            record_phase('restrict')
+
+        def fake_retain_journal(journal_run_id, journal_custody):
+            """Ghi nhận journal ownership mà không tạo file hoặc tài nguyên host trong test."""
+            journals.append((journal_run_id, dict(journal_custody)))
+
+        def fake_docker(*args, **kwargs):
+            """Giả lập Docker command và trả metadata chỉ đúng run/container hiện tại."""
+            command = args[0]
+            if command == 'create':
+                record_phase('create')
+                if cancel_at == 'create-unconfirmed':
+                    cancellation.set()
+                    raise subprocess.TimeoutExpired('docker create', 120)
+                return SimpleNamespace(returncode=0, stdout=container_id)
+            if command == 'start':
+                record_phase('start')
+                return SimpleNamespace(returncode=0, stdout='')
+            if command == 'exec' and 'pg_isready' in args:
+                record_phase('readiness')
+                return SimpleNamespace(returncode=1 if cancellation.is_set() else 0, stdout='')
+            if command == 'inspect':
+                format_value = args[args.index('--format') + 1]
+                if format_value.startswith('{{.Id}}|'):
+                    cleanup.append('ownership-inspect')
+                    metadata = '|'.join((
+                        container_id, integrated.launcher.lab.PURPOSE, str(run_id), 'none', '{}', 'postgres',
+                    ))
+                    return SimpleNamespace(returncode=0, stdout=metadata)
+                if format_value == '{{.Image}}':
+                    cleanup.append('image-readback')
+                    return SimpleNamespace(returncode=0, stdout=image_id)
+                if integrated.RUN_LABEL in format_value:
+                    record_phase('ownership')
+                    return SimpleNamespace(returncode=0, stdout=str(run_id))
+            if command == 'image':
+                cleanup.append('expected-image')
+                return SimpleNamespace(returncode=0, stdout=image_id)
+            if command == 'rm':
+                cleanup.append('remove')
+                return SimpleNamespace(returncode=0, stdout='')
+            if command == 'ps':
+                cleanup.append('absence-readback')
+                return SimpleNamespace(returncode=0, stdout='')
+            raise AssertionError('unexpected fake Docker operation')
+
+        database = integrated.launcher.lab
+        custody = {'runtimeTouched': False, 'safeToRemove': False}
+        with (
+            patch.object(database, 'CONTAINER', 'legacy-container'),
+            patch.object(database, 'docker', side_effect=fake_docker),
+            patch.object(database, 'inspect_lab', side_effect=fake_inspect_lab),
+            patch.object(database, 'bootstrap_database', side_effect=fake_bootstrap),
+            patch.object(integrated.launcher.repository.platform, 'apply', side_effect=fake_apply),
+            patch.object(integrated, 'restrict_disposable_public_defaults', side_effect=fake_restrict),
+            patch.object(integrated, '_retain_ownership_journal', side_effect=fake_retain_journal),
+            patch.dict(integrated.os.environ, {'AO_SESSION_ID': 'session-test'}),
+        ):
+            if cancel_at == 'before-create':
+                cancellation.set()
+            try:
+                if pass_predicate:
+                    context = integrated.disposable_database(
+                        run_id, custody, cancel_requested=cancellation.is_set,
+                    )
+                else:
+                    context = integrated.disposable_database(run_id, custody)
+                with context:
+                    result['yielded'] = True
+                    phases.append('yield')
+            except RuntimeError as error:
+                result['error'] = str(error)
+        return {'phases': phases, 'cleanup': cleanup, 'journals': journals, 'result': result, 'custody': custody,
+                'containerId': container_id, 'runId': run_id}
+
+    def test_cancel_checkpoints_stop_before_next_startup_phase_and_verify_owned_removal(self):
+        """Mỗi cancel barrier ngăn phase kế tiếp và chỉ ACK sau cleanup full-ID verified."""
+        expected_phases = {
+            'before-create': [],
+            'create': ['create'],
+            'inspect': ['create', 'inspect'],
+            'ownership': ['create', 'inspect', 'ownership'],
+            'start': ['create', 'inspect', 'ownership', 'start'],
+            'readiness': ['create', 'inspect', 'ownership', 'start', 'readiness'],
+            'bootstrap': ['create', 'inspect', 'ownership', 'start', 'readiness', 'bootstrap'],
+            'apply': ['create', 'inspect', 'ownership', 'start', 'readiness', 'bootstrap', 'apply'],
+            'restrict': ['create', 'inspect', 'ownership', 'start', 'readiness', 'bootstrap', 'apply', 'restrict'],
+        }
+        for cancel_at, expected in expected_phases.items():
+            with self.subTest(cancel_at=cancel_at):
+                result = self._run_cancelled_context(cancel_at=cancel_at)
+                self.assertEqual(result['result']['error'], 'INTEGRATED_LAB_CANCELLED')
+                self.assertFalse(result['result']['yielded'])
+                self.assertEqual(result['phases'], expected)
+                if cancel_at == 'before-create':
+                    self.assertEqual(result['cleanup'], [])
+                else:
+                    self.assertEqual(result['cleanup'][-2:], ['remove', 'absence-readback'])
+                    self.assertEqual(result['custody']['containerId'], result['containerId'])
+
+    def test_optional_cancel_predicate_preserves_existing_disposable_caller(self):
+        """Caller cũ không truyền predicate vẫn hoàn tất context và xóa owned container."""
+        result = self._run_cancelled_context(pass_predicate=False)
+        self.assertIsNone(result['result']['error'])
+        self.assertTrue(result['result']['yielded'])
+        self.assertEqual(result['phases'], [
+            'create', 'inspect', 'ownership', 'start', 'readiness', 'bootstrap', 'apply', 'restrict', 'yield',
+        ])
+        self.assertEqual(result['cleanup'][-2:], ['remove', 'absence-readback'])
+
+    def test_ambiguous_create_retains_journal_without_guessing_container_identity(self):
+        """Create timeout giữ journal run-owned, không thử remove khi full ID chưa được xác nhận."""
+        result = self._run_cancelled_context(cancel_at='create-unconfirmed')
+        self.assertEqual(result['result']['error'], 'INTEGRATED_LAB_CREATE_UNCONFIRMED')
+        self.assertEqual(result['phases'], ['create'])
+        self.assertEqual(result['cleanup'], [])
+        self.assertEqual(len(result['journals']), 1)
+        self.assertEqual(result['journals'][0][0], result['runId'])
+        self.assertIsNone(result['journals'][0][1].get('containerId'))
 
 
 if __name__ == '__main__':

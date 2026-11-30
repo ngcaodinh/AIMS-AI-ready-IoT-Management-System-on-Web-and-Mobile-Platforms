@@ -449,15 +449,21 @@ def _remove_owned_container(database, identity, run_id):
 
 
 @contextmanager
-def disposable_database(run_id, custody):
+def disposable_database(run_id, custody, cancel_requested=None):
     """Tạo PostgreSQL mới, network-isolated và có nhãn; không kết nối/reset DB dùng chung.
 
     Param: run_id, custody — provenance và trạng thái cleanup thuộc runner.
+    Param: cancel_requested — predicate trusted của owner; None giữ behavior cũ, chỉ kiểm tra giữa các phase đã settle.
     Output: database handle chỉ trong vòng đời context manager.
     Errors: dừng nếu startup, ownership hoặc cleanup verification thất bại; giữ journal khi cần.
     Side effects: tạo/xóa đúng container dùng tmpfs và network=none.
     """
     database = launcher.lab
+
+    def ensure_not_cancelled():
+        """Dừng trước phase kế tiếp sau khi STOP/EOF settle, để finally giữ quyền cleanup."""
+        if cancel_requested is not None and cancel_requested():
+            raise RuntimeError('INTEGRATED_LAB_CANCELLED')
     startup = (f'initdb -D {database.DATA_DIRECTORY} -U {database.ADMIN} --auth-local=trust '
                f'--auth-host=reject --locale=C --encoding=UTF8 && exec postgres -D {database.DATA_DIRECTORY} '
                '-c listen_addresses=\'\' -c unix_socket_directories=/tmp')
@@ -472,29 +478,49 @@ def disposable_database(run_id, custody):
     ao_session_id = os.environ.get('AO_SESSION_ID', '')
     if re.fullmatch(r'[A-Za-z0-9._-]{1,100}', ao_session_id):
         arguments[1:1] = ['--label', 'ao.session=' + ao_session_id]
-    identity = database.docker(*arguments).stdout.strip()
+    ensure_not_cancelled()
+    try:
+        identity = database.docker(*arguments).stdout.strip()
+    except (AttributeError, OSError, RuntimeError, subprocess.SubprocessError):
+        _retain_ownership_journal(run_id, custody)
+        raise RuntimeError('INTEGRATED_LAB_CREATE_UNCONFIRMED') from None
     if not re.fullmatch(r'[0-9a-f]{64}', identity):
-        raise RuntimeError('INTEGRATED_LAB_CONTAINER_ID')
+        _retain_ownership_journal(run_id, custody)
+        raise RuntimeError('INTEGRATED_LAB_CREATE_UNCONFIRMED')
     custody['containerId'] = identity
     database.CONTAINER = identity
     try:
+        # Sau create, full ID đã được ghim và mọi lỗi tiếp theo đi qua finally có kiểm ownership.
+        ensure_not_cancelled()
         database.inspect_lab()
+        ensure_not_cancelled()
         ownership = database.docker(
             'inspect', identity, '--format', '{{index .Config.Labels "' + RUN_LABEL + '"}}'
         ).stdout.strip()
         if ownership != str(run_id):
             raise RuntimeError('INTEGRATED_LAB_CONTAINER_OWNERSHIP')
+        ensure_not_cancelled()
         database.docker('start', identity)
         deadline = time.monotonic() + 45
-        while database.docker(
+        while True:
+            ensure_not_cancelled()
+            ready = database.docker(
                 'exec', identity, 'pg_isready', '-q', '-h', '/tmp', '-U', database.ADMIN,
-                check=False).returncode:
+                check=False).returncode
+            ensure_not_cancelled()
+            if not ready:
+                break
             if time.monotonic() >= deadline:
                 raise RuntimeError('INTEGRATED_LAB_DATABASE_START')
             time.sleep(0.5)
+            ensure_not_cancelled()
+        ensure_not_cancelled()
         database.bootstrap_database(DATABASE)
+        ensure_not_cancelled()
         launcher.repository.platform.apply()
+        ensure_not_cancelled()
         restrict_disposable_public_defaults(database)
+        ensure_not_cancelled()
         yield database
     finally:
         if custody.get('safeToRemove') or not custody.get('runtimeTouched'):

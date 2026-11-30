@@ -54,6 +54,7 @@ class ControlledInput:
         self.release_stop = threading.Event()
         self.command_done = threading.Event()
         self.packet_pending = True
+        self.return_eof = False
 
     def readline(self, limit):
         """Trả packet đầu tiên, sau đó đợi STOP mà không đụng pipe của máy."""
@@ -62,7 +63,7 @@ class ControlledInput:
             return self.packet[:limit]
         self.release_stop.wait(2)
         self.command_done.set()
-        return b'STOP\n' if self.release_stop.is_set() else b''
+        return (b'' if self.return_eof else b'STOP\n') if self.release_stop.is_set() else b''
 
 
 class EventBuffer(io.StringIO):
@@ -83,24 +84,37 @@ class EventBuffer(io.StringIO):
 class DisposableAuthLogoutFixtureTests(unittest.TestCase):
     """Xác minh opt-in, custody, cleanup readback và terminal protocol của fixture."""
 
-    def _run_main(self, disposable=False, fail_before_ready=False, cleanup_variant='valid'):
+    def _run_main(self, disposable=False, fail_before_ready=False, cleanup_variant='valid',
+                  cancel_during_setup=False, stop_before_ready=False, eof_during_setup=False):
         """Chạy main qua Docker/SQL/process giả và trả về evidence cục bộ đã capture."""
         events = []
         raw = ControlledInput()
+        raw.return_eof = eof_during_setup
         output = EventBuffer(events)
         fake_process = FakeProcess()
         custody_records = []
         threads = []
         module = ModuleType('run_integrated_lab')
+        stop_lab_mock = MagicMock()
 
         @contextmanager
-        def fake_disposable_database(run_id, custody):
+        def fake_disposable_database(run_id, custody, cancel_requested=None):
             """Giả lập ownership context; success xóa, runtime chưa chứng minh thì giữ custody."""
             events.append('container-created')
             custody['containerId'] = OWNED_CONTAINER_ID
             custody_records.append(custody)
             fixture.launcher.lab.CONTAINER = OWNED_CONTAINER_ID
             try:
+                if cancel_during_setup:
+                    raw.release_stop.set()
+                    if not raw.command_done.wait(2):
+                        raise RuntimeError('synthetic startup cancellation barrier failed')
+                    control = fixture.launcher.start_lab.__self__
+                    if not control.stopping.wait(2):
+                        raise RuntimeError('synthetic stop latch barrier failed')
+                    events.append('startup-cancelled')
+                    if cancel_requested is None or not cancel_requested():
+                        raise RuntimeError('synthetic cancellation was not observable')
                 yield fixture.launcher.lab
             finally:
                 if custody.get('safeToRemove') or not custody.get('runtimeTouched'):
@@ -112,6 +126,13 @@ class DisposableAuthLogoutFixtureTests(unittest.TestCase):
 
         def fake_start_backend(config, pool_budget=False):
             """Trả child giả terminal, không mở backend hoặc DB."""
+            if stop_before_ready:
+                raw.release_stop.set()
+                if not raw.command_done.wait(2):
+                    raise RuntimeError('synthetic pre-ready cancellation barrier failed')
+                control = fixture.launcher.start_lab.__self__
+                if not control.stopping.wait(2):
+                    raise RuntimeError('synthetic pre-ready stop latch barrier failed')
             return fake_process
 
         def fake_run(verify, port, operation_holders=None):
@@ -122,6 +143,8 @@ class DisposableAuthLogoutFixtureTests(unittest.TestCase):
                 raw.release_stop.set()
                 raise RuntimeError('synthetic startup failure')
             fixture.launcher.start_lab(synthetic_config())
+            if stop_before_ready:
+                return
             raw.release_stop.set()
             if not control.stopping.wait(2):
                 raise RuntimeError('synthetic stop timeout')
@@ -164,7 +187,7 @@ class DisposableAuthLogoutFixtureTests(unittest.TestCase):
             patch.dict(fixture.os.environ, {'AO_SESSION_ID': 'session-177'}),
             patch.dict(sys.modules, {'run_integrated_lab': fake_module}),
             patch.object(fixture.launcher, 'start_lab', fake_start_backend),
-            patch.object(fixture.launcher, 'stop_lab'),
+            patch.object(fixture.launcher, 'stop_lab', stop_lab_mock),
             patch.object(fixture.launcher, 'run', fake_run),
             patch.object(fixture.launcher.lab, 'sql', fake_sql),
             patch.object(fixture.launcher.lab, 'CONTAINER', 'legacy-container'),
@@ -188,6 +211,7 @@ class DisposableAuthLogoutFixtureTests(unittest.TestCase):
             'containerAfter': container_after,
             'commandDone': command_done,
             'threadsAlive': [thread.is_alive() for thread in threads],
+            'stopCalls': stop_lab_mock.call_count,
         }
 
     def test_unknown_flag_and_invalid_session_label_fail_before_packet_or_docker(self):
@@ -248,6 +272,48 @@ class DisposableAuthLogoutFixtureTests(unittest.TestCase):
                 self.assertFalse(result['custody']['safeToRemove'])
                 self.assertIn('custody-preserved', result['events'])
                 self.assertNotIn('stopped', result['events'])
+
+
+    def test_stop_during_disposable_setup_skips_runtime_and_removes_only_owned_database(self):
+        """STOP during setup wins runtime admission; no READY/STOPPED is fabricated."""
+        result = self._run_main(disposable=True, cancel_during_setup=True)
+        self.assertIsNotNone(result['error'])
+        self.assertFalse(result['custody']['runtimeTouched'])
+        self.assertFalse(result['custody']['safeToRemove'])
+        self.assertEqual(result['containerAfter'], 'legacy-container')
+        self.assertEqual(result['events'], [
+            'container-created', 'startup-cancelled', 'container-removed',
+        ])
+        self.assertEqual(result['frames'], [])
+        self.assertFalse(any(result['threadsAlive']))
+
+    def test_eof_during_disposable_setup_skips_runtime_and_removes_only_owned_database(self):
+        """EOF during setup follows the STOP admission path without fabricating protocol success."""
+        result = self._run_main(disposable=True, cancel_during_setup=True, eof_during_setup=True)
+        self.assertIsNotNone(result['error'])
+        self.assertFalse(result['custody']['runtimeTouched'])
+        self.assertFalse(result['custody']['safeToRemove'])
+        self.assertEqual(result['containerAfter'], 'legacy-container')
+        self.assertEqual(result['events'], [
+            'container-created', 'startup-cancelled', 'container-removed',
+        ])
+        self.assertEqual(result['frames'], [])
+        self.assertFalse(any(result['threadsAlive']))
+
+    def test_stop_after_runtime_claim_before_ready_uses_real_cleanup_receipt(self):
+        """STOP after runtime claim before READY emits STOPPED only after proven cleanup."""
+        result = self._run_main(disposable=True, stop_before_ready=True)
+        self.assertIsNone(result['error'])
+        self.assertTrue(result['custody']['runtimeTouched'])
+        self.assertTrue(result['custody']['safeToRemove'])
+        self.assertEqual([frame['kind'] for frame in result['frames']], ['STOPPED'])
+        self.assertEqual(set(result['frames'][0]['cleanup']), set(CLEANUP_KEYS))
+        self.assertEqual(result['events'], [
+            'container-created', 'launcher-run', 'readback', 'port-released', 'container-removed', 'stopped',
+        ])
+        self.assertEqual(result['containerAfter'], 'legacy-container')
+        self.assertEqual(result['stopCalls'], 1)
+        self.assertFalse(any(result['threadsAlive']))
 
 
 if __name__ == '__main__':

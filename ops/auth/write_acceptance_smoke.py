@@ -545,7 +545,19 @@ def _validate_device_conflict(status, value):
 
 def _validate_registered_device(value, workspace_id, owner_id, template_version_id,
                                 serial, expected_capabilities, include_next_step):
-    """Kiểm DTO register/recovery đầy đủ theo pin, owner, scope, trạng thái và JSON types."""
+    """Kiểm DTO register/recovery và từ chối ID sai kiểu trước khi parse UUID.
+
+    Input
+    Param: value — DTO HTTP cần xác thực đầy đủ trước khi dùng trong oracle.
+    Param: workspace_id — workspace run-owned dùng để kiểm tra cô lập.
+    Param: owner_id — actor run-owned phải là chủ sở hữu thiết bị.
+    Param: template_version_id — version run-owned được pin trên response.
+    Param: serial — serial synthetic đã chọn cho request hiện hành.
+    Param: expected_capabilities — tập capability đã đọc từ fixture PostgreSQL.
+    Param: include_next_step — yêu cầu trường đăng ký chỉ có trong response tạo mới.
+    Output: UUID thiết bị canonical sau khi mọi ID response là chuỗi hợp lệ.
+    Errors: RuntimeError marker cố định khi shape, kiểu, identity hoặc trạng thái sai.
+    """
     fields = {
         "id", "workspaceId", "ownerId", "templateVersionId", "serial", "name", "model",
         "room", "tags", "lifecycle", "connectivity", "lastSeen", "firmwareVersion",
@@ -558,6 +570,8 @@ def _validate_registered_device(value, workspace_id, owner_id, template_version_
         if not isinstance(value, dict) or set(value) != fields:
             raise ValueError
         identity_fields = ("id", "workspaceId", "ownerId", "templateVersionId")
+        if any(type(value[key]) is not str for key in identity_fields):
+            raise ValueError
         identities = {key: str(UUID(value[key])) for key in identity_fields}
         if any(identities[key] != value[key] for key in identity_fields):
             raise ValueError
@@ -1050,7 +1064,7 @@ def run_device_acceptance_smoke(database, database_name, backend_url, opener,
     Param: fixture_password, fixture — actor Admin, hai scope và version do run sở hữu.
     Param: login, http_json — helper đăng nhập và HTTP bounded dùng chung integrated runner.
     Output: status, field error, race outcomes, recovery và receipt counts/hash đã lọc.
-    Errors: RuntimeError marker cố định nếu scope, 201/409, DB atomicity hoặc DTO sai.
+    Errors: RuntimeError marker cố định sau snapshot nếu scope HTTP/DTO hoặc 201/409 sai.
     Side effects: chỉ gửi request tổng hợp tới disposable API; readback SQL luôn chỉ đọc.
     """
     try:
@@ -1120,6 +1134,7 @@ def run_device_acceptance_smoke(database, database_name, backend_url, opener,
             expected_error_code="VALIDATION_ERROR",
         )
     except RuntimeError as failure:
+        # Giữ lỗi HTTP đã lọc lại đến khi observer xác nhận trạng thái DB sau request.
         scope_failure = failure
     after_scope = read_projection()
     assert_device_projection_unchanged(before_scope, after_scope)
@@ -1169,6 +1184,9 @@ def run_device_acceptance_smoke(database, database_name, backend_url, opener,
             raise ValueError
         created = next(value for status, value in race_responses if status == 201)
         conflict = next(value for status, value in race_responses if status == 409)
+        # Kiểm kiểu tại response boundary để UUID không phát AttributeError cho số/null.
+        if not isinstance(created, dict) or type(created.get("id")) is not str:
+            raise ValueError
         expected_capabilities = _assert_device_race_projection(
             after_race, workspace_id, secondary_workspace_id, actor_id,
             template_version_id, serial, str(UUID(created["id"])),

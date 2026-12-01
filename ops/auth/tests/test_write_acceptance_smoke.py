@@ -3,6 +3,7 @@
 import json
 import sys
 import threading
+import urllib.error
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -852,6 +853,145 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "Synthetic-only-Password-42!", str(actor_id),
             "WRITE_ACCEPTANCE_TEMPLATE_ADMIN",
         )
+
+    def test_device_runner_rejects_numeric_winner_ids_before_uuid_parsing(self):
+        """ID winner numeric phải dừng bằng marker cố định tại cả ranh giới DTO và race."""
+        workspace_id, secondary_id, actor_id, version_id = (uuid4() for _ in range(4))
+        capabilities = [{
+            "streamKey": "fan", "commandType": "SET_VALUE", "safeValue": False,
+        }]
+        empty_projection = {
+            "scopeCounts": [
+                {"workspaceId": str(workspace_id), "deviceCount": 0},
+                {"workspaceId": str(secondary_id), "deviceCount": 0},
+            ],
+            "devices": [], "runtimes": [], "actuators": [],
+            "capabilities": capabilities, "auditEvents": [],
+        }
+        serial = "INT0508-DEVICE-0123456789abcdef"
+        registered_dto = {
+            "id": 123,
+            "workspaceId": str(workspace_id),
+            "ownerId": str(actor_id),
+            "templateVersionId": str(version_id),
+            "serial": serial,
+            "name": "Synthetic device acceptance race",
+            "model": "G1_TEST_MODEL",
+            "room": None,
+            "tags": [],
+            "lifecycle": "REGISTERED",
+            "connectivity": "UNKNOWN",
+            "lastSeen": None,
+            "firmwareVersion": None,
+            "firmwareDigest": None,
+            "hardwareRevision": None,
+            "credentialStatus": "PROVISIONING",
+            "maintenance": "NONE",
+            "capabilities": [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}],
+            "revision": 1,
+            "createdAt": "2026-12-01T00:00:00Z",
+            "updatedAt": "2026-12-01T00:00:00Z",
+            "nextStep": {"type": "SELECT_SETUP_METHOD", "methods": ["USB", "QR_BLE"]},
+        }
+        scope_error = {"error": {
+            "code": "VALIDATION_ERROR",
+            "message": "The request is invalid.",
+            "details": {"fieldErrors": [{"path": "/workspaceId", "code": "UNKNOWN"}]},
+            "correlationId": str(uuid4()),
+        }}
+        conflict = {"error": {
+            "code": "DEVICE_EXISTS",
+            "message": "A device with this serial already exists.",
+            "details": {},
+            "correlationId": str(uuid4()),
+        }}
+
+        def http_json(client, request, stage):
+            """Trả envelope scope hoặc hai kết quả race với ID winner cố ý sai kiểu."""
+            if stage == "WRITE_ACCEPTANCE_DEVICE_SCOPE":
+                return 422, scope_error
+            if stage == "WRITE_ACCEPTANCE_DEVICE_RACE_ONE":
+                return 201, registered_dto
+            return 409, conflict
+
+        first_client, second_client = object(), object()
+        database = SimpleNamespace()
+        read_projection = MagicMock(return_value=empty_projection)
+        fixture = {
+            "workspaceId": str(workspace_id),
+            "userWorkspaceId": str(secondary_id),
+            "adminUserId": str(actor_id),
+            "templateVersionId": str(version_id),
+            "deviceAcceptanceSerial": serial,
+            "adminEmail": "synthetic@example.invalid",
+        }
+        with patch.object(smoke, "read_device_database_projection", read_projection):
+            with self.assertRaisesRegex(
+                    RuntimeError, "^WRITE_ACCEPTANCE_DEVICE_RACE_OUTCOMES$"):
+                smoke.run_device_acceptance_smoke(
+                    database, "iot_platform_lab", "http://127.0.0.1:3000",
+                    first_client, "Synthetic-only-Password-42!", fixture,
+                    MagicMock(return_value="synthetic-bearer"), http_json,
+                    opener_factory=MagicMock(return_value=second_client),
+                )
+
+        self.assertEqual(read_projection.call_count, 4)
+        self.assertEqual(type(registered_dto["id"]), int)
+        for field in ("id", "workspaceId", "ownerId", "templateVersionId"):
+            with self.subTest(dto_id_field=field):
+                invalid_dto = {**registered_dto, field: 123}
+                with self.assertRaisesRegex(
+                        RuntimeError, "^WRITE_ACCEPTANCE_DEVICE_RACE_DTO$"):
+                    smoke._validate_registered_device(
+                        invalid_dto, workspace_id, actor_id, version_id,
+                        serial, registered_dto["capabilities"], include_next_step=True,
+                    )
+
+    def test_device_scope_error_body_timeout_still_reads_post_request_snapshot(self):
+        """Timeout khi đọc HTTPError 422 vẫn phải kiểm tra snapshot DB sau request."""
+        workspace_id, secondary_id, actor_id, version_id = (uuid4() for _ in range(4))
+        serial = "INT0508-DEVICE-0123456789abcdef"
+        empty_projection = {
+            "scopeCounts": [
+                {"workspaceId": str(workspace_id), "deviceCount": 0},
+                {"workspaceId": str(secondary_id), "deviceCount": 0},
+            ],
+            "devices": [], "runtimes": [], "actuators": [], "auditEvents": [],
+            "capabilities": [{
+                "streamKey": "fan", "commandType": "SET_VALUE", "safeValue": False,
+            }],
+        }
+        response_error = urllib.error.HTTPError(
+            "http://127.0.0.1:3000/api/v1/devices", 422, "synthetic response", {},
+            SimpleNamespace(close=MagicMock()),
+        )
+        response_error.read = MagicMock(side_effect=TimeoutError("synthetic body timeout"))
+        opener = SimpleNamespace(open=MagicMock(side_effect=response_error))
+        first_client, second_client = object(), object()
+        database = SimpleNamespace()
+        read_projection = MagicMock(side_effect=[empty_projection, empty_projection])
+        fixture = {
+            "workspaceId": str(workspace_id),
+            "userWorkspaceId": str(secondary_id),
+            "adminUserId": str(actor_id),
+            "templateVersionId": str(version_id),
+            "deviceAcceptanceSerial": serial,
+            "adminEmail": "synthetic@example.invalid",
+        }
+        with patch.object(smoke, "read_device_database_projection", read_projection):
+            with self.assertRaisesRegex(
+                    RuntimeError, "^WRITE_ACCEPTANCE_DEVICE_SCOPE_UNAVAILABLE$"):
+                smoke.run_device_acceptance_smoke(
+                    database, "iot_platform_lab", "http://127.0.0.1:3000",
+                    opener, "Synthetic-only-Password-42!", fixture,
+                    MagicMock(return_value="synthetic-bearer"),
+                    integrated._denial_http_json,
+                    opener_factory=MagicMock(return_value=second_client),
+                )
+
+        self.assertEqual(response_error.read.call_count, 1)
+        self.assertEqual(read_projection.call_count, 2)
+        self.assertEqual(read_projection.call_args_list[0].args[0], database)
 
     def test_device_runner_rejects_scope_field_and_serializes_one_concurrent_registration(self):
         """Kiểm scope 422 không đổi DB rồi race hai client thành đúng một registration."""

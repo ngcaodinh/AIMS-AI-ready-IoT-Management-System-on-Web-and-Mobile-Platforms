@@ -733,12 +733,13 @@ def verify_fixture_http(backend_url, fixture_password, fixture):
 
 
 def _denial_http_json(opener, request, stage):
-    """Đọc một JSON loopback có giới hạn, không trả header hoặc body thô.
+    """Đọc JSON loopback có giới hạn và chuẩn hóa lỗi đọc body để caller vẫn dọn snapshot.
 
-    Param: opener, request — client bỏ proxy và request tới route cố định.
+    Param: opener — HTTP client bỏ proxy dùng riêng cho loopback lab.
+    Param: request — route và payload HTTP tổng hợp cần gửi.
     Param: stage — nhãn chẩn đoán cố định do caller chọn.
     Output: status HTTP và JSON đã parse, chỉ giữ trong bộ nhớ.
-    Errors: RuntimeError cố định, không chứa dữ liệu response.
+    Errors: RuntimeError cố định cho status, body hoặc lỗi transport, không chứa dữ liệu response.
     """
     body = b''
     try:
@@ -747,8 +748,13 @@ def _denial_http_json(opener, request, stage):
             body = response.read(65_537)
     except urllib.error.HTTPError as error:
         status = error.code
-        body = error.read(65_537)
-        error.close()
+        # Lỗi đọc phát sinh bên trong nhánh HTTPError nên cần chuẩn hóa tại đây trước khi caller snapshot.
+        try:
+            body = error.read(65_537)
+        except (OSError, TimeoutError):
+            raise RuntimeError(stage + '_UNAVAILABLE') from None
+        finally:
+            error.close()
     except (urllib.error.URLError, OSError, TimeoutError):
         raise RuntimeError(stage + '_UNAVAILABLE') from None
     if len(body) > 65_536:

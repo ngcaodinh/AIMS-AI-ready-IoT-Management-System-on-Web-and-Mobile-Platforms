@@ -8,6 +8,7 @@ import queue
 import re
 import secrets
 import subprocess
+import tempfile
 from threading import Thread
 import time
 import uuid
@@ -40,6 +41,9 @@ class LifecycleLab:
         self.admin_password = secrets.token_hex(24)
         self.events = queue.Queue()
         self.connect_counts = Counter()
+        self.run_label = f"aims.presence.run={self.name}"
+        self.receipt = None
+        self.container_id = None
         self.broker = None
         self.clients = []
 
@@ -52,7 +56,7 @@ class LifecycleLab:
         finally:
             self.events.put(None)
 
-    # Khởi tạo Dynamic Security trong tmpfs rồi chờ broker mở listener cô lập.
+    # Ghi nhận ownership trước create, rồi chờ broker trong container đã có ID.
     def start(self):
         # Truyền mật khẩu qua stdin. Shell chỉ mở rộng biến bên trong container.
         bootstrap = (
@@ -62,14 +66,30 @@ class LifecycleLab:
             'exec mosquitto -c /presence.conf'
         )
         label = os.environ.get("AO_SESSION_ID") or "presence-lifecycle-local"
-        self.broker = subprocess.Popen(
-            ["docker", "run", "--rm", "-i", "--name", self.name,
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="presence-lifecycle-",
+                                         suffix=".json", delete=False) as receipt:
+            json.dump({"containerName": self.name, "sessionLabel": f"ao.session={label}",
+                       "runLabel": self.run_label}, receipt)
+        self.receipt = Path(receipt.name)
+
+        # Create là thao tác duy nhất có thể sinh container. Start chỉ nhận ID đã tồn tại.
+        created = subprocess.run(
+            ["docker", "create", "--rm", "-i", "--name", self.name,
              "--pull", "never", "--network", "none", "--label", f"ao.session={label}",
+             "--label", self.run_label,
              "--read-only", "--cap-drop", "ALL", "--user", "1883:1883",
              "--tmpfs", "/mosquitto/data:rw,noexec,nosuid,nodev,uid=1883,gid=1883,mode=0700",
              "--tmpfs", "/mosquitto/log:rw,noexec,nosuid,nodev,uid=1883,gid=1883,mode=0700",
              "--mount", f"type=bind,src={PROFILE},dst=/presence.conf,readonly",
              "--entrypoint", "/bin/sh", IMAGE, "-c", bootstrap],
+            capture_output=True, check=True, text=True, timeout=TIMEOUT,
+        )
+        container_id = created.stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            raise RuntimeError("Docker create did not return a full container ID")
+        self.container_id = container_id
+        self.broker = subprocess.Popen(
+            ["docker", "start", "-ai", self.container_id],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         Thread(target=self.read_events, daemon=True).start()
@@ -170,29 +190,53 @@ class LifecycleLab:
         if result.returncode != 5:
             raise RuntimeError(f"{CLIENT_A}: expected CONNACK 5, client exited {result.returncode}")
 
-    # Dọn container của lượt chạy và xác nhận nó đã biến mất, kể cả khi test lỗi.
-    def close(self):
-        try:
-            subprocess.run(["docker", "rm", "-fv", self.name], capture_output=True, timeout=TIMEOUT)
-            remaining = subprocess.run(
-                ["docker", "ps", "-a", "--filter", f"name=^/{self.name}$", "--format", "{{.Names}}"],
-                capture_output=True, check=True, timeout=TIMEOUT,
-            )
-            if remaining.stdout.strip():
-                raise RuntimeError("Lifecycle container cleanup failed")
-        finally:
-            for process in [*self.clients, self.broker]:
-                if process is None:
-                    continue
+    # Đọc ID đầy đủ của container (kể cả đã dừng) khớp toàn bộ filters của Docker.
+    def container_ids(self, *filters):
+        command = ["docker", "ps", "-aq", "--no-trunc"]
+        for condition in filters:
+            command.extend(["--filter", condition])
+        result = subprocess.run(command, capture_output=True, check=True, text=True, timeout=TIMEOUT)
+        return result.stdout.split()
+
+    # Đóng stdin và thu hồi các tiến trình client/attach trong thời hạn hữu hạn.
+    def reap_processes(self):
+        for process in [*self.clients, self.broker]:
+            if process is None:
+                continue
+            try:
+                if not process.stdin.closed:
+                    process.stdin.close()
+            finally:
                 try:
-                    if not process.stdin.closed:
-                        process.stdin.close()
-                finally:
-                    try:
-                        process.wait(timeout=TIMEOUT)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=TIMEOUT)
+                    process.wait(timeout=TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=TIMEOUT)
+
+    # Xóa theo ID thuộc lượt chạy. Chỉ xóa receipt khi đã xác nhận container vắng mặt.
+    def close(self):
+        if self.receipt is None:
+            return
+        try:
+            try:
+                if self.container_id is None:
+                    # Mất phản hồi create: chỉ nhận đúng một ID khớp tên và nhãn riêng.
+                    # Danh sách rỗng chưa chứng minh daemon đã ngừng xử lý create.
+                    candidates = self.container_ids(f"name=^/{self.name}$", f"label={self.run_label}")
+                    if len(candidates) != 1 or not re.fullmatch(r"[0-9a-f]{64}", candidates[0]):
+                        raise RuntimeError("Docker create outcome is unknown")
+                    self.container_id = candidates[0]
+                subprocess.run(["docker", "rm", "-fv", self.container_id], capture_output=True, timeout=TIMEOUT)
+            finally:
+                self.reap_processes()
+
+            # Sau khi thu hồi attach, start trễ cũng không thể tạo lại ID đã xóa.
+            if self.container_ids(f"id={self.container_id}"):
+                raise RuntimeError("Lifecycle container still exists")
+            self.receipt.unlink()
+            self.receipt = None
+        except (Exception, KeyboardInterrupt) as error:
+            raise RuntimeError(f"Lifecycle container cleanup unverified; receipt retained: {self.receipt}") from error
 
 
 # Chạy reconnect, rotate và revoke của A trong khi B giữ nguyên kết nối để đối chứng.

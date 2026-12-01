@@ -10,6 +10,11 @@ from uuid import UUID
 PROJECTION_FIELDS = (
     "templates", "streams", "enumValues", "capabilities", "versions", "auditSuccess",
 )
+AUDIT_SUCCESS_RESOURCE_BY_ACTION = {
+    "TEMPLATE_CREATED": "TEMPLATE",
+    "TEMPLATE_DRAFT_CHANGED": "TEMPLATE",
+    "TEMPLATE_PUBLISHED": "TEMPLATE_VERSION",
+}
 CREATE_STATUS_ALLOWLIST = frozenset((
     400, 401, 403, 404, 409, 412, 413, 415, 422, 428, 429, 500, 503,
 ))
@@ -117,27 +122,106 @@ SELECT jsonb_build_object(
           )
     ), '[]'::jsonb),
     'auditSuccess', COALESCE((
+        -- Resource identity là snapshot lịch sử, nên lọc theo tenant/actor/action, không tra bảng resource đang tồn tại.
         SELECT jsonb_agg(jsonb_build_object(
             'eventId', a.audit_event_id::text,
             'eventType', a.event_type,
-            'outcome', a.outcome,
+            'resourceType', a.resource_type,
             'resourceId', a.resource_id,
+            'outcome', a.outcome,
             'reasonCode', a.reason_code
         ) ORDER BY a.audit_event_id)
         FROM public.audit_events AS a
         WHERE a.workspace_id = :'workspace_id'::uuid
           AND a.actor_user_id = :'actor_id'::uuid
-          AND a.resource_type = 'TEMPLATE'
           AND a.outcome = 'SUCCESS'
           AND a.event_type IN ('TEMPLATE_CREATED', 'TEMPLATE_DRAFT_CHANGED', 'TEMPLATE_PUBLISHED')
-          AND a.resource_id IN (
-              SELECT t.template_id::text FROM public.templates AS t
-              WHERE t.workspace_id = :'workspace_id'::uuid
-                AND t.created_by_user_id = :'actor_id'::uuid
-          )
     ), '[]'::jsonb)
 )::text;
 COMMIT;"""
+
+
+def _canonical_json_bytes(value):
+    """Tuần tự hóa JSON ổn định để phép so sánh không gộp boolean với số.
+
+    Input
+    Param: value — JSON-compatible DTO or database projection held in memory.
+    Output: UTF-8 canonical bytes with sorted object keys and preserved array order.
+    Errors: TypeError or ValueError if the value cannot be represented as strict JSON.
+    """
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _json_bytes_equal(left, right):
+    """So sánh hai giá trị JSON theo bytes để giữ nguyên khác biệt kiểu và thứ tự mảng.
+
+    Input
+    Param: left, right — giá trị JSON cần đối chiếu sau chuẩn hóa key object.
+    Output: true chỉ khi serialization JSON xác định giống hệt nhau.
+    Errors: Giá trị không biểu diễn được thành JSON hợp lệ trả false để caller fail-closed.
+    """
+    try:
+        return _canonical_json_bytes(left) == _canonical_json_bytes(right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_audit_success_rows(rows):
+    """Kiểm action, resource và identity của audit success sau truy vấn scoped.
+
+    Input
+    Param: rows — hàng audit đã chọn theo workspace, actor, outcome và action allowlist.
+    Errors: ValueError khi action/resource lệch writer hoặc identity không phải UUID chuẩn.
+    """
+    expected_fields = {
+        "eventId", "eventType", "resourceType", "resourceId", "outcome", "reasonCode",
+    }
+    event_ids = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != expected_fields:
+            raise ValueError
+        event_type = row["eventType"]
+        if (not isinstance(event_type, str)
+                or AUDIT_SUCCESS_RESOURCE_BY_ACTION.get(event_type) != row["resourceType"]
+                or row["outcome"] != "SUCCESS"
+                or row["reasonCode"] is not None and not isinstance(row["reasonCode"], str)):
+            raise ValueError
+        try:
+            event_id = str(UUID(row["eventId"]))
+            resource_id = str(UUID(row["resourceId"]))
+        except (TypeError, ValueError):
+            raise ValueError from None
+        if (event_id != row["eventId"] or resource_id != row["resourceId"]
+                or event_id in event_ids):
+            raise ValueError
+        event_ids.add(event_id)
+
+
+def _assert_create_audit_present(projection, template_id):
+    """Xác minh audit CREATE dương làm đối chứng cho observer trước ca 422 đầu tiên.
+
+    Input
+    Param: projection — snapshot DB read-only ngay trước request âm đầu tiên.
+    Param: template_id — root UUID nhận từ DTO POST 201 đã được kiểm hợp đồng.
+    Errors: RuntimeError cố định nếu observer không thấy audit CREATE tương ứng.
+    """
+    try:
+        expected_id = str(UUID(str(template_id)))
+        audit_rows = projection["auditSuccess"]
+        if not any(
+                row["eventType"] == "TEMPLATE_CREATED"
+                and row["resourceType"] == "TEMPLATE"
+                and row["resourceId"] == expected_id
+                for row in audit_rows):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_AUDIT_BASELINE") from None
 
 
 def read_database_projection(database, database_name, workspace_id, actor_id):
@@ -147,8 +231,8 @@ def read_database_projection(database, database_name, workspace_id, actor_id):
     Param: database — handle owner của đúng container PostgreSQL disposable.
     Param: database_name — tên DB integrated lab đã cố định bởi runner, không lấy từ request.
     Param: workspace_id, actor_id — UUID synthetic dùng scope membership và root do run sở hữu.
-    Output: projection chuẩn hóa của root, child, version và audit success trong RAM.
-    Errors: RuntimeError cố định nếu container, database, role, transaction hoặc projection sai.
+    Output: projection chuẩn hóa của root, child, version và các action audit success trong RAM.
+    Errors: RuntimeError cố định nếu container, database, role, transaction, action/resource audit hoặc projection sai.
     Side effects: chỉ mở psql local qua Unix socket; không ghi dữ liệu hay cấp quyền mới.
     """
     try:
@@ -179,6 +263,7 @@ def read_database_projection(database, database_name, workspace_id, actor_id):
                 or any(not isinstance(value[field], list) for field in PROJECTION_FIELDS)
                 or any(not isinstance(row, dict) for field in PROJECTION_FIELDS for row in value[field])):
             raise ValueError
+        _validate_audit_success_rows(value["auditSuccess"])
     except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError):
         raise RuntimeError("WRITE_ACCEPTANCE_DB_ORACLE") from None
     return {field: value[field] for field in PROJECTION_FIELDS}
@@ -189,15 +274,13 @@ def projection_receipt(projection):
 
     Input
     Param: projection — các hàng đã được observer kiểm role/database/read-only.
-    Output: counts theo relation và SHA-256 chuẩn hóa; không chứa ID hay schema thô.
+    Output: counts theo relation và SHA-256 của JSON bytes chuẩn hóa có phân biệt type; không chứa ID hay schema thô.
     Errors: RuntimeError nếu thiếu relation hoặc projection không serialize được.
     """
     if not isinstance(projection, dict) or set(projection) != set(PROJECTION_FIELDS):
         raise RuntimeError("WRITE_ACCEPTANCE_DB_PROJECTION")
     try:
-        encoded = json.dumps(
-            projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-        ).encode("utf-8")
+        encoded = _canonical_json_bytes(projection)
         counts = {field: len(projection[field]) for field in PROJECTION_FIELDS}
     except (TypeError, ValueError):
         raise RuntimeError("WRITE_ACCEPTANCE_DB_PROJECTION") from None
@@ -209,9 +292,9 @@ def assert_projection_unchanged(before, after):
 
     Input
     Param: before, after — hai projection đầy đủ từ các psql read-only độc lập.
-    Errors: RuntimeError nếu rows, normalized schema, revision hoặc audit success khác nhau.
+    Errors: RuntimeError nếu JSON bytes khác nhau, kể cả boolean/số, rows, normalized schema, revision hoặc audit success.
     """
-    if before != after:
+    if not _json_bytes_equal(before, after):
         raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_DB_CHANGED")
 
 
@@ -289,7 +372,7 @@ def _request(http_json, opener, backend_url, path, method, token, workspace_id,
 
 def _validate_draft(value, workspace_id, expected_name, expected_streams=None,
                     expected_commands=None, stage="DRAFT"):
-    """Kiểm tra root DTO cần thiết để tạo baseline và chứng minh PATCH read-back.
+    """Kiểm tra root DTO và JSON types để tạo baseline, rồi xác nhận PATCH read-back.
 
     Input
     Param: value — DTO JSON từ POST hoặc GET thật.
@@ -297,7 +380,7 @@ def _validate_draft(value, workspace_id, expected_name, expected_streams=None,
     Param: expected_name, expected_streams, expected_commands — phần schema baseline cần giữ.
     Param: stage — nhãn lỗi nội bộ cố định.
     Output: UUID root và revision dương của draft DRAFT trong workspace đã chọn.
-    Errors: RuntimeError nếu status shape, metadata hoặc typed schema lệch contract.
+    Errors: RuntimeError nếu status shape, metadata, schemaVersion hoặc typed schema lệch contract.
     """
     marker = "WRITE_ACCEPTANCE_TEMPLATE_" + re.sub(r"[^A-Z0-9_]", "", stage)
     try:
@@ -306,6 +389,7 @@ def _validate_draft(value, workspace_id, expected_name, expected_streams=None,
         template_id = str(UUID(value["id"]))
         if (str(UUID(value["workspaceId"])) != str(UUID(str(workspace_id)))
                 or value["status"] != "DRAFT"
+                or type(value["schemaVersion"]) is not int
                 or value["schemaVersion"] != 1
                 or not isinstance(value["revision"], int)
                 or isinstance(value["revision"], bool)
@@ -315,9 +399,11 @@ def _validate_draft(value, workspace_id, expected_name, expected_streams=None,
                 or not isinstance(value["streams"], list)
                 or not isinstance(value["commands"], list)):
             raise ValueError
-        if expected_streams is not None and value["streams"] != expected_streams:
+        if (expected_streams is not None
+                and not _json_bytes_equal(value["streams"], expected_streams)):
             raise ValueError
-        if expected_commands is not None and value["commands"] != expected_commands:
+        if (expected_commands is not None
+                and not _json_bytes_equal(value["commands"], expected_commands)):
             raise ValueError
     except (KeyError, TypeError, ValueError):
         raise RuntimeError(marker) from None
@@ -354,10 +440,8 @@ def _is_stream_order_only_mismatch(value, expected_streams):
             or not all(isinstance(stream, dict) for stream in actual_streams)):
         return False
     try:
-        actual = sorted(json.dumps(stream, sort_keys=True, separators=(",", ":"))
-                        for stream in actual_streams)
-        expected = sorted(json.dumps(stream, sort_keys=True, separators=(",", ":"))
-                          for stream in expected_streams)
+        actual = sorted(_canonical_json_bytes(stream) for stream in actual_streams)
+        expected = sorted(_canonical_json_bytes(stream) for stream in expected_streams)
     except (TypeError, ValueError):
         return False
     return actual == expected and actual_streams != expected_streams
@@ -365,7 +449,7 @@ def _is_stream_order_only_mismatch(value, expected_streams):
 
 def run_template_acceptance_smoke(database, database_name, backend_url, opener, fixture_password,
                                  fixture, login, http_json):
-    """Chạy ba ca HTTP 422 với observer DB độc lập trước/sau và receipt đã loại dữ liệu.
+    """Chạy ba ca HTTP 422 với observer độc lập, audit CREATE đối chứng và receipt đã loại dữ liệu.
 
     Input
     Param: database — container DB disposable có owner chỉ dùng cho psql read-only observer.
@@ -374,7 +458,7 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
     Param: fixture_password, fixture — actor/workspace synthetic đã được seed bởi Auth Lab.
     Param: login, http_json — login/session và decoder HTTP dùng chung của integrated runner.
     Output: status/path/code, revision bất biến, counts và hash; không chứa token, ID hoặc body.
-    Errors: RuntimeError cố định nếu API contract, read-back hay projection atomicity lệch.
+    Errors: RuntimeError cố định nếu API contract, audit đối chứng, read-back hay projection atomicity lệch.
     Side effects: tạo một draft hợp lệ để làm baseline trong DB disposable; container bị xóa ở caller.
     """
     try:
@@ -430,7 +514,7 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
         before_draft, workspace_id, baseline_name, baseline_streams,
         baseline_commands, "READ_BEFORE",
     )
-    if status != 200 or before_draft != created:
+    if status != 200 or not _json_bytes_equal(before_draft, created):
         raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_CREATE_READBACK")
 
     cases = []
@@ -466,6 +550,8 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
     )
     for scenario, body, path, field_code, route in cases_to_run:
         before = read_database_projection(database, database_name, workspace_id, actor_id)
+        if not cases:
+            _assert_create_audit_present(before, template_id)
         http_failure = None
         try:
             status, response = _request(
@@ -537,7 +623,7 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
         after_draft, workspace_id, baseline_name, baseline_streams,
         baseline_commands, "PATCH_READ_AFTER",
     )
-    if status != 200 or after_draft != current_draft:
+    if status != 200 or not _json_bytes_equal(after_draft, current_draft):
         raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_PATCH_READBACK")
     cases.append({
         "scenario": "PATCH_MATCHING_REVISION",

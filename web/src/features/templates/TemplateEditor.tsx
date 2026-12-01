@@ -12,7 +12,7 @@ import {
   buildPreviewJsonPayload,
   createEmptyCommandDraft,
   createEmptyStreamDraft,
-  fieldPathToElementId,
+  fieldPathToElementId as previewFieldPathToElementId,
   MAX_COMMANDS_PER_TEMPLATE,
   MAX_STREAMS_PER_TEMPLATE,
   SYNTHETIC_MODEL_SUGGESTIONS,
@@ -27,6 +27,7 @@ import {
   type TemplateSaveOutcome,
   type TemplateStreamDraft,
 } from './templateMockApi';
+import { liveFieldPathToElementId } from './templateFieldPath';
 
 export interface StreamDefaultInputState {
   present: boolean;
@@ -257,7 +258,7 @@ function Conflict412Notice({
   isSubmitting: boolean;
   onApplyServerRevision: (serverTemplate: TemplateDto, keepLocalChanges: boolean) => void;
 }) {
-  const isServerImmutable = serverTemplate.status !== 'DRAFT';
+  const isServerImmutable = mode === 'live' && serverTemplate.status !== 'DRAFT';
 
   /** Nạp nguyên bản máy chủ và bỏ các sửa đổi cục bộ. */
   function handleLoadServerVersion(): void {
@@ -280,7 +281,9 @@ function Conflict412Notice({
             <span>Tên: {serverTemplate.name}</span>
             <span>Model: <span className="tpl-mono">{serverTemplate.model}</span></span>
             <span>
-              Trạng thái: {serverTemplate.status} · Revision: #{serverTemplate.revision} · {serverTemplate.streams.length} kênh
+              {mode === 'live'
+                ? `Trạng thái: ${serverTemplate.status} · Revision: #${serverTemplate.revision} · ${serverTemplate.streams.length} kênh`
+                : `Revision: #${serverTemplate.revision} · ${serverTemplate.streams.length} kênh`}
             </span>
           </div>
           <div className="tpl-conflict-box">
@@ -651,21 +654,24 @@ function SaveStateNotice({
  * Input
  * Param: errors — danh sách lỗi trường kèm path JSON Pointer.
  * Param: summaryRef — tham chiếu DOM để tự đưa focus vào vùng tóm tắt khi lỗi phát sinh.
+ * Param: mode — chọn ánh xạ giữ nguyên preview hoặc ánh xạ JSON Pointer từ API thật trong live mode.
  * Output: hộp `role="alert"` liệt kê lỗi hoặc null nếu không có lỗi trường.
  */
 function FieldErrorSummary({
   errors,
   summaryRef,
+  mode,
 }: {
   errors: FieldErrorItem[];
   summaryRef: RefObject<HTMLDivElement | null>;
+  mode: 'preview' | 'live';
 }) {
   /** Di chuyển tiêu điểm bàn phím thẳng tới control tương ứng thay vì chỉ cuộn neo URL. */
   function handleFocusTarget(event: MouseEvent<HTMLAnchorElement>): void {
     event.preventDefault();
     const targetId = event.currentTarget.dataset.targetId;
     if (!targetId) return;
-    const element = document.getElementById(targetId) ?? summaryRef.current;
+    const element = document.getElementById(targetId) ?? (mode === 'live' ? summaryRef.current : null);
     if (element) {
       element.focus();
       element.scrollIntoView({ block: 'center' });
@@ -674,8 +680,10 @@ function FieldErrorSummary({
 
   /** Liên kết từng mục lỗi theo path JSON Pointer tới đúng ô nhập liệu hoặc nút thêm tương ứng. */
   function renderErrorItem(item: FieldErrorItem, index: number) {
-    const targetId = fieldPathToElementId(item.path);
-    const displayPath = item.path === '' ? '/' : item.path;
+    const targetId = mode === 'live'
+      ? liveFieldPathToElementId(item.path)
+      : previewFieldPathToElementId(item.path);
+    const displayPath = mode === 'live' && item.path === '' ? '/' : item.path;
     return (
       <li key={`${item.path}-${item.code}-${index}`}>
         <a href={`#${targetId}`} data-target-id={targetId} onClick={handleFocusTarget}>
@@ -2122,7 +2130,7 @@ export function TemplateEditor({
         onReloadFromServer={onReloadFromServer}
       />
 
-      <FieldErrorSummary errors={fieldErrors} summaryRef={errorSummaryRef} />
+      <FieldErrorSummary errors={fieldErrors} summaryRef={errorSummaryRef} mode={mode} />
 
       {!isPublished && isSchemaLocked ? (
         <div id="tpl-legacy-enum-lock-notice" className="tpl-notice tpl-notice-warning" role="status">

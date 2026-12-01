@@ -28,7 +28,7 @@ import {
   publishTemplateApi,
   recoverPublishBySourceRevisionApi,
 } from '../src/features/templates/templateApi.ts';
-import { fieldPathToElementId } from '../src/features/templates/templateMockApi.ts';
+import { liveFieldPathToElementId } from '../src/features/templates/templateFieldPath.ts';
 import { workspaceRequest, WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const WORKSPACE_ID = '00000000-0000-4000-8000-000000000001';
@@ -1038,21 +1038,21 @@ test('createTemplateDraftApi classifies mid-stream 201 body read failure as NETW
   },
 );
 
-test('fieldPathToElementId maps supported JSON Pointers to DOM controls and falls back for unsupported fields',
+test('liveFieldPathToElementId maps supported API JSON Pointers to live controls and falls back for unsupported fields',
   /** Hồi quy WB-03 422 focus: giữ field path legacy/được hỗ trợ đúng với control thật và không trỏ nhầm cho field không thuộc contract. */
   () => {
-    assert.equal(fieldPathToElementId('/name'), 'tpl-field-name');
-    assert.equal(fieldPathToElementId('/model'), 'tpl-field-model');
-    assert.equal(fieldPathToElementId('/streams/0/mode'), 'tpl-stream-0-direction');
-    assert.equal(fieldPathToElementId('/streams/0/direction'), 'tpl-stream-0-direction');
-    assert.equal(fieldPathToElementId('/streams/0/safeValue'), 'tpl-error-summary');
-    assert.equal(fieldPathToElementId('/streams/1'), 'tpl-stream-1-key');
-    assert.equal(fieldPathToElementId('/streams/0/enumValues/2'), 'tpl-stream-0-enumValues-2');
-    assert.equal(fieldPathToElementId('/commands/0/type'), 'tpl-error-summary');
-    assert.equal(fieldPathToElementId('/commands/1'), 'tpl-command-1-stream');
-    assert.equal(fieldPathToElementId('/commands/0/stream'), 'tpl-command-0-stream');
-    assert.equal(fieldPathToElementId('/commands/0/safeValue'), 'tpl-command-0-safeValue');
-    assert.equal(fieldPathToElementId(''), 'tpl-error-summary');
-    assert.equal(fieldPathToElementId('/'), 'tpl-error-summary');
+    assert.equal(liveFieldPathToElementId('/name'), 'tpl-field-name');
+    assert.equal(liveFieldPathToElementId('/model'), 'tpl-field-model');
+    assert.equal(liveFieldPathToElementId('/streams/0/mode'), 'tpl-stream-0-direction');
+    assert.equal(liveFieldPathToElementId('/streams/0/direction'), 'tpl-stream-0-direction');
+    assert.equal(liveFieldPathToElementId('/streams/0/safeValue'), 'tpl-error-summary');
+    assert.equal(liveFieldPathToElementId('/streams/1'), 'tpl-stream-1-key');
+    assert.equal(liveFieldPathToElementId('/streams/0/enumValues/2'), 'tpl-stream-0-enumValues-2');
+    assert.equal(liveFieldPathToElementId('/commands/0/type'), 'tpl-error-summary');
+    assert.equal(liveFieldPathToElementId('/commands/1'), 'tpl-command-1-stream');
+    assert.equal(liveFieldPathToElementId('/commands/0/stream'), 'tpl-command-0-stream');
+    assert.equal(liveFieldPathToElementId('/commands/0/safeValue'), 'tpl-command-0-safeValue');
+    assert.equal(liveFieldPathToElementId(''), 'tpl-error-summary');
+    assert.equal(liveFieldPathToElementId('/'), 'tpl-error-summary');
   },
 );

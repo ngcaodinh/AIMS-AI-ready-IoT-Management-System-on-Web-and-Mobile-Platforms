@@ -16071,9 +16071,15 @@ CREATE TABLE public.template_versions (
     publication_cluster_id bigint,
 
     -- Revision draft đã khóa khi công bố snapshot; NULL khi writer cũ chưa lưu nguồn.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_template_version_source_revision_positive: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((source_revision > 0))
     source_revision bigint,
 
-    -- Ràng buộc dương chỉ áp dụng khi revision nguồn đã được lưu.
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_template_version_source_revision_positive CHECK ((source_revision > 0)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.

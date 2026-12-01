@@ -143,6 +143,42 @@ class EntryPointTests(unittest.TestCase):
                     launcher.main(arguments)
                 self.assertEqual(caught.exception.code, 2)
 
+    def test_template_acceptance_mode_is_opt_in_verified_and_exclusive(self):
+        """Template phase chỉ dispatch dưới integrated verify và không rơi về IAM mặc định."""
+        import types
+
+        integrated = types.ModuleType("run_integrated_lab")
+        integrated.run = MagicMock(return_value=0)
+        with patch.dict(sys.modules, {"run_integrated_lab": integrated}), \
+                patch.object(launcher, "run") as default_run:
+            self.assertEqual(
+                launcher.main([
+                    "--integrated-lab", "--verify", "--write-acceptance-smoke",
+                    "template", "--port", "3000",
+                ]),
+                0,
+            )
+            integrated.run.assert_called_once_with(
+                True, 3000, False, False, False, write_acceptance_smoke="template",
+            )
+            default_run.assert_not_called()
+
+        for arguments in (
+                ["--write-acceptance-smoke", "template"],
+                ["--integrated-lab", "--write-acceptance-smoke", "template"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "template", "--port", "3001"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "device"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "template", "--denial-smoke"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "template", "--picker-smoke"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "template", "--workbench-smoke"],
+        ):
+            with self.subTest(arguments=arguments):
+                with patch.object(launcher, "run") as default_run:
+                    with self.assertRaises(SystemExit) as caught:
+                        launcher.main(arguments)
+                self.assertEqual(caught.exception.code, 2)
+                default_run.assert_not_called()
+
     def test_integrated_lab_cannot_recover_default_lab_fixture(self):
         """Không cho integrated runner dùng journal cleanup của IAM lab mặc định."""
         with self.assertRaises(SystemExit) as caught:

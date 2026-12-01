@@ -29,6 +29,26 @@ class BrokerIngress:
     marker: int
 
 
+# Xác minh digest của image trong Docker daemon trước khi lab cấp tài nguyên.
+def verify_runtime_image():
+    # BuildKit export file không chứng minh image đã có trong runtime store.
+    try:
+        result = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", IMAGE],
+            capture_output=True, check=True, timeout=TIMEOUT,
+        )
+        digests = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        digests = None
+
+    if isinstance(digests, list) and (IMAGE in digests or f"docker.io/library/{IMAGE}" in digests):
+        return
+    raise SystemExit(
+        "Pinned broker image unavailable or unverified in Docker runtime store.\n"
+        f"Pre-pull it explicitly: docker pull {IMAGE}"
+    )
+
+
 # Build với đúng hai file nguồn công khai và trả đường dẫn plugin đã export.
 def build_plugin(directory):
     context = Path(directory) / "build"
@@ -153,8 +173,9 @@ def check_lifecycle(lab):
     print("PASS broker disconnect on revoke; revoked credential and delayed ingress denied; B unchanged")
 
 
-# Build vào thư mục tạm, rồi xác minh cleanup bằng runner đích thân sở hữu container.
+# Xác minh image trước khi build, rồi dùng runner sở hữu container để kiểm tra cleanup.
 def run_provenance():
+    verify_runtime_image()
     with tempfile.TemporaryDirectory(prefix="presence-provenance-") as directory:
         lab = ProvenanceLab(build_plugin(directory))
         try:

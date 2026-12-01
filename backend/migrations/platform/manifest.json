@@ -9575,6 +9575,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Identity cluster PostgreSQL tạo publication marker; kết hợp XID ngăn authority giả khi logical restore sang cluster khác. NULL ở parent lịch sử đã chốt."
+        },
+        {
+          "name": "source_revision",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Revision draft đã khóa khi công bố snapshot; NULL khi writer cũ chưa lưu nguồn."
         }
       ],
       "indexes": [
@@ -9589,9 +9596,18 @@
         {
           "name": "template_versions_workspace_id_template_id_version_number_key",
           "definition": "CREATE UNIQUE INDEX template_versions_workspace_id_template_id_version_number_key ON public.template_versions USING btree (workspace_id, template_id, version_number)"
+        },
+        {
+          "name": "ux_template_versions_source_revision",
+          "definition": "CREATE UNIQUE INDEX ux_template_versions_source_revision ON public.template_versions USING btree (workspace_id, template_id, source_revision) WHERE (source_revision IS NOT NULL)"
         }
       ],
       "constraints": [
+        {
+          "name": "ck_template_version_source_revision_positive",
+          "type": "c",
+          "definition": "CHECK ((source_revision > 0))"
+        },
         {
           "name": "template_versions_content_digest_check",
           "type": "c",

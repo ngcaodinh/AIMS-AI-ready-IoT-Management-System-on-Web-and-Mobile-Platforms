@@ -601,7 +601,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một publish.
 Khóa tối thiểu theo constraints: (workspace_id, template_version_id); (workspace_id, template_id, version_number).
-Thuộc tính: workspace_id, template_version_id, template_id, version_number, name, model, published_at, published_by_user_id, content_digest, publication_transaction_id, publication_cluster_id.
+Thuộc tính: workspace_id, template_version_id, template_id, version_number, name, model, published_at, published_by_user_id, content_digest, publication_transaction_id, publication_cluster_id, source_revision.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

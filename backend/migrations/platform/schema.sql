@@ -16070,6 +16070,12 @@ CREATE TABLE public.template_versions (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     publication_cluster_id bigint,
 
+    -- Revision draft đã khóa khi công bố snapshot; NULL khi writer cũ chưa lưu nguồn.
+    source_revision bigint,
+
+    -- Ràng buộc dương chỉ áp dụng khi revision nguồn đã được lưu.
+    CONSTRAINT ck_template_version_source_revision_positive CHECK ((source_revision > 0)),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT template_versions_content_digest_check CHECK ((octet_length(content_digest) = 32)),
 
@@ -16160,6 +16166,13 @@ COMMENT ON COLUMN public.template_versions.publication_transaction_id IS 'XID 64
 --
 
 COMMENT ON COLUMN public.template_versions.publication_cluster_id IS 'Identity cluster PostgreSQL tạo publication marker; kết hợp XID ngăn authority giả khi logical restore sang cluster khác. NULL ở parent lịch sử đã chốt.';
+
+
+--
+-- Name: COLUMN template_versions.source_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.template_versions.source_revision IS 'Revision draft đã khóa khi công bố snapshot; NULL khi writer cũ chưa lưu nguồn.';
 
 
 --
@@ -21638,6 +21651,14 @@ CREATE UNIQUE INDEX uq_workspace_invitations_pending ON public.workspace_invitat
 --
 
 CREATE UNIQUE INDEX uq_workspace_operations_unsettled ON public.workspace_operations USING btree (workspace_id) WHERE (settled_at IS NULL);
+
+
+--
+-- Name: ux_template_versions_source_revision; Type: INDEX; Schema: public; Owner: -
+--
+
+-- Một revision đã biết chỉ xuất bản một lần trong mỗi workspace và family.
+CREATE UNIQUE INDEX ux_template_versions_source_revision ON public.template_versions USING btree (workspace_id, template_id, source_revision) WHERE (source_revision IS NOT NULL);
 
 
 --
@@ -30179,6 +30200,13 @@ GRANT SELECT(publication_transaction_id) ON TABLE public.template_versions TO io
 --
 
 GRANT SELECT(publication_cluster_id) ON TABLE public.template_versions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN template_versions.source_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(source_revision) ON TABLE public.template_versions TO iot_dbeaver_reader;
 
 
 --

@@ -9,7 +9,7 @@ Status — PostgreSQL lab PoC verified, Mosquitto G1 candidate pinned with lab e
 | Flutter | Flutter 3.47.5 / Dart 3.13.4 | `pubspec.lock` | Android, BLE and push PoC | Pending — iOS deferred by ADR-001 |
 | ESP-IDF | selected through EIM | ESP-IDF/config/component locks | Board, BLE and dual-slot OTA PoC | Pending |
 | PostgreSQL | 17.11 Debian for lab | `ops/database/verify_database.py` pinned image digest; PoC ledger | clean/re-run/drift/rollback, runtime role, dump/restore | Imported schema repaired: 44 SQL / 6 races PASS; production pending |
-| Mosquitto | 2.1.4 Alpine, `linux/amd64` | OCI index pin and platform manifest below, [broker ingress contract](mosquitto-ingress-contract.md) | Product TLS, exact ACL, authenticated generation and restart-safe delivery to the consumer | Lab PASS, product G1 open |
+| Mosquitto | 2.1.4 Alpine, `linux/amd64` | OCI index pin and platform manifest below, [broker ingress contract](mosquitto-ingress-contract.md) | Product TLS, exact 008/009 core ACL, authenticated generation and restart-safe delivery to the consumer | Lab PASS, product G1 open |
 
 No entry becomes pinned merely because it is the newest available version. Record the version, owner, date, compatibility evidence and rollback path once each PoC succeeds. iOS is out of scope in the current BA/handoff source documents; a future iOS track requires a new source-document decision and toolchain PoC.
 

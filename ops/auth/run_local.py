@@ -685,9 +685,9 @@ def main(argv=None):
                         help="run one integrated-lab browser Workbench check")
     parser.add_argument("--denial-smoke", action="store_true",
                         help="verify documented authorization denials in the disposable integrated lab")
-    # Phase template là opt-in độc lập; không chọn phase mặc định và không rơi về IAM lab canonical.
-    parser.add_argument("--write-acceptance-smoke", choices=("template",), metavar="PHASE",
-                        help="verify one server-only template acceptance phase in disposable PostgreSQL")
+    # Phase acceptance chỉ chạy khi được chọn; không có phase mặc định hoặc fallback về IAM canonical.
+    parser.add_argument("--write-acceptance-smoke", choices=("template", "device"), metavar="PHASE",
+                        help="verify one server-only template or device phase in disposable PostgreSQL")
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--port", type=int, default=3000)
     parser.add_argument("--cleanup-journal")

@@ -3,6 +3,8 @@
 import hashlib
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 from uuid import UUID
 
@@ -136,6 +138,115 @@ SELECT jsonb_build_object(
           AND a.actor_user_id = :'actor_id'::uuid
           AND a.outcome = 'SUCCESS'
           AND a.event_type IN ('TEMPLATE_CREATED', 'TEMPLATE_DRAFT_CHANGED', 'TEMPLATE_PUBLISHED')
+    ), '[]'::jsonb)
+)::text;
+COMMIT;"""
+
+
+DEVICE_PROJECTION_FIELDS = (
+    "scopeCounts", "devices", "runtimes", "actuators", "capabilities", "auditEvents",
+)
+DEVICE_SERIAL_PATTERN = re.compile(r"INT0508-DEVICE-[0-9a-f]{16}")
+READ_ONLY_DEVICE_PROJECTION_SQL = r"""BEGIN READ ONLY;
+SELECT jsonb_build_object(
+    'database', current_database(),
+    'role', current_user,
+    'transactionReadOnly', current_setting('transaction_read_only'),
+    'scopeCounts', jsonb_build_array(
+        jsonb_build_object(
+            'workspaceId', :'workspace_id'::uuid,
+            'deviceCount', (SELECT count(*) FROM public.devices AS d
+                            WHERE d.workspace_id = :'workspace_id'::uuid
+                              AND d.serial_number = :'device_serial')
+        ),
+        jsonb_build_object(
+            'workspaceId', :'secondary_workspace_id'::uuid,
+            'deviceCount', (SELECT count(*) FROM public.devices AS d
+                            WHERE d.workspace_id = :'secondary_workspace_id'::uuid
+                              AND d.serial_number = :'device_serial')
+        )
+    ),
+    'devices', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'deviceId', d.device_id::text,
+            'workspaceId', d.workspace_id::text,
+            'templateVersionId', d.template_version_id::text,
+            'ownerUserId', d.owner_user_id::text,
+            'serial', d.serial_number,
+            'name', d.name,
+            'model', d.model,
+            'lifecycle', d.lifecycle_status,
+            'revision', d.revision,
+            'hardwareRevision', d.hardware_revision,
+            'firmwareVersion', d.firmware_version,
+            'firmwareDigest', CASE WHEN d.firmware_digest IS NULL THEN NULL ELSE encode(d.firmware_digest, 'hex') END,
+            'createdAt', d.created_at,
+            'updatedAt', d.updated_at
+        ) ORDER BY d.device_id)
+        FROM public.devices AS d
+        WHERE d.serial_number = :'device_serial'
+    ), '[]'::jsonb),
+    'runtimes', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'workspaceId', r.workspace_id::text,
+            'deviceId', r.device_id::text,
+            'presenceState', r.presence_state,
+            'ingestionSequence', r.ingestion_sequence,
+            'connectionGeneration', r.connection_generation,
+            'maintenanceEpoch', r.maintenance_epoch,
+            'maintenance', r.maintenance,
+            'lastSeenAt', r.last_seen_at,
+            'currentBootId', r.current_boot_id
+        ) ORDER BY r.workspace_id, r.device_id)
+        FROM public.device_runtime AS r
+        WHERE r.device_id IN (
+            SELECT d.device_id FROM public.devices AS d WHERE d.serial_number = :'device_serial'
+        )
+    ), '[]'::jsonb),
+    'actuators', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'workspaceId', s.workspace_id::text,
+            'deviceId', s.device_id::text,
+            'streamKey', s.stream_key,
+            'templateVersionId', s.pinned_template_version_id::text,
+            'manualEpoch', s.manual_epoch,
+            'lastReportedValue', s.last_reported_value,
+            'lastReportedAt', s.last_reported_at,
+            'reportedSource', s.reported_source,
+            'unresolvedCommandId', s.unresolved_command_id::text
+        ) ORDER BY s.workspace_id, s.device_id, s.stream_key)
+        FROM public.actuator_states AS s
+        WHERE s.device_id IN (
+            SELECT d.device_id FROM public.devices AS d WHERE d.serial_number = :'device_serial'
+        )
+    ), '[]'::jsonb),
+    'capabilities', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+            'streamKey', c.stream_key,
+            'commandType', c.command_type,
+            'safeValue', c.safe_value
+        ) ORDER BY c.stream_key, c.command_type)
+        FROM public.datastream_capabilities AS c
+        WHERE c.workspace_id = :'workspace_id'::uuid
+          AND c.template_version_id = :'template_version_id'::uuid
+          AND c.command_type = 'SET_VALUE'
+    ), '[]'::jsonb),
+    'auditEvents', COALESCE((
+        -- Audit được chọn độc lập theo actor/action, không phụ thuộc resource đang còn tồn tại.
+        SELECT jsonb_agg(jsonb_build_object(
+            'eventId', a.audit_event_id::text,
+            'workspaceId', a.workspace_id::text,
+            'actorId', a.actor_user_id::text,
+            'eventType', a.event_type,
+            'resourceType', a.resource_type,
+            'resourceId', a.resource_id,
+            'outcome', a.outcome,
+            'reasonCode', a.reason_code,
+            'redactedDiff', a.redacted_diff
+        ) ORDER BY a.audit_event_id)
+        FROM public.audit_events AS a
+        WHERE a.actor_user_id = :'actor_id'::uuid
+          AND a.event_type = 'DEVICE_REGISTERED'
     ), '[]'::jsonb)
 )::text;
 COMMIT;"""
@@ -298,12 +409,288 @@ def assert_projection_unchanged(before, after):
         raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_DB_CHANGED")
 
 
-def validate_error_response(status, value, expected_path, expected_code, scenario):
+def read_device_database_projection(database, database_name, workspace_id,
+                                    secondary_workspace_id, actor_id,
+                                    template_version_id, serial):
+    """Đọc device/runtime/actuator/capability/audit bằng owner trong transaction chỉ đọc.
+
+    Input
+    Param: database, database_name — DB disposable và owner handle do runner sở hữu.
+    Param: workspace_id, secondary_workspace_id, actor_id, template_version_id — UUID run-owned.
+    Param: serial — serial tổng hợp có prefix và entropy cố định của lượt.
+    Output: projection các row serial trên toàn DB và audit registration theo actor.
+    Errors: RuntimeError cố định nếu principal, DB, transaction hoặc hình dạng projection sai.
+    Side effects: chỉ gọi psql qua socket local bằng owner, không cấp quyền hoặc ghi dữ liệu.
+    """
+    try:
+        workspace = str(UUID(str(workspace_id)))
+        secondary_workspace = str(UUID(str(secondary_workspace_id)))
+        actor = str(UUID(str(actor_id)))
+        version = str(UUID(str(template_version_id)))
+        if (workspace == secondary_workspace or not isinstance(serial, str)
+                or DEVICE_SERIAL_PATTERN.fullmatch(serial) is None):
+            raise ValueError
+        container = database.CONTAINER
+        if (not re.fullmatch(r"[0-9a-f]{64}", container)
+                or database_name != "iot_platform_lab"):
+            raise ValueError
+        arguments = (
+            "exec", "-i", container, "psql", "-X", "-q", "-A", "-t", "-w",
+            "-v", "ON_ERROR_STOP=1",
+            "--set", f"workspace_id={workspace}",
+            "--set", f"secondary_workspace_id={secondary_workspace}",
+            "--set", f"actor_id={actor}",
+            "--set", f"template_version_id={version}",
+            "--set", f"device_serial={serial}",
+            "-h", "/tmp", "-U", database.ADMIN, "-d", database_name,
+        )
+        result = database.docker(
+            *arguments, input_text=READ_ONLY_DEVICE_PROJECTION_SQL, check=False,
+        )
+        if result.returncode:
+            raise ValueError
+        value = json.loads(result.stdout)
+        expected_fields = {
+            "database", "role", "transactionReadOnly", *DEVICE_PROJECTION_FIELDS,
+        }
+        if (not isinstance(value, dict) or set(value) != expected_fields
+                or value["database"] != database_name
+                or value["role"] != database.ADMIN
+                or value["transactionReadOnly"] != "on"
+                or any(not isinstance(value[field], list) for field in DEVICE_PROJECTION_FIELDS)
+                or any(not isinstance(row, dict) for field in DEVICE_PROJECTION_FIELDS
+                       for row in value[field])):
+            raise ValueError
+        projection = {field: value[field] for field in DEVICE_PROJECTION_FIELDS}
+        _validate_device_audit_rows(projection["auditEvents"])
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DB_ORACLE") from None
+    return projection
+
+
+def device_projection_receipt(projection):
+    """Tạo receipt DB chỉ gồm số row và hash JSON type-aware, không phát serial hay ID.
+
+    Input
+    Param: projection — kết quả đã xác minh từ observer owner chỉ đọc.
+    Output: counts từng relation và SHA-256 của projection canonical trong RAM.
+    Errors: RuntimeError cố định nếu projection thiếu hoặc không thể serialize.
+    """
+    if not isinstance(projection, dict) or set(projection) != set(DEVICE_PROJECTION_FIELDS):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DB_PROJECTION")
+    try:
+        encoded = _canonical_json_bytes(projection)
+        counts = {field: len(projection[field]) for field in DEVICE_PROJECTION_FIELDS}
+    except (TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DB_PROJECTION") from None
+    return {"counts": counts, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+def assert_device_projection_unchanged(before, after):
+    """Từ chối mọi thay đổi candidate row, capability hoặc actor audit sau HTTP âm tính."""
+    if not _json_bytes_equal(before, after):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_SCOPE_DB_CHANGED")
+
+
+def _validate_device_audit_rows(rows):
+    """Kiểm tra shape/identity của audit registration được chọn độc lập theo actor/action."""
+    fields = {
+        "eventId", "workspaceId", "actorId", "eventType", "resourceType", "resourceId",
+        "outcome", "reasonCode", "redactedDiff",
+    }
+    event_ids = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != fields:
+            raise ValueError
+        if (row["eventType"] != "DEVICE_REGISTERED"
+                or row["resourceType"] != "DEVICE"
+                or row["outcome"] not in ("SUCCESS", "DENIED", "FAILURE")
+                or row["reasonCode"] is not None and not isinstance(row["reasonCode"], str)
+                or row["redactedDiff"] is not None and not isinstance(row["redactedDiff"], dict)):
+            raise ValueError
+        try:
+            event_id = str(UUID(row["eventId"]))
+            workspace_id = str(UUID(row["workspaceId"]))
+            actor_id = str(UUID(row["actorId"]))
+        except (TypeError, ValueError):
+            raise ValueError from None
+        if (event_id != row["eventId"] or workspace_id != row["workspaceId"]
+                or actor_id != row["actorId"] or event_id in event_ids):
+            raise ValueError
+        if row["resourceId"] is not None:
+            try:
+                if str(UUID(row["resourceId"])) != row["resourceId"]:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError from None
+        event_ids.add(event_id)
+
+
+def _validate_device_conflict(status, value):
+    """Chỉ nhận error envelope 409 DEVICE_EXISTS với correlation ID string UUID."""
+    try:
+        error = value["error"]
+        if (status != 409 or set(value) != {"error"}
+                or not isinstance(error, dict)
+                or set(error) != {"code", "message", "details", "correlationId"}
+                or error["code"] != "DEVICE_EXISTS"
+                or not isinstance(error["message"], str) or not error["message"]
+                or error["details"] != {}
+                or type(error["correlationId"]) is not str):
+            raise ValueError
+        UUID(error["correlationId"])
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CONFLICT") from None
+
+
+def _validate_registered_device(value, workspace_id, owner_id, template_version_id,
+                                serial, expected_capabilities, include_next_step):
+    """Kiểm DTO register/recovery đầy đủ theo pin, owner, scope, trạng thái và JSON types."""
+    fields = {
+        "id", "workspaceId", "ownerId", "templateVersionId", "serial", "name", "model",
+        "room", "tags", "lifecycle", "connectivity", "lastSeen", "firmwareVersion",
+        "firmwareDigest", "hardwareRevision", "credentialStatus", "maintenance",
+        "capabilities", "revision", "createdAt", "updatedAt",
+    }
+    if include_next_step:
+        fields.add("nextStep")
+    try:
+        if not isinstance(value, dict) or set(value) != fields:
+            raise ValueError
+        identity_fields = ("id", "workspaceId", "ownerId", "templateVersionId")
+        identities = {key: str(UUID(value[key])) for key in identity_fields}
+        if any(identities[key] != value[key] for key in identity_fields):
+            raise ValueError
+        device_id = identities["id"]
+        if (identities["workspaceId"] != str(UUID(str(workspace_id)))
+                or identities["ownerId"] != str(UUID(str(owner_id)))
+                or identities["templateVersionId"] != str(UUID(str(template_version_id)) )
+                or value["serial"] != serial
+                or value["name"] != "Synthetic device acceptance race"
+                or value["model"] != "G1_TEST_MODEL"
+                or value["room"] is not None or value["tags"] != []
+                or value["lifecycle"] != "REGISTERED"
+                or value["connectivity"] != "UNKNOWN"
+                or value["lastSeen"] is not None
+                or value["firmwareVersion"] is not None
+                or value["firmwareDigest"] is not None
+                or value["hardwareRevision"] is not None
+                or value["credentialStatus"] != "PROVISIONING"
+                or value["maintenance"] != "NONE"
+                or type(value["revision"]) is not int or value["revision"] != 1
+                or not isinstance(value["createdAt"], str) or not value["createdAt"]
+                or not isinstance(value["updatedAt"], str) or not value["updatedAt"]
+                or not _json_bytes_equal(value["capabilities"], expected_capabilities)):
+            raise ValueError
+        if include_next_step and not _json_bytes_equal(value["nextStep"], {
+                "type": "SELECT_SETUP_METHOD", "methods": ["USB", "QR_BLE"],
+        }):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_DTO") from None
+    return device_id
+
+
+def _assert_device_race_projection(projection, workspace_id, secondary_workspace_id,
+                                   actor_id, template_version_id, serial, device_id):
+    """Chứng minh đúng một winner và trạng thái atomically khớp pin, runtime, actuator, audit."""
+    try:
+        workspace = str(UUID(str(workspace_id)))
+        secondary = str(UUID(str(secondary_workspace_id)))
+        actor = str(UUID(str(actor_id)))
+        version = str(UUID(str(template_version_id)))
+        if not _json_bytes_equal(projection["scopeCounts"], [
+                {"workspaceId": workspace, "deviceCount": 1},
+                {"workspaceId": secondary, "deviceCount": 0},
+        ]):
+            raise ValueError
+        capabilities = projection["capabilities"]
+        if (not capabilities or any(not isinstance(row, dict)
+                                    or set(row) != {"streamKey", "commandType", "safeValue"}
+                                    or row["commandType"] != "SET_VALUE"
+                                    for row in capabilities)
+                or len({row["streamKey"] for row in capabilities}) != len(capabilities)):
+            raise ValueError
+        expected_capabilities = [
+            {"type": row["commandType"], "stream": row["streamKey"],
+             "safeValue": row["safeValue"]}
+            for row in capabilities
+        ]
+        devices = projection["devices"]
+        if len(devices) != 1:
+            raise ValueError
+        device = devices[0]
+        expected_device_fields = {
+            "deviceId", "workspaceId", "templateVersionId", "ownerUserId", "serial", "name",
+            "model", "lifecycle", "revision", "hardwareRevision", "firmwareVersion",
+            "firmwareDigest", "createdAt", "updatedAt",
+        }
+        if (set(device) != expected_device_fields or device["deviceId"] != device_id
+                or device["workspaceId"] != workspace or device["workspaceId"] == secondary
+                or device["templateVersionId"] != version or device["ownerUserId"] != actor
+                or device["serial"] != serial
+                or device["name"] != "Synthetic device acceptance race"
+                or device["model"] != "G1_TEST_MODEL" or device["lifecycle"] != "REGISTERED"
+                or type(device["revision"]) is not int or device["revision"] != 1):
+            raise ValueError
+        if len(projection["runtimes"]) != 1:
+            raise ValueError
+        runtime = projection["runtimes"][0]
+        if (set(runtime) != {
+                "workspaceId", "deviceId", "presenceState", "ingestionSequence",
+                "connectionGeneration", "maintenanceEpoch", "maintenance", "lastSeenAt",
+                "currentBootId",
+        } or runtime["workspaceId"] != workspace or runtime["deviceId"] != device_id
+                or runtime["presenceState"] != "UNKNOWN"
+                or type(runtime["ingestionSequence"]) is not int or runtime["ingestionSequence"] != 0
+                or type(runtime["connectionGeneration"]) is not int or runtime["connectionGeneration"] != 0
+                or type(runtime["maintenanceEpoch"]) is not int or runtime["maintenanceEpoch"] != 0
+                or runtime["maintenance"] != "NONE" or runtime["lastSeenAt"] is not None
+                or runtime["currentBootId"] is not None):
+            raise ValueError
+        actuators = projection["actuators"]
+        expected_actuator_keys = {row["streamKey"] for row in capabilities}
+        if (len(actuators) != len(capabilities)
+                or {row.get("streamKey") for row in actuators} != expected_actuator_keys):
+            raise ValueError
+        for actuator in actuators:
+            if (set(actuator) != {
+                    "workspaceId", "deviceId", "streamKey", "templateVersionId", "manualEpoch",
+                    "lastReportedValue", "lastReportedAt", "reportedSource", "unresolvedCommandId",
+            } or actuator["workspaceId"] != workspace or actuator["deviceId"] != device_id
+                    or actuator["templateVersionId"] != version
+                    or type(actuator["manualEpoch"]) is not int or actuator["manualEpoch"] != 0
+                    or actuator["lastReportedValue"] is not None
+                    or actuator["lastReportedAt"] is not None
+                    or actuator["reportedSource"] != "NONE"
+                    or actuator["unresolvedCommandId"] is not None):
+                raise ValueError
+        audits = projection["auditEvents"]
+        if len(audits) != 1:
+            raise ValueError
+        audit = audits[0]
+        if (audit["workspaceId"] != workspace or audit["actorId"] != actor
+                or audit["eventType"] != "DEVICE_REGISTERED"
+                or audit["resourceType"] != "DEVICE" or audit["resourceId"] != device_id
+                or audit["outcome"] != "SUCCESS"
+                or audit["reasonCode"] != "DEVICE_REGISTRY_CREATED"
+                or not _json_bytes_equal(audit["redactedDiff"], {
+                    "template_version_id": version,
+                    "actuator_count": len(capabilities),
+                })):
+            raise ValueError
+        return expected_capabilities
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_DB_STATE") from None
+
+
+def validate_error_response(status, value, expected_path, expected_code, scenario,
+                            expected_error_code="STREAM_INVALID"):
     """Chỉ nhận HTTP 422 có field lỗi đúng và correlation ID là chuỗi UUID.
 
     Input
     Param: status, value — response HTTP đã được đọc có giới hạn và parse JSON.
-    Param: expected_path, expected_code — field lỗi contract do scenario tổng hợp xác định.
+    Param: expected_path, expected_code, expected_error_code — lỗi field và envelope do scenario xác định.
     Param: scenario — nhãn cố định của ca kiểm, không lấy từ response.
     Output: receipt an toàn gồm status, path/code và trạng thái correlation UUID.
     Errors: RuntimeError theo nhãn scenario nếu status, envelope, path hoặc code lệch.
@@ -316,7 +703,7 @@ def validate_error_response(status, value, expected_path, expected_code, scenari
         error = value["error"]
         if (not isinstance(error, dict)
                 or set(error) != {"code", "message", "details", "correlationId"}
-                or error["code"] != "STREAM_INVALID"
+                or error["code"] != expected_error_code
                 or not isinstance(error["message"], str)
                 or type(error["correlationId"]) is not str
                 or not error["message"]
@@ -335,7 +722,7 @@ def validate_error_response(status, value, expected_path, expected_code, scenari
         raise RuntimeError(marker) from None
     return {
         "status": 422,
-        "code": "STREAM_INVALID",
+        "code": expected_error_code,
         "field": expected_path,
         "fieldCode": expected_code,
         "correlationIdValid": True,
@@ -643,5 +1030,190 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
         "phase": "template",
         "cases": cases,
         "finalDatabase": projection_receipt(after_projection),
+        "observer": "independent_owner_read_only_transaction",
+    }
+
+
+def run_device_acceptance_smoke(database, database_name, backend_url, opener,
+                                fixture_password, fixture, login, http_json,
+                                opener_factory=None):
+    """Kiểm HTTP scope denial và race đăng ký serial trên fixture disposable đã pin.
+
+    Input
+    Param: database, database_name — PostgreSQL disposable và owner read-only observer.
+    Param: backend_url, opener, opener_factory — API loopback và hai client tách biệt.
+    Param: fixture_password, fixture — actor Admin, hai scope và version do run sở hữu.
+    Param: login, http_json — helper đăng nhập và HTTP bounded dùng chung integrated runner.
+    Output: status, field error, race outcomes, recovery và receipt counts/hash đã lọc.
+    Errors: RuntimeError marker cố định nếu scope, 201/409, DB atomicity hoặc DTO sai.
+    Side effects: chỉ gửi request tổng hợp tới disposable API; readback SQL luôn chỉ đọc.
+    """
+    try:
+        workspace_id = str(UUID(str(fixture["workspaceId"])))
+        secondary_workspace_id = str(UUID(str(fixture["userWorkspaceId"])))
+        actor_id = str(UUID(str(fixture["adminUserId"])))
+        template_version_id = str(UUID(str(fixture["templateVersionId"])))
+        serial = fixture["deviceAcceptanceSerial"]
+        if (workspace_id == secondary_workspace_id
+                or DEVICE_SERIAL_PATTERN.fullmatch(serial) is None):
+            raise ValueError
+        if opener_factory is None:
+            raise ValueError
+        first_opener, second_opener = opener, opener_factory()
+        if first_opener is second_opener:
+            raise ValueError
+        first_token = login(
+            first_opener, backend_url, fixture["adminEmail"], fixture_password,
+            actor_id, "WRITE_ACCEPTANCE_DEVICE_ADMIN_ONE",
+        )
+        second_token = login(
+            second_opener, backend_url, fixture["adminEmail"], fixture_password,
+            actor_id, "WRITE_ACCEPTANCE_DEVICE_ADMIN_TWO",
+        )
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_FIXTURE") from None
+
+    request_body = {
+        "serial": serial,
+        "name": "Synthetic device acceptance race",
+        "model": "G1_TEST_MODEL",
+        "templateVersionId": template_version_id,
+        "ownerId": actor_id,
+    }
+
+    def read_projection():
+        """Đọc lại projection owner chỉ đọc với selector thuộc run hiện hành."""
+        return read_device_database_projection(
+            database, database_name, workspace_id, secondary_workspace_id,
+            actor_id, template_version_id, serial,
+        )
+
+    def assert_empty_fixture(projection):
+        """Từ chối row cũ và pin fixture khác dự kiến trước mỗi request có tác động."""
+        if (projection["devices"] or projection["runtimes"] or projection["actuators"]
+                or projection["auditEvents"]
+                or not _json_bytes_equal(projection["scopeCounts"], [
+                    {"workspaceId": workspace_id, "deviceCount": 0},
+                    {"workspaceId": secondary_workspace_id, "deviceCount": 0},
+                ])
+                or not _json_bytes_equal(projection["capabilities"], [{
+                    "streamKey": "fan", "commandType": "SET_VALUE", "safeValue": False,
+                }])):
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_BASELINE")
+
+    before_scope = read_projection()
+    assert_empty_fixture(before_scope)
+    invalid_body = {**request_body, "workspaceId": secondary_workspace_id}
+    scope_failure = None
+    try:
+        status, response = _request(
+            http_json, first_opener, backend_url, "/api/v1/devices", "POST",
+            first_token, workspace_id, "WRITE_ACCEPTANCE_DEVICE_SCOPE", invalid_body,
+        )
+        scope_error = validate_error_response(
+            status, response, "/workspaceId", "UNKNOWN", "DEVICE_SCOPE",
+            expected_error_code="VALIDATION_ERROR",
+        )
+    except RuntimeError as failure:
+        scope_failure = failure
+    after_scope = read_projection()
+    assert_device_projection_unchanged(before_scope, after_scope)
+    assert_empty_fixture(after_scope)
+    if scope_failure is not None:
+        raise scope_failure
+
+    before_race = read_projection()
+    assert_empty_fixture(before_race)
+    barrier = threading.Barrier(2)
+
+    def send_race_request(client, token, stage):
+        """Chờ cả hai client độc lập trước khi gửi POST hợp lệ cùng serial."""
+        try:
+            barrier.wait(timeout=10)
+        except threading.BrokenBarrierError:
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_BARRIER") from None
+        return _request(
+            http_json, client, backend_url, "/api/v1/devices", "POST", token,
+            workspace_id, stage, request_body,
+        )
+
+    race_responses = []
+    race_failure = None
+    try:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="device-acceptance") as executor:
+            futures = (
+                executor.submit(
+                    send_race_request, first_opener, first_token,
+                    "WRITE_ACCEPTANCE_DEVICE_RACE_ONE",
+                ),
+                executor.submit(
+                    send_race_request, second_opener, second_token,
+                    "WRITE_ACCEPTANCE_DEVICE_RACE_TWO",
+                ),
+            )
+            for future in futures:
+                race_responses.append(future.result(timeout=20))
+    except (RuntimeError, OSError, TimeoutError, ValueError):
+        race_failure = RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_TRANSPORT")
+    after_race = read_projection()
+    if race_failure is not None:
+        raise race_failure
+
+    try:
+        if sorted(status for status, _ in race_responses) != [201, 409]:
+            raise ValueError
+        created = next(value for status, value in race_responses if status == 201)
+        conflict = next(value for status, value in race_responses if status == 409)
+        expected_capabilities = _assert_device_race_projection(
+            after_race, workspace_id, secondary_workspace_id, actor_id,
+            template_version_id, serial, str(UUID(created["id"])),
+        )
+        device_id = _validate_registered_device(
+            created, workspace_id, actor_id, template_version_id, serial,
+            expected_capabilities, include_next_step=True,
+        )
+        if after_race["devices"][0]["deviceId"] != device_id:
+            raise ValueError
+        _validate_device_conflict(409, conflict)
+    except (KeyError, StopIteration, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_OUTCOMES") from None
+
+    status, recovery = _request(
+        http_json, first_opener, backend_url,
+        "/api/v1/devices?serial=" + serial, "GET", first_token,
+        workspace_id, "WRITE_ACCEPTANCE_DEVICE_RECOVERY",
+    )
+    try:
+        if (status != 200 or set(recovery) != {"items", "nextCursor"}
+                or recovery["nextCursor"] is not None
+                or not isinstance(recovery["items"], list) or len(recovery["items"]) != 1):
+            raise ValueError
+        recovered_id = _validate_registered_device(
+            recovery["items"][0], workspace_id, actor_id, template_version_id,
+            serial, expected_capabilities, include_next_step=False,
+        )
+        expected_recovery = {key: value for key, value in created.items() if key != "nextStep"}
+        if recovered_id != device_id or not _json_bytes_equal(recovery["items"][0], expected_recovery):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RECOVERY") from None
+
+    return {
+        "phase": "device",
+        "scopeCase": {
+            "scenario": "POST_UNSUPPORTED_WORKSPACE_FIELD",
+            **scope_error,
+            "databaseUnchanged": True,
+            "databaseBefore": device_projection_receipt(before_scope),
+            "databaseAfter": device_projection_receipt(after_scope),
+        },
+        "race": {
+            "statuses": [201, 409],
+            "sameSerial": True,
+            "oneDeviceRuntimeActuatorSetAudit": True,
+            "secondaryScopeEmpty": True,
+            "recoveryMatchesWinner": True,
+        },
+        "finalDatabase": device_projection_receipt(after_race),
         "observer": "independent_owner_read_only_transaction",
     }

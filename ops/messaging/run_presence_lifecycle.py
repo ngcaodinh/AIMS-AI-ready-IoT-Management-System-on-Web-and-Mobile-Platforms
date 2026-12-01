@@ -35,6 +35,11 @@ def hello_topic(client):
 
 
 class LifecycleLab:
+    image = IMAGE
+    profile = PROFILE
+    broker_version = "2.0.23"
+    plugin = None
+
     # Tạo định danh container và mật khẩu quản trị ngẫu nhiên cho riêng lượt chạy.
     def __init__(self):
         self.name = f"presence-lifecycle-{uuid.uuid4().hex[:12]}"
@@ -72,6 +77,9 @@ class LifecycleLab:
                        "runLabel": self.run_label}, receipt)
         self.receipt = Path(receipt.name)
 
+        plugin_mount = []
+        if self.plugin is not None:
+            plugin_mount = ["--mount", f"type=bind,src={self.plugin},dst=/presence_provenance.so,readonly"]
         # Create là thao tác duy nhất có thể sinh container. Start chỉ nhận ID đã tồn tại.
         created = subprocess.run(
             ["docker", "create", "--rm", "-i", "--name", self.name,
@@ -80,8 +88,8 @@ class LifecycleLab:
              "--read-only", "--cap-drop", "ALL", "--user", "1883:1883",
              "--tmpfs", "/mosquitto/data:rw,noexec,nosuid,nodev,uid=1883,gid=1883,mode=0700",
              "--tmpfs", "/mosquitto/log:rw,noexec,nosuid,nodev,uid=1883,gid=1883,mode=0700",
-             "--mount", f"type=bind,src={PROFILE},dst=/presence.conf,readonly",
-             "--entrypoint", "/bin/sh", IMAGE, "-c", bootstrap],
+             "--mount", f"type=bind,src={self.profile},dst=/presence.conf,readonly",
+             *plugin_mount, "--entrypoint", "/bin/sh", self.image, "-c", bootstrap],
             capture_output=True, check=True, text=True, timeout=TIMEOUT,
         )
         container_id = created.stdout.strip()
@@ -95,7 +103,7 @@ class LifecycleLab:
         Thread(target=self.read_events, daemon=True).start()
         self.broker.stdin.write((self.admin_password + "\n").encode())
         self.broker.stdin.close()
-        self.expect_event("broker ready", r"mosquitto version 2\.0\.23 running")
+        self.expect_event("broker ready", rf"mosquitto version {re.escape(self.broker_version)} running")
 
     # Trả match của mẫu log pattern cho bước step và đếm mọi CONNECT thiết bị đã quan sát.
     def expect_event(self, step, pattern):
@@ -159,6 +167,13 @@ class LifecycleLab:
 
     # Mở phiên sạch cho client với password và trả tiến trình giữ kết nối để gửi hello.
     def connect(self, client, password):
+        process = self.open_client(client, password)
+        self.expect_event(f"{client} connect", rf"New client connected from 127\.0\.0\.1:\d+ "
+                          rf"as {client} \(p2, c1, k60, u'{client}'\)\.")
+        return process
+
+    # Khởi chạy client MQTT và chuyển mật khẩu qua stdin trong container cô lập.
+    def open_client(self, client, password):
         process = subprocess.Popen(
             self.mqtt_command("mosquitto_pub", client, "-i", client, "-t", hello_topic(client), "-l"),
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -166,8 +181,6 @@ class LifecycleLab:
         self.clients.append(process)
         process.stdin.write((password + "\n").encode())
         process.stdin.flush()
-        self.expect_event(f"{client} connect", rf"New client connected from 127\.0\.0\.1:\d+ "
-                          rf"as {client} \(p2, c1, k60, u'{client}'\)\.")
         return process
 
     # Gửi hello giả của client và chờ broker xác nhận đúng topic và packet ID QoS 1.

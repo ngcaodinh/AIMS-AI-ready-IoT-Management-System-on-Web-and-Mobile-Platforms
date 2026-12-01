@@ -1,0 +1,168 @@
+"""Kiểm chứng nguồn gốc ingress từ callback broker trong lab cô lập PRESENCE-1."""
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+
+from run_presence_lifecycle import CLIENT_A, CLIENT_B, TIMEOUT, LifecycleLab
+
+
+ASSETS = Path(__file__).resolve().parent
+IMAGE = "eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4"
+RECORD = r"presence-provenance (connect|ingress|disconnect) (presence-[ab]) ([1-9][0-9]*) ([0-9])"
+
+
+@dataclass(frozen=True)
+class BrokerSession:
+    device: str
+    epoch: int
+
+
+@dataclass(frozen=True)
+class BrokerIngress:
+    session: BrokerSession
+    marker: int
+
+
+# Build với đúng hai file nguồn công khai và trả đường dẫn plugin đã export.
+def build_plugin(directory):
+    context = Path(directory) / "build"
+    context.mkdir()
+    shutil.copyfile(ASSETS / "presence_provenance.Dockerfile", context / "Dockerfile")
+    shutil.copyfile(ASSETS / "presence_provenance.c", context / "presence_provenance.c")
+    output = Path(directory) / "plugin"
+    subprocess.run(
+        ["docker", "build", "--output", f"type=local,dest={output}", str(context)],
+        check=True, timeout=180,
+    )
+    plugin = output / "presence_provenance.so"
+    if not plugin.is_file():
+        raise RuntimeError("Build did not export the provenance plugin")
+    return plugin
+
+
+# Báo lỗi kể cả khi Python tối ưu hóa và tắt assert.
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class ProvenanceLab(LifecycleLab):
+    image = IMAGE
+    profile = ASSETS / "presence_provenance.conf"
+    broker_version = "2.1.4"
+
+    # Giữ state admission riêng cho đúng một process broker và plugin đã xuất.
+    def __init__(self, plugin):
+        super().__init__()
+        self.plugin = plugin
+        self.current = {}
+        self.paused = set()
+        self.last_epoch = 0
+
+    # Đọc bản ghi callback kế tiếp. Sai thứ tự hoặc khác identity thì dừng probe.
+    def record(self, expected_kind, expected_device, marker=0):
+        event = self.expect_event(f"{expected_device} {expected_kind}", RECORD)
+        kind, device, epoch, observed_marker = event.groups()
+        require((kind, device, int(observed_marker)) == (expected_kind, expected_device, marker),
+                f"Unexpected broker record while waiting for {expected_device} {expected_kind}")
+        return BrokerSession(device, int(epoch))
+
+    # Chỉ cập nhật phiên hiện hành khi CONNECT có bản ghi trực tiếp từ broker.
+    def connect(self, client, password):
+        process = self.open_client(client, password)
+        session = self.record("connect", client)
+        require(client not in self.current and session.epoch > self.last_epoch,
+                "CONNECT did not establish a distinct current session")
+        self.last_epoch = session.epoch
+        self.current[client] = session
+        return process
+
+    # Đối soát DISCONNECT của đúng phiên, không suy từ lệnh admin hoặc từ client ID.
+    def disconnected(self, client):
+        session = self.record("disconnect", client)
+        require(self.current.get(client) == session, "DISCONNECT did not reference the current session")
+        del self.current[client]
+
+    # Gửi marker cùng boot và trả snapshot bất biến lấy từ callback MESSAGE_IN.
+    def publish(self, client, process, sequence):
+        marker = json.dumps({"bootId": "synthetic-boot", "seq": sequence}, separators=(",", ":"))
+        process.stdin.write((marker + "\n").encode())
+        process.stdin.flush()
+        snapshot = BrokerIngress(self.record("ingress", client, sequence), sequence)
+        require(self.admits(client, snapshot), "Current broker ingress was denied")
+        return snapshot
+
+    # Admission yêu cầu identity mong đợi và snapshot phiên hiện hành từ kênh broker.
+    def admits(self, device, snapshot):
+        return (device not in self.paused and snapshot is not None
+                and self.current.get(device) == snapshot.session)
+
+
+# Giữ snapshot MESSAGE thật trong lab rồi giao sau reconnect, rotate và revoke của A.
+def check_lifecycle(lab):
+    first_password, rotated_password, password_b = (secrets.token_hex(24) for _ in range(3))
+    lab.start()
+    lab.provision(first_password, password_b)
+    client_a = lab.connect(CLIENT_A, first_password)
+    client_b = lab.connect(CLIENT_B, password_b)
+    before_reconnect = lab.publish(CLIENT_A, client_a, 1)
+    original_b = lab.publish(CLIENT_B, client_b, 1)
+    require(not lab.admits(CLIENT_A, None), "Ingress without a broker record was accepted")
+    require(not lab.admits(CLIENT_A, original_b), "Ingress from B was accepted for A")
+    print("PASS missing binding and cross-device binding denied")
+
+    client_a.stdin.close()
+    lab.disconnected(CLIENT_A)
+    require(client_a.wait(timeout=TIMEOUT) == 0, "A did not disconnect cleanly")
+    client_a = lab.connect(CLIENT_A, first_password)
+    before_rotate = lab.publish(CLIENT_A, client_a, 2)
+    require(not lab.admits(CLIENT_A, before_reconnect), "Same-boot old session survived reconnect")
+    print("PASS broker-owned CONNECT and ingress; same-boot late ingress denied after reconnect")
+
+    # Đóng admission trước lệnh quản trị và chỉ mở sau xác nhận cùng CONNECT mới.
+    lab.paused.add(CLIENT_A)
+    require(not lab.admits(CLIENT_A, before_rotate), "Ingress was accepted during rotation")
+    lab.control({"command": "setClientPassword", "username": CLIENT_A, "password": rotated_password})
+    lab.disconnected(CLIENT_A)
+    client_a.stdin.close()
+    client_a.wait(timeout=TIMEOUT)
+    lab.expect_denied(first_password)
+    client_a = lab.connect(CLIENT_A, rotated_password)
+    lab.paused.remove(CLIENT_A)
+    before_revoke = lab.publish(CLIENT_A, client_a, 3)
+    require(not lab.admits(CLIENT_A, before_rotate), "Old session survived credential rotation")
+    require(lab.publish(CLIENT_B, client_b, 2).session == original_b.session, "Rotation disturbed B")
+    print("PASS broker disconnect on rotate; old credential and delayed ingress denied; B unchanged")
+
+    lab.paused.add(CLIENT_A)
+    lab.control({"command": "disableClient", "username": CLIENT_A})
+    lab.disconnected(CLIENT_A)
+    client_a.stdin.close()
+    client_a.wait(timeout=TIMEOUT)
+    lab.expect_denied(rotated_password)
+    # Kiểm tra fence từ DISCONNECT độc lập với cờ pending của thao tác quản trị.
+    lab.paused.remove(CLIENT_A)
+    require(not lab.admits(CLIENT_A, before_revoke), "Old session survived credential revoke")
+    require(lab.publish(CLIENT_B, client_b, 3).session == original_b.session, "Revocation disturbed B")
+    print("PASS broker disconnect on revoke; revoked credential and delayed ingress denied; B unchanged")
+
+
+# Build vào thư mục tạm, rồi xác minh cleanup bằng runner đích thân sở hữu container.
+def run_provenance():
+    with tempfile.TemporaryDirectory(prefix="presence-provenance-") as directory:
+        lab = ProvenanceLab(build_plugin(directory))
+        try:
+            check_lifecycle(lab)
+        finally:
+            lab.close()
+            print(f"PASS owned container cleanup: {lab.container_id}")
+
+
+if __name__ == "__main__":
+    run_provenance()

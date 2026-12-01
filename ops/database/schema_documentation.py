@@ -456,6 +456,9 @@ COLUMN_DESCRIPTIONS = {
 
 # Override cho các tên xuất hiện nhiều nhưng khác nghĩa hoặc có TTL/NULL riêng quan trọng.
 COLUMN_OVERRIDES = {
+    "template_versions": {
+        "source_revision": "Revision draft đã khóa khi công bố snapshot; NULL khi writer cũ chưa lưu nguồn.",
+    },
     "template_draft_streams": {
         "default_value": "Default cấu hình typed; không phải safeValue, command hoặc giá trị thiết bị đã báo cáo.",
     },

@@ -17,6 +17,15 @@ import schema_documentation as documentation
 class SchemaDocumentationTests(unittest.TestCase):
     """Không cho trường mới bị chú thích chung chung hoặc báo đủ khi comment thực tế sai."""
 
+    def test_template_source_revision_comment_matches_forward_migration(self):
+        """Giữ chú thích provenance của migration và dictionary đồng nhất, kể cả ngữ nghĩa NULL."""
+        migration = ROOT / "backend/migrations/platform/0025_template_source_revision.sql"
+        source = migration.read_text(encoding="utf-8")
+        manifest = {"tables": [{"name": "template_versions", "columns": [{"name": "source_revision"}]}]}
+        relations = documentation.documented_relations(manifest)
+        comment = relations["public.template_versions"]["columns"]["source_revision"]
+        self.assertIn(f"COMMENT ON COLUMN public.template_versions.source_revision IS '{comment}';", source)
+
     def test_ios_client_comments_match_forward_migration(self):
         """Dictionary và audit history phải giữ đúng comment0020 để native verification không từ chối schema đã migrate."""
         source = (ROOT / "backend/migrations/platform/0020_auth_ios_client.sql").read_text(encoding="utf-8")

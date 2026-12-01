@@ -48,6 +48,18 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             ),
             "INTEGRATED_LAB_WRITE_ACCEPTANCE_TRANSPORT",
         )
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(RuntimeError(
+                "WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE",
+            )),
+            "INTEGRATED_LAB_WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE",
+        )
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(RuntimeError(
+                "WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_UNLISTED",
+            )),
+            "INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL",
+        )
 
     def test_read_database_projection_binds_scope_and_uses_read_only_transaction(self):
         """Oracle chỉ đọc selector UUID đã chuẩn hóa và xác minh principal/database."""
@@ -905,7 +917,12 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "outcome": "SUCCESS",
             "reasonCode": "DEVICE_REGISTRY_CREATED",
             "redactedDiff": {
-                "template_version_id": str(version_id), "actuator_count": 1,
+                "schema_version": 1,
+                "phase": "MUTATION",
+                "result": "COMMITTED",
+                "actor_type": "USER",
+                "template_version_id": str(version_id),
+                "actuator_count": 1,
             },
         }
         final_projection = {
@@ -1056,6 +1073,52 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             sql = call.kwargs["input_text"]
             self.assertIn("BEGIN READ ONLY;", sql)
             self.assertNotRegex(sql, r"(?i)\b(INSERT|UPDATE|DELETE|DROP|ALTER)\b")
+
+        self.assertEqual(
+            smoke._assert_device_race_projection(
+                final_projection, workspace_id, secondary_id, actor_id,
+                version_id, serial, str(device_id),
+            ),
+            [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}],
+        )
+        invalid_audit_diffs = {
+            "missing_key": {
+                key: value for key, value in audit_row["redactedDiff"].items()
+                if key != "actor_type"
+            },
+            "extra_key": {
+                **audit_row["redactedDiff"], "unexpected": "synthetic",
+            },
+            "boolean_schema_version": {
+                **audit_row["redactedDiff"], "schema_version": True,
+            },
+            "float_actuator_count": {
+                **audit_row["redactedDiff"], "actuator_count": 1.0,
+            },
+            "wrong_phase_type": {
+                **audit_row["redactedDiff"], "phase": 1,
+            },
+            "wrong_result": {
+                **audit_row["redactedDiff"], "result": "DENIED",
+            },
+            "wrong_actor_type": {
+                **audit_row["redactedDiff"], "actor_type": "ANONYMOUS",
+            },
+            "wrong_template_version": {
+                **audit_row["redactedDiff"], "template_version_id": str(uuid4()),
+            },
+        }
+        for case, redacted_diff in invalid_audit_diffs.items():
+            with self.subTest(audit_diff_case=case):
+                invalid_projection = json.loads(json.dumps(final_projection))
+                invalid_projection["auditEvents"][0]["redactedDiff"] = redacted_diff
+                with self.assertRaisesRegex(
+                        RuntimeError,
+                        "^WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE$"):
+                    smoke._assert_device_race_projection(
+                        invalid_projection, workspace_id, secondary_id, actor_id,
+                        version_id, serial, str(device_id),
+                    )
 
     def test_integrated_runner_rejects_unverified_port_and_unimplemented_phase_before_preflight(self):
         """Mode server-only fail-closed trước Docker nếu verify, port hoặc phase không đúng."""

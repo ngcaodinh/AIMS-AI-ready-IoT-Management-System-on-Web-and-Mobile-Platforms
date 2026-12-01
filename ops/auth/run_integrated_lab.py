@@ -51,6 +51,21 @@ FEATURE_TABLES = (
     'devices', 'device_runtime', 'actuator_states', 'device_credentials',
     'provisioning_operations',
 )
+# Chỉ cho qua marker cố định của projection race; không phản chiếu dữ liệu hay exception.
+DEVICE_RACE_PROJECTION_MARKERS = frozenset((
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_SCOPE_COUNTS',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_CAPABILITY_SIGNATURE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_DEVICE_COUNT',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_DEVICE_IDENTITY_OR_STATE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_RUNTIME_COUNT',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_RUNTIME_SCOPE_OR_STATE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_ACTUATOR_COUNT_OR_KEYS',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_ACTUATOR_SCOPE_PIN_OR_STATE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_COUNT',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_IDENTITY_OR_OUTCOME',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_SHAPE',
+))
 
 
 def _columns(*values):
@@ -1169,6 +1184,10 @@ def _template_acceptance_failure_marker(error):
     """Chuyển marker smoke đã allowlist sang prefix runner, không lộ response hoặc lỗi thô."""
     if isinstance(error, RuntimeError):
         marker = str(error)
+        if marker.startswith('WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_'):
+            if marker in DEVICE_RACE_PROJECTION_MARKERS:
+                return 'INTEGRATED_LAB_' + marker
+            return 'INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL'
         if re.fullmatch(r'WRITE_ACCEPTANCE_[A-Z0-9_]+', marker):
             return 'INTEGRATED_LAB_' + marker
     if isinstance(error, (ValueError, KeyError, TypeError)):

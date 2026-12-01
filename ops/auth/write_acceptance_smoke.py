@@ -603,14 +603,14 @@ def _assert_device_race_projection(projection, workspace_id, secondary_workspace
                 {"workspaceId": workspace, "deviceCount": 1},
                 {"workspaceId": secondary, "deviceCount": 0},
         ]):
-            raise ValueError
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_SCOPE_COUNTS")
         capabilities = projection["capabilities"]
         if (not capabilities or any(not isinstance(row, dict)
                                     or set(row) != {"streamKey", "commandType", "safeValue"}
                                     or row["commandType"] != "SET_VALUE"
                                     for row in capabilities)
                 or len({row["streamKey"] for row in capabilities}) != len(capabilities)):
-            raise ValueError
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_CAPABILITY_SIGNATURE")
         expected_capabilities = [
             {"type": row["commandType"], "stream": row["streamKey"],
              "safeValue": row["safeValue"]}
@@ -618,7 +618,7 @@ def _assert_device_race_projection(projection, workspace_id, secondary_workspace
         ]
         devices = projection["devices"]
         if len(devices) != 1:
-            raise ValueError
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_DEVICE_COUNT")
         device = devices[0]
         expected_device_fields = {
             "deviceId", "workspaceId", "templateVersionId", "ownerUserId", "serial", "name",
@@ -632,9 +632,9 @@ def _assert_device_race_projection(projection, workspace_id, secondary_workspace
                 or device["name"] != "Synthetic device acceptance race"
                 or device["model"] != "G1_TEST_MODEL" or device["lifecycle"] != "REGISTERED"
                 or type(device["revision"]) is not int or device["revision"] != 1):
-            raise ValueError
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_DEVICE_IDENTITY_OR_STATE")
         if len(projection["runtimes"]) != 1:
-            raise ValueError
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_RUNTIME_COUNT")
         runtime = projection["runtimes"][0]
         if (set(runtime) != {
                 "workspaceId", "deviceId", "presenceState", "ingestionSequence",
@@ -647,12 +647,12 @@ def _assert_device_race_projection(projection, workspace_id, secondary_workspace
                 or type(runtime["maintenanceEpoch"]) is not int or runtime["maintenanceEpoch"] != 0
                 or runtime["maintenance"] != "NONE" or runtime["lastSeenAt"] is not None
                 or runtime["currentBootId"] is not None):
-            raise ValueError
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_RUNTIME_SCOPE_OR_STATE")
         actuators = projection["actuators"]
         expected_actuator_keys = {row["streamKey"] for row in capabilities}
         if (len(actuators) != len(capabilities)
                 or {row.get("streamKey") for row in actuators} != expected_actuator_keys):
-            raise ValueError
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_ACTUATOR_COUNT_OR_KEYS")
         for actuator in actuators:
             if (set(actuator) != {
                     "workspaceId", "deviceId", "streamKey", "templateVersionId", "manualEpoch",
@@ -664,24 +664,29 @@ def _assert_device_race_projection(projection, workspace_id, secondary_workspace
                     or actuator["lastReportedAt"] is not None
                     or actuator["reportedSource"] != "NONE"
                     or actuator["unresolvedCommandId"] is not None):
-                raise ValueError
+                raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_ACTUATOR_SCOPE_PIN_OR_STATE")
         audits = projection["auditEvents"]
         if len(audits) != 1:
-            raise ValueError
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_COUNT")
         audit = audits[0]
         if (audit["workspaceId"] != workspace or audit["actorId"] != actor
                 or audit["eventType"] != "DEVICE_REGISTERED"
                 or audit["resourceType"] != "DEVICE" or audit["resourceId"] != device_id
                 or audit["outcome"] != "SUCCESS"
-                or audit["reasonCode"] != "DEVICE_REGISTRY_CREATED"
-                or not _json_bytes_equal(audit["redactedDiff"], {
-                    "template_version_id": version,
-                    "actuator_count": len(capabilities),
-                })):
-            raise ValueError
+                or audit["reasonCode"] != "DEVICE_REGISTRY_CREATED"):
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_IDENTITY_OR_OUTCOME")
+        if not _json_bytes_equal(audit["redactedDiff"], {
+                "schema_version": 1,
+                "phase": "MUTATION",
+                "result": "COMMITTED",
+                "actor_type": "USER",
+                "template_version_id": version,
+                "actuator_count": len(capabilities),
+        }):
+            raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE")
         return expected_capabilities
     except (KeyError, TypeError, ValueError):
-        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_DB_STATE") from None
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_SHAPE") from None
 
 
 def validate_error_response(status, value, expected_path, expected_code, scenario,

@@ -61,6 +61,7 @@ interface TemplateEditorProps {
   onApplyServerRevision: (serverTemplate: TemplateDto, keepLocalChanges: boolean) => void;
   onSelectCandidate: (candidate: TemplateDto) => void;
   onCreateNewAfterUnknown: () => void;
+  onReloadFromServer?: () => void;
   mode?: 'preview' | 'live';
   isSchemaLocked?: boolean;
   publishPanel?: ReactNode;
@@ -245,15 +246,19 @@ function Conflict412Notice({
   message,
   serverTemplate,
   form,
+  mode = 'preview',
   isSubmitting,
   onApplyServerRevision,
 }: {
   message: string;
   serverTemplate: TemplateDto;
   form: TemplateDraftForm;
+  mode?: 'preview' | 'live';
   isSubmitting: boolean;
   onApplyServerRevision: (serverTemplate: TemplateDto, keepLocalChanges: boolean) => void;
 }) {
+  const isServerImmutable = serverTemplate.status !== 'DRAFT';
+
   /** Nạp nguyên bản máy chủ và bỏ các sửa đổi cục bộ. */
   function handleLoadServerVersion(): void {
     onApplyServerRevision(serverTemplate, false);
@@ -271,10 +276,12 @@ function Conflict412Notice({
         <p><strong>{message}</strong></p>
         <div className="tpl-conflict-compare">
           <div className="tpl-conflict-box">
-            <strong>Bản hiện hành trên máy chủ (mô phỏng)</strong>
+            <strong>{mode === 'live' ? 'Bản hiện hành trên máy chủ' : 'Bản hiện hành trên máy chủ (mô phỏng)'}</strong>
             <span>Tên: {serverTemplate.name}</span>
             <span>Model: <span className="tpl-mono">{serverTemplate.model}</span></span>
-            <span>Revision: #{serverTemplate.revision} · {serverTemplate.streams.length} kênh</span>
+            <span>
+              Trạng thái: {serverTemplate.status} · Revision: #{serverTemplate.revision} · {serverTemplate.streams.length} kênh
+            </span>
           </div>
           <div className="tpl-conflict-box">
             <strong>Bản nháp cục bộ của bạn (được giữ lại)</strong>
@@ -283,13 +290,25 @@ function Conflict412Notice({
             <span>Cơ sở revision: #{form.revision ?? '-'} · {form.streams.length} kênh</span>
           </div>
         </div>
+        {isServerImmutable ? (
+          <p className="tpl-hint">
+            Template trên máy chủ đã chuyển sang trạng thái {serverTemplate.status} và bất biến; không thể tiếp tục áp dụng bản nháp lên revision này. Hãy tải bản hiện hành để xem chỉ đọc hoặc mở bản nháp mới.
+          </p>
+        ) : null}
         <div className="tpl-actions-row">
-          <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={handleLoadServerVersion}>
-            Tải bản máy chủ (bỏ thay đổi cục bộ)
+          <button
+            type="button"
+            className={isServerImmutable ? 'tpl-btn tpl-btn-primary' : 'tpl-btn'}
+            disabled={isSubmitting}
+            onClick={handleLoadServerVersion}
+          >
+            {isServerImmutable ? 'Tải bản đã công bố (chỉ đọc)' : 'Tải bản máy chủ (bỏ thay đổi cục bộ)'}
           </button>
-          <button type="button" className="tpl-btn tpl-btn-primary" disabled={isSubmitting} onClick={handleKeepLocalAndReapply}>
-            Giữ bản cục bộ để áp dụng lại lên revision #{serverTemplate.revision}
-          </button>
+          {!isServerImmutable ? (
+            <button type="button" className="tpl-btn tpl-btn-primary" disabled={isSubmitting} onClick={handleKeepLocalAndReapply}>
+              Giữ bản cục bộ để áp dụng lại lên revision #{serverTemplate.revision}
+            </button>
+          ) : null}
         </div>
       </div>
     </div>
@@ -463,6 +482,7 @@ function SaveStateNotice({
   onRetryManualSave,
   onSimulatePublishedPatch,
   onCreateNewAfterUnknown,
+  onReloadFromServer,
 }: {
   saveOutcome: TemplateSaveOutcome | null;
   isPublished: boolean;
@@ -477,6 +497,7 @@ function SaveStateNotice({
   onRetryManualSave: () => void;
   onSimulatePublishedPatch: () => void;
   onCreateNewAfterUnknown: () => void;
+  onReloadFromServer?: () => void;
 }) {
   if (mode === 'live' && isSubmitting) {
     return (
@@ -516,6 +537,7 @@ function SaveStateNotice({
         message={saveOutcome.message}
         serverTemplate={saveOutcome.serverTemplate}
         form={form}
+        mode={mode}
         isSubmitting={isSubmitting}
         onApplyServerRevision={onApplyServerRevision}
       />
@@ -558,6 +580,13 @@ function SaveStateNotice({
         <EditorIcon name="lock" />
         <div className="tpl-notice-body">
           <p><strong>{saveOutcome.message}</strong></p>
+          {mode === 'live' && !isPublished && onReloadFromServer ? (
+            <div className="tpl-actions-row">
+              <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={onReloadFromServer}>
+                Tải lại bản hiện hành
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
     );
@@ -636,7 +665,7 @@ function FieldErrorSummary({
     event.preventDefault();
     const targetId = event.currentTarget.dataset.targetId;
     if (!targetId) return;
-    const element = document.getElementById(targetId);
+    const element = document.getElementById(targetId) ?? summaryRef.current;
     if (element) {
       element.focus();
       element.scrollIntoView({ block: 'center' });
@@ -646,10 +675,11 @@ function FieldErrorSummary({
   /** Liên kết từng mục lỗi theo path JSON Pointer tới đúng ô nhập liệu hoặc nút thêm tương ứng. */
   function renderErrorItem(item: FieldErrorItem, index: number) {
     const targetId = fieldPathToElementId(item.path);
+    const displayPath = item.path === '' ? '/' : item.path;
     return (
       <li key={`${item.path}-${item.code}-${index}`}>
         <a href={`#${targetId}`} data-target-id={targetId} onClick={handleFocusTarget}>
-          <span className="tpl-mono">{item.path}</span>: {item.message}
+          <span className="tpl-mono">{displayPath}</span>: {item.message}
         </a>
       </li>
     );
@@ -1929,6 +1959,7 @@ export function TemplateEditor({
   onApplyServerRevision,
   onSelectCandidate,
   onCreateNewAfterUnknown,
+  onReloadFromServer,
   mode = 'preview',
   isSchemaLocked = false,
   publishPanel,
@@ -2088,6 +2119,7 @@ export function TemplateEditor({
         onRetryManualSave={onSubmit}
         onSimulatePublishedPatch={onSubmit}
         onCreateNewAfterUnknown={onCreateNewAfterUnknown}
+        onReloadFromServer={onReloadFromServer}
       />
 
       <FieldErrorSummary errors={fieldErrors} summaryRef={errorSummaryRef} />

@@ -482,11 +482,14 @@ function serializeDraftStateKey(
 function toFieldErrors(error: WorkspaceApiError): FieldErrorItem[] {
   return error.fieldErrors.map(
     /** Giữ nguyên JSON Pointer `path` và mã `code` đã kiểm duyệt, không in payload thô. */
-    (item) => ({
-      path: item.path,
-      code: item.code,
-      message: `Lỗi hợp lệ (${item.code}) tại ${item.path}`,
-    }),
+    (item) => {
+      const displayPath = item.path === '' ? '/' : item.path;
+      return {
+        path: item.path,
+        code: item.code,
+        message: `Lỗi hợp lệ (${item.code}) tại ${displayPath}`,
+      };
+    },
   );
 }
 
@@ -609,6 +612,7 @@ export function TemplatesWorkbench({
   const versionDetailOwnerRef = useRef<VersionDetailOwner | null>(null);
   const detailIntentSeqRef = useRef<number>(0);
   const rootActionAbortRef = useRef<AbortController | null>(null);
+  const conflictServerRootRef = useRef<LiveTemplateDto | null>(null);
   const ctx = useMemo(
     /** Gói cặp `workspaceId` và `session` hiện hành để truyền cho API client. */
     () => ({ workspaceId, session }),
@@ -922,6 +926,7 @@ export function TemplatesWorkbench({
     saveOwnerRef.current = null;
     rootActionAbortRef.current?.abort();
     rootActionAbortRef.current = null;
+    conflictServerRootRef.current = null;
     setIsSubmitting(false);
     resetCreateRecovery();
     resetVersionScope(null);
@@ -1133,9 +1138,15 @@ export function TemplatesWorkbench({
     }
   }
 
-  /** Đưa bản ghi `LiveTemplateDto` vào state editor và làm mới scope phiên bản kèm snapshot mặc định. */
-  function applyLiveRootToEditor(dto: LiveTemplateDto): void {
+  /**
+   * Đồng bộ snapshot `LiveTemplateDto` đã xác nhận từ máy chủ vào toàn bộ state editor và tải lại danh sách phiên bản.
+   * Input
+   * Param: dto — bản ghi template mới nhất từ API.
+   * Param: nextSaveOutcome — thông báo lưu cần giữ lại trên banner hoặc `null` để xóa.
+   */
+  function commitLiveRootToEditor(dto: LiveTemplateDto, nextSaveOutcome: TemplateSaveOutcome | null): void {
     resetCreateRecovery();
+    conflictServerRootRef.current = null;
     const nextScope = resetVersionScope(dto.id);
     const nextForm = liveDtoToForm(dto);
     const nextDefaults = extractStreamDefaults(dto);
@@ -1143,9 +1154,14 @@ export function TemplatesWorkbench({
     setEditorForm(nextForm);
     setStreamDefaults(nextDefaults);
     setBaselineKey(serializeDraftStateKey(nextForm, nextDefaults));
-    setSaveOutcome(null);
+    setSaveOutcome(nextSaveOutcome);
     setView('editor');
     void loadVersionsForTemplate(nextScope, dto.id, dto.latestPublishedVersionId);
+  }
+
+  /** Đưa bản ghi `LiveTemplateDto` vào state editor và làm mới scope phiên bản kèm snapshot mặc định. */
+  function applyLiveRootToEditor(dto: LiveTemplateDto): void {
+    commitLiveRootToEditor(dto, null);
   }
 
   /** Mở trình soạn thảo bản nháp mới khi actor là ADMIN và không có lưu/mở root đang bay. */
@@ -1161,6 +1177,7 @@ export function TemplatesWorkbench({
     retireMainListOwnerOnly();
     resetCreateRecovery();
     resetVersionScope(null);
+    conflictServerRootRef.current = null;
     const empty = createEmptyTemplateForm();
     setCurrentRoot(null);
     setEditorForm(empty);
@@ -1579,6 +1596,7 @@ export function TemplatesWorkbench({
         : await createTemplateDraftApi(ctx, editorFormToWirePayload(editorForm, streamDefaults), controller.signal);
       if (!isCurrentSaveOwner()) return;
       resetCreateRecovery();
+      conflictServerRootRef.current = null;
       if (!currentRoot || currentRoot.id !== saved.id) {
         resetVersionScope(saved.id);
       }
@@ -1614,12 +1632,16 @@ export function TemplatesWorkbench({
           try {
             const latest = await getTemplateApi(ctx, editorForm.id, controller.signal);
             if (!isCurrentSaveOwner()) return;
+            conflictServerRootRef.current = latest;
             setSaveOutcome({
               ok: false,
               kind: 'conflict_412',
               status: 412,
               code: 'VERSION_CONFLICT',
-              message: `Xung đột phiên bản (412 VERSION_CONFLICT): máy chủ đang ở revision #${latest.revision}.`,
+              message:
+                latest.status === 'DRAFT'
+                  ? `Xung đột phiên bản (412 VERSION_CONFLICT): máy chủ đang ở revision #${latest.revision}.`
+                  : `Xung đột phiên bản (412 VERSION_CONFLICT): template trên máy chủ đã chuyển sang trạng thái ${latest.status} (revision #${latest.revision}).`,
               serverTemplate: liveTemplateToEditorDto(latest),
             });
             return;
@@ -1631,6 +1653,28 @@ export function TemplatesWorkbench({
           }
         }
         if (error.status === 409 && error.code === 'IMMUTABLE_SCHEMA' && currentRoot) {
+          if (editorForm.id) {
+            try {
+              const latest = await getTemplateApi(ctx, editorForm.id, controller.signal);
+              if (!isCurrentSaveOwner()) return;
+              if (latest.status !== 'DRAFT') {
+                commitLiveRootToEditor(latest, {
+                  ok: false,
+                  kind: 'immutable_409',
+                  status: 409,
+                  code: 'IMMUTABLE_SCHEMA',
+                  message: `Phiên bản đã công bố (revision #${latest.revision}) là bất biến (409 IMMUTABLE_SCHEMA). Biểu mẫu đã chuyển sang chế độ chỉ đọc; hãy mở bản nháp mới nếu cần chỉnh sửa.`,
+                  serverTemplate: liveTemplateToEditorDto(latest),
+                });
+                return;
+              }
+            } catch (latestError) {
+              if (latestError instanceof DOMException && latestError.name === 'AbortError') return;
+              if (!isCurrentSaveOwner()) return;
+              if (forwardAuthBoundary(latestError)) return;
+              // Rơi xuống banner 409 kèm nút tải lại nếu không đọc được snapshot mới nhất.
+            }
+          }
           setSaveOutcome({
             ok: false,
             kind: 'immutable_409',
@@ -1944,13 +1988,32 @@ export function TemplatesWorkbench({
     }
   }
 
-  /** Áp dụng hòa giải 412 khi sửa bản nháp. */
+  /** Áp dụng hòa giải 412 khi sửa bản nháp, giữ đồng bộ `currentRoot` và `baselineKey` với revision mới nhất. */
   function handleApplyServerRevision(serverTemplate: EditorTemplateDto, keepLocalChanges: boolean): void {
     if (saveOwnerRef.current !== null || isSubmitting) return;
-    if (!keepLocalChanges) {
+    const conflictRoot = conflictServerRootRef.current;
+    const hasMatchingConflictRoot = Boolean(
+      conflictRoot
+      && conflictRoot.id === serverTemplate.id
+      && conflictRoot.revision === serverTemplate.revision,
+    );
+
+    if (!keepLocalChanges || serverTemplate.status !== 'DRAFT') {
+      if (hasMatchingConflictRoot && conflictRoot) {
+        commitLiveRootToEditor(conflictRoot, null);
+        return;
+      }
       void handleReloadRoot();
       return;
     }
+
+    if (hasMatchingConflictRoot && conflictRoot) {
+      const serverForm = liveDtoToForm(conflictRoot);
+      const serverDefaults = extractStreamDefaults(conflictRoot);
+      setCurrentRoot(conflictRoot);
+      setBaselineKey(serializeDraftStateKey(serverForm, serverDefaults));
+    }
+    conflictServerRootRef.current = null;
     setEditorForm({
       ...editorForm,
       revision: serverTemplate.revision,
@@ -2207,6 +2270,7 @@ export function TemplatesWorkbench({
           onApplyServerRevision={handleApplyServerRevision}
           onSelectCandidate={handleSelectCandidate}
           onCreateNewAfterUnknown={handleCreateNewAfterUnknown}
+          onReloadFromServer={handleReloadRoot}
           candidatePagination={candidatePagination}
           publishPanel={currentRoot ? (
             <TemplatePublishPanel

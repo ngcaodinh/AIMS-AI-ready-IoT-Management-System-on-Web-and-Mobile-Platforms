@@ -44,6 +44,8 @@ export function DevicesPage({
   const [publishedVersions, setPublishedVersions] = useState<TemplateVersionDto[]>([]);
   const [activeMembers, setActiveMembers] = useState<WorkspaceActiveMemberDto[]>([]);
   const [isLoadingDeps, setIsLoadingDeps] = useState<boolean>(true);
+  const [depsReloadNonce, setDepsReloadNonce] = useState<number>(0);
+  const [depsLoadError, setDepsLoadError] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [outcome, setOutcome] = useState<RegistrationOutcome>(null);
   const [selectedDevice, setSelectedDevice] = useState<DeviceDto | null>(null);
@@ -81,6 +83,7 @@ export function DevicesPage({
 
     setPublishedVersions([]);
     setActiveMembers([]);
+    setDepsLoadError('');
     setOutcome(null);
     setSelectedDevice(null);
     setSelectedSetupMethod(null);
@@ -105,14 +108,14 @@ export function DevicesPage({
         if (generation !== generationRef.current || controller.signal.aborted) return;
         setPublishedVersions(versions);
         setActiveMembers(members);
+        setDepsLoadError('');
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
         if (generation !== generationRef.current) return;
         if (forwardAuthBoundary(error)) return;
-        setOutcome({
-          kind: 'error',
-          message: `Chưa thể tải danh sách phiên bản/chủ sở hữu (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
-        });
+        setDepsLoadError(
+          `Chưa thể tải danh sách phiên bản/chủ sở hữu (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
+        );
       } finally {
         if (generation === generationRef.current && !controller.signal.aborted) {
           setIsLoadingDeps(false);
@@ -125,7 +128,19 @@ export function DevicesPage({
       controller.abort();
       actionAbortRef.current?.abort();
     };
-  }, [ctx, workspaceRole]);
+  }, [ctx, workspaceRole, depsReloadNonce]);
+
+  /** Tải lại danh sách phiên bản template đã công bố và chủ sở hữu ACTIVE khi lần nạp trước thất bại. */
+  function handleRetryLoadDeps(): void {
+    if (isLoadingDeps) return;
+    setDepsReloadNonce((n) => n + 1);
+  }
+
+  /** Mở chi tiết thiết bị đã tồn tại khi người dùng chủ động chọn kiểm tra sau xung đột đối soát serial. */
+  function handleInspectRecoveredDevice(device: DeviceDto): void {
+    setSelectedDevice(device);
+    setSelectedSetupMethod(null);
+  }
 
   /** Gửi đăng ký thiết bị mới (`POST /api/v1/devices`) và đối soát `GET /devices?serial=` khi mất ACK 201. */
   async function handleSubmitRegister(input: DeviceCreateInput): Promise<void> {
@@ -136,6 +151,7 @@ export function DevicesPage({
     actionAbortRef.current = controller;
     setIsSubmitting(true);
     setOutcome(null);
+    setSelectedDevice(null);
     setSelectedSetupMethod(null);
 
     try {
@@ -270,11 +286,14 @@ export function DevicesPage({
         publishedVersions={publishedVersions}
         activeMembers={activeMembers}
         isLoadingDeps={isLoadingDeps}
+        depsLoadError={depsLoadError}
         isSubmitting={isSubmitting}
         outcome={outcome}
         selectedDevice={selectedDevice}
         selectedSetupMethod={selectedSetupMethod}
         errorFocusNonce={errorFocusNonce}
+        onRetryLoadDeps={handleRetryLoadDeps}
+        onInspectRecoveredDevice={handleInspectRecoveredDevice}
         onSubmitRegister={handleSubmitRegister}
         onLookupBySerial={handleLookupBySerial}
         onSelectSetupMethod={setSelectedSetupMethod}

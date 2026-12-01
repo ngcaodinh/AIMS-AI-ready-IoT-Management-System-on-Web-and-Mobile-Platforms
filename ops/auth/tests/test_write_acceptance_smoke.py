@@ -463,6 +463,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                     "fieldErrors": [{"path": "/streams/0/key", "code": "DUPLICATE"}],
                 }}}),
                 (422, {**body, "error": {**body["error"], "correlationId": "invalid"}}),
+                (422, {**body, "error": {**body["error"], "correlationId": 123}}),
         ):
             with self.subTest(status=status, invalid=invalid):
                 with self.assertRaisesRegex(RuntimeError, "^WRITE_ACCEPTANCE_POST_DUPLICATE_KEY_HTTP$"):
@@ -491,6 +492,126 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
         marker = smoke._create_failure_marker(418, unknown)
         self.assertEqual(marker, "WRITE_ACCEPTANCE_TEMPLATE_CREATE_STATUS_OTHER_UNKNOWN")
         self.assertNotIn("CANARY", marker)
+
+        numeric_correlation = {"error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Synthetic message",
+            "details": {},
+            "correlationId": 123,
+        }}
+        self.assertEqual(
+            smoke._create_failure_marker(503, numeric_correlation),
+            "WRITE_ACCEPTANCE_TEMPLATE_CREATE_STATUS_503_UNKNOWN",
+        )
+
+    def test_validate_draft_rejects_non_string_response_ids_with_fixed_marker(self):
+        """DTO oracle từ chối ID không phải chuỗi UUID mà giữ marker lỗi ổn định."""
+        workspace_id = uuid4()
+        draft = {
+            "id": str(uuid4()),
+            "workspaceId": str(workspace_id),
+            "status": "DRAFT",
+            "schemaVersion": 1,
+            "revision": 1,
+            "name": "Synthetic response ID draft",
+            "model": "G1_TEST_MODEL",
+            "streams": [],
+            "commands": [],
+        }
+
+        for field in ("id", "workspaceId"):
+            with self.subTest(field=field):
+                invalid = {**draft, field: 123}
+                with self.assertRaisesRegex(
+                        RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_CREATE_DTO$"):
+                    smoke._validate_draft(
+                        invalid, workspace_id, "Synthetic response ID draft",
+                        [], [], "CREATE_DTO",
+                    )
+
+    def test_numeric_error_correlation_still_reads_post_request_database_snapshot(self):
+        """Correlation sai kiểu tạo marker cố định nhưng vẫn chạy projection sau HTTP 422."""
+        workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        streams = [
+            {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
+             "direction": "READ_WRITE", "default": True},
+            {"key": "reported", "type": "BOOLEAN", "channelKind": "STATE",
+             "direction": "READ"},
+            {"key": "temperature", "type": "NUMBER", "channelKind": "TELEMETRY",
+             "direction": "READ", "unit": "C", "min": -20, "max": 100},
+        ]
+        commands = [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}]
+        draft = {
+            "id": str(template_id),
+            "workspaceId": str(workspace_id),
+            "status": "DRAFT",
+            "schemaVersion": 1,
+            "revision": 1,
+            "latestPublishedVersionId": None,
+            "name": "Synthetic 005 acceptance draft",
+            "model": "G1_TEST_MODEL",
+            "streams": streams,
+            "commands": commands,
+        }
+        malformed_error = {"error": {
+            "code": "STREAM_INVALID",
+            "message": "Synthetic validation response.",
+            "details": {"fieldErrors": [{"path": "/streams/1/key", "code": "DUPLICATE"}]},
+            "correlationId": 123,
+        }}
+        create_audit = {
+            "eventId": str(uuid4()),
+            "eventType": "TEMPLATE_CREATED",
+            "resourceType": "TEMPLATE",
+            "resourceId": str(template_id),
+            "outcome": "SUCCESS",
+            "reasonCode": "TEMPLATE_CREATED",
+        }
+        projection = {
+            "templates": [], "streams": [], "enumValues": [],
+            "capabilities": [], "versions": [], "auditSuccess": [create_audit],
+        }
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            DATABASE="iot_platform_lab",
+            docker=MagicMock(return_value=SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "database": "iot_platform_lab",
+                    "role": "iot_lab_owner",
+                    "transactionReadOnly": "on",
+                    **projection,
+                }),
+            )),
+        )
+        http_json = MagicMock(side_effect=[
+            (201, draft),
+            (200, draft),
+            (422, malformed_error),
+        ])
+
+        with self.assertRaisesRegex(
+                RuntimeError, "^WRITE_ACCEPTANCE_POST_DUPLICATE_KEY_HTTP$"):
+            smoke.run_template_acceptance_smoke(
+                database,
+                "iot_platform_lab",
+                "http://127.0.0.1:3000",
+                object(),
+                "Synthetic-only-Password-42!",
+                {
+                    "workspaceId": str(workspace_id),
+                    "adminUserId": str(actor_id),
+                    "adminEmail": "synthetic@example.invalid",
+                },
+                MagicMock(return_value="synthetic-bearer"),
+                http_json,
+            )
+
+        self.assertEqual(http_json.call_count, 3)
+        self.assertEqual(database.docker.call_count, 2)
+        for call in database.docker.call_args_list:
+            self.assertIn("BEGIN READ ONLY;", call.kwargs["input_text"])
 
     def test_create_201_dto_order_or_typed_mismatch_has_distinct_marker_and_stops(self):
         """201 DTO phải khớp chính xác; sai order hoặc typed value dừng trước negative cases."""

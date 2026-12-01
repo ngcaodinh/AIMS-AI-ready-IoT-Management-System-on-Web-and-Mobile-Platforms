@@ -299,7 +299,7 @@ def assert_projection_unchanged(before, after):
 
 
 def validate_error_response(status, value, expected_path, expected_code, scenario):
-    """Chỉ nhận HTTP 422 cùng error envelope và field path/code chính xác của fixture.
+    """Chỉ nhận HTTP 422 có field lỗi đúng và correlation ID là chuỗi UUID.
 
     Input
     Param: status, value — response HTTP đã được đọc có giới hạn và parse JSON.
@@ -318,6 +318,7 @@ def validate_error_response(status, value, expected_path, expected_code, scenari
                 or set(error) != {"code", "message", "details", "correlationId"}
                 or error["code"] != "STREAM_INVALID"
                 or not isinstance(error["message"], str)
+                or type(error["correlationId"]) is not str
                 or not error["message"]
                 or not isinstance(error["details"], dict)
                 or set(error["details"]) != {"fieldErrors"}
@@ -372,7 +373,7 @@ def _request(http_json, opener, backend_url, path, method, token, workspace_id,
 
 def _validate_draft(value, workspace_id, expected_name, expected_streams=None,
                     expected_commands=None, stage="DRAFT"):
-    """Kiểm tra root DTO và JSON types để tạo baseline, rồi xác nhận PATCH read-back.
+    """Kiểm tra chuỗi UUID và JSON types trong root DTO, rồi xác nhận PATCH read-back.
 
     Input
     Param: value — DTO JSON từ POST hoặc GET thật.
@@ -385,6 +386,8 @@ def _validate_draft(value, workspace_id, expected_name, expected_streams=None,
     marker = "WRITE_ACCEPTANCE_TEMPLATE_" + re.sub(r"[^A-Z0-9_]", "", stage)
     try:
         if not isinstance(value, dict):
+            raise ValueError
+        if type(value["id"]) is not str or type(value["workspaceId"]) is not str:
             raise ValueError
         template_id = str(UUID(value["id"]))
         if (str(UUID(value["workspaceId"])) != str(UUID(str(workspace_id)))
@@ -411,7 +414,7 @@ def _validate_draft(value, workspace_id, expected_name, expected_streams=None,
 
 
 def _create_failure_marker(status, value):
-    """Dựng marker CREATE chỉ từ status allowlist và error code có envelope hợp lệ."""
+    """Dựng marker CREATE từ status/code allowlist khi correlation ID là chuỗi UUID hợp lệ."""
     safe_status = status if type(status) is int and status in CREATE_STATUS_ALLOWLIST else "OTHER"
     error_code = "UNKNOWN"
     if isinstance(value, dict) and set(value) == {"error"}:
@@ -421,6 +424,7 @@ def _create_failure_marker(status, value):
                 and isinstance(error["code"], str)
                 and isinstance(error["message"], str)
                 and isinstance(error["details"], dict)
+                and type(error["correlationId"]) is str
                 and error["code"] in CREATE_ERROR_CODE_ALLOWLIST):
             try:
                 UUID(error["correlationId"])

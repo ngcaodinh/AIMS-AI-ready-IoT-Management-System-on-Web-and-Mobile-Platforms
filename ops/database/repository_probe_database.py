@@ -38,7 +38,7 @@ ACL = {
         'INSERT': 'device_id workspace_id serial_number template_version_id owner_user_id name model hardware_revision',
     },
     'templates': {'SELECT': '*', 'INSERT': '*', 'UPDATE': 'name model description lifecycle_status revision updated_at'},
-    'template_versions': {'SELECT': '*', 'INSERT': 'workspace_id template_version_id template_id version_number name model published_at published_by_user_id content_digest'},
+    'template_versions': {'SELECT': '*', 'INSERT': 'workspace_id template_version_id template_id version_number name model published_at published_by_user_id content_digest source_revision'},
     'datastream_definitions': {'SELECT': '*', 'INSERT': '*'},
     'datastream_enum_values': {'SELECT': '*', 'INSERT': '*'},
     'datastream_capabilities': {'SELECT': '*', 'INSERT': '*'},

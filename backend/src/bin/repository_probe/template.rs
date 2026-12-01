@@ -144,7 +144,11 @@ impl TemplateProbe<'_> {
         };
         let complete:bool=sqlx::query_scalar("SELECT (SELECT count(*)=1 FROM template_versions WHERE workspace_id=$1 AND template_id=$2) AND (SELECT count(*)=4 FROM datastream_definitions WHERE workspace_id=$1 AND template_version_id=$3) AND (SELECT count(*)=3 FROM datastream_enum_values WHERE workspace_id=$1 AND template_version_id=$3) AND (SELECT count(*)=2 FROM datastream_capabilities WHERE workspace_id=$1 AND template_version_id=$3) AND (SELECT count(*)=1 FROM audit_events WHERE workspace_id=$1 AND resource_id=$3::text AND event_type='TEMPLATE_PUBLISHED')")
             .bind(self.workspace).bind(created.template_id).bind(version.template_version_id).fetch_one(self.pool).await.map_err(|_|ApplicationError::Unavailable)?;
-        if !complete || version.version_number != 1 || version.template_revision != 2 {
+        if !complete
+            || version.version_number != 1
+            || version.source_revision != read.revision
+            || version.template_revision != 2
+        {
             return Err(ApplicationError::Conflict);
         }
         Ok(version)
@@ -154,7 +158,8 @@ impl TemplateProbe<'_> {
      * Pin device thật trong DB vào v1 rồi sửa root/draft/publish v2, kiểm digest v1 tái dựng không cần root metadata.
      * Input
      * Param: original — winner publication v1 của fixture này.
-     * Output: thành công khi pin/digest/typed enum v1 không đổi và v2 tách version identity.
+     * Output: thành công khi pin/digest/typed enum v1 không đổi, v2 tách version identity
+     * và cả hai giữ revision draft nguồn đã lưu.
      */
     async fn immutable_history(
         &self,
@@ -343,6 +348,16 @@ impl TemplateProbe<'_> {
             .second
             .get_version(self.admin, self.workspace, original.template_version_id)
             .await?;
+        // Đọc revision đã lưu theo workspace/family thay vì suy từ root mutable hay số version.
+        let sources = sqlx::query_as::<_, (Uuid, Option<i64>)>(
+            "SELECT template_version_id,source_revision FROM template_versions
+             WHERE workspace_id=$1 AND template_id=$2 ORDER BY version_number",
+        )
+        .bind(self.workspace)
+        .bind(original.template_id)
+        .fetch_all(self.pool)
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
         let pin: Uuid = sqlx::query_scalar(
             "SELECT template_version_id FROM devices WHERE workspace_id=$1 AND device_id=$2",
         )
@@ -356,7 +371,13 @@ impl TemplateProbe<'_> {
             || after.content_digest != original.content_digest
             || pin != original.template_version_id
             || second.version_number != 2
+            || second.source_revision != updated.revision
             || second.template_revision != 5
+            || sources
+                != [
+                    (original.template_version_id, Some(1)),
+                    (second.template_version_id, Some(4)),
+                ]
             || second.content_digest == original.content_digest
         {
             return Err(ApplicationError::Conflict);

@@ -17,6 +17,28 @@ import schema_documentation as documentation
 class SchemaDocumentationTests(unittest.TestCase):
     """Không cho trường mới bị chú thích chung chung hoặc báo đủ khi comment thực tế sai."""
 
+    def test_template_source_revision_matches_migration_and_snapshot(self):
+        """Giữ bootstrap từ snapshot và từ migration đồng nhất về provenance và ngữ nghĩa NULL."""
+        platform = ROOT / "backend/migrations/platform"
+        source = (platform / "0025_template_source_revision.sql").read_text(encoding="utf-8")
+        snapshot = (platform / "schema.sql").read_text(encoding="utf-8")
+        manifest = json.loads((platform / "manifest.json").read_text(encoding="utf-8"))
+        relations = documentation.documented_relations(manifest)
+        comment = relations["public.template_versions"]["columns"]["source_revision"]
+        native_comment = f"COMMENT ON COLUMN public.template_versions.source_revision IS '{comment}';"
+        self.assertIn(native_comment, source)
+        self.assertTrue(native_comment in snapshot, "missing source_revision comment in schema.sql")
+
+        version = next(table for table in manifest["tables"] if table["name"] == "template_versions")
+        column = next(column for column in version["columns"] if column["name"] == "source_revision")
+        self.assertEqual((column["type"], column["nullable"], column["default"]), ("bigint", "YES", None))
+        table_ddl = snapshot.partition("CREATE TABLE public.template_versions (\n")[2].partition("\n);")[0]
+        self.assertIn("\n    source_revision bigint,\n", table_ddl)
+        for items in (version["indexes"], version["constraints"]):
+            provenance = next(item for item in items if "source_revision" in item["name"])
+            self.assertIn(provenance["name"], source)
+            self.assertTrue(provenance["definition"] in snapshot, provenance["name"])
+
     def test_ios_client_comments_match_forward_migration(self):
         """Dictionary và audit history phải giữ đúng comment0020 để native verification không từ chối schema đã migrate."""
         source = (ROOT / "backend/migrations/platform/0020_auth_ios_client.sql").read_text(encoding="utf-8")

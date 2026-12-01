@@ -40,6 +40,8 @@ docker cp backend/migrations/platform.sql iot-postgres17-database:/tmp/iot-platf
 docker exec iot-postgres17-database psql -X -w -v ON_ERROR_STOP=1 -h /tmp -U iot_migrator -d iot_platform_lab -f /tmp/iot-platform.sql
 ```
 
+Nếu database có role inspection đã duyệt `iot_dbeaver_reader`, dùng `python -B ops/database/verify_platform.py apply` để áp migration và làm mới quyền đọc theo cột. Nếu đã dùng lệnh psql ở trên, chạy lại bước `apply` trên lab trống đủ điều kiện. Runner xác minh role và checksum rồi áp lại policy inspection để `SELECT * FROM public.template_versions` có quyền đọc `source_revision` từ migration 0025.
+
 Lệnh mở DB để quản lý:
 
 ```powershell

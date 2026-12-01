@@ -96,6 +96,9 @@ pub struct PublishedTemplate {
     pub template_id: Uuid,
     pub template_version_id: Uuid,
     pub version_number: i32,
+    /// Revision draft đã khóa dùng để tạo snapshot.
+    pub source_revision: i64,
+    /// Revision root sau khi publish thành công.
     pub template_revision: i64,
     pub published_at: DateTime<Utc>,
     pub content_digest: [u8; 32],

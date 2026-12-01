@@ -4296,3 +4296,58 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 \endif
 COMMIT;
+
+\set migration_version platform-0025-template-source-revision
+\set migration_checksum bf77c637eb8db20f7e7d764cb547bb53fc6134e60842d87bdc866c903b22d170
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Lưu revision của draft đã khóa lúc publish trong snapshot bất biến.
+ * Cột nullable giữ nguyên bản ghi cũ và INSERT từ writer cũ, không backfill.
+ * Áp trước writer mới. ALTER cần ACCESS EXCLUSIVE; tạo index trong cùng
+ * transaction, nên thời gian khóa phụ thuộc kích thước bảng.
+ */
+ALTER TABLE public.template_versions ADD COLUMN source_revision bigint
+ CONSTRAINT ck_template_version_source_revision_positive CHECK (source_revision > 0);
+
+-- Một revision đã biết chỉ xuất bản một lần trong mỗi workspace và family.
+CREATE UNIQUE INDEX ux_template_versions_source_revision
+ ON public.template_versions (workspace_id, template_id, source_revision)
+ WHERE source_revision IS NOT NULL;
+
+COMMENT ON COLUMN public.template_versions.source_revision IS 'Revision draft đã khóa khi công bố snapshot; NULL khi writer cũ chưa lưu nguồn.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;

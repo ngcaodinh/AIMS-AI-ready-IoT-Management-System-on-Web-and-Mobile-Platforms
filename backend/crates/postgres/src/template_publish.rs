@@ -10,16 +10,20 @@ impl PgUnitOfWork {
      * Input
      * Param: before — root/draft dưới User→Workspace→Template lock đã current authorize/CAS.
      * Param: version — ID/version/digest/actor/clock do server cấp, không là authority từ client.
-     * Output: metadata publication; Errors: storage/CAS rollback parent và mọi child chưa commit.
+     * Output: metadata publication với revision draft nguồn và revision root sau publish.
+     * Errors: storage/CAS rollback parent và mọi child chưa commit.
      */
     pub(super) async fn persist_template_publication(
         &mut self,
         before: &TemplateSnapshot,
         version: &NewTemplateVersion,
     ) -> Result<PublishedTemplate, ApplicationError> {
-        // Parent INSERT tạo native transaction marker trước children; mọi value được bind, không sửa marker theo caller.
-        sqlx::query("INSERT INTO template_versions(workspace_id,template_version_id,template_id,version_number,name,model,published_at,published_by_user_id,content_digest) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        /* Parent INSERT tạo native marker trước children. Bind revision của draft
+         * đang khóa cùng nội dung snapshot để giữ đúng nguồn khi root tăng revision.
+         */
+        sqlx::query("INSERT INTO template_versions(workspace_id,template_version_id,template_id,version_number,name,model,published_at,published_by_user_id,content_digest,source_revision) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
             .bind(before.workspace_id).bind(version.template_version_id).bind(before.template_id).bind(version.version_number).bind(&before.draft.draft().name).bind(&before.draft.draft().model).bind(version.published_at).bind(version.published_by_user_id).bind(version.content_digest.as_slice())
+            .bind(before.revision)
             .execute(&mut *self.transaction).await.map_err(storage_error)?;
         for stream in &before.draft.draft().streams {
             let (default_kind, default_text) =
@@ -50,6 +54,7 @@ impl PgUnitOfWork {
             template_id: before.template_id,
             template_version_id: version.template_version_id,
             version_number: version.version_number,
+            source_revision: before.revision,
             template_revision: version.template_revision,
             published_at: version.published_at,
             content_digest: version.content_digest,

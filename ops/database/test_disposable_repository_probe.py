@@ -1,9 +1,13 @@
 """Kiểm tra các hàng rào của runner trên host, không gọi Docker hoặc Cargo."""
 
+import asyncio
 import io
 import json
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import run_repository_probe as runner
 from repository_probe_runtime import ProbeError, admitted_container, bind_loopback, prove_port_closed
@@ -74,9 +78,6 @@ class RepositoryProbeTests(unittest.TestCase):
 class CleanupTests(unittest.IsolatedAsyncioTestCase):
     # Ownership role chưa xác nhận phải giữ container nguyên và ghi trạng thái retained.
     async def test_role_proof_failure_retains_container(self):
-        from types import SimpleNamespace
-        from unittest.mock import Mock
-
         receipt = SimpleNamespace(data={'process': 'reaped'}, record=Mock())
         database = SimpleNamespace(remove_role=Mock(side_effect=ProbeError('ROLE_ID_UNPROVEN')))
         container = SimpleNamespace(identity='a' * 64, remove=Mock())
@@ -87,9 +88,6 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
 
     # Spawn pending không chứng minh process đã thoát, vì vậy chưa được thu hồi role/container.
     async def test_process_pending_stops_role_and_container_cleanup(self):
-        from types import SimpleNamespace
-        from unittest.mock import Mock
-
         receipt = SimpleNamespace(data={'process': 'spawnPending'}, record=Mock())
         database = SimpleNamespace(remove_role=Mock())
         container = SimpleNamespace(identity='a' * 64, remove=Mock())
@@ -97,6 +95,158 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             await runner.cleanup(receipt, None, database, container)
         database.remove_role.assert_not_called()
         container.remove.assert_not_called()
+
+
+class SetupCancellationTests(unittest.IsolatedAsyncioTestCase):
+    # Mô phỏng Ctrl+C đang chờ sau I/O đồng bộ; cleanup vẫn dùng danh tính đã ghi của bước hiện tại.
+    async def test_pending_cancel_stops_next_setup_step(self):
+        for stage in ('build', 'create', 'seed'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temp:
+                with (
+                    patch.object(runner, 'tool_environment', return_value=({}, None, None)),
+                    patch.object(runner, 'Docker'),
+                    patch.object(runner, 'DatabaseContainer', autospec=True) as container_factory,
+                    patch.object(runner, 'ProbeDatabase', autospec=True) as database_factory,
+                    patch.object(runner, 'Bridge', autospec=True) as bridge_factory,
+                    patch.object(runner, 'build_binary') as build,
+                    patch.object(runner, 'run_template'),
+                ):
+                    container = container_factory.return_value
+                    database = database_factory.return_value
+                    container.identity = None
+                    bridge_factory.return_value.failed = False
+                    bridge_factory.return_value.port = 1
+                    receipt = SimpleNamespace(data={'process': 'notStarted', 'container': 'notAttempted'}, record=Mock())
+
+                    # Bước create công bố full ID trước khi trình điều khiển gặp checkpoint tiếp theo.
+                    def create_container(*_):
+                        container.identity = 'a' * 64
+                        if stage == 'create':
+                            asyncio.current_task().cancel()
+
+                    # Mô phỏng yêu cầu hủy đúng lúc build hoặc seed đồng bộ hoàn tất.
+                    def request_cancel(*_):
+                        asyncio.current_task().cancel()
+
+                    container.create.side_effect = create_container
+                    if stage == 'build':
+                        build.side_effect = request_cancel
+                    elif stage == 'seed':
+                        database.seed.side_effect = request_cancel
+                    task = asyncio.create_task(runner.exercise(Path(temp), receipt, 'run', {'password': ''}, ['workspace'], ''))
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+                    database.provision.assert_not_called()
+                    bridge_factory.assert_not_called()
+                    database.remove_role.assert_called_once_with()
+                    receipt.record.assert_called_with(cleanup='verified')
+                    if stage == 'build':
+                        container.create.assert_not_called()
+                        container.remove.assert_not_called()
+                    elif stage == 'create':
+                        container.start.assert_not_called()
+                        database.bootstrap.assert_not_called()
+                        container.remove.assert_called_once_with()
+                    else:
+                        container.remove.assert_called_once_with()
+
+    # Image đã xác nhận nhưng container chưa được tạo khi cancellation tới trong preflight Docker.
+    async def test_cancel_during_image_preflight_skips_create(self):
+        # Trả digest hợp lệ để chỉ checkpoint mới chặn lệnh create tiếp theo.
+        def image_readback(*_):
+            asyncio.current_task().cancel()
+            return 'sha256:' + 'a' * 64
+
+        docker = Mock()
+        docker.run.side_effect = image_readback
+        receipt = Mock()
+        container = runner.DatabaseContainer(docker, receipt, 'run', '')
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.create_task(container.create())
+        docker.run.assert_called_once_with('PINNED_IMAGE_UNAVAILABLE', 'image', 'inspect', '--format', '{{.Id}}', runner.IMAGE)
+        receipt.record.assert_not_called()
+        self.assertIsNone(container.identity)
+
+    # Yêu cầu hủy sau initdb không được chạy bước ghi HBA hay khởi động PostgreSQL kế tiếp.
+    async def test_cancel_after_initdb_skips_next_bootstrap_command(self):
+        # Giữ lệnh initdb đồng bộ như thật để cancellation chỉ tới ở ranh giới bootstrap.
+        def finish_initdb(*_, **_options):
+            asyncio.current_task().cancel()
+
+        container = Mock(identity='a' * 64, run_id='run')
+        container.docker.run.side_effect = finish_initdb
+        database = runner.ProbeDatabase(container, Mock())
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.create_task(database.bootstrap(Path('unused')))
+        self.assertEqual([call.args[0] for call in container.docker.run.call_args_list], ['POSTGRES_INITDB'])
+
+    # Hủy trong lúc cleanup đang chờ I/O vẫn phải đợi cleanup hoàn tất và truyền cancellation cho caller.
+    async def test_cancel_during_cleanup_waits_for_owned_teardown(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        # Dùng event để giữ đúng thời điểm cleanup, không dựa vào thời gian thực.
+        async def controlled_cleanup(*_):
+            entered.set()
+            await release.wait()
+            finished.set()
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(runner, 'tool_environment', return_value=({}, None, None)),
+            patch.object(runner, 'Docker'),
+            patch.object(runner, 'DatabaseContainer'),
+            patch.object(runner, 'ProbeDatabase'),
+            patch.object(runner, 'build_binary', side_effect=ProbeError('TEST_BUILD_FAILED')),
+            patch.object(runner, 'cleanup', side_effect=controlled_cleanup),
+        ):
+            task = asyncio.create_task(runner.exercise(Path(temp), Mock(), 'run', {}, [], ''))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(finished.is_set())
+
+
+class TerminalReceiptTests(unittest.TestCase):
+    # Lỗi xóa target phải ghi terminal failure mà vẫn giữ độc lập proof của tài nguyên đã dọn.
+    def test_work_file_deletion_failure_persists_terminal_receipt(self):
+        proof = {'cleanup': 'verified', 'container': 'absentByIdNameLabel', 'role': 'absentByNameOidMarker',
+                 'process': 'reaped', 'bridge': 'relaysReapedPortClosed', 'activeDockerExecs': 0}
+
+        for execution_error in (None, 'TEST_PROBE_FAILED'):
+            with self.subTest(execution_error=execution_error), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp).resolve()
+                target = directory / 'target'
+                target.mkdir()
+
+                # Ghi proof thực vào journal trước khi mô phỏng lỗi filesystem ở đường CLI.
+                async def completed_run(_directory, receipt, *_):
+                    receipt.record(**proof)
+                    if execution_error:
+                        raise ProbeError(execution_error)
+
+                with (
+                    patch.object(runner.tempfile, 'mkdtemp', return_value=str(directory)),
+                    patch.object(runner, 'exercise', side_effect=completed_run),
+                    patch.object(runner.shutil, 'rmtree', side_effect=PermissionError) as remove_tree,
+                    patch('sys.stdout', new_callable=io.StringIO) as output,
+                ):
+                    self.assertEqual(runner.main(['--disposable', '--phase', 'template']), 1)
+
+                remove_tree.assert_called_once_with(target)
+                self.assertTrue(target.is_dir())
+                result = json.loads((directory / 'custody.json').read_text(encoding='utf-8'))
+                self.assertEqual({name: result[name] for name in proof}, proof)
+                self.assertEqual(result['workFilesCleanup'], 'retained')
+                self.assertEqual(result['workFilesCleanupError'], 'WORK_FILE_CLEANUP_IO')
+                self.assertEqual(result['result'], 'failed')
+                self.assertEqual(result['error'], execution_error or 'WORK_FILE_CLEANUP_IO')
+                self.assertEqual(json.loads(output.getvalue())['error'], result['error'])
 
 
 if __name__ == '__main__':

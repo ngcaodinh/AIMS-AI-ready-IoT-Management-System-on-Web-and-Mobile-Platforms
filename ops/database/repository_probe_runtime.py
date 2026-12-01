@@ -148,12 +148,14 @@ class DatabaseContainer:
         self.image_id = None
 
     # Chỉ dùng image immutable đã có local, giữ state unknown nếu Docker không trả full ID.
-    def create(self):
+    async def create(self):
         image = self.docker.run('PINNED_IMAGE_UNAVAILABLE', 'image', 'inspect', '--format', '{{.Id}}', IMAGE)
         if not image.startswith('sha256:') or not HEX_ID.fullmatch(image[7:]):
             raise ProbeError('PINNED_IMAGE_ID')
         self.image_id = image
         self.docker.prove_daemon()
+        # Nhận yêu cầu hủy từ preflight trước khi gửi create; giữ create và ghi full ID liền nhau.
+        await asyncio.sleep(0)
         self.receipt.record(container='createPending', containerName=self.name, imageId=image)
         labels = ['--label', f'{RUN_LABEL}={self.run_id}', '--label', f'{PURPOSE_LABEL}={PURPOSE}']
         if self.session:
@@ -167,8 +169,12 @@ class DatabaseContainer:
             raise ProbeError('CONTAINER_CREATE_UNCONFIRMED')
         self.identity = identity
         self.receipt.record(container='created', containerId=identity)
+
+    # Chỉ khởi động sau khi đã chứng minh quyền sở hữu full ID, tách khỏi bước tạo đã ghi custody.
+    async def start(self):
         self.prove()
-        if self.docker.run('CONTAINER_START', 'start', identity) != identity:
+        await asyncio.sleep(0)
+        if self.docker.run('CONTAINER_START', 'start', self.identity) != self.identity:
             raise ProbeError('CONTAINER_START_UNCONFIRMED')
         self.prove(running=True)
         self.receipt.record(container='verified', dockerNetwork='none', dockerPublishedPorts=0)

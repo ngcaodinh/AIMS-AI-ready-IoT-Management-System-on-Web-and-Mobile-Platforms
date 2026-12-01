@@ -46,7 +46,7 @@ class Receipt:
         self.record(runId=run_id, imageRef=IMAGE, session=session, phase='template', database=DATABASE,
                     workspaceIds=workspaces, fixtureUserIds=users, build='notRun', probe='notRun',
                     process='notStarted', bridge='notStarted', role='notAttempted', container='notAttempted',
-                    cleanup='pending')
+                    cleanup='pending', workFilesCleanup='pending')
 
     # Thay journal hoàn chỉnh để lần gián đoạn sau vẫn để lại receipt đọc được.
     def record(self, **fields):
@@ -230,14 +230,25 @@ async def exercise(directory, receipt, run_id, config, workspaces, session):
     database = ProbeDatabase(container, receipt)
     bridge = None
     try:
+        # Ctrl+C được chuyển thành cancellation ở lần yield kế tiếp. Chỉ yield sau khi bước trước đã ghi custody.
+        await asyncio.sleep(0)
         binary = build_binary(directory, environment, cargo, receipt)
-        container.create()
-        database.bootstrap(ROOT / 'backend/migrations')
+        await asyncio.sleep(0)
+        await container.create()
+        await asyncio.sleep(0)
+        await container.start()
+        await asyncio.sleep(0)
+        await database.bootstrap(ROOT / 'backend/migrations')
+        await asyncio.sleep(0)
         database.seed(config, workspaces)
+        await asyncio.sleep(0)
         database.provision(config['password'])
+        await asyncio.sleep(0)
         container.prove(running=True)
+        await asyncio.sleep(0)
         bridge = Bridge(container, receipt)
         await bridge.start()
+        await asyncio.sleep(0)
         config['port'] = bridge.port
         count = await run_template(binary, config, environment, receipt)
         if bridge.failed:
@@ -248,7 +259,13 @@ async def exercise(directory, receipt, run_id, config, workspaces, session):
         receipt.record(executionError=str(error))
         raise
     finally:
-        await cleanup(receipt, bridge, database, container)
+        # Cancellation lúc chờ teardown không được hủy task đang giữ các handle. Đợi proof rồi mới báo hủy.
+        teardown = asyncio.create_task(cleanup(receipt, bridge, database, container))
+        try:
+            await asyncio.shield(teardown)
+        except asyncio.CancelledError:
+            await teardown
+            raise
 
 
 # Chỉ xóa container khi exact port, child/relay và role đều có readback hoặc chưa được tạo.
@@ -317,7 +334,7 @@ def main(argv=None):
         asyncio.run(exercise(directory, receipt, run_id, config, workspaces, session))
     except ProbeError as failure:
         error = str(failure)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         error = 'PROBE_INTERRUPTED'
     except subprocess.TimeoutExpired:
         error = 'BUILD_TIMEOUT'
@@ -326,17 +343,31 @@ def main(argv=None):
     if receipt is None:
         print(json.dumps({'result': 'blocked', 'error': error or 'CUSTODY_CREATE_FAILED'}))
         return 1
-    try:
-        if receipt.data['cleanup'] == 'verified' or (
-            receipt.data['cleanup'] == 'pending' and receipt.data['build'] in ('notRun', 'notStarted')
-            and receipt.data['container'] == 'notAttempted' and receipt.data['process'] == 'notStarted'
-        ):
+    terminal = {'workFilesCleanup': 'retained'}
+    if receipt.data['cleanup'] == 'verified' or (
+        receipt.data['cleanup'] == 'pending' and receipt.data['build'] in ('notRun', 'notStarted')
+        and receipt.data['container'] == 'notAttempted' and receipt.data['process'] == 'notStarted'
+    ):
+        # Proof tài nguyên độc lập với filesystem. Lỗi xóa file vẫn phải đi qua lần ghi terminal.
+        terminal['cleanup'] = 'verified'
+        try:
             remove_work_files(directory, receipt)
-            receipt.record(cleanup='verified')
-        receipt.record(result='failed' if error else 'passed', error=error)
+        except (OSError, ProbeError) as failure:
+            work_error = str(failure) if isinstance(failure, ProbeError) else 'WORK_FILE_CLEANUP_IO'
+            terminal['workFilesCleanupError'] = work_error
+            error = error or work_error
+        except KeyboardInterrupt:
+            terminal['workFilesCleanupError'] = 'WORK_FILE_CLEANUP_INTERRUPTED'
+            error = error or terminal['workFilesCleanupError']
+        else:
+            terminal['workFilesCleanup'] = 'removed'
+    else:
+        error = error or 'CUSTODY_UNPROVEN'
+    try:
+        receipt.record(**terminal, result='failed' if error else 'passed', error=error)
     except (OSError, ProbeError):
         # In đường dẫn journal đã ghi trước side effects ngay cả khi không thể cập nhật trạng thái cuối.
-        error = 'RECEIPT_OR_WORK_CLEANUP_IO'
+        error = 'TERMINAL_RECEIPT_IO'
     print(json.dumps({'result': 'failed' if error else 'passed', 'error': error, 'receipt': str(receipt.path)}))
     return int(error is not None)
 

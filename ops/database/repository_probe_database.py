@@ -1,5 +1,6 @@
 """Bootstrap, ACL và readback cho PostgreSQL disposable của Template probe."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -177,7 +178,7 @@ class ProbeDatabase:
         )
 
     # initdb và pg_ctl chạy dưới postgres trên tmpfs; chỉ file HBA do runner dựng được nhận qua stdin.
-    def bootstrap(self, directory):
+    async def bootstrap(self, directory):
         """Input
         Param: directory — thư mục migration từ checkout đã chọn để chạy probe.
         Side effects: tạo cluster mới và áp từng migration/ledger trong database thuộc run.
@@ -185,15 +186,20 @@ class ProbeDatabase:
         self.container.prove(running=True)
         docker = self.container.docker
         identity = self.container.identity
+        # Chỉ nhận cancellation giữa các lệnh đồng bộ; toàn bộ cluster đã thuộc container có full ID.
+        await asyncio.sleep(0)
         # Mount tmpfs do root giữ, còn initdb phải chmod data directory. Tạo thư mục con dưới UID postgres.
         docker.run('POSTGRES_INITDB', 'exec', identity, 'initdb', '-D', CLUSTER, '-U', 'postgres',
                    '--auth-local=peer', '--auth-host=reject', '--locale=C', '--encoding=UTF8', timeout=45)
+        await asyncio.sleep(0)
         docker.run('POSTGRES_HBA_INSTALL', 'exec', '-i', identity, '/bin/sh', '-c',
                    f'cat > {CLUSTER}/pg_hba.conf', stdin=HBA.encode())
+        await asyncio.sleep(0)
         settings = ("-c listen_addresses='' -c unix_socket_directories=/tmp -c log_statement=none "
                     '-c log_min_messages=panic -c log_min_error_statement=panic')
         docker.run('POSTGRES_START', 'exec', identity, 'pg_ctl', '-D', CLUSTER,
                    '-w', '-t', '40', '-l', '/dev/null', '-o', settings, 'start', timeout=50)
+        await asyncio.sleep(0)
         # HBA phải khớp đúng thứ tự và không có nhánh TCP/Unix trust cho role của bridge.
         boundary = self.sql('POSTGRES_BOUNDARY', '''SELECT json_build_array(
             current_setting('server_version_num')::int / 10000, current_setting('listen_addresses'),
@@ -209,6 +215,7 @@ class ProbeDatabase:
         if json.loads(boundary) != expected:
             raise ProbeError('POSTGRES_BOUNDARY')
         self.receipt.record(postgresMajor=17, postgresTransport='unixPeerAndScopedScram')
+        await asyncio.sleep(0)
         # Owner migration và role được migration tham chiếu đều NOLOGIN; probe không có membership vào hai role đó.
         self.sql('POSTGRES_BOOTSTRAP', f'''
 CREATE ROLE {OWNER} NOLOGIN;
@@ -220,11 +227,14 @@ REVOKE ALL ON DATABASE postgres,template0,template1,{DATABASE} FROM PUBLIC;
         ledger = (directory / 'runner/ledger.sql').read_text(encoding='utf-8')
         sources = migrations(directory)
         for filename, version, checksum, body in sources:
+            # Mỗi migration và ledger commit cùng nhau; checkpoint trước version kế tiếp.
+            await asyncio.sleep(0)
             script = template.replace('{{ledger_sql}}', ledger).replace('{{migration_sql}}', body)
             result = self.sql('MIGRATION_' + filename[:4], f'SET ROLE {OWNER};\n' + script,
                               variables=(('migration_version', version), ('migration_checksum', checksum)))
             if result.splitlines().count('APPLIED') != 1:
                 raise ProbeError('MIGRATION_APPLY_UNPROVEN')
+        await asyncio.sleep(0)
         recorded = self.sql('MIGRATION_READBACK', 'SELECT version,checksum FROM migration_control.applied_migrations ORDER BY version;')
         if recorded.splitlines() != [f'{version}|{checksum}' for _, version, checksum, _ in sources]:
             raise ProbeError('MIGRATION_READBACK')

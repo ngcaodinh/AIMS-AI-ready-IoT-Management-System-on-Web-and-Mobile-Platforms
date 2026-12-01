@@ -19,7 +19,7 @@ use uuid::Uuid;
 type Service = TemplateService<PgIdentityStore, CryptoService>;
 
 /**
- * Tạo schema fixture đủ bốn kiểu, hai loại kênh và ENUM integer vượt2^53 để phát hiện float rounding.
+ * Tạo schema fixture đủ bốn kiểu, typed default falsy và ENUM vượt2^53 để kiểm round-trip/digest.
  * Input
  * Param: name — marker synthetic thuộc run, không tên template người dùng.
  * Output: input domain hợp lệ có safe values typed và enum exact.
@@ -38,7 +38,7 @@ fn schema(name: String) -> TemplateDraft {
         maximum: Some(100.0),
         string_max_length: None,
         enum_values: vec![],
-        default_value: None,
+        default_value: Some(number("0")),
         safe_value: None,
     };
     let mut fan = temperature.clone();
@@ -50,6 +50,7 @@ fn schema(name: String) -> TemplateDraft {
     fan.unit = None;
     fan.minimum = None;
     fan.maximum = None;
+    fan.default_value = Some(StreamValue::Boolean(true));
     fan.safe_value = Some(StreamValue::Boolean(false));
     let mut mode = fan.clone();
     mode.key = "mode".into();
@@ -59,6 +60,7 @@ fn schema(name: String) -> TemplateDraft {
         number("9007199254740993"),
         StreamValue::Text("off".into()),
     ];
+    mode.default_value = Some(number("9007199254740992"));
     mode.safe_value = Some(number("9007199254740993"));
     let mut label = temperature.clone();
     label.key = "label".into();
@@ -67,6 +69,7 @@ fn schema(name: String) -> TemplateDraft {
     label.minimum = None;
     label.maximum = None;
     label.string_max_length = Some(40);
+    label.default_value = Some(StreamValue::Text("unset".into()));
     TemplateDraft {
         name,
         model: "ESP32_PROBE".into(),
@@ -165,6 +168,40 @@ impl TemplateProbe<'_> {
             .first
             .get_version(self.admin, self.workspace, original.template_version_id)
             .await?;
+        let expected_defaults = [
+            (
+                "temperature",
+                StreamValue::Number(DecimalLiteral::new("0").expect("fixture number is valid")),
+            ),
+            ("fan", StreamValue::Boolean(true)),
+            (
+                "mode",
+                StreamValue::Number(
+                    DecimalLiteral::new("9007199254740992").expect("fixture number is valid"),
+                ),
+            ),
+            ("label", StreamValue::Text("unset".into())),
+        ];
+        if !before
+            .content
+            .canonical_bytes()
+            .starts_with(b"TEMPLATE_SNAPSHOT_V2:")
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        for (stream_key, expected) in expected_defaults {
+            // Đối chiếu theo key vì thứ tự hàng PostgreSQL không phải một phần của canonical snapshot.
+            let actual = before
+                .content
+                .draft()
+                .streams
+                .iter()
+                .find(|stream| stream.key == stream_key)
+                .and_then(|stream| stream.default_value.as_ref());
+            if actual != Some(&expected) {
+                return Err(ApplicationError::Conflict);
+            }
+        }
 
         let root_before = self
             .first

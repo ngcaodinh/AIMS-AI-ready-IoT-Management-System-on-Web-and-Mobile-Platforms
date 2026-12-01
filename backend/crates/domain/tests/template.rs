@@ -41,6 +41,17 @@ fn number(text: &str) -> StreamValue {
     StreamValue::Number(DecimalLiteral::new(text).unwrap())
 }
 
+/// Giải mã golden hex để so sánh chính xác byte V1 mà không thêm dependency kiểm thử.
+fn decode_hex_fixture(encoded: &str) -> Vec<u8> {
+    assert_eq!(encoded.len() % 2, 0);
+    let mut decoded = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let digits = std::str::from_utf8(pair).expect("golden hex is ASCII");
+        decoded.push(u8::from_str_radix(digits, 16).expect("golden hex is valid"));
+    }
+    decoded
+}
+
 /// Duplicate/key sai/range vô hạn phải bị reject toàn schema với field path nội bộ cụ thể.
 #[test]
 fn schema_validates_key_uniqueness_pattern_and_finite_bounds() {
@@ -160,6 +171,30 @@ fn metadata_validation_preserves_text_and_rejects_null_character() {
     assert_eq!(
         draft(vec![stream]).validate().unwrap_err().field,
         TemplateField::Unit
+    );
+}
+
+/// Golden V1 giữ nguyên byte digest đầu vào; default typed chuyển sang V2 và tham gia canonical content.
+#[test]
+fn absent_defaults_keep_legacy_v1_bytes_and_typed_defaults_use_v2() {
+    let legacy = draft(vec![temperature()]).validate().unwrap();
+    let legacy_bytes = legacy.canonical_bytes();
+    let expected_v1 = decode_hex_fixture(
+        "54454d504c4154455f534e415053484f545f56313a343a526f6f6d353a4553503332313a3131313a74656d706572617475726531313a54656d7065726174757265393a54454c454d45545259343a52454144363a4e554d42455201313a4301c03400000000000001405900000000000000313a3000",
+    );
+    assert_eq!(legacy_bytes, expected_v1);
+
+    let mut stream = temperature();
+    stream.default_value = Some(number("0"));
+    let typed = draft(vec![stream.clone()]).validate().unwrap();
+    let typed_bytes = typed.canonical_bytes();
+    assert!(typed_bytes.starts_with(b"TEMPLATE_SNAPSHOT_V2:"));
+    assert_ne!(typed_bytes, legacy_bytes);
+
+    stream.default_value = Some(number("1"));
+    assert_ne!(
+        typed_bytes,
+        draft(vec![stream]).validate().unwrap().canonical_bytes()
     );
 }
 

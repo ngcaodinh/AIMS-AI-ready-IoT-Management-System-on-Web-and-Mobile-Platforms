@@ -671,7 +671,7 @@ def recover(journal_path):
 
 # Entrypoint không tự kết nối ngoài canonical hoặc bật listen LAN.
 def main(argv=None):
-    """Parse tùy chọn không secret và dispatch lab được chọn.
+    """Parse tùy chọn không secret; phase template chỉ chạy khi opt-in integrated đã verify.
 
     Param: argv — arguments test; None giữ nguyên sys.argv cho entrypoint.
     Errors: chỉ in lỗi cố định, không traceback chứa config.
@@ -685,6 +685,9 @@ def main(argv=None):
                         help="run one integrated-lab browser Workbench check")
     parser.add_argument("--denial-smoke", action="store_true",
                         help="verify documented authorization denials in the disposable integrated lab")
+    # Phase template là opt-in độc lập; không chọn phase mặc định và không rơi về IAM lab canonical.
+    parser.add_argument("--write-acceptance-smoke", choices=("template",), metavar="PHASE",
+                        help="verify one server-only template acceptance phase in disposable PostgreSQL")
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--port", type=int, default=3000)
     parser.add_argument("--cleanup-journal")
@@ -697,9 +700,15 @@ def main(argv=None):
         parser.error("workbench-smoke requires integrated-lab and verify")
     if args.denial_smoke and (not args.integrated_lab or not args.verify or args.port != 3000):
         parser.error("denial-smoke requires integrated-lab, verify, and port 3000")
-    selected_smokes = sum((args.picker_smoke, args.workbench_smoke, args.denial_smoke))
+    if args.write_acceptance_smoke and (
+            not args.integrated_lab or not args.verify or args.port != 3000):
+        parser.error("write-acceptance-smoke requires integrated-lab, verify, and port 3000")
+    selected_smokes = sum((
+        args.picker_smoke, args.workbench_smoke, args.denial_smoke,
+        args.write_acceptance_smoke is not None,
+    ))
     if selected_smokes > 1:
-        parser.error("picker-smoke, workbench-smoke, and denial-smoke are mutually exclusive")
+        parser.error("picker-smoke, workbench-smoke, denial-smoke, and write-acceptance-smoke are mutually exclusive")
     if args.integrated_lab:
         if args.cleanup_journal:
             parser.error("cleanup-journal is only available for the default IAM lab")
@@ -709,6 +718,11 @@ def main(argv=None):
                 return run_integrated_lab(args.verify, args.port, False, False, True)
             if args.workbench_smoke:
                 return run_integrated_lab(args.verify, args.port, False, True)
+            if args.write_acceptance_smoke:
+                return run_integrated_lab(
+                    args.verify, args.port, False, False, False,
+                    write_acceptance_smoke=args.write_acceptance_smoke,
+                )
             return run_integrated_lab(args.verify, args.port, args.picker_smoke)
         except RuntimeError as error:
             message = str(error)

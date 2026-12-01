@@ -1152,6 +1152,32 @@ def validate_denial_http_receipt(receipt):
     return True
 
 
+def _fixture_seed_failure_marker(error):
+    """Giữ marker seed cố định hoặc phân loại lỗi không phản chiếu exception thô."""
+    if isinstance(error, RuntimeError):
+        marker = str(error)
+        if re.fullmatch(r'INTEGRATED_LAB_FIXTURE_[A-Z0-9_]+', marker):
+            return marker
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return 'INTEGRATED_LAB_FIXTURE_SEED_INPUT'
+    if isinstance(error, (OSError, subprocess.SubprocessError)):
+        return 'INTEGRATED_LAB_FIXTURE_SEED_RUNTIME'
+    return 'INTEGRATED_LAB_FIXTURE_SEED_INTERNAL'
+
+
+def _template_acceptance_failure_marker(error):
+    """Chuyển marker smoke đã allowlist sang prefix runner, không lộ response hoặc lỗi thô."""
+    if isinstance(error, RuntimeError):
+        marker = str(error)
+        if re.fullmatch(r'WRITE_ACCEPTANCE_[A-Z0-9_]+', marker):
+            return 'INTEGRATED_LAB_' + marker
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return 'INTEGRATED_LAB_WRITE_ACCEPTANCE_SHAPE'
+    if isinstance(error, (OSError, subprocess.SubprocessError)):
+        return 'INTEGRATED_LAB_WRITE_ACCEPTANCE_TRANSPORT'
+    return 'INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL'
+
+
 def ensure_picker_ports_available(api_port):
     """Từ chối listener loopback có sẵn trước khi tạo DB hoặc seed fixture.
 
@@ -1762,7 +1788,7 @@ def run_integrated_browser_smoke(
 
 
 def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
-       denial_smoke=False):
+       denial_smoke=False, write_acceptance_smoke=None):
     """Khởi chạy router opt-in trên DB disposable và ACL runtime đã readback.
 
     Param: verify — bật probe HTTP detail/register sau khi seed; server vẫn chờ browser QA.
@@ -1770,26 +1796,32 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     Param: picker_smoke — chỉ chạy picker Chrome một lần bằng fixture synthetic khi được opt-in.
     Param: workbench_smoke — chạy một lượt Workbench đầy đủ bằng đúng browser và fixture của run.
     Param: denial_smoke — kiểm tra authorization denial API và ACL runtime bằng fixture tổng hợp.
+    Param: write_acceptance_smoke — phase HTTP server-only đã chọn; hiện chỉ hỗ trợ `template`.
     Output: 0 sau Ctrl+C và cleanup xác minh; exit backend bất ngờ trả lỗi sau cleanup.
     Errors: lỗi cố định nếu build, ACL, attestation, HTTP probe hoặc cleanup thất bại.
-    Side effects: tạo fixture chỉ trong container tạm, không nối broker/hardware.
+    Side effects: tạo fixture chỉ trong container tạm, không khởi chạy browser, broker hoặc hardware.
     """
     if not 1024 <= port <= 65535:
         raise ValueError('Invalid integrated lab port')
-    if sum((picker_smoke, workbench_smoke, denial_smoke)) > 1:
+    if write_acceptance_smoke not in (None, 'template'):
+        raise ValueError('Unsupported integrated write acceptance phase')
+    acceptance_smoke = write_acceptance_smoke is not None
+    if sum((picker_smoke, workbench_smoke, denial_smoke, acceptance_smoke)) > 1:
         raise ValueError('Integrated smoke modes are mutually exclusive')
     browser_smoke = picker_smoke or workbench_smoke
-    bounded_smoke = browser_smoke or denial_smoke
+    bounded_smoke = browser_smoke or denial_smoke or acceptance_smoke
     if browser_smoke and (not verify or port != 3000):
         raise ValueError('Integrated browser smoke requires verified mode on the Vite proxy port')
     if denial_smoke and (not verify or port != 3000):
         raise ValueError('Integrated denial smoke requires verified mode on port 3000')
+    if acceptance_smoke and (not verify or port != 3000):
+        raise ValueError('Integrated template acceptance requires verified mode on port 3000')
     browser_node_executable = None
     if browser_smoke:
         ensure_picker_ports_available(port)
         browser_node_executable = resolve_picker_node()
         fixture_password = 'Aa1' + secrets.token_hex(16)
-    elif denial_smoke:
+    elif denial_smoke or acceptance_smoke:
         ensure_denial_port_available(port)
         fixture_password = 'Aa1' + secrets.token_hex(16)
     else:
@@ -1805,11 +1837,14 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
         'pickerCleanupSafe': True,
         'pickerApiPort': port if browser_smoke else None,
         'denialApiPort': port if denial_smoke else None,
+        'acceptanceApiPort': port if acceptance_smoke else None,
     }
     backend_exit_code = None
     verification_complete = False
     browser_smoke_complete = False
     denial_smoke_complete = False
+    acceptance_smoke_complete = False
+    acceptance_evidence = None
     with nullcontext(integrated_build_target()) as target_dir:
         print('INTEGRATED_LAB_STAGE_OFFLINE_BUILD', flush=True)
         binary = build_integrated_binary(target_dir)
@@ -1877,11 +1912,18 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     )
                 custody['backendPid'] = role_attestation.get('backendPid')
                 print('INTEGRATED_LAB_STAGE_PRIVILEGED_FIXTURE_SEED', flush=True)
-                fixture_evidence = seed_published_fixture(
-                    database, run_id, user_ids[0], denial_smoke,
-                    user_ids[3] if denial_smoke else None,
-                )
+                try:
+                    fixture_evidence = seed_published_fixture(
+                        database, run_id, user_ids[0], denial_smoke,
+                        user_ids[3] if denial_smoke else None,
+                    )
+                except (RuntimeError, ValueError, KeyError, TypeError, OSError,
+                        subprocess.SubprocessError) as error:
+                    raise RuntimeError(_fixture_seed_failure_marker(error)) from None
+                print('INTEGRATED_LAB_STAGE_PRIVILEGED_FIXTURE_SEED_COMPLETE', flush=True)
                 fixture_evidence['adminEmail'] = emails[0]
+                if acceptance_smoke:
+                    fixture_evidence['adminUserId'] = str(user_ids[0])
                 if denial_smoke:
                     fixture_evidence.update({
                         'adminUserId': str(user_ids[0]),
@@ -1896,6 +1938,30 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     validate_denial_http_receipt(http_evidence)
                     verification_complete = True
                     denial_smoke_complete = True
+                elif verify and acceptance_smoke:
+                    from write_acceptance_smoke import run_template_acceptance_smoke
+
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({}), _LoopbackRedirectBlocker()
+                    )
+                    print('INTEGRATED_LAB_STAGE_TEMPLATE_ACCEPTANCE_HTTP', flush=True)
+                    try:
+                        acceptance_evidence = run_template_acceptance_smoke(
+                            database,
+                            DATABASE,
+                            f'http://127.0.0.1:{http_port}',
+                            opener,
+                            fixture_password,
+                            fixture_evidence,
+                            _denial_login,
+                            _denial_http_json,
+                        )
+                    except (RuntimeError, ValueError, KeyError, TypeError, OSError,
+                            subprocess.SubprocessError) as error:
+                        raise RuntimeError(_template_acceptance_failure_marker(error)) from None
+                    http_evidence = {'phase': 'template'}
+                    verification_complete = True
+                    acceptance_smoke_complete = True
                 elif verify:
                     http_evidence = verify_fixture_http(
                         f'http://127.0.0.1:{http_port}', fixture_password, fixture_evidence
@@ -1947,7 +2013,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 }
                 if workbench_smoke:
                     evidence['workbenchVerification'] = browser_evidence
-                if verify:
+                if verify and not acceptance_smoke:
                     if denial_smoke:
                         print('PASS INTEGRATED_LAB_DISPOSABLE_DATABASE ACL PgPool_ROLE_ATTESTATION '
                               'HTTP_DENIAL_MATRIX', flush=True)
@@ -1955,7 +2021,9 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                         print('PASS INTEGRATED_LAB_DISPOSABLE_DATABASE ACL PgPool_ROLE_ATTESTATION '
                               'FIXTURE_SEED HTTP_VERSION_DETAIL_200 PINNED_REGISTRATION_201', flush=True)
                 ready_evidence = evidence
-                if browser_smoke:
+                if acceptance_smoke:
+                    ready_evidence = {'writeAcceptanceSmoke': acceptance_evidence}
+                elif browser_smoke:
                     ready_evidence = {
                         'httpVerification': http_evidence,
                         'browser': browser_evidence['outcome'],
@@ -1975,7 +2043,9 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                         },
                         'denialVerification': http_evidence,
                     }
-                print('INTEGRATED_LAB_READY ' + json.dumps(ready_evidence, separators=(',', ':')), flush=True)
+                # Không phát receipt PASS/READY trước khi teardown chứng minh hết runtime artifacts.
+                if not acceptance_smoke:
+                    print('INTEGRATED_LAB_READY ' + json.dumps(ready_evidence, separators=(',', ':')), flush=True)
                 if bounded_smoke:
                     backend_exit_code = backend.poll()
                 else:
@@ -2004,7 +2074,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                         ensure_picker_api_port_closed(port)
                     except RuntimeError:
                         api_port_cleanup_safe = False
-                elif denial_smoke:
+                elif denial_smoke or acceptance_smoke:
                     try:
                         ensure_denial_port_closed(port)
                     except RuntimeError:
@@ -2038,6 +2108,23 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
         if not denial_smoke_complete:
             raise RuntimeError('INTEGRATED_LAB_DENIAL_SMOKE_INTERRUPTED')
         print('PASS INTEGRATED_LAB_DENIAL_SMOKE AND OWNED_CLEANUP_VERIFIED', flush=True)
+    elif acceptance_smoke:
+        if not acceptance_smoke_complete or not custody.get('safeToRemove'):
+            raise RuntimeError('INTEGRATED_LAB_TEMPLATE_ACCEPTANCE_INTERRUPTED')
+        # Context manager chỉ trở về sau khi role/process/bridge/port đã sạch và full container ID biến mất.
+        cleanup_evidence = {
+            'backendStopped': True,
+            'runtimeRoleRevoked': True,
+            'databaseBridgeClosed': True,
+            'apiPortClosed': True,
+            'containerAbsentByFullId': True,
+        }
+        print('INTEGRATED_LAB_WRITE_ACCEPTANCE ' + json.dumps({
+            'runId': str(run_id),
+            'result': acceptance_evidence,
+            'cleanup': cleanup_evidence,
+        }, separators=(',', ':')), flush=True)
+        print('PASS INTEGRATED_LAB_WRITE_ACCEPTANCE_TEMPLATE AND OWNED_CLEANUP_VERIFIED', flush=True)
     return 0
 
 

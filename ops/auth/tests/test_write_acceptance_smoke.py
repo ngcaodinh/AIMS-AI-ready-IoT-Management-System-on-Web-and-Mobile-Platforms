@@ -1,0 +1,809 @@
+"""Kiểm tra hợp đồng HTTP và oracle read-only cho lát chấp nhận template 005."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
+AUTH_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(AUTH_ROOT))
+import write_acceptance_smoke as smoke
+import run_integrated_lab as integrated
+
+
+class WriteAcceptanceSmokeTests(unittest.TestCase):
+    """Giữ protocol âm tính và projection DB độc lập fail-closed."""
+
+    def test_failure_diagnostics_preserve_only_fixed_stage_markers(self):
+        """Seed và acceptance chỉ phát marker stage allowlist, không phản chiếu exception."""
+        self.assertEqual(
+            integrated._fixture_seed_failure_marker(
+                RuntimeError("INTEGRATED_LAB_FIXTURE_SEED_VERSION"),
+            ),
+            "INTEGRATED_LAB_FIXTURE_SEED_VERSION",
+        )
+        self.assertEqual(
+            integrated._fixture_seed_failure_marker(ValueError("synthetic input failure")),
+            "INTEGRATED_LAB_FIXTURE_SEED_INPUT",
+        )
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(
+                RuntimeError("WRITE_ACCEPTANCE_POST_DUPLICATE_KEY_HTTP"),
+            ),
+            "INTEGRATED_LAB_WRITE_ACCEPTANCE_POST_DUPLICATE_KEY_HTTP",
+        )
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(
+                RuntimeError("unexpected synthetic diagnostic"),
+            ),
+            "INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL",
+        )
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(
+                OSError("synthetic transport failure"),
+            ),
+            "INTEGRATED_LAB_WRITE_ACCEPTANCE_TRANSPORT",
+        )
+
+    def test_read_database_projection_binds_scope_and_uses_read_only_transaction(self):
+        """Oracle chỉ đọc selector UUID đã chuẩn hóa và xác minh principal/database."""
+        workspace_id, actor_id = uuid4(), uuid4()
+        observed = {
+            "database": "iot_platform_lab",
+            "role": "iot_lab_owner",
+            "transactionReadOnly": "on",
+            "templates": [],
+            "streams": [],
+            "enumValues": [],
+            "capabilities": [],
+            "versions": [],
+            "auditSuccess": [],
+        }
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            DATABASE="iot_platform_lab",
+            docker=MagicMock(return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(observed),
+            )),
+        )
+
+        projection = smoke.read_database_projection(
+            database, "iot_platform_lab", workspace_id, actor_id,
+        )
+
+        self.assertEqual(projection, {key: value for key, value in observed.items()
+                                      if key not in {"database", "role", "transactionReadOnly"}})
+        arguments = database.docker.call_args.args
+        options = database.docker.call_args.kwargs
+        self.assertIn(f"workspace_id={workspace_id}", arguments)
+        self.assertIn(f"actor_id={actor_id}", arguments)
+        self.assertIn("BEGIN READ ONLY;", options["input_text"])
+        self.assertIn(":'workspace_id'::uuid", options["input_text"])
+        self.assertIn(":'actor_id'::uuid", options["input_text"])
+        self.assertIn("current_setting('transaction_read_only')", options["input_text"])
+        self.assertNotRegex(options["input_text"], r"(?i)\b(INSERT|UPDATE|DELETE|DROP|ALTER)\b")
+
+    def test_read_database_projection_rejects_unverified_database_role_or_mode(self):
+        """Oracle từ chối output nếu DB, role hoặc transaction read-only bị lệch."""
+        workspace_id, actor_id = uuid4(), uuid4()
+        valid = {
+            "database": "iot_platform_lab",
+            "role": "iot_lab_owner",
+            "transactionReadOnly": "on",
+            "templates": [],
+            "streams": [],
+            "enumValues": [],
+            "capabilities": [],
+            "versions": [],
+            "auditSuccess": [],
+        }
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            DATABASE="iot_platform_lab",
+            docker=MagicMock(),
+        )
+        for field, value in (("database", "other_db"), ("role", "iot_repository_probe"),
+                             ("transactionReadOnly", "off")):
+            with self.subTest(field=field):
+                response = {**valid, field: value}
+                database.docker.return_value = SimpleNamespace(
+                    returncode=0, stdout=json.dumps(response),
+                )
+                with self.assertRaisesRegex(RuntimeError, "^WRITE_ACCEPTANCE_DB_ORACLE$"):
+                    smoke.read_database_projection(
+                        database, "iot_platform_lab", workspace_id, actor_id,
+                    )
+
+    def test_audit_query_keeps_only_scoped_success_actions_without_survivor_filters(self):
+        """SQL giữ action audit trong scope actor/workspace mà không phụ thuộc resource còn sống."""
+        sql = smoke.READ_ONLY_PROJECTION_SQL
+        audit_sql = sql[sql.index("'auditSuccess'"):sql.index("\n)::text;")]
+
+        self.assertIn("a.workspace_id = :'workspace_id'::uuid", audit_sql)
+        self.assertIn("a.actor_user_id = :'actor_id'::uuid", audit_sql)
+        self.assertIn("a.outcome = 'SUCCESS'", audit_sql)
+        self.assertIn(
+            "a.event_type IN ('TEMPLATE_CREATED', 'TEMPLATE_DRAFT_CHANGED', 'TEMPLATE_PUBLISHED')",
+            audit_sql,
+        )
+        self.assertIn("'resourceType', a.resource_type", audit_sql)
+        self.assertIn("'resourceId', a.resource_id", audit_sql)
+        self.assertIn("ORDER BY a.audit_event_id", audit_sql)
+        self.assertNotRegex(audit_sql, r"(?i)\bJOIN\b|\bEXISTS\s*\(")
+        self.assertNotIn("FROM public.templates", audit_sql)
+        self.assertNotRegex(audit_sql, r"(?i)a\.resource_(?:type|id)\s*=")
+        self.assertNotRegex(audit_sql, r"(?i)a\.resource_id\s+IN\s*\(")
+        self.assertNotRegex(audit_sql, r"(?i)correlation|occurred_at|created_at")
+
+    def test_read_database_projection_retains_orphan_template_version_audit(self):
+        """Observer giữ row TEMPLATE_VERSION hợp lệ dù projection không còn root/version."""
+        workspace_id, actor_id = uuid4(), uuid4()
+        version_audit = {
+            "eventId": str(uuid4()),
+            "eventType": "TEMPLATE_PUBLISHED",
+            "resourceType": "TEMPLATE_VERSION",
+            "resourceId": str(uuid4()),
+            "outcome": "SUCCESS",
+            "reasonCode": "TEMPLATE_PUBLISHED",
+        }
+        observed = {
+            "database": "iot_platform_lab",
+            "role": "iot_lab_owner",
+            "transactionReadOnly": "on",
+            "templates": [],
+            "streams": [],
+            "enumValues": [],
+            "capabilities": [],
+            "versions": [],
+            "auditSuccess": [version_audit],
+        }
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            DATABASE="iot_platform_lab",
+            docker=MagicMock(return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(observed),
+            )),
+        )
+
+        projection = smoke.read_database_projection(
+            database, "iot_platform_lab", workspace_id, actor_id,
+        )
+
+        self.assertEqual(projection["templates"], [])
+        self.assertEqual(projection["versions"], [])
+        self.assertEqual(projection["auditSuccess"], [version_audit])
+
+    def test_read_database_projection_rejects_unknown_or_mismatched_audit_resource(self):
+        """Mapping action/resource của audit phải khớp writer sau khi SELECT đọc row."""
+        workspace_id, actor_id = uuid4(), uuid4()
+        valid = {
+            "database": "iot_platform_lab",
+            "role": "iot_lab_owner",
+            "transactionReadOnly": "on",
+            "templates": [],
+            "streams": [],
+            "enumValues": [],
+            "capabilities": [],
+            "versions": [],
+            "auditSuccess": [],
+        }
+        audit = {
+            "eventId": str(uuid4()),
+            "eventType": "TEMPLATE_CREATED",
+            "resourceType": "TEMPLATE",
+            "resourceId": str(uuid4()),
+            "outcome": "SUCCESS",
+            "reasonCode": "TEMPLATE_CREATED",
+        }
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            DATABASE="iot_platform_lab",
+            docker=MagicMock(),
+        )
+        for mutation in (
+                lambda row: {**row, "resourceType": "TEMPLATE_VERSION"},
+                lambda row: {**row, "resourceId": None},
+                lambda row: {**row, "eventType": "UNEXPECTED_TEMPLATE_ACTION"},
+        ):
+            with self.subTest(mutation=mutation):
+                database.docker.return_value = SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({**valid, "auditSuccess": [mutation(audit)]}),
+                )
+                with self.assertRaisesRegex(RuntimeError, "^WRITE_ACCEPTANCE_DB_ORACLE$"):
+                    smoke.read_database_projection(
+                        database, "iot_platform_lab", workspace_id, actor_id,
+                    )
+
+    def test_create_audit_positive_control_requires_the_accepted_template_id(self):
+        """Positive control khớp root từ POST 201 và fail khi observer thiếu hoặc lệch row."""
+        template_id = str(uuid4())
+        projection = {"auditSuccess": [{
+            "eventId": str(uuid4()),
+            "eventType": "TEMPLATE_CREATED",
+            "resourceType": "TEMPLATE",
+            "resourceId": template_id,
+            "outcome": "SUCCESS",
+            "reasonCode": "TEMPLATE_CREATED",
+        }]}
+
+        smoke._assert_create_audit_present(projection, template_id)
+        for invalid in (
+                {"auditSuccess": []},
+                {"auditSuccess": [{
+                    **projection["auditSuccess"][0],
+                    "resourceId": str(uuid4()),
+                }]},
+                {},
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(
+                        RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_AUDIT_BASELINE$"):
+                    smoke._assert_create_audit_present(invalid, template_id)
+
+    def test_projection_comparison_detects_row_revision_schema_and_audit_changes(self):
+        """So sánh toàn projection đã chuẩn hóa để phát hiện mọi commit một phần."""
+        before = {
+            "templates": [{"revision": 1}],
+            "streams": [{"key": "temperature", "revision": 1}],
+            "enumValues": [],
+            "capabilities": [],
+            "versions": [],
+            "auditSuccess": [{
+                "eventId": str(uuid4()),
+                "eventType": "TEMPLATE_CREATED",
+                "resourceType": "TEMPLATE",
+                "resourceId": str(uuid4()),
+                "outcome": "SUCCESS",
+                "reasonCode": "TEMPLATE_CREATED",
+            }],
+        }
+        smoke.assert_projection_unchanged(before, dict(before))
+
+        for table, change in (
+                ("templates", {"revision": 2}),
+                ("streams", {"key": "partial"}),
+                ("capabilities", {"commandType": "SET_VALUE"}),
+                ("auditSuccess", {"eventType": "TEMPLATE_DRAFT_CHANGED"}),
+        ):
+            with self.subTest(table=table):
+                after = json.loads(json.dumps(before))
+                after[table].append(change)
+                with self.assertRaisesRegex(
+                        RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_DB_CHANGED$"):
+                    smoke.assert_projection_unchanged(before, after)
+
+    def test_projection_comparison_catches_orphan_add_remove_and_same_count_audit_replacement(self):
+        """Toàn bộ audit snapshot phát hiện orphan, mất row và thay event dù count giữ nguyên."""
+        original = {
+            "templates": [],
+            "streams": [],
+            "enumValues": [],
+            "capabilities": [],
+            "versions": [],
+            "auditSuccess": [{
+                "eventId": str(uuid4()),
+                "eventType": "TEMPLATE_CREATED",
+                "resourceType": "TEMPLATE",
+                "resourceId": str(uuid4()),
+                "outcome": "SUCCESS",
+                "reasonCode": "TEMPLATE_CREATED",
+            }],
+        }
+        for event_type, resource_type in (
+                ("TEMPLATE_CREATED", "TEMPLATE"),
+                ("TEMPLATE_DRAFT_CHANGED", "TEMPLATE"),
+                ("TEMPLATE_PUBLISHED", "TEMPLATE_VERSION"),
+        ):
+            added = json.loads(json.dumps(original))
+            added["auditSuccess"].append({
+                "eventId": str(uuid4()),
+                "eventType": event_type,
+                "resourceType": resource_type,
+                "resourceId": str(uuid4()),
+                "outcome": "SUCCESS",
+                "reasonCode": event_type,
+            })
+            with self.subTest(event_type=event_type):
+                with self.assertRaisesRegex(
+                        RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_DB_CHANGED$"):
+                    smoke.assert_projection_unchanged(original, added)
+
+        removed = json.loads(json.dumps(original))
+        removed["auditSuccess"] = []
+        replaced = json.loads(json.dumps(original))
+        replaced["auditSuccess"][0]["eventId"] = str(uuid4())
+        self.assertEqual(len(original["auditSuccess"]), len(replaced["auditSuccess"]))
+        for after in (removed, replaced):
+            with self.assertRaisesRegex(
+                    RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_DB_CHANGED$"):
+                smoke.assert_projection_unchanged(original, after)
+
+    def test_canonical_json_bytes_are_type_aware_and_ordered_by_json_semantics(self):
+        """Canonical bytes bỏ khác biệt thứ tự object nhưng giữ type boolean/number và thứ tự list."""
+        self.assertEqual(
+            smoke._canonical_json_bytes({"outer": {"z": 1, "a": True}}),
+            smoke._canonical_json_bytes({"outer": {"a": True, "z": 1}}),
+        )
+        self.assertNotEqual(
+            smoke._canonical_json_bytes({"outer": {"flag": True}}),
+            smoke._canonical_json_bytes({"outer": {"flag": 1}}),
+        )
+        self.assertNotEqual(
+            smoke._canonical_json_bytes({"value": 1}),
+            smoke._canonical_json_bytes({"value": 1.0}),
+        )
+        self.assertNotEqual(
+            smoke._canonical_json_bytes(["fan", "reported"]),
+            smoke._canonical_json_bytes(["reported", "fan"]),
+        )
+        with self.assertRaises(ValueError):
+            smoke._canonical_json_bytes({"nonFinite": float("nan")})
+
+    def test_projection_and_receipt_reject_boolean_numeric_substitutes(self):
+        """DB snapshot và receipt phân biệt nested boolean với giá trị số tương đương Python."""
+        before = {
+            "templates": [],
+            "streams": [{"key": "fan", "defaultValue": True}],
+            "enumValues": [],
+            "capabilities": [{"key": "fan", "safeValue": False}],
+            "versions": [],
+            "auditSuccess": [],
+        }
+        after = json.loads(json.dumps(before))
+        after["capabilities"][0]["safeValue"] = 0
+
+        with self.assertRaisesRegex(
+                RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_DB_CHANGED$"):
+            smoke.assert_projection_unchanged(before, after)
+        self.assertNotEqual(
+            smoke.projection_receipt(before)["sha256"],
+            smoke.projection_receipt(after)["sha256"],
+        )
+
+    def test_draft_validation_rejects_numeric_substitutes_for_boolean_schema_fields(self):
+        """Schema typed oracle từ chối 0/1 thay boolean ở stream và command."""
+        workspace_id = uuid4()
+        expected_streams = [{"key": "fan", "default": True}]
+        expected_commands = [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}]
+        draft = {
+            "id": str(uuid4()),
+            "workspaceId": str(workspace_id),
+            "status": "DRAFT",
+            "schemaVersion": 1,
+            "revision": 1,
+            "name": "Synthetic typed draft",
+            "model": "G1_TEST_MODEL",
+            "streams": [{"default": 1, "key": "fan"}],
+            "commands": expected_commands,
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_DTO$"):
+            smoke._validate_draft(
+                draft, workspace_id, "Synthetic typed draft",
+                expected_streams, expected_commands, "DTO",
+            )
+
+        draft["streams"] = expected_streams
+        draft["commands"] = expected_commands
+        draft["schemaVersion"] = True
+        with self.assertRaisesRegex(RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_DTO$"):
+            smoke._validate_draft(
+                draft, workspace_id, "Synthetic typed draft",
+                expected_streams, expected_commands, "DTO",
+            )
+
+        draft["streams"] = expected_streams
+        draft["commands"] = [{
+            "safeValue": 0, "stream": "fan", "type": "SET_VALUE",
+        }]
+        with self.assertRaisesRegex(RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_DTO$"):
+            smoke._validate_draft(
+                draft, workspace_id, "Synthetic typed draft",
+                expected_streams, expected_commands, "DTO",
+            )
+
+    def test_projection_receipt_exposes_only_row_counts_and_digest(self):
+        """Evidence chỉ trả counts và hash thay vì template ID hoặc nội dung schema."""
+        projection = {
+            "templates": [{"templateId": "synthetic-row-id", "revision": 1}],
+            "streams": [{"key": "temperature"}],
+            "enumValues": [],
+            "capabilities": [],
+            "versions": [],
+            "auditSuccess": [{"eventType": "TEMPLATE_CREATED"}],
+        }
+
+        receipt = smoke.projection_receipt(projection)
+
+        self.assertEqual(receipt["counts"], {
+            "templates": 1,
+            "streams": 1,
+            "enumValues": 0,
+            "capabilities": 0,
+            "versions": 0,
+            "auditSuccess": 1,
+        })
+        self.assertRegex(receipt["sha256"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("synthetic-row-id", json.dumps(receipt))
+
+    def test_validation_response_requires_exact_status_envelope_and_field_error(self):
+        """422 receipt chỉ đạt khi code, correlation UUID và field path khớp contract."""
+        body = {
+            "error": {
+                "code": "STREAM_INVALID",
+                "message": "The template schema is invalid.",
+                "details": {"fieldErrors": [{"path": "/streams/1/key", "code": "DUPLICATE"}]},
+                "correlationId": str(uuid4()),
+            },
+        }
+
+        receipt = smoke.validate_error_response(
+            422, body, "/streams/1/key", "DUPLICATE", "POST_DUPLICATE_KEY",
+        )
+
+        self.assertEqual(receipt, {
+            "status": 422,
+            "code": "STREAM_INVALID",
+            "field": "/streams/1/key",
+            "fieldCode": "DUPLICATE",
+            "correlationIdValid": True,
+        })
+        for status, invalid in (
+                (412, body),
+                (422, {**body, "error": {**body["error"], "code": "VERSION_CONFLICT"}}),
+                (422, {**body, "error": {**body["error"], "details": {
+                    "fieldErrors": [{"path": "/streams/0/key", "code": "DUPLICATE"}],
+                }}}),
+                (422, {**body, "error": {**body["error"], "correlationId": "invalid"}}),
+                (422, {**body, "error": {**body["error"], "correlationId": 123}}),
+        ):
+            with self.subTest(status=status, invalid=invalid):
+                with self.assertRaisesRegex(RuntimeError, "^WRITE_ACCEPTANCE_POST_DUPLICATE_KEY_HTTP$"):
+                    smoke.validate_error_response(
+                        status, invalid, "/streams/1/key", "DUPLICATE", "POST_DUPLICATE_KEY",
+                    )
+
+    def test_create_failure_marker_allows_only_known_status_and_error_code(self):
+        """Marker non-201 giữ status/code allowlist; envelope hoặc code lạ thành UNKNOWN."""
+        valid = {"error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Synthetic message",
+            "details": {},
+            "correlationId": str(uuid4()),
+        }}
+        self.assertEqual(
+            smoke._create_failure_marker(503, valid),
+            "WRITE_ACCEPTANCE_TEMPLATE_CREATE_STATUS_503_SERVICE_UNAVAILABLE",
+        )
+        unknown = {"error": {
+            "code": "UNTRUSTED_CODE_CANARY",
+            "message": "UNTRUSTED_MESSAGE_CANARY",
+            "details": [],
+            "correlationId": "invalid",
+        }}
+        marker = smoke._create_failure_marker(418, unknown)
+        self.assertEqual(marker, "WRITE_ACCEPTANCE_TEMPLATE_CREATE_STATUS_OTHER_UNKNOWN")
+        self.assertNotIn("CANARY", marker)
+
+        numeric_correlation = {"error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Synthetic message",
+            "details": {},
+            "correlationId": 123,
+        }}
+        self.assertEqual(
+            smoke._create_failure_marker(503, numeric_correlation),
+            "WRITE_ACCEPTANCE_TEMPLATE_CREATE_STATUS_503_UNKNOWN",
+        )
+
+    def test_validate_draft_rejects_non_string_response_ids_with_fixed_marker(self):
+        """DTO oracle từ chối ID không phải chuỗi UUID mà giữ marker lỗi ổn định."""
+        workspace_id = uuid4()
+        draft = {
+            "id": str(uuid4()),
+            "workspaceId": str(workspace_id),
+            "status": "DRAFT",
+            "schemaVersion": 1,
+            "revision": 1,
+            "name": "Synthetic response ID draft",
+            "model": "G1_TEST_MODEL",
+            "streams": [],
+            "commands": [],
+        }
+
+        for field in ("id", "workspaceId"):
+            with self.subTest(field=field):
+                invalid = {**draft, field: 123}
+                with self.assertRaisesRegex(
+                        RuntimeError, "^WRITE_ACCEPTANCE_TEMPLATE_CREATE_DTO$"):
+                    smoke._validate_draft(
+                        invalid, workspace_id, "Synthetic response ID draft",
+                        [], [], "CREATE_DTO",
+                    )
+
+    def test_numeric_error_correlation_still_reads_post_request_database_snapshot(self):
+        """Correlation sai kiểu tạo marker cố định nhưng vẫn chạy projection sau HTTP 422."""
+        workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        streams = [
+            {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
+             "direction": "READ_WRITE", "default": True},
+            {"key": "reported", "type": "BOOLEAN", "channelKind": "STATE",
+             "direction": "READ"},
+            {"key": "temperature", "type": "NUMBER", "channelKind": "TELEMETRY",
+             "direction": "READ", "unit": "C", "min": -20, "max": 100},
+        ]
+        commands = [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}]
+        draft = {
+            "id": str(template_id),
+            "workspaceId": str(workspace_id),
+            "status": "DRAFT",
+            "schemaVersion": 1,
+            "revision": 1,
+            "latestPublishedVersionId": None,
+            "name": "Synthetic 005 acceptance draft",
+            "model": "G1_TEST_MODEL",
+            "streams": streams,
+            "commands": commands,
+        }
+        malformed_error = {"error": {
+            "code": "STREAM_INVALID",
+            "message": "Synthetic validation response.",
+            "details": {"fieldErrors": [{"path": "/streams/1/key", "code": "DUPLICATE"}]},
+            "correlationId": 123,
+        }}
+        create_audit = {
+            "eventId": str(uuid4()),
+            "eventType": "TEMPLATE_CREATED",
+            "resourceType": "TEMPLATE",
+            "resourceId": str(template_id),
+            "outcome": "SUCCESS",
+            "reasonCode": "TEMPLATE_CREATED",
+        }
+        projection = {
+            "templates": [], "streams": [], "enumValues": [],
+            "capabilities": [], "versions": [], "auditSuccess": [create_audit],
+        }
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            DATABASE="iot_platform_lab",
+            docker=MagicMock(return_value=SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "database": "iot_platform_lab",
+                    "role": "iot_lab_owner",
+                    "transactionReadOnly": "on",
+                    **projection,
+                }),
+            )),
+        )
+        http_json = MagicMock(side_effect=[
+            (201, draft),
+            (200, draft),
+            (422, malformed_error),
+        ])
+
+        with self.assertRaisesRegex(
+                RuntimeError, "^WRITE_ACCEPTANCE_POST_DUPLICATE_KEY_HTTP$"):
+            smoke.run_template_acceptance_smoke(
+                database,
+                "iot_platform_lab",
+                "http://127.0.0.1:3000",
+                object(),
+                "Synthetic-only-Password-42!",
+                {
+                    "workspaceId": str(workspace_id),
+                    "adminUserId": str(actor_id),
+                    "adminEmail": "synthetic@example.invalid",
+                },
+                MagicMock(return_value="synthetic-bearer"),
+                http_json,
+            )
+
+        self.assertEqual(http_json.call_count, 3)
+        self.assertEqual(database.docker.call_count, 2)
+        for call in database.docker.call_args_list:
+            self.assertIn("BEGIN READ ONLY;", call.kwargs["input_text"])
+
+    def test_create_201_dto_order_or_typed_mismatch_has_distinct_marker_and_stops(self):
+        """201 DTO phải khớp chính xác; sai order hoặc typed value dừng trước negative cases."""
+        workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        streams = [
+            {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
+             "direction": "READ_WRITE", "default": True},
+            {"key": "reported", "type": "BOOLEAN", "channelKind": "STATE",
+             "direction": "READ"},
+            {"key": "temperature", "type": "NUMBER", "channelKind": "TELEMETRY",
+             "direction": "READ", "unit": "C", "min": -20, "max": 100},
+        ]
+        for mutation, expected in (
+                (lambda values: [values[1], values[2], values[0]],
+                 "^WRITE_ACCEPTANCE_TEMPLATE_CREATE_DTO_STREAM_ORDER$"),
+                (lambda values: [{**values[0], "default": False}, *values[1:]],
+                 "^WRITE_ACCEPTANCE_TEMPLATE_CREATE_DTO$"),
+        ):
+            with self.subTest(expected=expected):
+                draft = {
+                    "id": str(template_id),
+                    "workspaceId": str(workspace_id),
+                    "status": "DRAFT",
+                    "schemaVersion": 1,
+                    "revision": 1,
+                    "latestPublishedVersionId": None,
+                    "name": "Synthetic 005 acceptance draft",
+                    "model": "G1_TEST_MODEL",
+                    "streams": mutation(streams),
+                    "commands": [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}],
+                }
+                database = SimpleNamespace(
+                    CONTAINER="a" * 64,
+                    ADMIN="iot_lab_owner",
+                    docker=MagicMock(),
+                )
+                http_json = MagicMock(return_value=(201, draft))
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    smoke.run_template_acceptance_smoke(
+                        database,
+                        "iot_platform_lab",
+                        "http://127.0.0.1:3000",
+                        object(),
+                        "synthetic-only",
+                        {
+                            "workspaceId": str(workspace_id),
+                            "adminUserId": str(actor_id),
+                            "adminEmail": "synthetic@example.invalid",
+                        },
+                        MagicMock(return_value="synthetic-bearer"),
+                        http_json,
+                    )
+                self.assertEqual(http_json.call_count, 1)
+                database.docker.assert_not_called()
+
+    def test_template_runner_checks_all_three_negative_cases_without_db_changes(self):
+        """Runner enforces POST validation, matching If-Match PATCH and complete DB equality."""
+        workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        streams = [
+            {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
+             "direction": "READ_WRITE", "default": True},
+            {"key": "reported", "type": "BOOLEAN", "channelKind": "STATE",
+             "direction": "READ"},
+            {"key": "temperature", "type": "NUMBER", "channelKind": "TELEMETRY",
+             "direction": "READ", "unit": "C", "min": -20, "max": 100},
+        ]
+        draft = {
+            "id": str(template_id),
+            "workspaceId": str(workspace_id),
+            "status": "DRAFT",
+            "schemaVersion": 1,
+            "revision": 1,
+            "latestPublishedVersionId": None,
+            "name": "Synthetic 005 acceptance draft",
+            "model": "G1_TEST_MODEL",
+            "streams": streams,
+            "commands": [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}],
+            "createdAt": "2026-12-01T00:00:00Z",
+            "updatedAt": "2026-12-01T00:00:00Z",
+        }
+
+        def error(path, code):
+            """Tạo response contract tổng hợp giữ correlation UUID hợp lệ."""
+            return {"error": {
+                "code": "STREAM_INVALID",
+                "message": "The template schema is invalid.",
+                "details": {"fieldErrors": [{"path": path, "code": code}]},
+                "correlationId": str(uuid4()),
+            }}
+
+        replies = [
+            (201, draft),
+            (200, draft),
+            (422, error("/streams/1/key", "DUPLICATE")),
+            (422, error("/commands/0/stream", "INCOMPATIBLE")),
+            (200, draft),
+            (422, error("/commands/0/stream", "INCOMPATIBLE")),
+            (200, draft),
+        ]
+        create_audit = {
+            "eventId": str(uuid4()),
+            "eventType": "TEMPLATE_CREATED",
+            "resourceType": "TEMPLATE",
+            "resourceId": str(template_id),
+            "outcome": "SUCCESS",
+            "reasonCode": "TEMPLATE_CREATED",
+        }
+        projection = {
+            "templates": [], "streams": [], "enumValues": [],
+            "capabilities": [], "versions": [], "auditSuccess": [create_audit],
+        }
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            DATABASE="iot_platform_lab",
+            docker=MagicMock(return_value=SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "database": "iot_platform_lab",
+                    "role": "iot_lab_owner",
+                    "transactionReadOnly": "on",
+                    **projection,
+                }),
+            )),
+        )
+        opener = object()
+        login = MagicMock(return_value="synthetic-bearer")
+        http_json = MagicMock(side_effect=replies)
+
+        receipt = smoke.run_template_acceptance_smoke(
+            database,
+            "iot_platform_lab",
+            "http://127.0.0.1:3000",
+            opener,
+            "Synthetic-only-Password-42!",
+            {
+                "workspaceId": str(workspace_id),
+                "adminUserId": str(actor_id),
+                "adminEmail": "synthetic@example.invalid",
+            },
+            login,
+            http_json,
+        )
+
+        self.assertEqual([case["scenario"] for case in receipt["cases"]], [
+            "POST_DUPLICATE_KEY", "POST_READ_SET_VALUE", "PATCH_MATCHING_REVISION",
+        ])
+        self.assertTrue(all(case["databaseUnchanged"] for case in receipt["cases"]))
+        self.assertEqual(receipt["cases"][2]["revision"], 1)
+        self.assertEqual(receipt["finalDatabase"]["counts"]["auditSuccess"], 1)
+        self.assertEqual(database.docker.call_count, 6)
+        create_request = http_json.call_args_list[0].args[1]
+        self.assertEqual(create_request.method, "POST")
+        self.assertEqual(json.loads(create_request.data), {
+            "name": "Synthetic 005 acceptance draft",
+            "model": "G1_TEST_MODEL",
+            "streams": streams,
+            "commands": [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}],
+        })
+        patch_request = http_json.call_args_list[5].args[1]
+        self.assertEqual(patch_request.method, "PATCH")
+        self.assertEqual(patch_request.headers["If-match"], '"1"')
+        patch_body = json.loads(patch_request.data)
+        self.assertEqual(patch_body["name"], "Synthetic 005 patch candidate")
+        self.assertEqual([stream["key"] for stream in patch_body["streams"]], [
+            "fan", "reported", "temperature",
+        ])
+        self.assertEqual(patch_body["streams"][0]["direction"], "READ")
+        self.assertNotIn("commands", patch_body)
+        login.assert_called_once_with(
+            opener, "http://127.0.0.1:3000", "synthetic@example.invalid",
+            "Synthetic-only-Password-42!", str(actor_id),
+            "WRITE_ACCEPTANCE_TEMPLATE_ADMIN",
+        )
+
+    def test_integrated_runner_rejects_unverified_port_and_unimplemented_phase_before_preflight(self):
+        """Mode server-only fail-closed trước Docker nếu verify, port hoặc phase không đúng."""
+        with patch.object(integrated, "ensure_denial_port_available") as port_check:
+            cases = (
+                ((False, 3000), {"write_acceptance_smoke": "template"}, "requires verified mode"),
+                ((True, 3001), {"write_acceptance_smoke": "template"}, "requires verified mode"),
+                ((True, 3000), {"write_acceptance_smoke": "device"}, "Unsupported integrated"),
+                ((True, 3000), {
+                    "denial_smoke": True, "write_acceptance_smoke": "template",
+                }, "mutually exclusive"),
+            )
+            for arguments, options, expected in cases:
+                with self.subTest(arguments=arguments, options=options):
+                    with self.assertRaisesRegex(ValueError, expected):
+                        integrated.run(*arguments, **options)
+            port_check.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

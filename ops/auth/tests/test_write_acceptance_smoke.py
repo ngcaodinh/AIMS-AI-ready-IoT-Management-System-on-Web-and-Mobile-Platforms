@@ -2,6 +2,8 @@
 
 import json
 import sys
+import threading
+import urllib.error
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,6 +48,18 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                 OSError("synthetic transport failure"),
             ),
             "INTEGRATED_LAB_WRITE_ACCEPTANCE_TRANSPORT",
+        )
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(RuntimeError(
+                "WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE",
+            )),
+            "INTEGRATED_LAB_WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE",
+        )
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(RuntimeError(
+                "WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_UNLISTED",
+            )),
+            "INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL",
         )
 
     def test_read_database_projection_binds_scope_and_uses_read_only_transaction(self):
@@ -118,6 +132,59 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                     smoke.read_database_projection(
                         database, "iot_platform_lab", workspace_id, actor_id,
                     )
+
+    def test_device_projection_binds_both_scopes_serial_and_uses_read_only_owner_query(self):
+        """Oracle device ràng buộc hai workspace, actor, pin và serial trong transaction chỉ đọc."""
+        workspace_id, secondary_id, actor_id, version_id = (uuid4() for _ in range(4))
+        observed = {
+            "database": "iot_platform_lab",
+            "role": "iot_lab_owner",
+            "transactionReadOnly": "on",
+            "scopeCounts": [
+                {"workspaceId": str(workspace_id), "deviceCount": 0},
+                {"workspaceId": str(secondary_id), "deviceCount": 0},
+            ],
+            "devices": [], "runtimes": [], "actuators": [],
+            "capabilities": [{
+                "streamKey": "fan", "commandType": "SET_VALUE", "safeValue": False,
+            }],
+            "auditEvents": [],
+        }
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            docker=MagicMock(return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(observed),
+            )),
+        )
+        serial = "INT0508-DEVICE-0123456789abcdef"
+
+        projection = smoke.read_device_database_projection(
+            database, "iot_platform_lab", workspace_id, secondary_id,
+            actor_id, version_id, serial,
+        )
+
+        self.assertEqual(projection, {
+            key: value for key, value in observed.items()
+            if key not in {"database", "role", "transactionReadOnly"}
+        })
+        arguments = database.docker.call_args.args
+        sql = database.docker.call_args.kwargs["input_text"]
+        for binding in (
+                f"workspace_id={workspace_id}",
+                f"secondary_workspace_id={secondary_id}",
+                f"actor_id={actor_id}",
+                f"template_version_id={version_id}",
+                f"device_serial={serial}"):
+            self.assertIn(binding, arguments)
+        self.assertIn("BEGIN READ ONLY;", sql)
+        self.assertIn(":'secondary_workspace_id'::uuid", sql)
+        self.assertIn(":'device_serial'", sql)
+        self.assertIn("a.actor_user_id = :'actor_id'::uuid", sql)
+        self.assertIn("a.event_type = 'DEVICE_REGISTERED'", sql)
+        self.assertNotRegex(sql, r"(?i)\b(INSERT|UPDATE|DELETE|DROP|ALTER)\b")
+        audit_sql = sql[sql.index("'auditEvents'"):sql.index("\n)::text;")]
+        self.assertNotRegex(audit_sql, r"(?i)\bJOIN\b|\bEXISTS\s*\(")
 
     def test_audit_query_keeps_only_scoped_success_actions_without_survivor_filters(self):
         """SQL giữ action audit trong scope actor/workspace mà không phụ thuộc resource còn sống."""
@@ -787,13 +854,420 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "WRITE_ACCEPTANCE_TEMPLATE_ADMIN",
         )
 
+    def test_device_runner_rejects_numeric_winner_ids_before_uuid_parsing(self):
+        """ID winner numeric phải dừng bằng marker cố định tại cả ranh giới DTO và race."""
+        workspace_id, secondary_id, actor_id, version_id = (uuid4() for _ in range(4))
+        capabilities = [{
+            "streamKey": "fan", "commandType": "SET_VALUE", "safeValue": False,
+        }]
+        empty_projection = {
+            "scopeCounts": [
+                {"workspaceId": str(workspace_id), "deviceCount": 0},
+                {"workspaceId": str(secondary_id), "deviceCount": 0},
+            ],
+            "devices": [], "runtimes": [], "actuators": [],
+            "capabilities": capabilities, "auditEvents": [],
+        }
+        serial = "INT0508-DEVICE-0123456789abcdef"
+        registered_dto = {
+            "id": 123,
+            "workspaceId": str(workspace_id),
+            "ownerId": str(actor_id),
+            "templateVersionId": str(version_id),
+            "serial": serial,
+            "name": "Synthetic device acceptance race",
+            "model": "G1_TEST_MODEL",
+            "room": None,
+            "tags": [],
+            "lifecycle": "REGISTERED",
+            "connectivity": "UNKNOWN",
+            "lastSeen": None,
+            "firmwareVersion": None,
+            "firmwareDigest": None,
+            "hardwareRevision": None,
+            "credentialStatus": "PROVISIONING",
+            "maintenance": "NONE",
+            "capabilities": [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}],
+            "revision": 1,
+            "createdAt": "2026-12-01T00:00:00Z",
+            "updatedAt": "2026-12-01T00:00:00Z",
+            "nextStep": {"type": "SELECT_SETUP_METHOD", "methods": ["USB", "QR_BLE"]},
+        }
+        scope_error = {"error": {
+            "code": "VALIDATION_ERROR",
+            "message": "The request is invalid.",
+            "details": {"fieldErrors": [{"path": "/workspaceId", "code": "UNKNOWN"}]},
+            "correlationId": str(uuid4()),
+        }}
+        conflict = {"error": {
+            "code": "DEVICE_EXISTS",
+            "message": "A device with this serial already exists.",
+            "details": {},
+            "correlationId": str(uuid4()),
+        }}
+
+        def http_json(client, request, stage):
+            """Trả envelope scope hoặc hai kết quả race với ID winner cố ý sai kiểu."""
+            if stage == "WRITE_ACCEPTANCE_DEVICE_SCOPE":
+                return 422, scope_error
+            if stage == "WRITE_ACCEPTANCE_DEVICE_RACE_ONE":
+                return 201, registered_dto
+            return 409, conflict
+
+        first_client, second_client = object(), object()
+        database = SimpleNamespace()
+        read_projection = MagicMock(return_value=empty_projection)
+        fixture = {
+            "workspaceId": str(workspace_id),
+            "userWorkspaceId": str(secondary_id),
+            "adminUserId": str(actor_id),
+            "templateVersionId": str(version_id),
+            "deviceAcceptanceSerial": serial,
+            "adminEmail": "synthetic@example.invalid",
+        }
+        with patch.object(smoke, "read_device_database_projection", read_projection):
+            with self.assertRaisesRegex(
+                    RuntimeError, "^WRITE_ACCEPTANCE_DEVICE_RACE_OUTCOMES$"):
+                smoke.run_device_acceptance_smoke(
+                    database, "iot_platform_lab", "http://127.0.0.1:3000",
+                    first_client, "Synthetic-only-Password-42!", fixture,
+                    MagicMock(return_value="synthetic-bearer"), http_json,
+                    opener_factory=MagicMock(return_value=second_client),
+                )
+
+        self.assertEqual(read_projection.call_count, 4)
+        self.assertEqual(type(registered_dto["id"]), int)
+        for field in ("id", "workspaceId", "ownerId", "templateVersionId"):
+            with self.subTest(dto_id_field=field):
+                invalid_dto = {**registered_dto, field: 123}
+                with self.assertRaisesRegex(
+                        RuntimeError, "^WRITE_ACCEPTANCE_DEVICE_RACE_DTO$"):
+                    smoke._validate_registered_device(
+                        invalid_dto, workspace_id, actor_id, version_id,
+                        serial, registered_dto["capabilities"], include_next_step=True,
+                    )
+
+    def test_device_scope_error_body_timeout_still_reads_post_request_snapshot(self):
+        """Timeout khi đọc HTTPError 422 vẫn phải kiểm tra snapshot DB sau request."""
+        workspace_id, secondary_id, actor_id, version_id = (uuid4() for _ in range(4))
+        serial = "INT0508-DEVICE-0123456789abcdef"
+        empty_projection = {
+            "scopeCounts": [
+                {"workspaceId": str(workspace_id), "deviceCount": 0},
+                {"workspaceId": str(secondary_id), "deviceCount": 0},
+            ],
+            "devices": [], "runtimes": [], "actuators": [], "auditEvents": [],
+            "capabilities": [{
+                "streamKey": "fan", "commandType": "SET_VALUE", "safeValue": False,
+            }],
+        }
+        response_error = urllib.error.HTTPError(
+            "http://127.0.0.1:3000/api/v1/devices", 422, "synthetic response", {},
+            SimpleNamespace(close=MagicMock()),
+        )
+        response_error.read = MagicMock(side_effect=TimeoutError("synthetic body timeout"))
+        opener = SimpleNamespace(open=MagicMock(side_effect=response_error))
+        first_client, second_client = object(), object()
+        database = SimpleNamespace()
+        read_projection = MagicMock(side_effect=[empty_projection, empty_projection])
+        fixture = {
+            "workspaceId": str(workspace_id),
+            "userWorkspaceId": str(secondary_id),
+            "adminUserId": str(actor_id),
+            "templateVersionId": str(version_id),
+            "deviceAcceptanceSerial": serial,
+            "adminEmail": "synthetic@example.invalid",
+        }
+        with patch.object(smoke, "read_device_database_projection", read_projection):
+            with self.assertRaisesRegex(
+                    RuntimeError, "^WRITE_ACCEPTANCE_DEVICE_SCOPE_UNAVAILABLE$"):
+                smoke.run_device_acceptance_smoke(
+                    database, "iot_platform_lab", "http://127.0.0.1:3000",
+                    opener, "Synthetic-only-Password-42!", fixture,
+                    MagicMock(return_value="synthetic-bearer"),
+                    integrated._denial_http_json,
+                    opener_factory=MagicMock(return_value=second_client),
+                )
+
+        self.assertEqual(response_error.read.call_count, 1)
+        self.assertEqual(read_projection.call_count, 2)
+        self.assertEqual(read_projection.call_args_list[0].args[0], database)
+
+    def test_device_runner_rejects_scope_field_and_serializes_one_concurrent_registration(self):
+        """Kiểm scope 422 không đổi DB rồi race hai client thành đúng một registration."""
+        workspace_id, secondary_id, actor_id, version_id = (uuid4() for _ in range(4))
+        device_id, audit_id = uuid4(), uuid4()
+        serial = "INT0508-DEVICE-0123456789abcdef"
+        capabilities = [{
+            "streamKey": "fan", "commandType": "SET_VALUE", "safeValue": False,
+        }]
+        empty_projection = {
+            "scopeCounts": [
+                {"workspaceId": str(workspace_id), "deviceCount": 0},
+                {"workspaceId": str(secondary_id), "deviceCount": 0},
+            ],
+            "devices": [], "runtimes": [], "actuators": [],
+            "capabilities": capabilities, "auditEvents": [],
+        }
+        device_row = {
+            "deviceId": str(device_id),
+            "workspaceId": str(workspace_id),
+            "templateVersionId": str(version_id),
+            "ownerUserId": str(actor_id),
+            "serial": serial,
+            "name": "Synthetic device acceptance race",
+            "model": "G1_TEST_MODEL",
+            "lifecycle": "REGISTERED",
+            "revision": 1,
+            "hardwareRevision": None,
+            "firmwareVersion": None,
+            "firmwareDigest": None,
+            "createdAt": "2026-12-01T00:00:00Z",
+            "updatedAt": "2026-12-01T00:00:00Z",
+        }
+        runtime_row = {
+            "workspaceId": str(workspace_id),
+            "deviceId": str(device_id),
+            "presenceState": "UNKNOWN",
+            "ingestionSequence": 0,
+            "connectionGeneration": 0,
+            "maintenanceEpoch": 0,
+            "maintenance": "NONE",
+            "lastSeenAt": None,
+            "currentBootId": None,
+        }
+        actuator_row = {
+            "workspaceId": str(workspace_id),
+            "deviceId": str(device_id),
+            "streamKey": "fan",
+            "templateVersionId": str(version_id),
+            "manualEpoch": 0,
+            "lastReportedValue": None,
+            "lastReportedAt": None,
+            "reportedSource": "NONE",
+            "unresolvedCommandId": None,
+        }
+        audit_row = {
+            "eventId": str(audit_id),
+            "workspaceId": str(workspace_id),
+            "actorId": str(actor_id),
+            "eventType": "DEVICE_REGISTERED",
+            "resourceType": "DEVICE",
+            "resourceId": str(device_id),
+            "outcome": "SUCCESS",
+            "reasonCode": "DEVICE_REGISTRY_CREATED",
+            "redactedDiff": {
+                "schema_version": 1,
+                "phase": "MUTATION",
+                "result": "COMMITTED",
+                "actor_type": "USER",
+                "template_version_id": str(version_id),
+                "actuator_count": 1,
+            },
+        }
+        final_projection = {
+            "scopeCounts": [
+                {"workspaceId": str(workspace_id), "deviceCount": 1},
+                {"workspaceId": str(secondary_id), "deviceCount": 0},
+            ],
+            "devices": [device_row], "runtimes": [runtime_row],
+            "actuators": [actuator_row], "capabilities": capabilities,
+            "auditEvents": [audit_row],
+        }
+        db_results = []
+        for projection in (empty_projection, empty_projection, empty_projection, final_projection):
+            db_results.append(SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "database": "iot_platform_lab",
+                    "role": "iot_lab_owner",
+                    "transactionReadOnly": "on",
+                    **projection,
+                }),
+            ))
+        database = SimpleNamespace(
+            CONTAINER="a" * 64,
+            ADMIN="iot_lab_owner",
+            docker=MagicMock(side_effect=db_results),
+        )
+        first_client, second_client = object(), object()
+        opener_factory = MagicMock(return_value=second_client)
+        login = MagicMock(side_effect=["synthetic-token-one", "synthetic-token-two"])
+        http_barrier = threading.Barrier(2)
+        request_lock = threading.Lock()
+        race_count = [0]
+
+        def error_response(code, path, field_code):
+            """Tạo envelope validation tổng hợp với correlation UUID đúng contract."""
+            return {"error": {
+                "code": code,
+                "message": "The request is invalid.",
+                "details": {"fieldErrors": [{"path": path, "code": field_code}]},
+                "correlationId": str(uuid4()),
+            }}
+
+        registered_dto = {
+            "id": str(device_id),
+            "workspaceId": str(workspace_id),
+            "ownerId": str(actor_id),
+            "templateVersionId": str(version_id),
+            "serial": serial,
+            "name": "Synthetic device acceptance race",
+            "model": "G1_TEST_MODEL",
+            "room": None,
+            "tags": [],
+            "lifecycle": "REGISTERED",
+            "connectivity": "UNKNOWN",
+            "lastSeen": None,
+            "firmwareVersion": None,
+            "firmwareDigest": None,
+            "hardwareRevision": None,
+            "credentialStatus": "PROVISIONING",
+            "maintenance": "NONE",
+            "capabilities": [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}],
+            "revision": 1,
+            "createdAt": "2026-12-01T00:00:00Z",
+            "updatedAt": "2026-12-01T00:00:00Z",
+            "nextStep": {"type": "SELECT_SETUP_METHOD", "methods": ["USB", "QR_BLE"]},
+        }
+
+        def http_json(client, request, stage):
+            """Mô phỏng response scoped và buộc cả hai request race vào cùng barrier."""
+            body = json.loads(request.data) if request.data is not None else None
+            if request.method == "POST" and "workspaceId" in body:
+                return 422, error_response("VALIDATION_ERROR", "/workspaceId", "UNKNOWN")
+            if request.method == "POST":
+                http_barrier.wait(timeout=5)
+                with request_lock:
+                    race_count[0] += 1
+                    winner = race_count[0] == 1
+                if winner:
+                    return 201, registered_dto
+                return 409, {
+                    "error": {
+                        "code": "DEVICE_EXISTS",
+                        "message": "A device with this serial already exists.",
+                        "details": {},
+                        "correlationId": str(uuid4()),
+                    },
+                }
+            return 200, {
+                "items": [{key: value for key, value in registered_dto.items()
+                            if key != "nextStep"}],
+                "nextCursor": None,
+            }
+
+        http_client = MagicMock(side_effect=http_json)
+        receipt = smoke.run_device_acceptance_smoke(
+            database,
+            "iot_platform_lab",
+            "http://127.0.0.1:3000",
+            first_client,
+            "Synthetic-only-Password-42!",
+            {
+                "workspaceId": str(workspace_id),
+                "userWorkspaceId": str(secondary_id),
+                "adminUserId": str(actor_id),
+                "templateVersionId": str(version_id),
+                "deviceAcceptanceSerial": serial,
+                "adminEmail": "synthetic@example.invalid",
+            },
+            login,
+            http_client,
+            opener_factory=opener_factory,
+        )
+
+        self.assertEqual(receipt["phase"], "device")
+        self.assertEqual(receipt["scopeCase"]["status"], 422)
+        self.assertEqual(receipt["scopeCase"]["field"], "/workspaceId")
+        self.assertEqual(receipt["scopeCase"]["fieldCode"], "UNKNOWN")
+        self.assertTrue(receipt["scopeCase"]["databaseUnchanged"])
+        self.assertEqual(receipt["race"]["statuses"], [201, 409])
+        self.assertTrue(receipt["race"]["oneDeviceRuntimeActuatorSetAudit"])
+        self.assertTrue(receipt["race"]["secondaryScopeEmpty"])
+        self.assertTrue(receipt["race"]["recoveryMatchesWinner"])
+        self.assertEqual(database.docker.call_count, 4)
+        self.assertEqual(login.call_count, 2)
+        self.assertIsNot(login.call_args_list[0].args[0], login.call_args_list[1].args[0])
+        self.assertEqual(race_count[0], 2)
+        self.assertEqual(len(http_client.call_args_list), 4)
+        requests = [call.args[1] for call in http_client.call_args_list]
+        invalid_request = next(
+            request for request in requests
+            if request.method == "POST" and "workspaceId" in json.loads(request.data)
+        )
+        self.assertEqual(json.loads(invalid_request.data)["workspaceId"], str(secondary_id))
+        registration_requests = [
+            request for request in requests
+            if request.method == "POST" and "workspaceId" not in json.loads(request.data)
+        ]
+        self.assertEqual(len(registration_requests), 2)
+        self.assertTrue(all(json.loads(request.data)["serial"] == serial
+                            for request in registration_requests))
+        self.assertEqual(
+            {id(call.args[0]) for call in http_client.call_args_list
+             if "DEVICE_RACE" in call.args[2]},
+            {id(first_client), id(second_client)},
+        )
+        for call in database.docker.call_args_list:
+            sql = call.kwargs["input_text"]
+            self.assertIn("BEGIN READ ONLY;", sql)
+            self.assertNotRegex(sql, r"(?i)\b(INSERT|UPDATE|DELETE|DROP|ALTER)\b")
+
+        self.assertEqual(
+            smoke._assert_device_race_projection(
+                final_projection, workspace_id, secondary_id, actor_id,
+                version_id, serial, str(device_id),
+            ),
+            [{"type": "SET_VALUE", "stream": "fan", "safeValue": False}],
+        )
+        invalid_audit_diffs = {
+            "missing_key": {
+                key: value for key, value in audit_row["redactedDiff"].items()
+                if key != "actor_type"
+            },
+            "extra_key": {
+                **audit_row["redactedDiff"], "unexpected": "synthetic",
+            },
+            "boolean_schema_version": {
+                **audit_row["redactedDiff"], "schema_version": True,
+            },
+            "float_actuator_count": {
+                **audit_row["redactedDiff"], "actuator_count": 1.0,
+            },
+            "wrong_phase_type": {
+                **audit_row["redactedDiff"], "phase": 1,
+            },
+            "wrong_result": {
+                **audit_row["redactedDiff"], "result": "DENIED",
+            },
+            "wrong_actor_type": {
+                **audit_row["redactedDiff"], "actor_type": "ANONYMOUS",
+            },
+            "wrong_template_version": {
+                **audit_row["redactedDiff"], "template_version_id": str(uuid4()),
+            },
+        }
+        for case, redacted_diff in invalid_audit_diffs.items():
+            with self.subTest(audit_diff_case=case):
+                invalid_projection = json.loads(json.dumps(final_projection))
+                invalid_projection["auditEvents"][0]["redactedDiff"] = redacted_diff
+                with self.assertRaisesRegex(
+                        RuntimeError,
+                        "^WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE$"):
+                    smoke._assert_device_race_projection(
+                        invalid_projection, workspace_id, secondary_id, actor_id,
+                        version_id, serial, str(device_id),
+                    )
+
     def test_integrated_runner_rejects_unverified_port_and_unimplemented_phase_before_preflight(self):
         """Mode server-only fail-closed trước Docker nếu verify, port hoặc phase không đúng."""
         with patch.object(integrated, "ensure_denial_port_available") as port_check:
             cases = (
                 ((False, 3000), {"write_acceptance_smoke": "template"}, "requires verified mode"),
                 ((True, 3001), {"write_acceptance_smoke": "template"}, "requires verified mode"),
-                ((True, 3000), {"write_acceptance_smoke": "device"}, "Unsupported integrated"),
+                ((True, 3001), {"write_acceptance_smoke": "device"}, "requires verified mode"),
+                ((True, 3000), {"write_acceptance_smoke": "publish"}, "Unsupported integrated"),
                 ((True, 3000), {
                     "denial_smoke": True, "write_acceptance_smoke": "template",
                 }, "mutually exclusive"),

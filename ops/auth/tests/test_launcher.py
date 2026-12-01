@@ -167,10 +167,46 @@ class EntryPointTests(unittest.TestCase):
                 ["--write-acceptance-smoke", "template"],
                 ["--integrated-lab", "--write-acceptance-smoke", "template"],
                 ["--integrated-lab", "--verify", "--write-acceptance-smoke", "template", "--port", "3001"],
-                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "device"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "publish"],
                 ["--integrated-lab", "--verify", "--write-acceptance-smoke", "template", "--denial-smoke"],
                 ["--integrated-lab", "--verify", "--write-acceptance-smoke", "template", "--picker-smoke"],
                 ["--integrated-lab", "--verify", "--write-acceptance-smoke", "template", "--workbench-smoke"],
+        ):
+            with self.subTest(arguments=arguments):
+                with patch.object(launcher, "run") as default_run:
+                    with self.assertRaises(SystemExit) as caught:
+                        launcher.main(arguments)
+                self.assertEqual(caught.exception.code, 2)
+                default_run.assert_not_called()
+
+    def test_device_acceptance_mode_is_opt_in_verified_and_exclusive(self):
+        """Device phase chỉ dispatch rõ ràng qua integrated verify, không fallback IAM."""
+        import types
+
+        integrated = types.ModuleType("run_integrated_lab")
+        integrated.run = MagicMock(return_value=0)
+        with patch.dict(sys.modules, {"run_integrated_lab": integrated}), \
+                patch.object(launcher, "run") as default_run:
+            self.assertEqual(
+                launcher.main([
+                    "--integrated-lab", "--verify", "--write-acceptance-smoke",
+                    "device", "--port", "3000",
+                ]),
+                0,
+            )
+            integrated.run.assert_called_once_with(
+                True, 3000, False, False, False, write_acceptance_smoke="device",
+            )
+            default_run.assert_not_called()
+
+        for arguments in (
+                ["--write-acceptance-smoke", "device"],
+                ["--integrated-lab", "--write-acceptance-smoke", "device"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "device", "--port", "3001"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "device", "--denial-smoke"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "device", "--picker-smoke"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "device", "--workbench-smoke"],
+                ["--integrated-lab", "--verify", "--write-acceptance-smoke", "publish"],
         ):
             with self.subTest(arguments=arguments):
                 with patch.object(launcher, "run") as default_run:

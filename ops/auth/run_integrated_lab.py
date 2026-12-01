@@ -51,6 +51,21 @@ FEATURE_TABLES = (
     'devices', 'device_runtime', 'actuator_states', 'device_credentials',
     'provisioning_operations',
 )
+# Chỉ cho qua marker cố định của projection race; không phản chiếu dữ liệu hay exception.
+DEVICE_RACE_PROJECTION_MARKERS = frozenset((
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_SCOPE_COUNTS',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_CAPABILITY_SIGNATURE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_DEVICE_COUNT',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_DEVICE_IDENTITY_OR_STATE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_RUNTIME_COUNT',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_RUNTIME_SCOPE_OR_STATE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_ACTUATOR_COUNT_OR_KEYS',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_ACTUATOR_SCOPE_PIN_OR_STATE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_COUNT',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_IDENTITY_OR_OUTCOME',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_AUDIT_DIFF_SIGNATURE',
+    'WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_SHAPE',
+))
 
 
 def _columns(*values):
@@ -718,12 +733,13 @@ def verify_fixture_http(backend_url, fixture_password, fixture):
 
 
 def _denial_http_json(opener, request, stage):
-    """Đọc một JSON loopback có giới hạn, không trả header hoặc body thô.
+    """Đọc JSON loopback có giới hạn và chuẩn hóa lỗi đọc body để caller vẫn dọn snapshot.
 
-    Param: opener, request — client bỏ proxy và request tới route cố định.
+    Param: opener — HTTP client bỏ proxy dùng riêng cho loopback lab.
+    Param: request — route và payload HTTP tổng hợp cần gửi.
     Param: stage — nhãn chẩn đoán cố định do caller chọn.
     Output: status HTTP và JSON đã parse, chỉ giữ trong bộ nhớ.
-    Errors: RuntimeError cố định, không chứa dữ liệu response.
+    Errors: RuntimeError cố định cho status, body hoặc lỗi transport, không chứa dữ liệu response.
     """
     body = b''
     try:
@@ -732,8 +748,13 @@ def _denial_http_json(opener, request, stage):
             body = response.read(65_537)
     except urllib.error.HTTPError as error:
         status = error.code
-        body = error.read(65_537)
-        error.close()
+        # Lỗi đọc phát sinh bên trong nhánh HTTPError nên cần chuẩn hóa tại đây trước khi caller snapshot.
+        try:
+            body = error.read(65_537)
+        except (OSError, TimeoutError):
+            raise RuntimeError(stage + '_UNAVAILABLE') from None
+        finally:
+            error.close()
     except (urllib.error.URLError, OSError, TimeoutError):
         raise RuntimeError(stage + '_UNAVAILABLE') from None
     if len(body) > 65_536:
@@ -1169,6 +1190,10 @@ def _template_acceptance_failure_marker(error):
     """Chuyển marker smoke đã allowlist sang prefix runner, không lộ response hoặc lỗi thô."""
     if isinstance(error, RuntimeError):
         marker = str(error)
+        if marker.startswith('WRITE_ACCEPTANCE_DEVICE_RACE_CHECK_'):
+            if marker in DEVICE_RACE_PROJECTION_MARKERS:
+                return 'INTEGRATED_LAB_' + marker
+            return 'INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL'
         if re.fullmatch(r'WRITE_ACCEPTANCE_[A-Z0-9_]+', marker):
             return 'INTEGRATED_LAB_' + marker
     if isinstance(error, (ValueError, KeyError, TypeError)):
@@ -1796,14 +1821,14 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     Param: picker_smoke — chỉ chạy picker Chrome một lần bằng fixture synthetic khi được opt-in.
     Param: workbench_smoke — chạy một lượt Workbench đầy đủ bằng đúng browser và fixture của run.
     Param: denial_smoke — kiểm tra authorization denial API và ACL runtime bằng fixture tổng hợp.
-    Param: write_acceptance_smoke — phase HTTP server-only đã chọn; hiện chỉ hỗ trợ `template`.
+    Param: write_acceptance_smoke — phase HTTP server-only đã chọn: `template` hoặc `device`.
     Output: 0 sau Ctrl+C và cleanup xác minh; exit backend bất ngờ trả lỗi sau cleanup.
     Errors: lỗi cố định nếu build, ACL, attestation, HTTP probe hoặc cleanup thất bại.
     Side effects: tạo fixture chỉ trong container tạm, không khởi chạy browser, broker hoặc hardware.
     """
     if not 1024 <= port <= 65535:
         raise ValueError('Invalid integrated lab port')
-    if write_acceptance_smoke not in (None, 'template'):
+    if write_acceptance_smoke not in (None, 'template', 'device'):
         raise ValueError('Unsupported integrated write acceptance phase')
     acceptance_smoke = write_acceptance_smoke is not None
     if sum((picker_smoke, workbench_smoke, denial_smoke, acceptance_smoke)) > 1:
@@ -1815,7 +1840,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     if denial_smoke and (not verify or port != 3000):
         raise ValueError('Integrated denial smoke requires verified mode on port 3000')
     if acceptance_smoke and (not verify or port != 3000):
-        raise ValueError('Integrated template acceptance requires verified mode on port 3000')
+        raise ValueError('Integrated write acceptance requires verified mode on port 3000')
     browser_node_executable = None
     if browser_smoke:
         ensure_picker_ports_available(port)
@@ -1924,6 +1949,10 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 fixture_evidence['adminEmail'] = emails[0]
                 if acceptance_smoke:
                     fixture_evidence['adminUserId'] = str(user_ids[0])
+                    if write_acceptance_smoke == 'device':
+                        fixture_evidence['deviceAcceptanceSerial'] = (
+                            'INT0508-DEVICE-' + run_id.hex[:16]
+                        )
                 if denial_smoke:
                     fixture_evidence.update({
                         'adminUserId': str(user_ids[0]),
@@ -1939,14 +1968,34 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     verification_complete = True
                     denial_smoke_complete = True
                 elif verify and acceptance_smoke:
-                    from write_acceptance_smoke import run_template_acceptance_smoke
-
                     opener = urllib.request.build_opener(
                         urllib.request.ProxyHandler({}), _LoopbackRedirectBlocker()
                     )
-                    print('INTEGRATED_LAB_STAGE_TEMPLATE_ACCEPTANCE_HTTP', flush=True)
+                    if write_acceptance_smoke == 'template':
+                        from write_acceptance_smoke import run_template_acceptance_smoke
+
+                        acceptance_runner = run_template_acceptance_smoke
+                        acceptance_options = {}
+                        acceptance_stage = 'TEMPLATE'
+                    else:
+                        from write_acceptance_smoke import run_device_acceptance_smoke
+
+                        acceptance_runner = run_device_acceptance_smoke
+                        acceptance_stage = 'DEVICE'
+
+                        def create_device_opener():
+                            """Tạo HTTP opener mới để các request race không dùng chung client."""
+                            return urllib.request.build_opener(
+                                urllib.request.ProxyHandler({}), _LoopbackRedirectBlocker()
+                            )
+
+                        acceptance_options = {'opener_factory': create_device_opener}
+                    print(
+                        f'INTEGRATED_LAB_STAGE_{acceptance_stage}_ACCEPTANCE_HTTP',
+                        flush=True,
+                    )
                     try:
-                        acceptance_evidence = run_template_acceptance_smoke(
+                        acceptance_evidence = acceptance_runner(
                             database,
                             DATABASE,
                             f'http://127.0.0.1:{http_port}',
@@ -1955,11 +2004,12 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                             fixture_evidence,
                             _denial_login,
                             _denial_http_json,
+                            **acceptance_options,
                         )
                     except (RuntimeError, ValueError, KeyError, TypeError, OSError,
                             subprocess.SubprocessError) as error:
                         raise RuntimeError(_template_acceptance_failure_marker(error)) from None
-                    http_evidence = {'phase': 'template'}
+                    http_evidence = {'phase': write_acceptance_smoke}
                     verification_complete = True
                     acceptance_smoke_complete = True
                 elif verify:
@@ -2110,7 +2160,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
         print('PASS INTEGRATED_LAB_DENIAL_SMOKE AND OWNED_CLEANUP_VERIFIED', flush=True)
     elif acceptance_smoke:
         if not acceptance_smoke_complete or not custody.get('safeToRemove'):
-            raise RuntimeError('INTEGRATED_LAB_TEMPLATE_ACCEPTANCE_INTERRUPTED')
+            raise RuntimeError('INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERRUPTED')
         # Context manager chỉ trở về sau khi role/process/bridge/port đã sạch và full container ID biến mất.
         cleanup_evidence = {
             'backendStopped': True,
@@ -2124,7 +2174,10 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
             'result': acceptance_evidence,
             'cleanup': cleanup_evidence,
         }, separators=(',', ':')), flush=True)
-        print('PASS INTEGRATED_LAB_WRITE_ACCEPTANCE_TEMPLATE AND OWNED_CLEANUP_VERIFIED', flush=True)
+        print(
+            f'PASS INTEGRATED_LAB_WRITE_ACCEPTANCE_{write_acceptance_smoke.upper()} '
+            'AND OWNED_CLEANUP_VERIFIED', flush=True,
+        )
     return 0
 
 

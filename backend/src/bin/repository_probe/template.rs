@@ -38,6 +38,7 @@ fn schema(name: String) -> TemplateDraft {
         maximum: Some(100.0),
         string_max_length: None,
         enum_values: vec![],
+        default_value: None,
         safe_value: None,
     };
     let mut fan = temperature.clone();
@@ -155,7 +156,7 @@ impl TemplateProbe<'_> {
     async fn immutable_history(
         &self,
         original: &PublishedTemplate,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<PublishedTemplate, ApplicationError> {
         let device = Uuid::new_v4();
         // Chỉ tạo registry fixture, không cấp credential hoặc giả rằng board vật lý đã được provision.
         sqlx::query("INSERT INTO devices(device_id,workspace_id,serial_number,template_version_id,owner_user_id,name,model,hardware_revision) VALUES($1,$2,$3,$4,$5,'Template pin probe','ESP32_PROBE','1')")
@@ -164,21 +165,133 @@ impl TemplateProbe<'_> {
             .first
             .get_version(self.admin, self.workspace, original.template_version_id)
             .await?;
-        let mut changed = schema(format!("TEMPLATE_PROBE_CHANGED:{}", self.config.run_id));
-        changed.model = "ESP32_PROBE_2".into();
+
+        let root_before = self
+            .first
+            .get(self.admin, self.workspace, original.template_id)
+            .await?;
+        if root_before.revision != 2
+            || root_before.status != TemplateStatus::Published
+            || root_before.latest_published_version_id != Some(original.template_version_id)
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let versions_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM template_versions WHERE workspace_id=$1 AND template_id=$2",
+        )
+        .bind(self.workspace)
+        .bind(original.template_id)
+        .fetch_one(self.pool)
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+        let audits_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE workspace_id=$1 AND resource_id=$2::text",
+        )
+        .bind(self.workspace)
+        .bind(original.template_id)
+        .fetch_one(self.pool)
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+        if !matches!(
+            self.first
+                .replace(
+                    self.admin,
+                    self.workspace,
+                    original.template_id,
+                    root_before.revision,
+                    schema(format!(
+                        "TEMPLATE_PROBE_REJECTED_REPLACE:{}",
+                        self.config.run_id
+                    )),
+                    self.config.run_id,
+                )
+                .await,
+            Err(ApplicationError::ImmutableSchema)
+        ) {
+            return Err(ApplicationError::Conflict);
+        }
+        let root_after_rejected_replace = self
+            .first
+            .get(self.admin, self.workspace, original.template_id)
+            .await?;
+        let versions_after_reject: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM template_versions WHERE workspace_id=$1 AND template_id=$2",
+        )
+        .bind(self.workspace)
+        .bind(original.template_id)
+        .fetch_one(self.pool)
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+        let audits_after_reject: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE workspace_id=$1 AND resource_id=$2::text",
+        )
+        .bind(self.workspace)
+        .bind(original.template_id)
+        .fetch_one(self.pool)
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+        if root_after_rejected_replace.revision != root_before.revision
+            || root_after_rejected_replace.status != root_before.status
+            || root_after_rejected_replace.latest_published_version_id
+                != root_before.latest_published_version_id
+            || root_after_rejected_replace.draft.canonical_bytes()
+                != root_before.draft.canonical_bytes()
+            || versions_after_reject != versions_before
+            || audits_after_reject != audits_before
+        {
+            return Err(ApplicationError::Conflict);
+        }
+
+        let cloned = self
+            .first
+            .clone_draft(
+                self.admin,
+                self.workspace,
+                original.template_id,
+                root_before.revision,
+                original.template_version_id,
+                self.config.run_id,
+            )
+            .await?;
+        if cloned.revision != 3
+            || cloned.status != TemplateStatus::Draft
+            || cloned.latest_published_version_id != Some(original.template_version_id)
+            || cloned.draft.canonical_bytes() != before.content.canonical_bytes()
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let mut changed = cloned.draft.draft().clone();
+        changed.name = format!("TEMPLATE_PROBE_CHANGED:{}", self.config.run_id);
         changed.description = Some("Root changed after immutable v1".into());
-        changed.streams[0].maximum = Some(150.0);
+        // PostgreSQL sắp xếp stream theo khóa; chỉ cập nhật stream số để giữ fixture hợp lệ.
+        let Some(temperature) = changed
+            .streams
+            .iter_mut()
+            .find(|stream| stream.key == "temperature")
+        else {
+            return Err(ApplicationError::Conflict);
+        };
+        if temperature.data_type != StreamType::Number {
+            return Err(ApplicationError::Conflict);
+        }
+        temperature.maximum = Some(150.0);
         let updated = self
             .first
             .replace(
                 self.admin,
                 self.workspace,
                 original.template_id,
-                2,
+                cloned.revision,
                 changed,
                 self.config.run_id,
             )
             .await?;
+        if updated.revision != 4
+            || updated.status != TemplateStatus::Draft
+            || updated.draft.draft().model != "ESP32_PROBE"
+        {
+            return Err(ApplicationError::Conflict);
+        }
         let second = self
             .first
             .publish(
@@ -206,8 +319,18 @@ impl TemplateProbe<'_> {
             || after.content_digest != original.content_digest
             || pin != original.template_version_id
             || second.version_number != 2
-            || second.template_revision != 4
+            || second.template_revision != 5
             || second.content_digest == original.content_digest
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let current_root = self
+            .first
+            .get(self.admin, self.workspace, original.template_id)
+            .await?;
+        if current_root.revision != second.template_revision
+            || current_root.status != TemplateStatus::Published
+            || current_root.draft.draft().model != "ESP32_PROBE"
         {
             return Err(ApplicationError::Conflict);
         }
@@ -226,7 +349,7 @@ impl TemplateProbe<'_> {
         {
             return Err(ApplicationError::Conflict);
         }
-        Ok(())
+        Ok(second)
     }
 
     /**
@@ -235,7 +358,11 @@ impl TemplateProbe<'_> {
      * Param: original — template root của tenant hiện hành.
      * Output: thành công khi mọi đường bị từ chối đúng loại lỗi và root revision giữ nguyên.
      */
-    async fn negatives(&self, original: &PublishedTemplate) -> Result<(), ApplicationError> {
+    async fn negatives(
+        &self,
+        original: &PublishedTemplate,
+        current: &PublishedTemplate,
+    ) -> Result<(), ApplicationError> {
         let mut duplicate = schema("Duplicate".into());
         duplicate.streams.push(duplicate.streams[0].clone());
         if !matches!(
@@ -294,7 +421,7 @@ impl TemplateProbe<'_> {
                     self.admin,
                     self.workspace,
                     original.template_id,
-                    4,
+                    current.template_revision,
                     self.config.run_id
                 )
                 .await,
@@ -307,7 +434,7 @@ impl TemplateProbe<'_> {
             .get(self.admin, self.workspace, original.template_id)
             .await?
             .revision
-            != 4
+            != current.template_revision
         {
             return Err(ApplicationError::Conflict);
         }
@@ -375,10 +502,10 @@ pub(super) async fn verify(
         return Err(ApplicationError::Conflict);
     }
     checks.push("PASS: direct template-version reads deny USER without an assigned device instead of granting tenant-wide schema access");
-    context.immutable_history(&version).await?;
+    let current = context.immutable_history(&version).await?;
     checks.push("PASS: published template digest reconstructs from immutable version rows after root edits and v2 leaves device pin on v1");
     checks.push("PASS: template channel kind and direction persist independently and ENUM values above two-to-the-fifty-third remain exact");
-    context.negatives(&version).await?;
+    context.negatives(&version, &current).await?;
     checks.push("PASS: invalid template, stale revision, USER draft administration and foreign-version selectors are denied without partial mutation");
     first
         .create(

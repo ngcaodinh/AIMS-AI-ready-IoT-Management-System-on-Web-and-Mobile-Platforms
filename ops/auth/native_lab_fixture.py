@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import io
 import json
+import os
 import re
 import sys
 import threading
@@ -108,7 +109,8 @@ def parse_packet(raw):
 class NativeFixtureControl:
     """Giữ STOP xuyên startup và chỉ xuất metadata cần cho oracle của đúng child đã sở hữu."""
 
-    def __init__(self, emit, start_backend, scenario='default', expired_session_token=None):
+    def __init__(self, emit, start_backend, scenario='default', expired_session_token=None,
+                 disposable_startup=False):
         """Nhận output và spawn capability từ adapter, không tự tìm hoặc chiếm process khác.
 
         Input
@@ -116,6 +118,7 @@ class NativeFixtureControl:
         Param: start_backend — hàm launcher gốc có guard và startup cleanup.
         Param: scenario — default20/password35/rate-limit40 hoặc membership-stale20phút; membership neo trước spawn, rate sau ARM.
         Param: expired_session_token — bearer synthetic chỉ profile offline; chỉ digest được bind vào câu INSERT.
+        Param: disposable_startup — tùy chọn bật watchdog wake riêng để STOP trước READY không giả trạng thái protocol.
         """
         if scenario not in ('default', 'password', 'rate-limit', 'membership-stale', 'offline-login', 'offline-expired'):
             raise ValueError('INVALID_NATIVE_LAB_SCENARIO')
@@ -127,6 +130,7 @@ class NativeFixtureControl:
         if scenario == 'offline-expired' and expired_session_token is None:
             raise ValueError('INVALID_NATIVE_LAB_EXPIRED_SESSION')
         self.scenario = scenario
+        self.disposable_startup = disposable_startup
         self.expired_session_token = expired_session_token
         self.work_seconds = {'default': 1200, 'password': 2100, 'rate-limit': 2400, 'membership-stale': 1200,
                              'offline-login': 1200, 'offline-expired': 1200}[scenario]
@@ -135,12 +139,15 @@ class NativeFixtureControl:
         # Membership neo20phút trước launcher build/spawn, không cộng lại sau READY.
         self.work_deadline = time.monotonic() + 1200 if scenario in ('membership-stale', 'offline-login', 'offline-expired') else None
         self.state_changed = threading.Event()
+        self.watchdog_wake = threading.Event()
         self.emit = emit
         self.start_backend = start_backend
         self.lock = threading.Lock()
+        self.startup_gate_lock = threading.Lock()
         self.stopping = threading.Event()
         self.ready = threading.Event()
         self.process = None
+        self.backend_stop_completed = False
         self.config = None
         self._cleanup_scope = None
         self._membership_scope = None
@@ -162,6 +169,7 @@ class NativeFixtureControl:
         child = self.start_backend(config, pool_budget)
         with self.lock:
             self.process = child
+            self.backend_stop_completed = False
             self.config = config
             # Provenance là callback launcher live + owned child, không phải shape của file/journal.
             self._cleanup_scope = cleanup_scope
@@ -172,11 +180,18 @@ class NativeFixtureControl:
                     ready = {'kind': 'READY', 'runId': config['runId'], 'userIds': config['userIds'], 'emails': config['emails']}
                     if self.expired_session_token is not None:
                         ready.update(self._seed_expired_session())
-                    self.emit(ready)
-                    self.ready.set()
+                    # Seed có thể I/O; chỉ khóa gate quanh quyết định/emission để STOP thắng thì READY bị suppress.
+                    with self.startup_gate_lock:
+                        pending_stop = self.stopping.is_set()
+                        if not pending_stop:
+                            self.emit(ready)
+                            self.ready.set()
+                            self.watchdog_wake.set()
                 except BaseException:
                     # Child đã spawn nhưng run chưa append handle; lỗi output phải STOP và vẫn return child.
-                    self.stopping.set()
+                    with self.startup_gate_lock:
+                        self.stopping.set()
+                        self.watchdog_wake.set()
                     pending_stop = True
         if pending_stop:
             self.stop()
@@ -252,14 +267,20 @@ COMMIT;"""
         if self.scenario == 'rate-limit':
             # ARM/STOP/watchdog tranh cùng lock: STOP thắng thì không còn ARM ACK, wake cả waiter trước ARM.
             with self.lock:
-                self.stopping.set()
+                with self.startup_gate_lock:
+                    self.stopping.set()
+                    self.watchdog_wake.set()
                 self.state_changed.set()
         else:
-            self.stopping.set()
+            with self.startup_gate_lock:
+                self.stopping.set()
+                self.watchdog_wake.set()
+                self.state_changed.set()
         with self.lock:
-            if self.process is not None:
+            if self.process is not None and not self.backend_stop_completed:
                 try:
                     launcher.stop_lab(self.process)
+                    self.backend_stop_completed = True
                 except (OSError, launcher.subprocess.SubprocessError):
                     try:
                         self.emit({'kind': 'STOP_UNCONFIRMED'})
@@ -270,6 +291,14 @@ COMMIT;"""
             # Không nuốt lỗi drain, launcher finally phải giữ graph/journal nếu backend operation còn sống.
             if self._membership_operation is not None:
                 self._membership_operation.stop()
+
+    def claim_disposable_runtime(self, custody):
+        """Chốt runtime admission cùng lock với STOP để winner quyết định cleanup an toàn."""
+        with self.startup_gate_lock:
+            if self.stopping.is_set():
+                return False
+            custody['runtimeTouched'] = True
+            return True
 
     def snapshot(self, scope='full'):
         """Đọc metadata phiên của account fixture cố định để kiểm native admission/logout, không mở selector tùy ý.
@@ -553,7 +582,14 @@ audit_rows AS (""")
                 self.state_changed.wait(remaining)
         if self.scenario in ('membership-stale', 'offline-login', 'offline-expired'):
             remaining = max(0, self.work_deadline - time.monotonic())
-            if not self.ready.wait(min(900, remaining)):
+            if self.disposable_startup:
+                # Wake riêng đánh thức watchdog; chỉ READY thật mới mở work deadline.
+                if not self.watchdog_wake.wait(min(900, remaining)):
+                    self.stop()
+                    return
+                if not self.ready.is_set() or self.stopping.is_set():
+                    return
+            elif not self.ready.wait(min(900, remaining)):
                 self.stop()
                 return
             remaining = self.work_deadline - time.monotonic()
@@ -561,7 +597,16 @@ audit_rows AS (""")
                 self.stop()
             return
         # Không gộp cleanup vào25phút cũ: Docker call có budget120s và không được kill shim trước finally.
-        if not self.ready.wait(15 * 60) or not self.stopping.wait(self.work_seconds):
+        if self.disposable_startup:
+            # STOP/EOF có thể đánh thức watchdog trước READY mà không giả tạo trạng thái protocol.
+            if not self.watchdog_wake.wait(15 * 60):
+                self.stop()
+                return
+            if not self.ready.is_set() or self.stopping.is_set():
+                return
+            if not self.stopping.wait(self.work_seconds):
+                self.stop()
+        elif not self.ready.wait(15 * 60) or not self.stopping.wait(self.work_seconds):
             self.stop()
 
     def arm(self):
@@ -653,14 +698,27 @@ class DiscardOutput(io.TextIOBase):
         return len(value)
 
 
+def validate_disposable_session():
+    """Từ chối mode disposable nếu session chưa có nhãn ownership hợp lệ trước khi gọi Docker.
+
+    Errors: ValueError cố định nếu thiếu hoặc sai định dạng AO_SESSION_ID; không in giá trị môi trường.
+    """
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', os.environ.get('AO_SESSION_ID', '')):
+        raise ValueError('NATIVE_DISPOSABLE_SESSION_INVALID')
+
+
 def main():
     """Chạy launcher thật qua adapter riêng; STOP/EOF luôn yêu cầu finally trước fixed STOPPED marker.
 
-    Side effects: canonical role1h/5users/2workspaces như launcher đã được duyệt; không đổi SQL/grants.
+    Side effects: giữ nguyên mode mặc định; opt-in dùng đúng PostgreSQL disposable và custody hiện có.
     Errors: chỉ fixed FAILED, không traceback, packet hoặc subprocess output nhạy cảm.
     """
-    if len(sys.argv) != 1:
+    arguments = sys.argv[1:]
+    disposable_postgres = arguments == ['--disposable-postgres']
+    if arguments not in ([], ['--disposable-postgres']):
         raise ValueError('INVALID_NATIVE_LAB_ARGUMENTS')
+    if disposable_postgres:
+        validate_disposable_session()
     # Pipe raw không giữ buffered-reader lock khi daemon đang chờ; startup lỗi phải thoát sạch trước host EOF.
     # Dùng raw ngay từ packet đầu để buffered prefetch không nuốt STOP đã gửi liền sau JSON.
     input_stream = sys.stdin.buffer.raw
@@ -669,6 +727,10 @@ def main():
     packet = json.loads(raw_packet)
     scenario = packet.get('scenario', 'default')
     expired_session_token = packet.get('expiredSessionToken')
+    if disposable_postgres and scenario != 'default':
+        raise ValueError('NATIVE_DISPOSABLE_SCENARIO_INVALID')
+    if disposable_postgres:
+        from run_integrated_lab import disposable_database, ensure_denial_port_closed
     if 'expiredSessionToken' in packet:
         packet['expiredSessionToken'] = ''
     packet = None
@@ -688,7 +750,8 @@ def main():
             output.flush()
 
     control = NativeFixtureControl(emit, launcher.start_lab, scenario=scenario,
-                                   expired_session_token=expired_session_token)
+                                   expired_session_token=expired_session_token,
+                                   disposable_startup=disposable_postgres)
     expired_session_token = ''
 
     def fixture_password(prompt):
@@ -702,25 +765,78 @@ def main():
 
     original_start = launcher.start_lab
     original_getpass = launcher.getpass.getpass
+    command_thread = threading.Thread(target=control.read_commands, args=(input_stream,), daemon=True)
+    watchdog_thread = threading.Thread(target=control.watchdog, daemon=True)
     try:
         launcher.start_lab = control.start_lab
         launcher.getpass.getpass = fixture_password
-        threading.Thread(target=control.read_commands, args=(input_stream,), daemon=True).start()
-        threading.Thread(target=control.watchdog, daemon=True).start()
+        command_thread.start()
+        watchdog_thread.start()
         with contextlib.redirect_stdout(DiscardOutput()):
-            if scenario in ('membership-stale', 'offline-login', 'offline-expired'):
+            if disposable_postgres:
+                original_container = launcher.lab.CONTAINER
+                custody = {'runtimeTouched': False, 'safeToRemove': False}
+                cleanup = None
+                companions_drained = False
+                cancelled_before_runtime = False
+                try:
+                    try:
+                        with disposable_database(uuid4(), custody, cancel_requested=control.stopping.is_set):
+                            container_id = custody.get('containerId')
+                            if (not isinstance(container_id, str) or not re.fullmatch(r'[0-9a-f]{64}', container_id)
+                                    or launcher.lab.CONTAINER != container_id):
+                                raise RuntimeError('NATIVE_DISPOSABLE_CONTAINER_UNCONFIRMED')
+                            # STOP và claim dùng cùng lock; runtimeTouched được latch trước mọi launcher I/O.
+                            if not control.claim_disposable_runtime(custody):
+                                cancelled_before_runtime = True
+                            else:
+                                launcher.run(False, 3000)
+                                if not control.stopping.is_set():
+                                    raise RuntimeError('NATIVE_DISPOSABLE_RUNTIME_UNCONFIRMED')
+                                command_thread.join(timeout=5)
+                                watchdog_thread.join(timeout=5)
+                                if command_thread.is_alive() or watchdog_thread.is_alive():
+                                    raise RuntimeError('NATIVE_DISPOSABLE_COMPANION_DRAIN_UNCONFIRMED')
+                                companions_drained = True
+                                if control.process is None or control.process.poll() is None:
+                                    raise RuntimeError('NATIVE_DISPOSABLE_BACKEND_CLEANUP_UNCONFIRMED')
+                                cleanup = control.verify_cleanup()
+                                ensure_denial_port_closed(3000)
+                                custody['safeToRemove'] = True
+                    except RuntimeError as error:
+                        if str(error) != 'INTEGRATED_LAB_CANCELLED':
+                            raise
+                        cancelled_before_runtime = True
+                    if cancelled_before_runtime:
+                        command_thread.join(timeout=5)
+                        watchdog_thread.join(timeout=5)
+                        if command_thread.is_alive() or watchdog_thread.is_alive():
+                            raise RuntimeError('NATIVE_DISPOSABLE_COMPANION_DRAIN_UNCONFIRMED')
+                        companions_drained = True
+                        raise RuntimeError('NATIVE_DISPOSABLE_CANCELLED')
+                finally:
+                    if companions_drained:
+                        launcher.lab.CONTAINER = original_container
+            elif scenario in ('membership-stale', 'offline-login', 'offline-expired'):
                 # Registry cố định trước run để cả child chết sớm vẫn drain control trước graph cleanup.
                 launcher.run(False, 3000, operation_holders=[control])
             else:
                 launcher.run(False, 3000)
-        emit({'kind': 'STOPPED', 'cleanup': control.verify_cleanup()})
+        if disposable_postgres:
+            emit({'kind': 'STOPPED', 'cleanup': cleanup})
+        else:
+            emit({'kind': 'STOPPED', 'cleanup': control.verify_cleanup()})
     finally:
         try:
             # Run có thể lỗi trước registry-drain của launcher, membership vẫn phải giữ trách nhiệm owned operation.
             if scenario in ('membership-stale', 'offline-login', 'offline-expired'):
                 control.stop()
             else:
-                control.stopping.set()
+                with control.startup_gate_lock:
+                    # Wake thread terminal không được trình bày như READY thật của protocol.
+                    control.stopping.set()
+                    control.watchdog_wake.set()
+                    control.state_changed.set()
         finally:
             launcher.start_lab = original_start
             launcher.getpass.getpass = original_getpass

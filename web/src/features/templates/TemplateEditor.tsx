@@ -5,6 +5,7 @@ import {
   type ChangeEvent,
   type FormEvent,
   type MouseEvent,
+  type ReactNode,
   type RefObject,
 } from 'react';
 import {
@@ -27,6 +28,22 @@ import {
   type TemplateStreamDraft,
 } from './templateMockApi';
 
+export interface StreamDefaultInputState {
+  present: boolean;
+  text: string;
+}
+
+export interface UnknownCandidatePaginationState {
+  hasMore: boolean;
+  isLoading: boolean;
+  hasLoadedAtLeastOnce: boolean;
+  isIncomplete: boolean;
+  errorMessage: string;
+  statusMessage: string;
+  onLoadMore: () => void;
+  onRetryLoad: () => void;
+}
+
 interface TemplateEditorProps {
   workspaceId: string;
   workspaceName: string;
@@ -44,6 +61,12 @@ interface TemplateEditorProps {
   onApplyServerRevision: (serverTemplate: TemplateDto, keepLocalChanges: boolean) => void;
   onSelectCandidate: (candidate: TemplateDto) => void;
   onCreateNewAfterUnknown: () => void;
+  mode?: 'preview' | 'live';
+  isSchemaLocked?: boolean;
+  publishPanel?: ReactNode;
+  streamDefaults?: Readonly<Record<string, StreamDefaultInputState>>;
+  onChangeStreamDefault?: (localId: string, next: StreamDefaultInputState) => void;
+  candidatePagination?: UnknownCandidatePaginationState;
 }
 
 const MAX_ENUM_VALUES_PER_STREAM = 64;
@@ -277,8 +300,10 @@ function Conflict412Notice({
  * Hiển thị danh sách draft ứng viên trong workspace khi POST tạo mới không nhận được phản hồi xác nhận.
  * Input
  * Param: message — thông điệp giải thích không tự động gửi lại POST.
- * Param: pendingCandidates — danh sách draft trong phạm vi workspace hiện hành.
- * Param: isSubmitting — khóa nút khi đang xử lý yêu cầu khác.
+ * Param: pendingCandidates — danh sách draft đã tải trong phạm vi workspace hiện hành.
+ * Param: isSubmitting — khóa nút khi đang xử lý yêu cầu lưu khác.
+ * Param: isLiveMode — bật nhắc nhở cẩn trọng và giao diện phân trang cho luồng API live.
+ * Param: candidatePagination — trạng thái phân trang cursor và callback GET tùy chọn cho luồng live.
  * Param: onSelectCandidate — mở một bản nháp ứng viên theo đúng ID do người dùng chọn.
  * Param: onCreateNewAfterUnknown — người dùng chủ động tạo bản nháp mới sau khi đã đối chiếu danh sách.
  * Output: khối cảnh báo ứng viên yêu cầu lựa chọn thủ công.
@@ -287,12 +312,16 @@ function UnknownPostCandidatesNotice({
   message,
   pendingCandidates,
   isSubmitting,
+  isLiveMode = false,
+  candidatePagination,
   onSelectCandidate,
   onCreateNewAfterUnknown,
 }: {
   message: string;
   pendingCandidates: TemplateDto[];
   isSubmitting: boolean;
+  isLiveMode?: boolean;
+  candidatePagination?: UnknownCandidatePaginationState;
   onSelectCandidate: (candidate: TemplateDto) => void;
   onCreateNewAfterUnknown: () => void;
 }) {
@@ -321,6 +350,7 @@ function UnknownPostCandidatesNotice({
           type="button"
           className="tpl-btn"
           data-candidate-id={candidate.id}
+          disabled={isSubmitting}
           onClick={handlePickCandidateClick}
         >
           Mở bản nháp này
@@ -328,6 +358,19 @@ function UnknownPostCandidatesNotice({
       </li>
     );
   }
+
+  const showEmptyNotice =
+    pendingCandidates.length === 0
+    && (
+      !candidatePagination
+      || (
+        !candidatePagination.isLoading
+        && !candidatePagination.errorMessage
+        && !candidatePagination.hasMore
+        && !candidatePagination.isIncomplete
+        && candidatePagination.hasLoadedAtLeastOnce
+      )
+    );
 
   return (
     <div className="tpl-notice tpl-notice-warning" role="alert">
@@ -338,10 +381,47 @@ function UnknownPostCandidatesNotice({
           <ul className="tpl-candidate-list">
             {pendingCandidates.map(renderCandidateRow)}
           </ul>
-        ) : (
-          <p className="tpl-hint">Chưa thấy bản nháp ứng viên nào trong workspace hiện hành.</p>
-        )}
+        ) : candidatePagination?.isLoading && !candidatePagination.hasLoadedAtLeastOnce ? (
+          <p className="tpl-hint" role="status">Đang tải danh sách bản nháp hiện có trong workspace…</p>
+        ) : showEmptyNotice ? (
+          <p className="tpl-hint">
+            {candidatePagination
+              ? 'Chưa thấy bản nháp ứng viên nào trong các kết quả đã tải của workspace hiện hành; trạng thái tạo vẫn chưa xác định.'
+              : 'Chưa thấy bản nháp ứng viên nào trong workspace hiện hành.'}
+          </p>
+        ) : null}
+        {candidatePagination?.errorMessage ? (
+          <p className="tpl-field-error" role="status">{candidatePagination.errorMessage}</p>
+        ) : null}
+        {candidatePagination?.statusMessage ? (
+          <p className="tpl-hint" role="status">{candidatePagination.statusMessage}</p>
+        ) : null}
+        {isLiveMode ? (
+          <p className="tpl-hint">
+            Lưu ý: bản nháp trước đó có thể đã tồn tại trên máy chủ; chỉ tạo mới khi bạn đã đối chiếu và chấp nhận tạo một bản nháp khác.
+          </p>
+        ) : null}
         <div className="tpl-actions-row">
+          {candidatePagination?.hasMore ? (
+            <button
+              type="button"
+              className="tpl-btn"
+              disabled={isSubmitting || candidatePagination.isLoading}
+              onClick={candidatePagination.onLoadMore}
+            >
+              {candidatePagination.isLoading ? 'Đang tải thêm bản nháp…' : 'Tải thêm bản nháp'}
+            </button>
+          ) : null}
+          {candidatePagination?.errorMessage && !candidatePagination.isIncomplete ? (
+            <button
+              type="button"
+              className="tpl-btn"
+              disabled={isSubmitting || candidatePagination.isLoading}
+              onClick={candidatePagination.onRetryLoad}
+            >
+              Thử tải lại danh sách bản nháp
+            </button>
+          ) : null}
           <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={onCreateNewAfterUnknown}>
             Chủ động tạo bản nháp mới khác
           </button>
@@ -352,14 +432,16 @@ function UnknownPostCandidatesNotice({
 }
 
 /**
- * Hiển thị trạng thái lưu preview, lỗi ngoại tuyến, schema bất biến 409 hoặc ủy quyền tới notice 412/unknown.
+ * Hiển thị trạng thái lưu preview/live, lỗi ngoại tuyến, schema bất biến 409 hoặc ủy quyền tới notice 412/unknown.
  * Input
- * Param: saveOutcome — kết quả từ mock API ở lần thao tác gần nhất.
+ * Param: saveOutcome — kết quả từ API ở lần thao tác gần nhất.
  * Param: isPublished — cờ đánh dấu template đang xem ở trạng thái đã công bố chỉ đọc.
- * Param: isDirty — cờ cho biết biểu mẫu đang có chỉnh sửa chưa áp dụng vào preview.
- * Param: isSubmitting — khóa nút thao tác lặp khi request mô phỏng đang chạy.
+ * Param: isDirty — cờ cho biết biểu mẫu đang có chỉnh sửa chưa lưu.
+ * Param: isSubmitting — khóa nút thao tác lặp khi request đang chạy và báo trạng thái đang lưu ở chế độ live.
  * Param: form — dữ liệu biểu mẫu cục bộ dùng đối chiếu khi gặp 412.
  * Param: pendingCandidates — danh sách draft ứng viên trong workspace hiện hành.
+ * Param: mode — phân biệt luồng xem trước `preview` với luồng API `live`.
+ * Param: candidatePagination — trạng thái phân trang ứng viên tùy chọn cho luồng `live`.
  * Param: onApplyServerRevision — xử lý chọn bản máy chủ hoặc giữ thay đổi cục bộ để reapply.
  * Param: onSelectCandidate — mở một bản nháp ứng viên từ danh sách tra cứu.
  * Param: onRetryManualSave — gửi lại thủ công sau lỗi mạng ngoại tuyến.
@@ -374,6 +456,8 @@ function SaveStateNotice({
   isSubmitting,
   form,
   pendingCandidates,
+  mode = 'preview',
+  candidatePagination,
   onApplyServerRevision,
   onSelectCandidate,
   onRetryManualSave,
@@ -386,19 +470,39 @@ function SaveStateNotice({
   isSubmitting: boolean;
   form: TemplateDraftForm;
   pendingCandidates: TemplateDto[];
+  mode?: 'preview' | 'live';
+  candidatePagination?: UnknownCandidatePaginationState;
   onApplyServerRevision: (serverTemplate: TemplateDto, keepLocalChanges: boolean) => void;
   onSelectCandidate: (candidate: TemplateDto) => void;
   onRetryManualSave: () => void;
   onSimulatePublishedPatch: () => void;
   onCreateNewAfterUnknown: () => void;
 }) {
+  if (mode === 'live' && isSubmitting) {
+    return (
+      <div className="tpl-notice" role="status">
+        <EditorIcon name="clock" />
+        <div className="tpl-notice-body">
+          <p>
+            <strong>Đang lưu bản nháp trên máy chủ…</strong>{' '}
+            Biểu mẫu tạm khóa chỉnh sửa cho tới khi nhận được phản hồi để bảo toàn thay đổi.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   if (saveOutcome?.ok) {
     return (
       <div className="tpl-notice tpl-notice-success" role="status">
         <EditorIcon name="check" />
         <div className="tpl-notice-body">
           <p>
-            <strong>Đã cập nhật bản xem trước trong bộ nhớ tab (chưa lưu trên máy chủ).</strong>{' '}
+            <strong>
+              {mode === 'live'
+                ? 'Đã lưu bản nháp trên máy chủ.'
+                : 'Đã cập nhật bản xem trước trong bộ nhớ tab (chưa lưu trên máy chủ).'}
+            </strong>{' '}
             ID: <span className="tpl-mono">{saveOutcome.template.id}</span> · Revision #{saveOutcome.template.revision} · Schema v{saveOutcome.template.schemaVersion}.
           </p>
         </div>
@@ -424,6 +528,8 @@ function SaveStateNotice({
         message={saveOutcome.message}
         pendingCandidates={pendingCandidates}
         isSubmitting={isSubmitting}
+        isLiveMode={mode === 'live'}
+        candidatePagination={candidatePagination}
         onSelectCandidate={onSelectCandidate}
         onCreateNewAfterUnknown={onCreateNewAfterUnknown}
       />
@@ -478,14 +584,20 @@ function SaveStateNotice({
         <EditorIcon name="lock" />
         <div className="tpl-notice-body">
           <p>
-            <strong>Template đã công bố (PUBLISHED · v{form.publishedVersion ?? 1}) ở chế độ chỉ đọc.</strong>{' '}
-            Schema đã pin là bất biến; để chỉnh sửa cần tạo draft mới qua luồng FEAT-TN-006 khi route sẵn sàng.
+            <strong>
+              {mode === 'live'
+                ? 'Template hiện ở trạng thái PUBLISHED (chỉ đọc).'
+                : `Template đã công bố (PUBLISHED · v${form.publishedVersion ?? 1}) ở chế độ chỉ đọc.`}
+            </strong>{' '}
+            Schema đã pin là bất biến; để chỉnh sửa cần mở bản nháp mới từ một phiên bản đã công bố.
           </p>
-          <div className="tpl-actions-row">
-            <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={onSimulatePublishedPatch}>
-              Mô phỏng gửi PATCH để kiểm tra lỗi 409
-            </button>
-          </div>
+          {mode === 'preview' ? (
+            <div className="tpl-actions-row">
+              <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={onSimulatePublishedPatch}>
+                Mô phỏng gửi PATCH để kiểm tra lỗi 409
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
     );
@@ -573,6 +685,7 @@ function TemplateMetadataFields({
   name,
   model,
   isReadOnly,
+  isModelReadOnly = isReadOnly,
   errorMap,
   onChangeName,
   onChangeModel,
@@ -580,6 +693,7 @@ function TemplateMetadataFields({
   name: string;
   model: string;
   isReadOnly: boolean;
+  isModelReadOnly?: boolean;
   errorMap: ReadonlyMap<string, string>;
   onChangeName: (value: string) => void;
   onChangeModel: (value: string) => void;
@@ -637,7 +751,7 @@ function TemplateMetadataFields({
             type="text"
             list="tpl-model-suggestions"
             value={model}
-            readOnly={isReadOnly}
+            readOnly={isModelReadOnly}
             aria-required="true"
             aria-invalid={Boolean(modelError)}
             aria-describedby={modelError ? 'tpl-field-model-hint tpl-field-model-error' : 'tpl-field-model-hint'}
@@ -905,6 +1019,8 @@ function StreamNumberConstraintsFields({
  * Param: stream — dữ liệu kênh đang chỉnh sửa.
  * Param: isReadOnly — khóa thay đổi khi xem bản PUBLISHED.
  * Param: errorMap — bảng ánh xạ path lỗi sang thông báo.
+ * Param: streamDefaults — bảng giá trị mặc định scalar tùy chọn theo `localId` (chế độ live).
+ * Param: onChangeStreamDefault — callback cập nhật giá trị mặc định scalar của kênh.
  * Param: onUpdateStream — cập nhật trường thay đổi của kênh theo index.
  * Param: onRemoveStream — xóa kênh khỏi danh sách.
  * Output: thẻ article nhóm các trường nhập của một kênh.
@@ -914,6 +1030,8 @@ function StreamDefinitionFields({
   stream,
   isReadOnly,
   errorMap,
+  streamDefaults,
+  onChangeStreamDefault,
   onUpdateStream,
   onRemoveStream,
 }: {
@@ -921,6 +1039,8 @@ function StreamDefinitionFields({
   stream: TemplateStreamDraft;
   isReadOnly: boolean;
   errorMap: ReadonlyMap<string, string>;
+  streamDefaults?: Readonly<Record<string, StreamDefaultInputState>>;
+  onChangeStreamDefault?: (localId: string, next: StreamDefaultInputState) => void;
   onUpdateStream: (index: number, patch: Partial<TemplateStreamDraft>) => void;
   onRemoveStream: (index: number) => void;
 }) {
@@ -929,11 +1049,14 @@ function StreamDefinitionFields({
   const typeError = errorMap.get(`${prefix}/type`);
   const channelKindError = errorMap.get(`${prefix}/channelKind`);
   const directionError = errorMap.get(`${prefix}/direction`);
+  const defaultError = errorMap.get(`${prefix}/default`);
+  const defaultEntry = streamDefaults?.[stream.localId] ?? { present: false, text: '' };
 
   const keyId = `tpl-stream-${index}-key`;
   const typeId = `tpl-stream-${index}-type`;
   const kindId = `tpl-stream-${index}-channelKind`;
   const dirId = `tpl-stream-${index}-direction`;
+  const defaultId = `tpl-stream-${index}-default`;
   const isRangeRequired =
     stream.type === 'NUMBER' && (stream.direction === 'WRITE' || stream.direction === 'READ_WRITE');
 
@@ -967,6 +1090,24 @@ function StreamDefinitionFields({
   /** Cập nhật danh sách giá trị ENUM từ component con. */
   function handleEnumValuesChange(nextValues: string[]): void {
     onUpdateStream(index, { enumValues: nextValues });
+  }
+
+  /** Cập nhật giá trị mặc định scalar tùy chọn của datastream trên biểu mẫu live (phân biệt vắng mặt và chuỗi rỗng). */
+  function handleDefaultChange(event: ChangeEvent<HTMLInputElement>): void {
+    const value = event.target.value;
+    onChangeStreamDefault?.(stream.localId, {
+      present: value !== '',
+      text: value,
+    });
+  }
+
+  /** Bật/tắt cờ khai báo tường minh cho `default` rỗng của kênh `STRING`. */
+  function handleDefaultPresentChange(event: ChangeEvent<HTMLInputElement>): void {
+    const checked = event.target.checked;
+    onChangeStreamDefault?.(stream.localId, {
+      present: checked,
+      text: checked ? defaultEntry.text : '',
+    });
   }
 
   /** Xóa kênh hiện tại khỏi danh sách draft. */
@@ -1113,6 +1254,51 @@ function StreamDefinitionFields({
               : 'Kiểu STRING chỉ phục vụ hiển thị (READ); không dùng min/max và không gắn lệnh điều khiển SET_VALUE.'}
           </p>
         ) : null}
+
+        {streamDefaults !== undefined && onChangeStreamDefault ? (
+          <div className="tpl-field tpl-field-full">
+            <label htmlFor={defaultId}>Giá trị mặc định (`default`, tùy chọn)</label>
+            <input
+              id={defaultId}
+              name={`streams[${index}].default`}
+              type="text"
+              autoComplete="off"
+              className="tpl-input"
+              value={defaultEntry.text}
+              readOnly={isReadOnly}
+              disabled={isReadOnly}
+              aria-disabled={isReadOnly}
+              aria-invalid={Boolean(defaultError)}
+              aria-describedby={defaultError ? `${defaultId}-hint ${defaultId}-error` : `${defaultId}-hint`}
+              placeholder={
+                stream.type === 'NUMBER'
+                  ? 'VD: 25'
+                  : stream.type === 'BOOLEAN'
+                    ? 'true hoặc false'
+                    : stream.type === 'ENUM'
+                      ? 'VD: OFF'
+                      : 'Chuỗi mặc định (tối đa 256 ký tự)'
+              }
+              onChange={handleDefaultChange}
+            />
+            {stream.type === 'STRING' ? (
+              <label className="tpl-hint" htmlFor={`${defaultId}-present`}>
+                <input
+                  id={`${defaultId}-present`}
+                  type="checkbox"
+                  checked={defaultEntry.present}
+                  disabled={isReadOnly}
+                  onChange={handleDefaultPresentChange}
+                />{' '}
+                Khai báo tường minh giá trị mặc định (giữ <code>&quot;&quot;</code> nếu rỗng)
+              </label>
+            ) : null}
+            <p id={`${defaultId}-hint`} className="tpl-hint">
+              Giá trị mặc định scalar tương thích kiểu {stream.type} và ràng buộc của kênh.
+            </p>
+            {defaultError ? <p id={`${defaultId}-error`} className="tpl-field-error">{defaultError}</p> : null}
+          </div>
+        ) : null}
       </div>
     </article>
   );
@@ -1122,8 +1308,10 @@ function StreamDefinitionFields({
  * Danh sách toàn bộ DatastreamDefinition trong bản nháp kèm thao tác thêm mới (tối đa 64 kênh).
  * Input
  * Param: streams — mảng datastream hiện tại của form.
- * Param: isReadOnly — khóa thêm/sửa/xóa khi ở trạng thái PUBLISHED.
+ * Param: isReadOnly — khóa thêm/sửa/xóa khi ở trạng thái PUBLISHED hoặc bản nháp ENUM số lịch sử.
  * Param: errorMap — bảng lỗi validation theo JSON Pointer.
+ * Param: streamDefaults — bảng giá trị mặc định scalar tùy chọn theo `localId`.
+ * Param: onChangeStreamDefault — callback cập nhật giá trị mặc định scalar cho kênh.
  * Param: onAddStream — thêm một kênh rỗng mới vào danh sách.
  * Param: onUpdateStream — cập nhật trường của kênh tại index.
  * Param: onRemoveStream — xóa kênh tại index.
@@ -1133,6 +1321,8 @@ function StreamDefinitionList({
   streams,
   isReadOnly,
   errorMap,
+  streamDefaults,
+  onChangeStreamDefault,
   onAddStream,
   onUpdateStream,
   onRemoveStream,
@@ -1140,6 +1330,8 @@ function StreamDefinitionList({
   streams: TemplateStreamDraft[];
   isReadOnly: boolean;
   errorMap: ReadonlyMap<string, string>;
+  streamDefaults?: Readonly<Record<string, StreamDefaultInputState>>;
+  onChangeStreamDefault?: (localId: string, next: StreamDefaultInputState) => void;
   onAddStream: () => void;
   onUpdateStream: (index: number, patch: Partial<TemplateStreamDraft>) => void;
   onRemoveStream: (index: number) => void;
@@ -1156,6 +1348,8 @@ function StreamDefinitionList({
         stream={stream}
         isReadOnly={isReadOnly}
         errorMap={errorMap}
+        streamDefaults={streamDefaults}
+        onChangeStreamDefault={onChangeStreamDefault}
         onUpdateStream={onUpdateStream}
         onRemoveStream={onRemoveStream}
       />
@@ -1466,6 +1660,7 @@ function CapabilityEditor({
         key={stream.localId}
         type="button"
         className="tpl-btn"
+        disabled={isReadOnly}
         data-stream-key={trimmedKey}
         onClick={handleQuickAddForStream}
       >
@@ -1552,11 +1747,13 @@ function SchemaPreview({
   form,
   lastServerTemplate,
   isDirty,
+  streamDefaults,
 }: {
   workspaceId: string;
   form: TemplateDraftForm;
   lastServerTemplate: TemplateDto | null;
   isDirty: boolean;
+  streamDefaults?: Readonly<Record<string, StreamDefaultInputState>>;
 }) {
   /** Tuần tự hóa payload JSON preview chỉ khi dữ liệu biểu mẫu hoặc workspaceId thay đổi. */
   function computePreviewJson(): string {
@@ -1601,6 +1798,16 @@ function SchemaPreview({
           ) : null}
           {stream.type === 'ENUM' ? (
             <span>Enum: [{stream.enumValues.join(', ')}]</span>
+          ) : null}
+          {streamDefaults && streamDefaults[stream.localId]?.present ? (
+            <span>
+              default:{' '}
+              <code className="tpl-mono">
+                {streamDefaults[stream.localId].text === ''
+                  ? '""'
+                  : streamDefaults[stream.localId].text}
+              </code>
+            </span>
           ) : null}
           {matchingCmd ? (
             <span>safeValue: <code className="tpl-mono">{matchingCmd.safeValueText || '(chưa chọn)'}</code></span>
@@ -1655,33 +1862,43 @@ function SchemaPreview({
 }
 
 /**
- * Thanh hành động cuối biểu mẫu tạo/sửa draft, nhắc phạm vi mô phỏng trong tab và hiển thị nút submit.
+ * Thanh hành động cuối biểu mẫu tạo/sửa draft, nhắc phạm vi lưu và hiển thị nút submit.
  * Input
  * Param: isExistingDraft — xác định nhãn nút tạo mới hay cập nhật bản nháp.
- * Param: isSubmitting — khóa nút gửi trong lúc xử lý yêu cầu mô phỏng.
- * Output: thẻ chứa chú thích phạm vi preview và nút submit chính.
+ * Param: isSubmitting — khóa nút gửi trong lúc xử lý yêu cầu lưu.
+ * Param: isSubmitBlocked — chặn submit thường khi tạo mới đang ở trạng thái UNKNOWN cần đối chiếu.
+ * Param: mode — phân biệt chế độ `preview` hoặc `live`.
+ * Output: thẻ chứa chú thích phạm vi và nút submit chính.
  */
 function EditorSubmitCard({
   isExistingDraft,
   isSubmitting,
+  isSubmitBlocked = false,
+  mode = 'preview',
 }: {
   isExistingDraft: boolean;
   isSubmitting: boolean;
+  isSubmitBlocked?: boolean;
+  mode?: 'preview' | 'live';
 }) {
   return (
     <div className="tpl-card">
       <div className="tpl-section-head tpl-section-head-flush">
         <p className="tpl-hint">
-          Mọi thao tác chỉ kiểm tra và mô phỏng trong bộ nhớ tab; không có nút publish, đăng ký thiết bị hay gửi lệnh thật ở WB-03.
+          {mode === 'live'
+            ? isSubmitBlocked
+              ? 'Đang chờ đối chiếu kết quả tạo bản nháp trước đó; chọn ứng viên từ danh sách cảnh báo hoặc bấm CTA tạo mới chủ động ở phía trên.'
+              : 'Lưu bản nháp bằng kiểm tra toàn schema phía máy chủ trước khi công bố phiên bản.'
+            : 'Mọi thao tác chỉ kiểm tra và mô phỏng trong bộ nhớ tab; không có nút publish, đăng ký thiết bị hay gửi lệnh thật ở WB-03.'}
         </p>
-        <button type="submit" className="tpl-btn tpl-btn-primary" disabled={isSubmitting}>
+        <button type="submit" className="tpl-btn tpl-btn-primary" disabled={isSubmitting || isSubmitBlocked}>
           <EditorIcon name="check" />
           <span>
             {isSubmitting
-              ? 'Đang kiểm tra schema…'
-              : isExistingDraft
-                ? 'Lưu cập nhật nháp (chỉ preview)'
-                : 'Tạo bản nháp (chỉ preview)'}
+              ? (mode === 'live' ? 'Đang lưu bản nháp…' : 'Đang kiểm tra schema…')
+              : mode === 'live'
+                ? (isExistingDraft ? 'Lưu cập nhật nháp' : 'Tạo bản nháp')
+                : (isExistingDraft ? 'Lưu cập nhật nháp (chỉ preview)' : 'Tạo bản nháp (chỉ preview)')}
           </span>
         </button>
       </div>
@@ -1712,10 +1929,22 @@ export function TemplateEditor({
   onApplyServerRevision,
   onSelectCandidate,
   onCreateNewAfterUnknown,
+  mode = 'preview',
+  isSchemaLocked = false,
+  publishPanel,
+  streamDefaults,
+  onChangeStreamDefault,
+  candidatePagination,
 }: TemplateEditorProps) {
   const errorSummaryRef = useRef<HTMLDivElement>(null);
   const localCounterRef = useRef(0);
   const isPublished = form.status === 'PUBLISHED';
+  // Khi ở luồng live và đang lưu lên máy chủ, khóa toàn bộ control sửa đổi để tránh ghi đè edits bởi ACK cũ.
+  const isLiveSaveLocked = mode === 'live' && isSubmitting;
+  const isCreateUnknownBlocked =
+    mode === 'live' && !form.id && saveOutcome?.ok === false && saveOutcome.kind === 'unknown_outcome';
+  const metadataReadOnly = isPublished || isLiveSaveLocked;
+  const schemaReadOnly = isPublished || isSchemaLocked || isLiveSaveLocked;
 
   /** Lấy danh sách lỗi trường khi kết quả lưu trả về 422 STREAM_INVALID. */
   function readValidationFieldErrors(): FieldErrorItem[] {
@@ -1750,19 +1979,21 @@ export function TemplateEditor({
     return `${prefix}-${Date.now()}-${localCounterRef.current}`;
   }
 
-  /** Cập nhật tên template trong state form. */
+  /** Cập nhật tên template trong state form (khóa khi xem PUBLISHED hoặc đang lưu ở luồng live). */
   function handleNameChange(value: string): void {
+    if (metadataReadOnly) return;
     onChangeForm({ ...form, name: value });
   }
 
-  /** Cập nhật mã model chuẩn trong state form. */
+  /** Cập nhật mã model chuẩn trong state form (khóa khi bản nháp mang ENUM số lịch sử). */
   function handleModelChange(value: string): void {
+    if (schemaReadOnly) return;
     onChangeForm({ ...form, model: value });
   }
 
   /** Thêm một datastream rỗng mới vào cuối danh sách. */
   function handleAddStream(): void {
-    if (form.streams.length >= MAX_STREAMS_PER_TEMPLATE) return;
+    if (schemaReadOnly || form.streams.length >= MAX_STREAMS_PER_TEMPLATE) return;
     onChangeForm({
       ...form,
       streams: [...form.streams, createEmptyStreamDraft(nextLocalId('stream-new'))],
@@ -1771,6 +2002,7 @@ export function TemplateEditor({
 
   /** Cập nhật một datastream tại vị trí index. */
   function handleUpdateStream(index: number, patch: Partial<TemplateStreamDraft>): void {
+    if (schemaReadOnly) return;
     /** Thay thế bất biến phần tử stream tại đúng chỉ số đang chỉnh sửa. */
     function patchStreamAtIndex(item: TemplateStreamDraft, idx: number): TemplateStreamDraft {
       return idx === index ? { ...item, ...patch } : item;
@@ -1780,6 +2012,7 @@ export function TemplateEditor({
 
   /** Xóa datastream và dọn capability gắn trực tiếp với khóa kênh vừa xóa theo OQ-TEMPLATE-004. */
   function handleRemoveStream(index: number): void {
+    if (schemaReadOnly) return;
     const removedKey = form.streams[index]?.key.trim() ?? '';
     /** Giữ các kênh khác vị trí đang xóa. */
     function keepOtherStream(_item: TemplateStreamDraft, idx: number): boolean {
@@ -1796,7 +2029,7 @@ export function TemplateEditor({
 
   /** Thêm capability SET_VALUE mới vào `commands[]`. */
   function handleAddCommand(streamKey = ''): void {
-    if (form.commands.length >= MAX_COMMANDS_PER_TEMPLATE) return;
+    if (schemaReadOnly || form.commands.length >= MAX_COMMANDS_PER_TEMPLATE) return;
     onChangeForm({
       ...form,
       commands: [...form.commands, createEmptyCommandDraft(nextLocalId('cmd-new'), streamKey)],
@@ -1805,6 +2038,7 @@ export function TemplateEditor({
 
   /** Cập nhật capability SET_VALUE tại vị trí index. */
   function handleUpdateCommand(index: number, patch: Partial<TemplateCommandDraft>): void {
+    if (schemaReadOnly) return;
     /** Giữ bất biến mảng commands khi sửa stream đích hoặc safeValue. */
     function patchCommandAtIndex(item: TemplateCommandDraft, idx: number): TemplateCommandDraft {
       return idx === index ? { ...item, ...patch } : item;
@@ -1814,6 +2048,7 @@ export function TemplateEditor({
 
   /** Xóa capability SET_VALUE tại vị trí index. */
   function handleRemoveCommand(index: number): void {
+    if (schemaReadOnly) return;
     /** Giữ lại mọi capability khác vị trí đang xóa. */
     function keepOtherCommand(_item: TemplateCommandDraft, idx: number): boolean {
       return idx !== index;
@@ -1821,9 +2056,10 @@ export function TemplateEditor({
     onChangeForm({ ...form, commands: form.commands.filter(keepOtherCommand) });
   }
 
-  /** Gửi biểu mẫu qua mock API preview khi người dùng nhấn nút Lưu bản nháp. */
+  /** Gửi biểu mẫu tạo/cập nhật bản nháp; chặn submit/Enter thường khi đang lưu live hoặc tạo mới ở trạng thái UNKNOWN. */
   function handleFormSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
+    if (isLiveSaveLocked || isCreateUnknownBlocked) return;
     onSubmit();
   }
 
@@ -1845,6 +2081,8 @@ export function TemplateEditor({
         isSubmitting={isSubmitting}
         form={form}
         pendingCandidates={pendingCandidates}
+        mode={mode}
+        candidatePagination={candidatePagination}
         onApplyServerRevision={onApplyServerRevision}
         onSelectCandidate={onSelectCandidate}
         onRetryManualSave={onSubmit}
@@ -1854,12 +2092,25 @@ export function TemplateEditor({
 
       <FieldErrorSummary errors={fieldErrors} summaryRef={errorSummaryRef} />
 
+      {!isPublished && isSchemaLocked ? (
+        <div id="tpl-legacy-enum-lock-notice" className="tpl-notice tpl-notice-warning" role="status">
+          <EditorIcon name="lock" />
+          <div className="tpl-notice-body">
+            <p>
+              <strong>Bản nháp chứa giá trị ENUM dạng số lịch sử (chỉ đổi tên).</strong>{' '}
+              Các điều khiển sửa model, datastream và capability được khóa chỉ đọc để tránh ghi đè ép kiểu ENUM số sang chuỗi; bạn vẫn có thể đổi tên template.
+            </p>
+          </div>
+        </div>
+      ) : null}
+
       <div className="tpl-editor-grid">
         <form onSubmit={handleFormSubmit} noValidate className="tpl-editor-main" aria-busy={isSubmitting}>
           <TemplateMetadataFields
             name={form.name}
             model={form.model}
-            isReadOnly={isPublished}
+            isReadOnly={metadataReadOnly}
+            isModelReadOnly={schemaReadOnly}
             errorMap={errorMap}
             onChangeName={handleNameChange}
             onChangeModel={handleModelChange}
@@ -1867,8 +2118,10 @@ export function TemplateEditor({
 
           <StreamDefinitionList
             streams={form.streams}
-            isReadOnly={isPublished}
+            isReadOnly={schemaReadOnly}
             errorMap={errorMap}
+            streamDefaults={streamDefaults}
+            onChangeStreamDefault={onChangeStreamDefault}
             onAddStream={handleAddStream}
             onUpdateStream={handleUpdateStream}
             onRemoveStream={handleRemoveStream}
@@ -1877,7 +2130,7 @@ export function TemplateEditor({
           <CapabilityEditor
             streams={form.streams}
             commands={form.commands}
-            isReadOnly={isPublished}
+            isReadOnly={schemaReadOnly}
             errorMap={errorMap}
             onAddCommand={handleAddCommand}
             onUpdateCommand={handleUpdateCommand}
@@ -1885,7 +2138,12 @@ export function TemplateEditor({
           />
 
           {!isPublished ? (
-            <EditorSubmitCard isExistingDraft={Boolean(form.id)} isSubmitting={isSubmitting} />
+            <EditorSubmitCard
+              isExistingDraft={Boolean(form.id)}
+              isSubmitting={isSubmitting}
+              isSubmitBlocked={isCreateUnknownBlocked}
+              mode={mode}
+            />
           ) : null}
         </form>
 
@@ -1894,8 +2152,11 @@ export function TemplateEditor({
           form={form}
           lastServerTemplate={lastServerTemplate}
           isDirty={isDirty}
+          streamDefaults={streamDefaults}
         />
       </div>
+
+      {publishPanel}
     </div>
   );
 }

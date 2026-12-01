@@ -1,7 +1,10 @@
-"""Kiểm recovery guard bằng spy; không mở Docker, PostgreSQL hoặc thay dữ liệu lab."""
+"""Kiểm tra recovery guard bằng spy; không mở Docker, PostgreSQL hoặc đổi dữ liệu lab."""
 
+import contextlib
 import importlib.util
+import io
 import json
+import runpy
 import sys
 import unittest
 from pathlib import Path
@@ -49,6 +52,104 @@ class RecoveryOwnershipTests(unittest.TestCase):
             self.assertFalse(any("a" * 64 in statement for statement in statements))
 
 
+class EntryPointTests(unittest.TestCase):
+    """Giữ IAM entrypoint mặc định và chỉ dispatch integrated lab khi có cờ opt-in."""
+
+    def test_default_entrypoint_still_calls_the_existing_iam_runner(self):
+        """Mặc định tiếp tục gọi nguyên IAM runner với port mặc định."""
+        with patch.object(launcher, "run") as run:
+            result = launcher.main([])
+        self.assertIsNone(result)
+        self.assertIsNone(SystemExit(result).code)
+        run.assert_called_once_with(False, 3000)
+
+    def test_script_entrypoint_propagates_integrated_failure_status(self):
+        """CLI trả exit 1 khi integrated runner trả lỗi thay vì bỏ mã trạng thái."""
+        import types
+
+        integrated = types.ModuleType("run_integrated_lab")
+        marker = "INTEGRATED_LAB_PICKER_PORT_PREFLIGHT:family=AF_INET,port=3000,errno=10051"
+        integrated.run = MagicMock(side_effect=RuntimeError(marker))
+        arguments = [
+            str(AUTH_ROOT / "run_local.py"), "--integrated-lab", "--picker-smoke",
+            "--verify", "--port", "3000",
+        ]
+        with patch.dict(sys.modules, {"run_integrated_lab": integrated}), \
+                patch.object(sys, "argv", arguments), \
+                contextlib.redirect_stderr(io.StringIO()) as captured_stderr:
+            with self.assertRaises(SystemExit) as caught:
+                runpy.run_path(str(AUTH_ROOT / "run_local.py"), run_name="__main__")
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(captured_stderr.getvalue().strip(), marker)
+        integrated.run.assert_called_once_with(True, 3000, True)
+
+    def test_integrated_lab_flag_dispatches_to_its_dedicated_runner(self):
+        """Cờ integrated lab chuyển verify và port đã parse sang runner riêng."""
+        import types
+
+        integrated = types.ModuleType("run_integrated_lab")
+        integrated.run = MagicMock(return_value=17)
+        with patch.dict(sys.modules, {"run_integrated_lab": integrated}):
+            self.assertEqual(launcher.main(["--integrated-lab", "--verify", "--port", "3101"]), 17)
+        integrated.run.assert_called_once_with(True, 3101, False)
+
+    def test_workbench_mode_requires_verified_integrated_lab_and_is_exclusive(self):
+        """Mode Workbench chỉ dispatch với verify và không chạy đồng thời cùng picker."""
+        import types
+
+        integrated = types.ModuleType("run_integrated_lab")
+        integrated.run = MagicMock(return_value=0)
+        with patch.dict(sys.modules, {"run_integrated_lab": integrated}):
+            self.assertEqual(
+                launcher.main([
+                    "--integrated-lab", "--workbench-smoke", "--verify", "--port", "3000",
+                ]),
+                0,
+            )
+        integrated.run.assert_called_once_with(True, 3000, False, True)
+        for arguments in (
+                ["--workbench-smoke"],
+                ["--integrated-lab", "--workbench-smoke"],
+                ["--integrated-lab", "--verify", "--picker-smoke", "--workbench-smoke"],
+        ):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(SystemExit) as caught:
+                    launcher.main(arguments)
+                self.assertEqual(caught.exception.code, 2)
+
+    def test_denial_mode_is_verified_integrated_api_only_and_exclusive(self):
+        """Denial mode cần backend port cố định và không ghép với mode browser."""
+        import types
+
+        integrated = types.ModuleType("run_integrated_lab")
+        integrated.run = MagicMock(return_value=0)
+        with patch.dict(sys.modules, {"run_integrated_lab": integrated}):
+            self.assertEqual(
+                launcher.main([
+                    "--integrated-lab", "--denial-smoke", "--verify", "--port", "3000",
+                ]),
+                0,
+            )
+        integrated.run.assert_called_once_with(True, 3000, False, False, True)
+        for arguments in (
+                ["--denial-smoke"],
+                ["--integrated-lab", "--denial-smoke"],
+                ["--integrated-lab", "--denial-smoke", "--verify", "--port", "3001"],
+                ["--integrated-lab", "--denial-smoke", "--verify", "--picker-smoke"],
+                ["--integrated-lab", "--denial-smoke", "--verify", "--workbench-smoke"],
+        ):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(SystemExit) as caught:
+                    launcher.main(arguments)
+                self.assertEqual(caught.exception.code, 2)
+
+    def test_integrated_lab_cannot_recover_default_lab_fixture(self):
+        """Không cho integrated runner dùng journal cleanup của IAM lab mặc định."""
+        with self.assertRaises(SystemExit) as caught:
+            launcher.main(["--integrated-lab", "--cleanup-journal", "owned.json"])
+        self.assertEqual(caught.exception.code, 2)
+
+
 class LabLifecycleTests(unittest.TestCase):
     """Peer startup lỗi phải dừng đúng child của launcher, không bỏ process sống trước fixture cleanup."""
 
@@ -63,6 +164,27 @@ class LabLifecycleTests(unittest.TestCase):
         child.terminate.assert_called_once_with()
         child.wait.assert_called_once_with(timeout=15)
         self.assertNotIn('synthetic-private-value', str(caught.exception))
+
+    def test_denial_readiness_requires_role_acl_and_ready_markers_in_order(self):
+        """Child chỉ READY sau marker identity và bằng chứng ACL cùng PID."""
+        child = SimpleNamespace(stdout=SimpleNamespace(readline=MagicMock(side_effect=[
+            'AUTH_LAB_ROLE_ATTESTED|iot_repository_probe|iot_repository_probe|iot_platform_lab|4321\n',
+            'AUTH_LAB_DENIAL_ACL_PASS|42501|42501|ROLLBACKS_CONFIRMED|ZERO_ROW_CONTROLS_CONFIRMED|4321\n',
+            'AUTH_LAB_READY\n',
+        ])))
+        output, role, denial = [], {}, {}
+        launcher.read_ready(child, output, role, denial)
+        self.assertEqual(output, ['AUTH_LAB_READY'])
+        self.assertEqual(role['backendPid'], 4321)
+        self.assertEqual(denial['backendPid'], 4321)
+
+        bad_child = SimpleNamespace(stdout=SimpleNamespace(readline=MagicMock(side_effect=[
+            'AUTH_LAB_ROLE_ATTESTED|iot_repository_probe|iot_repository_probe|iot_platform_lab|4321\n',
+            'AUTH_LAB_READY\n',
+        ])))
+        output = []
+        launcher.read_ready(bad_child, output, {}, {})
+        self.assertEqual(output, ['AUTH_LAB_INVALID_DENIAL_ATTESTATION'])
 
     def test_stop_escalates_only_owned_live_child_after_timeout(self):
         """Child không dừng sau terminate mới kill theo handle đã sở hữu, rồi chờ thoát trước cleanup."""

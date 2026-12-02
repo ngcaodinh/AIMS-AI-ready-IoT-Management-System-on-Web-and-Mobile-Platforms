@@ -325,12 +325,11 @@ def repository_probe_binary_path(target_dir):
 
 
 def owned_repository_probe_binary_path(owner_directory, checkout_identity, source_identity):
-    """Tạo đường dẫn artifact riêng theo checkout và Cargo source identity hiện tại."""
+    """Tạo executable riêng trong thư mục độc quyền của run hiện tại."""
     if (not re.fullmatch(r'[0-9a-f]{64}', checkout_identity)
             or not re.fullmatch(r'[0-9a-f]{64}', source_identity)):
         raise ProbeError('PROBE_BINARY_IDENTITY')
-    return (Path(owner_directory) / 'owned-binaries' / checkout_identity
-            / source_identity / 'repository-probe.exe')
+    return Path(owner_directory) / 'repository-probe.exe'
 
 
 def repository_probe_file_sha256(binary):
@@ -721,12 +720,6 @@ def remove_work_files(directory, receipt):
         )
         assert_no_reparse_components(owned_binary)
         owned_binary.unlink(missing_ok=True)
-        for owned_directory in (
-                owned_binary.parent, owned_binary.parent.parent,
-                owned_binary.parent.parent.parent):
-            if owned_directory.exists():
-                assert_no_reparse_components(owned_directory)
-                owned_directory.rmdir()
     target = directory / 'target'
     if target.exists():
         if target.resolve() != target:

@@ -345,30 +345,33 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
                     integrated.shared_cargo_target_path(invalid, first_backend)
 
     def test_owned_binary_identity_tracks_checkout_and_a_b_a_source(self):
-        """Private output keys distinguish checkout and each exact source version."""
+        """Unique run directories isolate A/B/A outputs while metadata binds source identity."""
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             first_root = base / 'worktree-a'
             first_backend = self._write_backend(first_root, 'pub fn source() -> u8 { 1 }\n')
             second_root = base / 'worktree-b'
             self._write_backend(second_root, 'pub fn source() -> u8 { 1 }\n')
-            owner = base / 'owned'
             checkout_a = integrated.cargo_checkout_identity(first_root)
             source_a = integrated.cargo_source_identity(first_backend)
-            path_a_first = integrated.owned_auth_lab_binary_path(owner, checkout_a, source_a)
+            path_a_first = integrated.owned_auth_lab_binary_path(
+                base / 'run-a1', checkout_a, source_a,
+            )
             other_checkout_path = integrated.owned_auth_lab_binary_path(
-                owner, integrated.cargo_checkout_identity(second_root), source_a,
+                base / 'run-other-checkout', integrated.cargo_checkout_identity(second_root), source_a,
             )
             source_file = first_backend / 'crates/domain/src/lib.rs'
             source_a_bytes = source_file.read_bytes()
             source_file.write_bytes(b'pub fn source() -> u8 { 2 }\n')
             source_b = integrated.cargo_source_identity(first_backend)
-            path_b = integrated.owned_auth_lab_binary_path(owner, checkout_a, source_b)
+            path_b = integrated.owned_auth_lab_binary_path(base / 'run-b', checkout_a, source_b)
             source_file.write_bytes(source_a_bytes)
             path_a_again = integrated.owned_auth_lab_binary_path(
-                owner, checkout_a, integrated.cargo_source_identity(first_backend),
+                base / 'run-a3', checkout_a, integrated.cargo_source_identity(first_backend),
             )
-            self.assertEqual(path_a_first, path_a_again)
+            self.assertEqual(source_a, integrated.cargo_source_identity(first_backend))
+            self.assertEqual(path_a_first.name, path_a_again.name)
+            self.assertNotEqual(path_a_first, path_a_again)
             self.assertNotEqual(path_a_first, path_b)
             self.assertNotEqual(path_a_first, other_checkout_path)
 
@@ -458,7 +461,7 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
         self.assertIn('--offline', integrated.INTEGRATED_CARGO_BUILD)
         self.assertIn('--target', integrated.INTEGRATED_CARGO_BUILD)
 
-    def test_shared_artifact_is_copied_to_private_source_owned_binary(self):
+    def test_shared_artifact_is_copied_to_private_run_binary(self):
         """The launch copy is separately hashed and no longer follows shared target changes."""
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

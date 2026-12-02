@@ -823,11 +823,11 @@ def auth_lab_binary_path(target_dir):
 
 
 def owned_auth_lab_binary_path(owner_directory, checkout_identity, source_identity):
-    """Tạo đường dẫn executable riêng theo checkout và fingerprint source chính xác."""
+    """Tạo executable riêng trong thư mục độc quyền của run hiện tại."""
     if (not re.fullmatch(r'[0-9a-f]{64}', checkout_identity)
             or not re.fullmatch(r'[0-9a-f]{64}', source_identity)):
         raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_IDENTITY')
-    return Path(owner_directory) / checkout_identity / source_identity / 'auth-lab.exe'
+    return Path(owner_directory) / 'auth-lab.exe'
 
 
 def auth_binary_file_sha256(binary):
@@ -912,7 +912,7 @@ def cleanup_owned_auth_binary(owner_directory, custody):
             raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_CUSTODY') from None
         assert_no_reparse_components(binary)
         binary.unlink(missing_ok=True)
-        directories = (binary.parent, binary.parent.parent, binary.parent.parent.parent)
+        directories = (owner_directory,)
     else:
         directories = (owner_directory,)
     for directory in directories:
@@ -1095,7 +1095,7 @@ def build_integrated_binary(target_dir, owned_binary_directory=None, custody=Non
         )
         binary_digest = copy_auth_lab_binary(cargo_binary, binary)
         custody_kind = 'run-owned-copy'
-        binary_relative = Path(checkout_identity, source_identity, binary.name).as_posix()
+        binary_relative = binary.name
     if shared_mode:
         if custody is None:
             raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_CUSTODY')
@@ -2433,7 +2433,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 expected_cargo_path = auth_lab_binary_path(target_dir).relative_to(target_dir).as_posix()
                 expected_custody = 'run-owned-copy' if owned_binary_directory is not None else 'cargo-target'
                 expected_binary_relative = (
-                    Path(build_identity['cargoCheckoutId'], build_identity['cargoSourceSha256'], 'auth-lab.exe').as_posix()
+                    'auth-lab.exe'
                     if owned_binary_directory is not None else expected_cargo_path
                 )
                 if (build_identity['cargoArtifactPath'] != expected_cargo_path

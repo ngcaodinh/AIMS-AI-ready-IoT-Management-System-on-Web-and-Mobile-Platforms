@@ -174,32 +174,47 @@ class CargoCachePolicyTests(unittest.TestCase):
                     runner.shared_cargo_target_path(invalid, first_backend)
 
     def test_owned_binary_identity_tracks_checkout_and_a_b_a_source(self):
-        """Private outputs key the exact checkout and separate changed-source builds."""
+        """Unique run directories isolate A/B/A outputs while the receipt binds source identity."""
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             first_root = base / 'worktree-a'
             first_backend = self._write_backend(first_root, 'pub fn source() -> u8 { 1 }\n')
             second_root = base / 'worktree-b'
             self._write_backend(second_root, 'pub fn source() -> u8 { 1 }\n')
-            owner = base / 'run'
             checkout_a = runner.cargo_checkout_identity(first_root)
             source_a = runner.cargo_source_identity(first_backend)
-            path_a_first = runner.owned_repository_probe_binary_path(owner, checkout_a, source_a)
+            path_a_first = runner.owned_repository_probe_binary_path(
+                base / 'run-a1', checkout_a, source_a,
+            )
             other_checkout_path = runner.owned_repository_probe_binary_path(
-                owner, runner.cargo_checkout_identity(second_root), source_a,
+                base / 'run-other-checkout', runner.cargo_checkout_identity(second_root), source_a,
             )
             source_file = first_backend / 'crates/domain/src/lib.rs'
             source_a_bytes = source_file.read_bytes()
             source_file.write_bytes(b'pub fn source() -> u8 { 2 }\n')
             source_b = runner.cargo_source_identity(first_backend)
-            path_b = runner.owned_repository_probe_binary_path(owner, checkout_a, source_b)
+            path_b = runner.owned_repository_probe_binary_path(base / 'run-b', checkout_a, source_b)
             source_file.write_bytes(source_a_bytes)
             path_a_again = runner.owned_repository_probe_binary_path(
-                owner, checkout_a, runner.cargo_source_identity(first_backend),
+                base / 'run-a3', checkout_a, runner.cargo_source_identity(first_backend),
             )
-            self.assertEqual(path_a_first, path_a_again)
+            self.assertEqual(source_a, runner.cargo_source_identity(first_backend))
+            self.assertEqual(path_a_first.name, path_a_again.name)
+            self.assertNotEqual(path_a_first, path_a_again)
             self.assertNotEqual(path_a_first, path_b)
             self.assertNotEqual(path_a_first, other_checkout_path)
+
+    def test_owned_binary_path_stays_under_legacy_windows_limit(self):
+        """The reported run ID produces the 265-char nested layout; a direct run file stays short."""
+        run_directory = Path(
+            r'C:\Users\LENOVO\AppData\Local\Temp\qa-temp1\iot-template-probe-f29ccb07-d790-4391-a291-93a18ef2cf6f'
+        )
+        current = runner.owned_repository_probe_binary_path(run_directory, 'a' * 64, 'b' * 64)
+        legacy = (run_directory / 'owned-binaries' / ('a' * 64) / ('b' * 64)
+                  / 'repository-probe.exe')
+        self.assertEqual(current.parent, run_directory)
+        self.assertLess(len(str(current)), 260)
+        self.assertEqual(len(str(legacy)), 265)
 
     def test_shared_cache_bucket_changes_when_compatibility_inputs_change(self):
         """Lockfile/toolchain thay đổi thì target chuyển sang bucket compatibility mới."""
@@ -302,7 +317,7 @@ class CargoCachePolicyTests(unittest.TestCase):
                 hashlib.sha256(b'repository-probe test artifact').hexdigest(),
             )
 
-    def test_shared_artifact_is_copied_to_private_source_owned_binary(self):
+    def test_shared_artifact_is_copied_to_private_run_binary(self):
         """The executable copy stays exact and independently verified after shared output changes."""
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -353,7 +368,7 @@ class CargoCachePolicyTests(unittest.TestCase):
             (directory / 'docker').mkdir()
             checkout_id, source_id = 'a' * 64, 'b' * 64
             owned = runner.owned_repository_probe_binary_path(directory, checkout_id, source_id)
-            owned.parent.mkdir(parents=True)
+            owned.parent.mkdir(parents=True, exist_ok=True)
             owned.write_bytes(b'run-owned executable')
             sentinel = cache / 'artifact.bin'
             sentinel.write_bytes(b'preserved cache data')

@@ -1167,7 +1167,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             def __init__(self, status, value):
                 self.status = status
                 self.value = value
-                self.headers = {"Cache-Control": "no-store"}
+                self.headers = {"Cache-Control": "private, no-store"}
 
             def __enter__(self):
                 return self
@@ -1258,7 +1258,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
         self.assertTrue(receipt["race"]["secondaryScopeEmpty"])
         self.assertTrue(receipt["race"]["recoveryMatchesWinner"])
         self.assertEqual(receipt["detail"]["status"], 200)
-        self.assertEqual(receipt["detail"]["cacheControl"], "no-store")
+        self.assertEqual(receipt["detail"]["cacheControl"], "private, no-store")
         self.assertTrue(receipt["detail"]["pinMatchesDevice"])
         self.assertTrue(receipt["detail"]["capabilitiesMatchPinnedCommands"])
         self.assertEqual(receipt["detailDenials"]["missingStatus"], 404)

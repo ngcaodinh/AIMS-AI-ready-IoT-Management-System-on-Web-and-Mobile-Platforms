@@ -785,7 +785,7 @@ def _request(http_json, opener, backend_url, path, method, token, workspace_id,
 
 
 def _device_detail_request(opener, backend_url, device_id, token, workspace_id, stage):
-    """Gửi GET detail loopback và giữ Cache-Control cạnh JSON để kiểm tra no-store."""
+    """Gửi GET detail loopback và giữ Cache-Control cạnh JSON để kiểm tra private, no-store."""
     request = urllib.request.Request(
         backend_url + "/api/v1/devices/" + str(UUID(str(device_id))),
         headers={
@@ -1407,7 +1407,7 @@ def run_device_acceptance_smoke(database, database_name, backend_url, opener,
         raise RuntimeError(
             f"WRITE_ACCEPTANCE_DEVICE_DETAIL_OWNER_STATUS_{detail_status}_{error_code}"
         )
-    if cache_control != "no-store":
+    if cache_control != "private, no-store":
         raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DETAIL_OWNER_CACHE_CONTROL")
     if _validate_device_detail(
             detail_body, workspace_id, actor_id, template_version_id, serial,

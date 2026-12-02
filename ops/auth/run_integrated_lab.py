@@ -1103,18 +1103,21 @@ def build_integrated_binary(target_dir, owned_binary_directory=None, custody=Non
     return binary, identity
 
 
-def integrated_build_target():
+def integrated_build_target(*, allow_shared=True):
     """Chọn target mặc định cũ hoặc bucket compatibility chung giữa các worktree.
 
+    Input
+    Param: allow_shared — chỉ đọc cấu hình cache chung khi lệnh Cargo được phép dùng bucket đó.
     Output: Cargo target ngoài source tree; target chia sẻ không thuộc cleanup của run.
-    Side effects: chỉ tạo thư mục cache khi opt-in hợp lệ được bật.
+    Side effects: tạo thư mục target đã chọn nếu chưa có.
     """
-    shared_target = shared_cargo_target_path(
-        os.environ.get(CARGO_SHARED_CACHE_ENV), ROOT / 'backend',
-    )
-    if shared_target is not None:
-        # Cache bền vững nằm ngoài custody của database run và không bao giờ bị xóa tại đây.
-        return prepare_shared_cargo_target(shared_target, ROOT / 'backend')
+    if allow_shared:
+        shared_target = shared_cargo_target_path(
+            os.environ.get(CARGO_SHARED_CACHE_ENV), ROOT / 'backend',
+        )
+        if shared_target is not None:
+            # Cache bền vững nằm ngoài custody của database run và không bao giờ bị xóa tại đây.
+            return prepare_shared_cargo_target(shared_target, ROOT / 'backend')
     session_id = os.environ.get('AO_SESSION_ID', 'local')
     if not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', session_id):
         session_id = 'local'
@@ -2531,9 +2534,13 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     if _device_detail_path_smoke_selected(write_acceptance_smoke):
                         print('INTEGRATED_LAB_STAGE_DEVICE_DETAIL_PATH_HTTP', flush=True)
                         try:
+                            smoke_target = target_dir
+                            if owned_binary_directory is not None:
+                                # Giữ cargo test trong target riêng vì bucket chung chỉ cấp cho build Auth.
+                                smoke_target = integrated_build_target(allow_shared=False)
                             acceptance_evidence['deviceDetailPath'] = (
                                 run_device_detail_path_smoke(
-                                    target_dir, config, fixture_evidence,
+                                    smoke_target, config, fixture_evidence,
                                 )
                             )
                         except (RuntimeError, KeyError, TypeError, ValueError, OSError,

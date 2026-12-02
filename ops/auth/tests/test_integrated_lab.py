@@ -416,7 +416,13 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
 
     @staticmethod
     def _write_backend(worktree, rust_source):
-        """Tạo workspace Cargo hai-root thuần trong temp để kiểm tra bucket ổn định."""
+        """Tạo workspace Cargo và contract giả để tách thay đổi mã nguồn khỏi cấu hình build.
+
+        Input
+        Param: worktree — thư mục tạm chứa backend và contract của fixture.
+        Param: rust_source — nội dung Rust dùng để thay đổi dấu vân tay mã nguồn.
+        Output: đường dẫn thư mục backend của fixture.
+        """
         backend = worktree / 'backend'
         files = {
             'Cargo.toml': b'[workspace]\nmembers = ["crates/domain"]\n',
@@ -454,7 +460,7 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
         self.assertNotIn('not-forwarded', environment['PATH'])
 
     def test_shared_cache_bucket_is_stable_across_compatible_worktrees(self):
-        """Worktrees compatibles partagent bucket; identité checkout/source reste distincte."""
+        """Xác nhận hai worktree tương thích dùng chung bucket dù khác checkout và mã nguồn."""
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             first_root = base / 'worktree-a'
@@ -889,10 +895,22 @@ class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
             container_id = 'a' * 64
 
             def make_owner(*_args, **_kwargs):
+                """Tạo thư mục riêng của fixture để kiểm tra trạng thái giữ lại sau lỗi.
+
+                Output: đường dẫn thư mục riêng theo giao diện mkdtemp.
+                """
                 owner.mkdir()
                 return str(owner)
 
             def build(_target, owned_binary_directory, custody):
+                """Giả lập artifact và metadata của lần build để chạy kiểm thử mà không gọi Cargo.
+
+                Input
+                Param: _target — target giả dùng để dựng đường dẫn Cargo tương đối trong metadata.
+                Param: owned_binary_directory — thư mục tạm chứa executable riêng của lượt chạy.
+                Param: custody — trạng thái được cập nhật đường dẫn executable để kiểm tra dọn dẹp.
+                Output: đường dẫn executable thử nghiệm và metadata build đi kèm.
+                """
                 binary = integrated.owned_auth_lab_binary_path(
                     owned_binary_directory, 'b' * 64, 'c' * 64,
                 )
@@ -913,6 +931,12 @@ class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
                 }
 
             def docker(*args, **_kwargs):
+                """Mô phỏng các lệnh Docker để runner xác minh quyền sở hữu container trong test.
+
+                Input
+                Param: args — tên lệnh và các đối số, gồm nhãn lượt chạy khi tạo container.
+                Output: kết quả giả chứa ID container hoặc nhãn đã lưu để đối chiếu quyền sở hữu.
+                """
                 if args[0] == 'create':
                     for index, value in enumerate(args[:-1]):
                         if value == '--label' and args[index + 1].startswith(integrated.RUN_LABEL + '='):
@@ -937,6 +961,12 @@ class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
             )
 
             def fail_start(_config, **kwargs):
+                """Mô phỏng lỗi khởi động khi child có thể còn chạy và caller chưa nhận handle.
+
+                Input
+                Param: kwargs — chứa binary_custody để ghi trạng thái dừng chưa xác minh.
+                Errors: RuntimeError cố định để kích hoạt nhánh dọn dẹp sau lỗi khởi động.
+                """
                 custody = kwargs['binary_custody']
                 custody['binaryMayBeRunning'] = True
                 custody['backendShutdownState'] = integrated.BACKEND_SHUTDOWN_UNCERTAIN
@@ -986,7 +1016,13 @@ class DisposableDatabaseCancellationTests(unittest.TestCase):
     """Xác nhận checkpoint dùng fake Docker và cleanup theo đúng ownership."""
 
     def _run_cancelled_context(self, cancel_at=None, pass_predicate=True):
-        """Chạy disposable context với adapter giả, trả các phase và bằng chứng remove."""
+        """Chạy vòng đời DB giả để kiểm tra quyền dọn container tại mỗi điểm hủy.
+
+        Input
+        Param: cancel_at — tên giai đoạn phát tín hiệu hủy, hoặc None nếu không hủy.
+        Param: pass_predicate — có truyền hàm kiểm tra tín hiệu hủy cho context hay không.
+        Output: các giai đoạn đã chạy, kết quả và bằng chứng dọn dẹp hoặc giữ lại tài nguyên.
+        """
         run_id = uuid4()
         container_id = 'a' * 64
         image_id = 'sha256:' + 'b' * 64

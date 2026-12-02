@@ -111,7 +111,13 @@ class CargoCachePolicyTests(unittest.TestCase):
 
     @staticmethod
     def _write_backend(worktree, rust_source):
-        """Tạo workspace Cargo hai-root thuần trong temp để kiểm tra bucket ổn định."""
+        """Tạo workspace Cargo và contract giả để tách thay đổi mã nguồn khỏi cấu hình build.
+
+        Input
+        Param: worktree — thư mục tạm chứa backend và contract của fixture.
+        Param: rust_source — nội dung Rust dùng để thay đổi dấu vân tay mã nguồn.
+        Output: đường dẫn thư mục backend của fixture.
+        """
         backend = worktree / 'backend'
         files = {
             'Cargo.toml': b'[workspace]\nmembers = ["crates/domain"]\n',
@@ -131,7 +137,7 @@ class CargoCachePolicyTests(unittest.TestCase):
         return backend
 
     def test_shared_cache_bucket_is_stable_across_compatible_worktrees(self):
-        """Worktrees compatibles partagent bucket; identité checkout/source reste distincte."""
+        """Xác nhận hai worktree tương thích dùng chung bucket dù khác checkout và mã nguồn."""
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             first_root = base / 'worktree-a'

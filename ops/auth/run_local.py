@@ -349,7 +349,8 @@ def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None
     Param: output_captures — list nội bộ nhận cặp handle/capture để scan sau khi child terminal.
     Param: binary_path — binary build riêng; mặc định giữ nguyên target hiện hành của IAM lab.
     Param: role_attestation — dict nhận identity đã validate từ PgPool marker của integrated lab.
-    Param: binary_custody — dict nhận trạng thái child; chỉ xóa binary khi child đã reaped.
+    Param: denial_attestation — dict tùy chọn nhận bằng chứng từ chối ACL đã đối chiếu với cùng backend PID.
+    Param: binary_custody — dict tùy chọn ghi trạng thái child để caller chỉ dọn tài nguyên khi có bằng chứng an toàn.
     Output: handle child sẵn sàng, caller bắt buộc stop trước DB cleanup.
     Errors: lỗi startup/timeout chỉ mang thông báo cố định, không stderr/config nhạy cảm.
     """

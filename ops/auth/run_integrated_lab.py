@@ -438,12 +438,12 @@ def _ownership_journal_path(run_id):
 
 
 def _retain_ownership_journal(run_id, custody):
-    """Giữ lại identity container khi runner không chứng minh được cleanup an toàn.
+    """Ghi lại quyền sở hữu và trạng thái child để điều tra khi chưa thể dọn an toàn.
 
     Input
-    Param: run_id, custody — provenance UUID và ID container đã đọc từ Docker.
-    Output: journal có liveness/shutdown state và trạng thái safeToRemove.
-    Side effects: chỉ ghi journal trong ops/auth/ownership; không xóa tài nguyên chưa xác minh.
+    Param: run_id — UUID xác định tên journal và nhãn của lượt chạy.
+    Param: custody — ID container nếu đã ghi nhận, trạng thái child và kết quả các bước dọn dẹp.
+    Side effects: lưu journal trong ops/auth/ownership để giữ bằng chứng; không xóa tài nguyên.
     """
     record = {
         'purpose': 'INT0508_INTEGRATED_LAB',
@@ -523,6 +523,7 @@ def _stop_integrated_backend(backend, custody):
     Side effects: cập nhật custody; stop thất bại được ghi thành UNCERTAIN.
     """
     if backend is None:
+        # Lỗi khởi động có thể xảy ra sau khi tạo child nhưng trước khi trả handle.
         if _backend_shutdown_is_proven(custody):
             return True
         custody['backendShutdownState'] = BACKEND_SHUTDOWN_UNCERTAIN
@@ -542,7 +543,8 @@ def disposable_database(run_id, custody, cancel_requested=None):
     """Tạo PostgreSQL mới, network-isolated và có nhãn; không kết nối/reset DB dùng chung.
 
     Input
-    Param: run_id, custody — provenance và trạng thái cleanup thuộc runner.
+    Param: run_id — UUID dùng để đặt tên và xác minh nhãn sở hữu của container.
+    Param: custody — trạng thái sở hữu và bằng chứng dừng Auth child dùng để quyết định dọn container.
     Param: cancel_requested — predicate trusted của owner; None giữ behavior cũ, chỉ kiểm tra giữa các phase đã settle.
     Output: database handle chỉ trong vòng đời context manager.
     Errors: dừng nếu startup, ownership hoặc cleanup verification thất bại; giữ journal khi cần.
@@ -1039,9 +1041,11 @@ def build_integrated_binary(target_dir, owned_binary_directory=None, custody=Non
 
     Input
     Param: target_dir — Cargo target per-run hoặc bucket compatibility đã duyệt.
+    Param: owned_binary_directory — thư mục riêng nhận bản sao executable khi dùng cache chung.
+    Param: custody — trạng thái của lượt chạy dùng để ghi đường dẫn bản sao cho bước dọn dẹp.
     Output: đường dẫn binary GNU và metadata build đã lọc, gồm hash executable/lockfile.
     Errors: lỗi cố định nếu compiler, linker, source lock hoặc binary không đạt.
-    Side effects: ghi build output chỉ vào CARGO_TARGET_DIR đã chọn.
+    Side effects: ghi kết quả build vào target đã chọn và tạo bản sao riêng nếu dùng cache chung.
     """
     environment = integrated_build_environment(target_dir)
     cargo_home = Path(environment['CARGO_HOME'])

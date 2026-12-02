@@ -29,6 +29,10 @@ CREATE_ERROR_CODE_ALLOWLIST = frozenset((
     "RESOURCE_NOT_FOUND", "SESSION_EXPIRED", "SESSION_REVOKED", "SERVICE_UNAVAILABLE",
     "STREAM_INVALID", "VALIDATION_ERROR", "VERSION_CONFLICT", "WORKSPACE_REQUIRED",
 ))
+# Chỉ nhận thêm mã cố định mà handler publish có thể trả về; không ghi nội dung lỗi.
+PUBLISH_ERROR_CODE_ALLOWLIST = CREATE_ERROR_CODE_ALLOWLIST | frozenset((
+    "INVALID_TRANSITION", "PRECONDITION_REQUIRED",
+))
 # Oracle độc lập chỉ đọc các bảng cần đối soát; biến psql nhận UUID đã chuẩn hóa và mọi mảng có thứ tự ổn định.
 READ_ONLY_PROJECTION_SQL = r"""BEGIN READ ONLY;
 SELECT jsonb_build_object(
@@ -938,6 +942,37 @@ def _validate_template_published(value, workspace_id, template_id, expected_revi
     return version_id
 
 
+def _sibling_publish_failure_marker(status, value):
+    """Tạo marker chẩn đoán publish chỉ từ status và mã lỗi HTTP đã cho phép.
+
+    Input
+    Param: status — status HTTP thật do reader bounded trả về.
+    Param: value — JSON đã parse; chỉ mã lỗi cố định được giữ sau khi kiểm shape.
+    Output: marker gồm status/mã lỗi allowlist hoặc nhãn UNKNOWN, không gồm body.
+    """
+    safe_status = status if type(status) is int and status in CREATE_STATUS_ALLOWLIST else "OTHER"
+    safe_code = "UNKNOWN"
+    if isinstance(value, dict) and set(value) == {"error"}:
+        error = value["error"]
+        if (isinstance(error, dict)
+                and set(error) == {"code", "message", "details", "correlationId"}
+                and isinstance(error["code"], str)
+                and error["code"] in PUBLISH_ERROR_CODE_ALLOWLIST
+                and isinstance(error["message"], str)
+                and isinstance(error["details"], dict)
+                and isinstance(error["correlationId"], str)):
+            try:
+                UUID(error["correlationId"])
+            except (TypeError, ValueError):
+                pass
+            else:
+                safe_code = error["code"]
+    return (
+        "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH_STATUS_"
+        f"{safe_status}_{safe_code}"
+    )
+
+
 def _validate_version_page(status, value, workspace_id, template_id, expected_name,
                            expected_streams, expected_commands, expected_versions, stage):
     marker = "WRITE_ACCEPTANCE_TEMPLATE_" + re.sub(r"[^A-Z0-9_]", "", stage)
@@ -1319,13 +1354,14 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
         http_json, opener, backend_url, sibling_path + "/publish", "POST", token,
         workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH", revision=sibling_revision,
     )
+    # Phân loại status trước DTO để lỗi HTTP không bị hiểu nhầm thành payload publish sai.
+    if status != 200:
+        raise RuntimeError(_sibling_publish_failure_marker(status, sibling_published))
     sibling_version_id = _validate_template_published(
         sibling_published, workspace_id, sibling_template_id, sibling_revision + 1,
         sibling_name, baseline_streams, baseline_commands, sibling_revision, 1,
         "SIBLING_PUBLISH",
     )
-    if status != 200:
-        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH")
     after_sibling = read_database_projection(database, database_name, workspace_id, actor_id)
     _assert_template_projection(
         after_sibling, actor_id, sibling_template_id, sibling_name, "PUBLISHED",

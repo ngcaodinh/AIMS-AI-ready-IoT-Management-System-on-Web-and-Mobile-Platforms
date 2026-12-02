@@ -62,6 +62,39 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL",
         )
 
+    def test_sibling_publish_failure_marker_keeps_only_allowlisted_diagnostics(self):
+        """Giữ status/mã lỗi HTTP cho phép và loại message, details cùng mã lạ."""
+        response = {
+            "error": {
+                "code": "SERVICE_UNAVAILABLE",
+                "message": "diagnostic-canary",
+                "details": {"query": "diagnostic-canary"},
+                "correlationId": str(uuid4()),
+            },
+        }
+
+        marker = smoke._sibling_publish_failure_marker(503, response)
+
+        self.assertEqual(
+            marker,
+            "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH_STATUS_503_SERVICE_UNAVAILABLE",
+        )
+        self.assertNotIn("diagnostic-canary", marker)
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(RuntimeError(marker)),
+            "INTEGRATED_LAB_" + marker,
+        )
+        unlisted = {
+            "error": {
+                **response["error"],
+                "code": "23505",
+            },
+        }
+        self.assertEqual(
+            smoke._sibling_publish_failure_marker(418, unlisted),
+            "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH_STATUS_OTHER_UNKNOWN",
+        )
+
     def test_read_database_projection_binds_scope_and_uses_read_only_transaction(self):
         """Oracle chỉ đọc selector UUID đã chuẩn hóa và xác minh principal/database."""
         workspace_id, actor_id = uuid4(), uuid4()

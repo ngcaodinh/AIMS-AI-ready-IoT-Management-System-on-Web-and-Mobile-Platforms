@@ -824,15 +824,21 @@ export interface DevicePresenceContextKey {
   deviceId: string;
 }
 
+export interface DevicePresenceSnapshotFetchContext extends DevicePresenceContextKey {
+  recoveryGeneration?: number;
+}
+
 export interface DevicePresenceClientState {
   contextKey: DevicePresenceContextKey;
   wsReady: boolean;
+  recoveryGeneration: number;
   lifecycle: DeviceLifecycle | null;
   connectivity: DeviceConnectivity;
   lastSeen: string | null;
   appliedVersion: number | null;
   highestObservedRevision: number | null;
   snapshotTime: string | null;
+  hasClockProjection: boolean;
   clockStatus: string | null;
   clockSnapshotInvalidated: boolean;
   seenEventIds: readonly string[];
@@ -1358,8 +1364,8 @@ export function formatDeviceClockStatus(clockStatus: string | null | undefined):
  * Khởi tạo state presence thuần túy ở chế độ fail-closed, khóa theo `(authGeneration, workspaceId, deviceId)`.
  * Input
  * Param: contextKey — bộ định danh thế hệ xác thực, workspace và thiết bị.
- * Param: options — tùy chọn cờ `wsReady` ban đầu (mặc định `true`; đặt `false` khi chưa qua AUTHENTICATED/subscription ack).
- * Output: `DevicePresenceClientState` ở trạng thái `UNKNOWN` và chờ snapshot có thẩm quyền.
+ * Param: options — tùy chọn cờ `wsReady` ban đầu (mặc định `false`; chỉ bật `true` sau khi qua AUTHENTICATED và subscription ack).
+ * Output: `DevicePresenceClientState` ở trạng thái `UNKNOWN`, chưa sẵn sàng transport và chờ snapshot có thẩm quyền.
  */
 export function createDevicePresenceClientState(
   contextKey: DevicePresenceContextKey,
@@ -1368,19 +1374,37 @@ export function createDevicePresenceClientState(
   assertValidPresenceContextKey(contextKey);
   return {
     contextKey: { ...contextKey },
-    wsReady: options.wsReady ?? true,
+    wsReady: options.wsReady ?? false,
+    recoveryGeneration: 0,
     lifecycle: null,
     connectivity: 'UNKNOWN',
     lastSeen: null,
     appliedVersion: null,
     highestObservedRevision: null,
     snapshotTime: null,
+    hasClockProjection: false,
     clockStatus: null,
     clockSnapshotInvalidated: false,
     seenEventIds: [],
     requiresSnapshotRefetch: true,
     lastTransitionReason: null,
     lastMaintenanceJobId: null,
+  };
+}
+
+/**
+ * Chụp ngữ cảnh fetch snapshot gồm `(authGeneration, workspaceId, deviceId, recoveryGeneration)` lúc bắt đầu request HTTP
+ * để loại mọi phản hồi snapshot trễ phát sinh trước sự kiện reconnect.
+ * Input
+ * Param: state — trạng thái presence client hiện tại.
+ * Output: `DevicePresenceSnapshotFetchContext` gắn `recoveryGeneration` hiện hành.
+ */
+export function captureDevicePresenceSnapshotFetchContext(
+  state: DevicePresenceClientState,
+): DevicePresenceSnapshotFetchContext & { recoveryGeneration: number } {
+  return {
+    ...state.contextKey,
+    recoveryGeneration: state.recoveryGeneration,
   };
 }
 
@@ -1399,13 +1423,18 @@ export function setDevicePresenceTransportReady(
 }
 
 /**
- * Đánh dấu thiết bị cần tải lại snapshot có thẩm quyền sau sự kiện reconnect WS mà không tự hạ cấp trạng thái cũ.
+ * Đánh dấu thiết bị cần tải lại snapshot có thẩm quyền sau sự kiện reconnect WS mà không tự hạ cấp trạng thái cũ,
+ * đồng thời tăng `recoveryGeneration` để chặn các snapshot đang bay trước khi mất kết nối.
  * Input
  * Param: state — trạng thái presence hiện tại của thiết bị.
- * Output: state mới với `requiresSnapshotRefetch: true`.
+ * Output: state mới với `requiresSnapshotRefetch: true` và `recoveryGeneration` tăng thêm 1.
  */
 export function markDevicePresenceReconnect(state: DevicePresenceClientState): DevicePresenceClientState {
-  return { ...state, requiresSnapshotRefetch: true };
+  return {
+    ...state,
+    recoveryGeneration: state.recoveryGeneration + 1,
+    requiresSnapshotRefetch: true,
+  };
 }
 
 /**
@@ -1452,6 +1481,10 @@ export function applyDevicePresenceWsFrame(
     ) {
       return { outcome: 'FOREIGN_SCOPE_REJECTED', shouldRefetchSnapshot: false, state };
     }
+    // Chặn mọi xử lý frame (kể cả nhánh unsafe revision có thể đặt requiresSnapshotRefetch) trước khi transport được xác thực và ack.
+    if (!state.wsReady) {
+      return { outcome: 'TRANSPORT_NOT_READY_DROPPED', shouldRefetchSnapshot: false, state };
+    }
     // Nếu frame nhắm vào đúng workspace/device và mang `revision` kiểu số không an toàn hoặc <= 0, buộc refetch snapshot.
     if (
       candidate.type === 'device.presence.changed'
@@ -1466,6 +1499,8 @@ export function applyDevicePresenceWsFrame(
         state: { ...state, requiresSnapshotRefetch: true },
       };
     }
+  } else if (!state.wsReady) {
+    return { outcome: 'TRANSPORT_NOT_READY_DROPPED', shouldRefetchSnapshot: false, state };
   }
 
   let frame: WsDevicePresenceChangedEvent;
@@ -1477,9 +1512,6 @@ export function applyDevicePresenceWsFrame(
 
   if (frame.workspaceId !== state.contextKey.workspaceId || frame.resourceId !== state.contextKey.deviceId) {
     return { outcome: 'FOREIGN_SCOPE_REJECTED', shouldRefetchSnapshot: false, state };
-  }
-  if (!state.wsReady) {
-    return { outcome: 'TRANSPORT_NOT_READY_DROPPED', shouldRefetchSnapshot: false, state };
   }
   if (state.seenEventIds.includes(frame.eventId)) {
     return { outcome: 'DUPLICATE_EVENT_ID_DROPPED', shouldRefetchSnapshot: false, state };
@@ -1532,8 +1564,8 @@ export function applyDevicePresenceWsFrame(
       lastSeen: frame.data.lastSeen,
       appliedVersion: frame.revision,
       highestObservedRevision: maxObservedRevision(state.highestObservedRevision, frame.revision),
-      // Transition hợp lệ giữ connectivity mới nhất và đánh dấu snapshot đồng hồ có thể cần tải lại nếu view hiển thị clockStatus.
-      clockSnapshotInvalidated: state.clockStatus !== null,
+      // Mọi V2 projection (kể cả `clockStatus: null`) đều mất hiệu lực sau transition vì transition V1 không mang đồng hồ.
+      clockSnapshotInvalidated: state.hasClockProjection,
       seenEventIds: nextSeen,
       requiresSnapshotRefetch: false,
       lastTransitionReason: frame.data.reason,
@@ -1543,25 +1575,30 @@ export function applyDevicePresenceWsFrame(
 }
 
 /**
- * Áp dụng snapshot presence có thẩm quyền (v1 hoặc v2 mang `clockStatus`) sau khi đối chiếu ngữ cảnh gốc của fetch,
+ * Áp dụng snapshot presence có thẩm quyền (v1 hoặc v2 mang `clockStatus`) sau khi đối chiếu ngữ cảnh gốc và `recoveryGeneration` của fetch,
  * bảo đảm phủ đủ `presenceVersion` cao nhất đã thấy trong lúc phục hồi và không nhận `snapshotTime` cũ hơn ở cùng version.
  * Input
  * Param: state — trạng thái presence hiện tại của thiết bị.
- * Param: fetchContext — ngữ cảnh `(authGeneration, workspaceId, deviceId)` lúc khởi tạo request fetch snapshot.
+ * Param: fetchContext — ngữ cảnh `(authGeneration, workspaceId, deviceId, recoveryGeneration?)` lúc khởi tạo request fetch snapshot.
  * Param: rawSnapshotOrText — snapshot object hoặc chuỗi JSON thô từ endpoint có thẩm quyền.
  * Output: `PresenceSnapshotDecision` với `outcome` và `state` mới (hoặc giữ nguyên khi fetch đã lỗi thời).
- * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu payload snapshot vi phạm hợp đồng v1/v2.
+ * Errors: ném `WorkspaceApiError('VALIDATION_ERROR' | 'PROTOCOL_ERROR')` nếu ngữ cảnh không hợp lệ hoặc payload snapshot vi phạm hợp đồng v1/v2.
  */
 export function applyDevicePresenceSnapshot(
   state: DevicePresenceClientState,
-  fetchContext: DevicePresenceContextKey,
+  fetchContext: DevicePresenceSnapshotFetchContext,
   rawSnapshotOrText: unknown,
 ): PresenceSnapshotDecision {
   assertValidPresenceContextKey(fetchContext);
+  if (fetchContext.recoveryGeneration !== undefined && !isNonNegativeInt(fetchContext.recoveryGeneration)) {
+    throw new WorkspaceApiError('VALIDATION_ERROR', 422);
+  }
+  const fetchRecoveryGeneration = fetchContext.recoveryGeneration ?? 0;
   if (
     fetchContext.authGeneration !== state.contextKey.authGeneration
     || fetchContext.workspaceId !== state.contextKey.workspaceId
     || fetchContext.deviceId !== state.contextKey.deviceId
+    || fetchRecoveryGeneration !== state.recoveryGeneration
   ) {
     return { outcome: 'STALE_CONTEXT_FETCH_IGNORED', state };
   }
@@ -1596,6 +1633,7 @@ export function applyDevicePresenceSnapshot(
     return { outcome: 'STALE_SNAPSHOT_IGNORED', state };
   }
 
+  const hasClockProjection = 'clockStatus' in snapshot;
   return {
     outcome: 'SNAPSHOT_APPLIED',
     state: {
@@ -1606,6 +1644,7 @@ export function applyDevicePresenceSnapshot(
       appliedVersion: snapshot.presenceVersion,
       highestObservedRevision: maxObservedRevision(state.highestObservedRevision, snapshot.presenceVersion),
       snapshotTime: snapshot.snapshotTime,
+      hasClockProjection,
       clockStatus: 'clockStatus' in snapshot ? snapshot.clockStatus : null,
       clockSnapshotInvalidated: false,
       requiresSnapshotRefetch: false,

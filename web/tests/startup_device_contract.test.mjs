@@ -6,6 +6,7 @@ import {
   applyDevicePresenceWsFrame,
   buildDevicePresenceStateKey,
   canClaimUsbCredential,
+  captureDevicePresenceSnapshotFetchContext,
   createDevicePresenceClientState,
   formatDeviceClockStatus,
   markDevicePresenceReconnect,
@@ -560,6 +561,169 @@ test('presence snapshot rejects older snapshotTime at equal presenceVersion so s
     assert.equal(fresherClockSnap.outcome, 'SNAPSHOT_APPLIED');
     assert.equal(fresherClockSnap.state.clockStatus, 'UNSYNCED');
     assert.equal(fresherClockSnap.state.snapshotTime, '2026-12-02T09:05:11Z');
+  },
+);
+
+test('presence state defaults wsReady to false, gates unsafe revisions before transport ready, fences pre-reconnect fetches, and invalidates nullable V2 clock projections on transitions',
+  /** Kiểm tra 3 bảo vệ mới: wsReady mặc định false (chặn cả unsafe revision trước AUTHENTICATED/ack), recoveryGeneration chặn snapshot trước reconnect và transition làm mất hiệu lực V2 clockStatus=null. */
+  () => {
+    const ctx = { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_A };
+
+    // (1) Mặc định wsReady phải là false; kể cả sau khi có snapshot, frame hợp lệ hay unsafe revision đều phải bị drop trước khi mở transport.
+    let state = createDevicePresenceClientState(ctx);
+    assert.equal(state.wsReady, false);
+    assert.equal(state.requiresSnapshotRefetch, true);
+    assert.equal(state.recoveryGeneration, 0);
+
+    // Áp dụng V2 snapshot offline với clockStatus: null rõ ràng (có trường clockStatus nên hasClockProjection=true).
+    const initialSnap = applyDevicePresenceSnapshot(state, captureDevicePresenceSnapshotFetchContext(state), {
+      ...makePresenceSnapshot({
+        connectivity: 'OFFLINE',
+        presenceVersion: 1,
+        snapshotTime: '2026-12-02T09:00:00Z',
+      }),
+      clockStatus: null,
+    });
+    assert.equal(initialSnap.outcome, 'SNAPSHOT_APPLIED');
+    state = initialSnap.state;
+    assert.equal(state.requiresSnapshotRefetch, false);
+    assert.equal(state.hasClockProjection, true);
+    assert.equal(state.clockStatus, null);
+    assert.equal(state.clockSnapshotInvalidated, false);
+
+    // Khi wsReady=false, frame liên tiếp hoặc frame mang unsafe numeric revision không được đổi state hay bật requiresSnapshotRefetch.
+    const gatedValidFrame = applyDevicePresenceWsFrame(state, makePresenceFrame({
+      eventId: '00000000-0000-4000-8000-000000000611',
+      revision: 2,
+      data: {
+        transitionId: '00000000-0000-4000-8000-000000000711',
+        from: 'OFFLINE',
+        to: 'ONLINE',
+      },
+    }));
+    assert.equal(gatedValidFrame.outcome, 'TRANSPORT_NOT_READY_DROPPED');
+    assert.equal(gatedValidFrame.shouldRefetchSnapshot, false);
+    assert.equal(gatedValidFrame.state.appliedVersion, 1);
+    assert.equal(gatedValidFrame.state.requiresSnapshotRefetch, false);
+
+    const gatedUnsafeRaw = JSON.stringify(makePresenceFrame({
+      eventId: '00000000-0000-4000-8000-000000000612',
+    })).replace('"revision":2', '"revision":9007199254740993');
+    const gatedUnsafeRes = applyDevicePresenceWsFrame(state, gatedUnsafeRaw);
+    assert.equal(gatedUnsafeRes.outcome, 'TRANSPORT_NOT_READY_DROPPED');
+    assert.equal(gatedUnsafeRes.shouldRefetchSnapshot, false);
+    assert.equal(gatedUnsafeRes.state.requiresSnapshotRefetch, false);
+
+    // Chỉ sau khi transport được đánh dấu sẵn sàng mới xử lý frame hoặc yêu cầu refetch với unsafe revision.
+    state = setDevicePresenceTransportReady(state, true);
+    const unsafeWhenReady = applyDevicePresenceWsFrame(state, gatedUnsafeRaw);
+    assert.equal(unsafeWhenReady.outcome, 'UNSAFE_REVISION_REFETCH_SNAPSHOT');
+    assert.equal(unsafeWhenReady.shouldRefetchSnapshot, true);
+    assert.equal(unsafeWhenReady.state.requiresSnapshotRefetch, true);
+
+    // (3) Transition hợp lệ từ V2 snapshot có `clockStatus: null` phải đánh dấu `clockSnapshotInvalidated: true`.
+    const onlineTransition = applyDevicePresenceWsFrame(state, makePresenceFrame({
+      eventId: '00000000-0000-4000-8000-000000000613',
+      revision: 2,
+      data: {
+        transitionId: '00000000-0000-4000-8000-000000000713',
+        from: 'OFFLINE',
+        to: 'ONLINE',
+        lastSeen: '2026-12-02T09:01:00Z',
+      },
+    }));
+    assert.equal(onlineTransition.outcome, 'TRANSITION_APPLIED');
+    state = onlineTransition.state;
+    assert.equal(state.connectivity, 'ONLINE');
+    assert.equal(state.appliedVersion, 2);
+    assert.equal(state.clockStatus, null);
+    assert.equal(state.clockSnapshotInvalidated, true);
+
+    // Snapshot không đủ điều kiện (ví dụ version cũ hơn hoặc snapshotTime cũ hơn ở cùng version) không được xóa cờ invalidation.
+    const ineligibleOldTime = applyDevicePresenceSnapshot(state, captureDevicePresenceSnapshotFetchContext(state), {
+      ...makePresenceSnapshot({
+        connectivity: 'ONLINE',
+        presenceVersion: 2,
+        snapshotTime: '2026-12-02T08:59:00Z',
+      }),
+      clockStatus: 'SYNCED',
+    });
+    assert.equal(ineligibleOldTime.outcome, 'STALE_SNAPSHOT_IGNORED');
+    assert.equal(ineligibleOldTime.state.clockSnapshotInvalidated, true);
+    assert.equal(ineligibleOldTime.state.clockStatus, null);
+
+    // (2) Chụp fetch context trước khi reconnect, rồi gọi markDevicePresenceReconnect -> tăng recoveryGeneration.
+    const preReconnectFetch = captureDevicePresenceSnapshotFetchContext(state);
+    assert.equal(preReconnectFetch.recoveryGeneration, 0);
+
+    const reconnected = markDevicePresenceReconnect(state);
+    assert.equal(reconnected.requiresSnapshotRefetch, true);
+    assert.equal(reconnected.recoveryGeneration, 1);
+
+    // Snapshot từ trước reconnect dù có presenceVersion và snapshotTime mới hơn vẫn bị từ chối và giữ nguyên recovery pending.
+    const delayedPreReconnect = applyDevicePresenceSnapshot(reconnected, preReconnectFetch, {
+      ...makePresenceSnapshot({
+        connectivity: 'ONLINE',
+        presenceVersion: 2,
+        snapshotTime: '2026-12-02T09:02:00Z',
+      }),
+      clockStatus: 'SYNCED',
+    });
+    assert.equal(delayedPreReconnect.outcome, 'STALE_CONTEXT_FETCH_IGNORED');
+    assert.equal(delayedPreReconnect.state.requiresSnapshotRefetch, true);
+    assert.equal(delayedPreReconnect.state.clockSnapshotInvalidated, true);
+    assert.equal(delayedPreReconnect.state.clockStatus, null);
+
+    // Omitting recoveryGeneration after reconnect also fails closed against recoveryGeneration > 0.
+    const missingGenAfterReconnect = applyDevicePresenceSnapshot(reconnected, ctx, {
+      ...makePresenceSnapshot({
+        connectivity: 'ONLINE',
+        presenceVersion: 3,
+        snapshotTime: '2026-12-02T09:03:00Z',
+      }),
+      clockStatus: 'SYNCED',
+    });
+    assert.equal(missingGenAfterReconnect.outcome, 'STALE_CONTEXT_FETCH_IGNORED');
+    assert.equal(missingGenAfterReconnect.state.requiresSnapshotRefetch, true);
+
+    // Snapshot hợp lệ thuộc recoveryGeneration hiện tại mới xóa cờ refetch và cập nhật clockStatus mới.
+    const postReconnectFetch = captureDevicePresenceSnapshotFetchContext(reconnected);
+    assert.equal(postReconnectFetch.recoveryGeneration, 1);
+    const recovered = applyDevicePresenceSnapshot(reconnected, postReconnectFetch, {
+      ...makePresenceSnapshot({
+        connectivity: 'ONLINE',
+        presenceVersion: 2,
+        snapshotTime: '2026-12-02T09:02:30Z',
+      }),
+      clockStatus: 'SYNCED',
+    });
+    assert.equal(recovered.outcome, 'SNAPSHOT_APPLIED');
+    assert.equal(recovered.state.requiresSnapshotRefetch, false);
+    assert.equal(recovered.state.clockSnapshotInvalidated, false);
+    assert.equal(recovered.state.clockStatus, 'SYNCED');
+    assert.equal(recovered.state.hasClockProjection, true);
+
+    // Nếu snapshot V1 (không mang trường clockStatus) được áp dụng sau đó, transition kế tiếp không đánh dấu clockSnapshotInvalidated.
+    const v1State = applyDevicePresenceSnapshot(
+      recovered.state,
+      captureDevicePresenceSnapshotFetchContext(recovered.state),
+      makePresenceSnapshot({
+        connectivity: 'ONLINE',
+        presenceVersion: 3,
+        snapshotTime: '2026-12-02T09:04:00Z',
+      }),
+    ).state;
+    assert.equal(v1State.hasClockProjection, false);
+    const afterV1Transition = applyDevicePresenceWsFrame(v1State, makePresenceFrame({
+      eventId: '00000000-0000-4000-8000-000000000614',
+      revision: 4,
+      data: {
+        transitionId: '00000000-0000-4000-8000-000000000714',
+        from: 'ONLINE',
+        to: 'OFFLINE',
+      },
+    })).state;
+    assert.equal(afterV1Transition.clockSnapshotInvalidated, false);
   },
 );
 

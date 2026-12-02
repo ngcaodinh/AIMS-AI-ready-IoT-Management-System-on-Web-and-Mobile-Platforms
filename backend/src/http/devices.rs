@@ -319,7 +319,8 @@ async fn recover(
  * Missing, foreign hoặc không được assign đều dùng `RESOURCE_NOT_FOUND`.
  */
 async fn detail(State(state): State<HttpState>, headers: HeaderMap, request: Request) -> Response {
-    let result: Result<Response, HttpError> = async {
+    // Chuyển extractor vào future theo giá trị để Request<Body> không bị mượn qua await trong Handler.
+    let result: Result<Response, HttpError> = async move {
         let scope = scope(&state, &headers, false).await?;
         let raw_id = request.uri().path().rsplit('/').next().unwrap_or_default();
         let id = decode_path_segment(raw_id)?;

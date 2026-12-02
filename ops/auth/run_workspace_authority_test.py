@@ -1,6 +1,7 @@
 """Chạy phép kiểm FEAT-TN-067 với Auth Lab và PostgreSQL dùng một lần."""
 
 from contextlib import ExitStack
+import json
 import os
 import secrets
 import socket
@@ -16,6 +17,10 @@ from run_member_m2_test import close_bridge
 from test_member_list_live import MemberCheckFailed, require
 from test_member_patch_live import fixture_sql, seed_member
 from test_workspace_authority_live import verify_authority
+
+
+# Dùng cùng target GNU với linker đã khai báo trong backend/.cargo/config.toml.
+CARGO_TARGET = 'x86_64-pc-windows-gnu'
 
 
 # Cấp đúng đường ghi của PATCH và projection độc lập cho oracle sau logout.
@@ -199,6 +204,27 @@ def run(binary, run_id):
         observe_authority(database, scope, user_ids)
 
 
+# Xác nhận đúng executable của lượt Cargo hiện tại trước khi dùng cache chung.
+def require_built_binary(build_output, binary):
+    """Kiểm đường dẫn executable mà Cargo báo cho auth-lab và từ chối file cache đứng riêng.
+
+    Input
+    Param: build_output — stdout JSON của lệnh build đã thành công.
+    Param: binary — đường dẫn tuyệt đối mà runner sẽ khởi chạy.
+
+    Errors
+    Dừng nếu Cargo không xác nhận đúng executable hoặc file không tồn tại.
+    """
+    artifacts = []
+    for line in build_output.splitlines():
+        message = json.loads(line)
+        if (message.get('reason') == 'compiler-artifact'
+                and message['target']['name'] == 'auth-lab'
+                and message['executable']):
+            artifacts.append(Path(message['executable']).resolve())
+    require(artifacts == [binary.resolve()] and binary.is_file(), 'AUTHORITY_BACKEND_ARTIFACT')
+
+
 # Build đúng checkout vào cache do caller cấu hình trong lúc giữ khóa Cargo/Docker.
 # Output: exit 0 sau teardown; lỗi chỉ xuất giai đoạn hoặc mã assertion cố định.
 def main():
@@ -210,15 +236,19 @@ def main():
     stage = 'BUILD'
     try:
         target = Path(os.environ.get('CARGO_TARGET_DIR') or launcher.ROOT / 'backend/target').resolve()
+        binary = target / CARGO_TARGET / 'debug/auth-lab.exe'
+        # Ghim CLI để CARGO_BUILD_TARGET không thể chuyển build sang đường dẫn khác.
         result = subprocess.run(
             ['cargo', 'build', '--bin', 'auth-lab', '--features', 'http-server', '--locked', '--offline',
-             '--jobs', '1', '--target-dir', str(target)],
-            cwd=launcher.ROOT / 'backend', timeout=600,
+             '--jobs', '1', '--target', CARGO_TARGET, '--target-dir', str(target),
+             '--message-format', 'json-render-diagnostics'],
+            cwd=launcher.ROOT / 'backend', timeout=600, stdout=subprocess.PIPE, encoding='utf-8',
         )
         require(result.returncode == 0, 'AUTHORITY_BACKEND_BUILD')
+        require_built_binary(result.stdout, binary)
         stage = 'DISPOSABLE_PROVIDER'
         print(f'TN067 RUN {run_id}', flush=True)
-        run(target / 'x86_64-pc-windows-gnu/debug/auth-lab.exe', run_id)
+        run(binary, run_id)
     except MemberCheckFailed as error:
         print('FAIL TN067', error)
         return 1

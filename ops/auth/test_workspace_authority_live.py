@@ -3,6 +3,7 @@
 import argparse
 import base64
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import hashlib
 import http.client
 import re
@@ -42,14 +43,19 @@ def require_denial(reply, expected_status, expected_code, check):
 
 # Lấy đúng capability do HTTP cấp cho workspace của actor, giữ nguyên giá trị trong RAM.
 def issue_ticket(port, credentials, workspace):
-    """Trả ticket một lần từ POST scoped trên listener fixture hoặc dừng bằng mã lỗi cố định."""
+    """Trả ticket một lần và hạn dùng từ POST scoped để kiểm thời điểm từ chối replay."""
     status, headers, result = request(port, 'POST', '/realtime/tickets',
                                       headers={**credentials, 'X-Workspace-Id': workspace})
     require(status == 201 and header(headers, 'cache-control') == 'no-store'
             and isinstance(result, dict) and set(result) == {'ticket', 'expiresAt'}
             and isinstance(result['ticket'], str) and re.fullmatch('[0-9a-f]{64}', result['ticket'])
             and isinstance(result['expiresAt'], str), 'AUTHORITY_TICKET_ISSUE')
-    return result['ticket']
+    try:
+        expiry = datetime.fromisoformat(result['expiresAt'].replace('Z', '+00:00'))
+    except ValueError:
+        raise MemberCheckFailed('AUTHORITY_TICKET_EXPIRY') from None
+    require(expiry.utcoffset() is not None, 'AUTHORITY_TICKET_EXPIRY')
+    return result['ticket'], expiry
 
 
 # Helper provider chỉ trả kết quả handshake thành công. Case âm cần phân biệt 1008 với lỗi mạng.
@@ -128,7 +134,7 @@ def verify_cursor(port, credentials, workspace_a, workspace_b, workspace_d):
 
 # Đổi USER ở B bằng API của Admin B; giữ A và D làm scope control của chính subject.
 def suspend_then_check_tickets(port, user_id, subject, admin, workspace_a, workspace_b, workspace_d):
-    """Kiểm ticket B chưa consume mất quyền sau CAS, ticket A vẫn xác thực trong cùng phiên."""
+    """Kiểm B mất quyền sau CAS và A xác thực đúng một lần trong hạn dùng của ticket."""
     before_a = read_workspace(port, subject, workspace_a, 'ADMIN')
     before_b = read_workspace(port, subject, workspace_b, 'USER')
     before_d = read_workspace(port, subject, workspace_d, 'ADMIN')
@@ -145,8 +151,8 @@ def suspend_then_check_tickets(port, user_id, subject, admin, workspace_a, works
             and page['items'][0]['id'] != next_page['items'][0]['id'],
             'AUTHORITY_PICKER_CURSOR_CONTROL')
     issued_at = monotonic()
-    ticket_b = issue_ticket(port, subject, workspace_b)
-    ticket_a = issue_ticket(port, subject, workspace_a)
+    ticket_b, _ = issue_ticket(port, subject, workspace_b)
+    ticket_a, expiry_a = issue_ticket(port, subject, workspace_a)
     expected_revision = before_b['membershipRevision']
     status, headers, changed = request(port, 'PATCH', f'/workspaces/{workspace_b}/members/{user_id}',
                                         {'status': 'SUSPENDED'}, {**admin, 'If-Match': f'"{expected_revision}"'})
@@ -162,6 +168,9 @@ def suspend_then_check_tickets(port, user_id, subject, admin, workspace_a, works
     require(monotonic() - issued_at < 25, 'AUTHORITY_TICKET_TTL_BUDGET')
     close_websocket_probe(open_authenticated_websocket(port, ticket_a))
     require_ticket_policy_close(port, ticket_a)
+    # Kiểm sau close để mã 1008 do hết hạn không thể được tính là từ chối replay.
+    require(datetime.now(timezone.utc) < expiry_a and monotonic() - issued_at < 30,
+            'AUTHORITY_A_REPLAY_WITHIN_TICKET_LIFETIME')
     require_denial(request(port, 'GET', picker_continuation, headers=subject),
                    400, 'CURSOR_INVALID', 'AUTHORITY_PICKER_CURSOR_REVOKED')
     require_denial(request(port, 'GET', f'/workspaces/{workspace_b}', headers=subject),

@@ -1,5 +1,6 @@
 """Kiểm tra ACL, identity runtime và ownership của runner integrated lab."""
 
+import base64
 import hashlib
 import os
 import subprocess
@@ -16,6 +17,27 @@ AUTH_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(AUTH_ROOT))
 import run_integrated_lab as integrated
 import run_local as launcher
+
+
+def _create_test_junction(link, target):
+    """Create a real Windows junction in a temp fixture without touching shared cache."""
+    powershell = (Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
+                  / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
+    if not powershell.is_file():
+        return False
+    encoded_link = base64.b64encode(str(link).encode('utf-16le')).decode('ascii')
+    encoded_target = base64.b64encode(str(target).encode('utf-16le')).decode('ascii')
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "$link=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" + encoded_link + "'));"
+        "$target=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" + encoded_target + "'));"
+        "New-Item -ItemType Junction -Path $link -Target $target | Out-Null"
+    )
+    result = subprocess.run(
+        [str(powershell), '-NoProfile', '-NonInteractive', '-Command', script],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    return result.returncode == 0 and link.exists()
 
 
 class IntegratedAclTests(unittest.TestCase):
@@ -287,6 +309,10 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
             second = integrated.shared_cargo_target_path('C:\\ao-cargo-target', second_backend)
             self.assertEqual(first, second)
             self.assertEqual(first.parent, Path(r'C:\ao-cargo-target') / integrated.CARGO_SHARED_CACHE_PROJECT)
+            self.assertTrue(integrated.is_shared_cargo_target(first, first_backend))
+            invalid_bucket = first.parent / (f'{integrated.CARGO_TARGET}-' + '0' * 64)
+            with self.assertRaisesRegex(RuntimeError, 'CARGO_CACHE_PATH'):
+                integrated.is_shared_cargo_target(invalid_bucket, first_backend)
             self.assertEqual(
                 first.name,
                 f'{integrated.CARGO_TARGET}-{integrated.cargo_compatibility_identity(first_backend)}',
@@ -317,6 +343,34 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
             for invalid in ('C:/other-cache', 'C:/ao-cargo-target/../ao-cargo-target', r'\\server\share\cache', ''):
                 with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
                     integrated.shared_cargo_target_path(invalid, first_backend)
+
+    def test_owned_binary_identity_tracks_checkout_and_a_b_a_source(self):
+        """Private output keys distinguish checkout and each exact source version."""
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            first_root = base / 'worktree-a'
+            first_backend = self._write_backend(first_root, 'pub fn source() -> u8 { 1 }\n')
+            second_root = base / 'worktree-b'
+            self._write_backend(second_root, 'pub fn source() -> u8 { 1 }\n')
+            owner = base / 'owned'
+            checkout_a = integrated.cargo_checkout_identity(first_root)
+            source_a = integrated.cargo_source_identity(first_backend)
+            path_a_first = integrated.owned_auth_lab_binary_path(owner, checkout_a, source_a)
+            other_checkout_path = integrated.owned_auth_lab_binary_path(
+                owner, integrated.cargo_checkout_identity(second_root), source_a,
+            )
+            source_file = first_backend / 'crates/domain/src/lib.rs'
+            source_a_bytes = source_file.read_bytes()
+            source_file.write_bytes(b'pub fn source() -> u8 { 2 }\n')
+            source_b = integrated.cargo_source_identity(first_backend)
+            path_b = integrated.owned_auth_lab_binary_path(owner, checkout_a, source_b)
+            source_file.write_bytes(source_a_bytes)
+            path_a_again = integrated.owned_auth_lab_binary_path(
+                owner, checkout_a, integrated.cargo_source_identity(first_backend),
+            )
+            self.assertEqual(path_a_first, path_a_again)
+            self.assertNotEqual(path_a_first, path_b)
+            self.assertNotEqual(path_a_first, other_checkout_path)
 
     def test_shared_cache_bucket_changes_when_compatibility_inputs_change(self):
         """Lockfile/toolchain thay đổi thì target chuyển sang bucket compatibility mới."""
@@ -367,6 +421,27 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'CARGO_CACHE_REPARSE'):
                 integrated.assert_no_reparse_components(link)
 
+    def test_nested_reparse_point_is_rejected_without_following_or_deleting_target(self):
+        """A nested junction target stays untouched when a shared bucket scan fails closed."""
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / 'cache'
+            nested = root / 'debug' / 'fingerprints'
+            nested.mkdir(parents=True)
+            outside = base / 'outside'
+            outside.mkdir()
+            sentinel = outside / 'sentinel.txt'
+            sentinel.write_text('preserve', encoding='utf-8')
+            junction = nested / 'redirect'
+            if not _create_test_junction(junction, outside):
+                self.skipTest('Directory junction creation is unavailable')
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'CARGO_CACHE_REPARSE'):
+                    integrated.assert_no_reparse_tree(root)
+                self.assertEqual(sentinel.read_text(encoding='utf-8'), 'preserve')
+            finally:
+                junction.rmdir()
+
     def test_exact_gnu_binary_path_and_hash(self):
         """Hash lấy từ file auth-lab chính xác dưới target GNU được chọn."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -382,6 +457,46 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
         self.assertIn('--locked', integrated.INTEGRATED_CARGO_BUILD)
         self.assertIn('--offline', integrated.INTEGRATED_CARGO_BUILD)
         self.assertIn('--target', integrated.INTEGRATED_CARGO_BUILD)
+
+    def test_shared_artifact_is_copied_to_private_source_owned_binary(self):
+        """The launch copy is separately hashed and no longer follows shared target changes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            target = base / 'shared-target'
+            cargo_binary = integrated.auth_lab_binary_path(target)
+            cargo_binary.parent.mkdir(parents=True)
+            cargo_binary.write_bytes(b'current cargo output')
+            owner = base / 'owned-run'
+            destination = integrated.owned_auth_lab_binary_path(owner, 'a' * 64, 'b' * 64)
+            digest = integrated.copy_auth_lab_binary(cargo_binary, destination)
+            integrated.validate_auth_lab_binary(destination, target, digest, destination)
+            with self.assertRaises(FileExistsError):
+                integrated.copy_auth_lab_binary(cargo_binary, destination)
+            self.assertEqual(destination.read_bytes(), b'current cargo output')
+            cargo_binary.write_bytes(b'other checkout output')
+            integrated.validate_auth_lab_binary(destination, target, digest, destination)
+            destination.write_bytes(b'replaced owned output')
+            with self.assertRaisesRegex(RuntimeError, 'BINARY_CHANGED'):
+                integrated.validate_auth_lab_binary(destination, target, digest, destination)
+
+    def test_owned_binary_cleanup_is_exact_and_retains_uncertain_child_output(self):
+        """Cleanup removes only the run-owned copy and retains it while a child may still use it."""
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            outside = base / 'shared-sentinel.txt'
+            outside.write_bytes(b'preserve')
+            owner = base / 'owned-run'
+            binary = integrated.owned_auth_lab_binary_path(owner, 'a' * 64, 'b' * 64)
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'run-owned executable')
+            custody = {'_ownedBinaryPath': str(binary), 'binaryMayBeRunning': True}
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertTrue(binary.is_file())
+            self.assertTrue(owner.is_dir())
+            custody['binaryMayBeRunning'] = False
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertFalse(owner.exists())
+            self.assertEqual(outside.read_bytes(), b'preserve')
 
     def test_binary_identity_is_rechecked_before_launch(self):
         """Phát hiện thay đổi bytes trong cache sau build trước khi spawn backend."""

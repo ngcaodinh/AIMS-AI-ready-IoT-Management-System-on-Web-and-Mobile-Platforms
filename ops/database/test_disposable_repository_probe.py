@@ -1,9 +1,12 @@
 """Kiểm tra các hàng rào của runner trên host, không gọi Docker hoặc Cargo."""
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +15,27 @@ from unittest.mock import Mock, patch
 
 import run_repository_probe as runner
 from repository_probe_runtime import ProbeError, admitted_container, bind_loopback, prove_port_closed
+
+
+def _create_test_junction(link, target):
+    """Create a real Windows junction in a temp fixture without touching shared cache."""
+    powershell = (Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
+                  / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
+    if not powershell.is_file():
+        return False
+    encoded_link = base64.b64encode(str(link).encode('utf-16le')).decode('ascii')
+    encoded_target = base64.b64encode(str(target).encode('utf-16le')).decode('ascii')
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "$link=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" + encoded_link + "'));"
+        "$target=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" + encoded_target + "'));"
+        "New-Item -ItemType Junction -Path $link -Target $target | Out-Null"
+    )
+    result = subprocess.run(
+        [str(powershell), '-NoProfile', '-NonInteractive', '-Command', script],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    return result.returncode == 0 and link.exists()
 
 
 class RepositoryProbeTests(unittest.TestCase):
@@ -112,6 +136,10 @@ class CargoCachePolicyTests(unittest.TestCase):
             second = runner.shared_cargo_target_path('C:\\ao-cargo-target', second_backend)
             self.assertEqual(first, second)
             self.assertEqual(first.parent, Path(r'C:\ao-cargo-target') / runner.CARGO_SHARED_CACHE_PROJECT)
+            self.assertTrue(runner.is_shared_cargo_target(first, first_backend))
+            invalid_bucket = first.parent / (f'{runner.TARGET}-' + '0' * 64)
+            with self.assertRaisesRegex(ProbeError, 'SHARED_CARGO_CACHE_PATH'):
+                runner.is_shared_cargo_target(invalid_bucket, first_backend)
             self.assertEqual(
                 first.name,
                 f'{runner.TARGET}-{runner.cargo_compatibility_identity(first_backend)}',
@@ -144,6 +172,34 @@ class CargoCachePolicyTests(unittest.TestCase):
             for invalid in ('C:/other-cache', 'C:/ao-cargo-target/../ao-cargo-target', r'\\server\share\cache', ''):
                 with self.subTest(invalid=invalid), self.assertRaises(ProbeError):
                     runner.shared_cargo_target_path(invalid, first_backend)
+
+    def test_owned_binary_identity_tracks_checkout_and_a_b_a_source(self):
+        """Private outputs key the exact checkout and separate changed-source builds."""
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            first_root = base / 'worktree-a'
+            first_backend = self._write_backend(first_root, 'pub fn source() -> u8 { 1 }\n')
+            second_root = base / 'worktree-b'
+            self._write_backend(second_root, 'pub fn source() -> u8 { 1 }\n')
+            owner = base / 'run'
+            checkout_a = runner.cargo_checkout_identity(first_root)
+            source_a = runner.cargo_source_identity(first_backend)
+            path_a_first = runner.owned_repository_probe_binary_path(owner, checkout_a, source_a)
+            other_checkout_path = runner.owned_repository_probe_binary_path(
+                owner, runner.cargo_checkout_identity(second_root), source_a,
+            )
+            source_file = first_backend / 'crates/domain/src/lib.rs'
+            source_a_bytes = source_file.read_bytes()
+            source_file.write_bytes(b'pub fn source() -> u8 { 2 }\n')
+            source_b = runner.cargo_source_identity(first_backend)
+            path_b = runner.owned_repository_probe_binary_path(owner, checkout_a, source_b)
+            source_file.write_bytes(source_a_bytes)
+            path_a_again = runner.owned_repository_probe_binary_path(
+                owner, checkout_a, runner.cargo_source_identity(first_backend),
+            )
+            self.assertEqual(path_a_first, path_a_again)
+            self.assertNotEqual(path_a_first, path_b)
+            self.assertNotEqual(path_a_first, other_checkout_path)
 
     def test_shared_cache_bucket_changes_when_compatibility_inputs_change(self):
         """Lockfile/toolchain thay đổi thì target chuyển sang bucket compatibility mới."""
@@ -212,6 +268,27 @@ class CargoCachePolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ProbeError, 'SHARED_CARGO_CACHE_REPARSE'):
                 runner.assert_no_reparse_components(link)
 
+    def test_nested_reparse_point_is_rejected_without_following_or_deleting_target(self):
+        """A nested junction target remains intact when shared-cache preflight rejects it."""
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / 'cache'
+            nested = root / 'build' / 'fingerprints'
+            nested.mkdir(parents=True)
+            outside = base / 'outside'
+            outside.mkdir()
+            sentinel = outside / 'sentinel.txt'
+            sentinel.write_text('preserve', encoding='utf-8')
+            junction = nested / 'redirect'
+            if not _create_test_junction(junction, outside):
+                self.skipTest('Directory junction creation is unavailable')
+            try:
+                with self.assertRaisesRegex(ProbeError, 'SHARED_CARGO_CACHE_REPARSE'):
+                    runner.assert_no_reparse_tree(root)
+                self.assertEqual(sentinel.read_text(encoding='utf-8'), 'preserve')
+            finally:
+                junction.rmdir()
+
     def test_exact_gnu_binary_path_and_hash(self):
         """SHA-256 chỉ đọc executable đúng trong thư mục GNU/debug."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -224,6 +301,24 @@ class CargoCachePolicyTests(unittest.TestCase):
                 runner.repository_probe_binary_sha256(target),
                 hashlib.sha256(b'repository-probe test artifact').hexdigest(),
             )
+
+    def test_shared_artifact_is_copied_to_private_source_owned_binary(self):
+        """The executable copy stays exact and independently verified after shared output changes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            target = base / 'shared-target'
+            cargo_binary = runner.repository_probe_binary_path(target)
+            cargo_binary.parent.mkdir(parents=True)
+            cargo_binary.write_bytes(b'current cargo output')
+            owner = base / 'run'
+            destination = runner.owned_repository_probe_binary_path(owner, 'a' * 64, 'b' * 64)
+            digest = runner.copy_repository_probe_binary(cargo_binary, destination)
+            runner.validate_repository_probe_binary(destination, target, digest, destination)
+            cargo_binary.write_bytes(b'other checkout output')
+            runner.validate_repository_probe_binary(destination, target, digest, destination)
+            destination.write_bytes(b'replaced owned output')
+            with self.assertRaisesRegex(ProbeError, 'PROBE_BINARY_CHANGED'):
+                runner.validate_repository_probe_binary(destination, target, digest, destination)
 
     def test_binary_identity_is_rechecked_before_probe_spawn(self):
         """Phát hiện executable bị thay bytes sau build trước khi probe chạy."""
@@ -250,20 +345,33 @@ class CargoCachePolicyTests(unittest.TestCase):
             self.assertNotEqual(first, runner.cargo_lock_sha256(backend))
 
     def test_run_cleanup_preserves_external_cache_files(self):
-        """Cleanup chỉ xóa target/config nằm trong run directory và giữ cache ngoài."""
+        """Cleanup removes owned run files but preserves artifacts outside run custody."""
         with tempfile.TemporaryDirectory() as run_temp, tempfile.TemporaryDirectory() as cache_temp:
             directory = Path(run_temp).resolve()
             cache = Path(cache_temp).resolve()
             (directory / 'target').mkdir()
             (directory / 'docker').mkdir()
+            checkout_id, source_id = 'a' * 64, 'b' * 64
+            owned = runner.owned_repository_probe_binary_path(directory, checkout_id, source_id)
+            owned.parent.mkdir(parents=True)
+            owned.write_bytes(b'run-owned executable')
             sentinel = cache / 'artifact.bin'
             sentinel.write_bytes(b'preserved cache data')
-            receipt = SimpleNamespace(path=directory / 'custody.json')
+            receipt = SimpleNamespace(
+                path=directory / 'custody.json',
+                data={
+                    'binaryCustody': 'run-owned-copy',
+                    'cargoCheckoutId': checkout_id,
+                    'cargoSourceSha256': source_id,
+                },
+            )
 
             runner.remove_work_files(directory, receipt)
 
             self.assertFalse((directory / 'target').exists())
             self.assertFalse((directory / 'docker').exists())
+            self.assertFalse(owned.exists())
+            self.assertFalse((directory / 'owned-binaries').exists())
             self.assertEqual(sentinel.read_bytes(), b'preserved cache data')
 
 class CleanupTests(unittest.IsolatedAsyncioTestCase):

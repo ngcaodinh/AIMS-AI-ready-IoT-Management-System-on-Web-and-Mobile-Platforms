@@ -190,6 +190,20 @@ def shared_cargo_target_path(configured_root, backend_root=ROOT / 'backend'):
     return Path(str(CARGO_SHARED_CACHE_ROOT)) / CARGO_SHARED_CACHE_PROJECT / bucket
 
 
+def is_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
+    """Classify only the fixed compatibility bucket, independent of later environment changes."""
+    expected = shared_cargo_target_path(str(CARGO_SHARED_CACHE_ROOT), backend_root)
+    target = Path(target_dir)
+    cache_namespace = Path(str(CARGO_SHARED_CACHE_ROOT)) / CARGO_SHARED_CACHE_PROJECT
+    try:
+        target.relative_to(cache_namespace)
+    except ValueError:
+        return False
+    if expected is None or target != expected:
+        raise ProbeError('SHARED_CARGO_CACHE_PATH')
+    return True
+
+
 def assert_no_reparse_components(path):
     """Từ chối symlink/junction trên mọi thành phần tồn tại của target cache.
 
@@ -213,6 +227,36 @@ def assert_no_reparse_components(path):
             raise ProbeError('SHARED_CARGO_CACHE_REPARSE')
 
 
+def assert_no_reparse_tree(root):
+    """Từ chối reparse trong thư mục con của cache trước khi Cargo đọc hoặc ghi."""
+    root = Path(root)
+    assert_no_reparse_components(root)
+    if not root.exists():
+        return
+    if not root.is_dir():
+        raise ProbeError('SHARED_CARGO_CACHE_PATH')
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        assert_no_reparse_components(directory)
+        try:
+            with os.scandir(directory) as entries:
+                children = list(entries)
+        except OSError:
+            raise ProbeError('SHARED_CARGO_CACHE_SCAN') from None
+        for entry in children:
+            try:
+                metadata = entry.stat(follow_symlinks=False)
+            except OSError:
+                raise ProbeError('SHARED_CARGO_CACHE_SCAN') from None
+            if (entry.is_symlink()
+                    or getattr(metadata, 'st_file_attributes', 0) & reparse_flag):
+                raise ProbeError('SHARED_CARGO_CACHE_REPARSE')
+            if stat.S_ISDIR(metadata.st_mode):
+                pending.append(Path(entry.path))
+
+
 def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
     """Tạo target bucket allowlist sau kiểm tra reparse trước và sau khi tạo.
 
@@ -233,7 +277,7 @@ def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
         raise ProbeError('SHARED_CARGO_CACHE_PATH')
     assert_no_reparse_components(target)
     target.mkdir(parents=True, exist_ok=True)
-    assert_no_reparse_components(target)
+    assert_no_reparse_tree(target)
     if not target.is_dir():
         raise ProbeError('SHARED_CARGO_CACHE_PATH')
     return target
@@ -280,6 +324,57 @@ def repository_probe_binary_path(target_dir):
     return Path(target_dir) / TARGET / 'debug' / 'repository-probe.exe'
 
 
+def owned_repository_probe_binary_path(owner_directory, checkout_identity, source_identity):
+    """Tạo đường dẫn artifact riêng theo checkout và Cargo source identity hiện tại."""
+    if (not re.fullmatch(r'[0-9a-f]{64}', checkout_identity)
+            or not re.fullmatch(r'[0-9a-f]{64}', source_identity)):
+        raise ProbeError('PROBE_BINARY_IDENTITY')
+    return (Path(owner_directory) / 'owned-binaries' / checkout_identity
+            / source_identity / 'repository-probe.exe')
+
+
+def repository_probe_file_sha256(binary):
+    binary = Path(binary)
+    assert_no_reparse_components(binary)
+    if not binary.is_file():
+        raise ProbeError('PROBE_BUILD_FAILED')
+    with binary.open('rb') as built:
+        return hashlib.file_digest(built, 'sha256').hexdigest()
+
+
+def copy_repository_probe_binary(source, destination):
+    """Tạo bản sao riêng cho run, xác minh source ổn định và bytes đã chép."""
+    source, destination = Path(source), Path(destination)
+    source_digest = repository_probe_file_sha256(source)
+    assert_no_reparse_components(destination.parent)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    assert_no_reparse_components(destination.parent)
+    created = False
+    try:
+        descriptor = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0),
+            0o600,
+        )
+        created = True
+        with os.fdopen(descriptor, 'wb') as copied, source.open('rb') as source_file:
+            shutil.copyfileobj(source_file, copied)
+            copied.flush()
+            os.fsync(copied.fileno())
+        destination_digest = repository_probe_file_sha256(destination)
+        if (repository_probe_file_sha256(source) != source_digest
+                or destination_digest != source_digest):
+            raise ProbeError('PROBE_BINARY_CHANGED')
+        return destination_digest
+    except BaseException:
+        if created:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def repository_probe_binary_sha256(target_dir):
     """Hash executable đúng sau khi kiểm tra path không qua symlink/reparse.
 
@@ -288,15 +383,10 @@ def repository_probe_binary_sha256(target_dir):
     Output: SHA-256 của repository-probe.exe.
     Errors: ProbeError nếu artifact thiếu hoặc path có reparse point.
     """
-    binary = repository_probe_binary_path(target_dir)
-    assert_no_reparse_components(binary)
-    if not binary.is_file():
-        raise ProbeError('PROBE_BUILD_FAILED')
-    with binary.open('rb') as built:
-        return hashlib.file_digest(built, 'sha256').hexdigest()
+    return repository_probe_file_sha256(repository_probe_binary_path(target_dir))
 
 
-def validate_repository_probe_binary(binary, target_dir, expected_digest):
+def validate_repository_probe_binary(binary, target_dir, expected_digest, expected_path=None):
     """Kiểm tra path/hash được build vẫn giữ nguyên ngay trước khi spawn probe.
 
     Input
@@ -305,8 +395,8 @@ def validate_repository_probe_binary(binary, target_dir, expected_digest):
     Param: expected_digest — SHA-256 được lưu trong receipt sau build.
     Errors: ProbeError nếu path hoặc nội dung khác artifact GNU đã xác nhận.
     """
-    if (Path(binary) != repository_probe_binary_path(target_dir)
-            or repository_probe_binary_sha256(target_dir) != expected_digest):
+    expected = Path(expected_path) if expected_path is not None else repository_probe_binary_path(target_dir)
+    if Path(binary) != expected or repository_probe_file_sha256(expected) != expected_digest:
         raise ProbeError('PROBE_BINARY_CHANGED')
 
 
@@ -392,12 +482,23 @@ def build_binary(directory, environment, cargo, receipt):
     source_identity = cargo_source_identity()
     bucket_identity = cargo_compatibility_identity()
     checkout_id = cargo_checkout_identity(ROOT)
-    binary = repository_probe_binary_path(target_dir)
-    binary_relative = binary.relative_to(target_dir).as_posix()
+    cargo_binary = repository_probe_binary_path(target_dir)
+    cargo_binary_relative = cargo_binary.relative_to(target_dir).as_posix()
+    shared_mode = is_shared_cargo_target(target_dir, ROOT / 'backend')
+    binary = cargo_binary
+    binary_relative = cargo_binary_relative
+    binary_custody = 'cargo-target'
+    if shared_mode:
+        binary = owned_repository_probe_binary_path(directory, checkout_id, source_identity)
+        binary_relative = binary.relative_to(directory).as_posix()
+        binary_custody = 'run-owned-copy'
     receipt.record(build='started', cargoCheckoutId=checkout_id, cargoCacheBucketId=bucket_identity,
                    cargoSourceSha256=source_identity, cargoLockSha256=lock_digest,
-                   cargoTarget=TARGET, binaryPath=binary_relative)
+                   cargoTarget=TARGET, binaryPath=binary_relative,
+                   cargoArtifactPath=cargo_binary_relative, binaryCustody=binary_custody)
     try:
+        if shared_mode:
+            assert_no_reparse_tree(target_dir)
         process = subprocess.Popen([str(cargo), *BUILD, '--target', TARGET], cwd=ROOT / 'backend',
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    env=environment)
@@ -417,11 +518,17 @@ def build_binary(directory, environment, cargo, receipt):
     if exit_code:
         raise ProbeError('PROBE_BUILD_FAILED')
     validate_cargo_source_identity(lock_digest, source_identity)
-    digest = repository_probe_binary_sha256(target_dir)
-    receipt.record(build='passed', binarySha256=digest, cargoTarget=TARGET,
+    cargo_digest = repository_probe_binary_sha256(target_dir)
+    digest = cargo_digest
+    if shared_mode:
+        digest = copy_repository_probe_binary(cargo_binary, binary)
+        validate_cargo_source_identity(lock_digest, source_identity)
+    receipt.record(build='passed', binarySha256=digest, cargoArtifactSha256=cargo_digest,
+                   cargoTarget=TARGET,
                    cargoCheckoutId=checkout_id, cargoCacheBucketId=bucket_identity,
                    cargoSourceSha256=source_identity, cargoLockSha256=lock_digest,
-                   binaryPath=binary_relative)
+                   binaryPath=binary_relative, cargoArtifactPath=cargo_binary_relative,
+                   binaryCustody=binary_custody)
     return binary
 
 
@@ -463,8 +570,30 @@ async def run_template(binary, config, environment, receipt):
     validate_cargo_source_identity(
         receipt.data.get('cargoLockSha256'), receipt.data.get('cargoSourceSha256'),
     )
+    target_dir = Path(environment['CARGO_TARGET_DIR'])
+    shared_mode = is_shared_cargo_target(target_dir, ROOT / 'backend')
+    checkout_id = cargo_checkout_identity(ROOT)
+    bucket_identity = cargo_compatibility_identity()
+    cargo_artifact_path = repository_probe_binary_path(target_dir).relative_to(target_dir).as_posix()
+    if (receipt.data.get('cargoCheckoutId') != checkout_id
+            or receipt.data.get('cargoCacheBucketId') != bucket_identity
+            or receipt.data.get('cargoTarget') != TARGET
+            or receipt.data.get('cargoArtifactPath') != cargo_artifact_path
+            or receipt.data.get('cargoArtifactSha256') != receipt.data.get('binarySha256')):
+        raise ProbeError('PROBE_BINARY_IDENTITY')
+    expected_path = repository_probe_binary_path(target_dir)
+    if shared_mode:
+        source_identity = cargo_source_identity()
+        expected_path = owned_repository_probe_binary_path(
+            receipt.path.parent, checkout_id, source_identity,
+        )
+        if (receipt.data.get('binaryCustody') != 'run-owned-copy'
+                or receipt.data.get('binaryPath') != expected_path.relative_to(receipt.path.parent).as_posix()):
+            raise ProbeError('PROBE_BINARY_IDENTITY')
+    elif receipt.data.get('binaryCustody') != 'cargo-target':
+        raise ProbeError('PROBE_BINARY_IDENTITY')
     validate_repository_probe_binary(
-        binary, environment['CARGO_TARGET_DIR'], receipt.data.get('binarySha256'),
+        binary, target_dir, receipt.data.get('binarySha256'), expected_path,
     )
     receipt.record(process='spawnPending', probe='started')
     process = None
@@ -585,6 +714,19 @@ def remove_work_files(directory, receipt):
     """
     if directory.resolve() != receipt.path.parent or directory.parent != Path(tempfile.gettempdir()).resolve():
         raise ProbeError('WORK_DIRECTORY_UNPROVEN')
+    if receipt.data.get('binaryCustody') == 'run-owned-copy':
+        owned_binary = owned_repository_probe_binary_path(
+            directory, receipt.data.get('cargoCheckoutId', ''),
+            receipt.data.get('cargoSourceSha256', ''),
+        )
+        assert_no_reparse_components(owned_binary)
+        owned_binary.unlink(missing_ok=True)
+        for owned_directory in (
+                owned_binary.parent, owned_binary.parent.parent,
+                owned_binary.parent.parent.parent):
+            if owned_directory.exists():
+                assert_no_reparse_components(owned_directory)
+                owned_directory.rmdir()
     target = directory / 'target'
     if target.exists():
         if target.resolve() != target:

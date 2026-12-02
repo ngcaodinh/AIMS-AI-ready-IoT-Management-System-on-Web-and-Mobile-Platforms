@@ -2,7 +2,7 @@
 
 import argparse
 import errno
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import getpass
 import hashlib
 import json
@@ -693,6 +693,20 @@ def shared_cargo_target_path(configured_root, backend_root=ROOT / 'backend'):
     return Path(str(CARGO_SHARED_CACHE_ROOT)) / CARGO_SHARED_CACHE_PROJECT / bucket
 
 
+def is_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
+    """Classify only the exact fixed compatibility bucket as shared, independent of ambient env changes."""
+    expected = shared_cargo_target_path(str(CARGO_SHARED_CACHE_ROOT), backend_root)
+    target = Path(target_dir)
+    cache_namespace = Path(str(CARGO_SHARED_CACHE_ROOT)) / CARGO_SHARED_CACHE_PROJECT
+    try:
+        target.relative_to(cache_namespace)
+    except ValueError:
+        return False
+    if expected is None or target != expected:
+        raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
+    return True
+
+
 def assert_no_reparse_components(path):
     """Từ chối đường dẫn đi qua symlink hoặc reparse point trước khi ghi/đọc cache.
 
@@ -716,6 +730,36 @@ def assert_no_reparse_components(path):
             raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_REPARSE')
 
 
+def assert_no_reparse_tree(root):
+    """Từ chối reparse ở mọi thư mục con của target chia sẻ trước khi Cargo ghi."""
+    root = Path(root)
+    assert_no_reparse_components(root)
+    if not root.exists():
+        return
+    if not root.is_dir():
+        raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        assert_no_reparse_components(directory)
+        try:
+            with os.scandir(directory) as entries:
+                children = list(entries)
+        except OSError:
+            raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_SCAN') from None
+        for entry in children:
+            try:
+                metadata = entry.stat(follow_symlinks=False)
+            except OSError:
+                raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_SCAN') from None
+            if (entry.is_symlink()
+                    or getattr(metadata, 'st_file_attributes', 0) & reparse_flag):
+                raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_REPARSE')
+            if stat.S_ISDIR(metadata.st_mode):
+                pending.append(Path(entry.path))
+
+
 def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
     """Tạo target bucket đã allowlist sau khi kiểm tra reparse trên từng thành phần.
 
@@ -736,7 +780,7 @@ def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
         raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
     assert_no_reparse_components(target)
     target.mkdir(parents=True, exist_ok=True)
-    assert_no_reparse_components(target)
+    assert_no_reparse_tree(target)
     if not target.is_dir():
         raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
     return target
@@ -778,6 +822,56 @@ def auth_lab_binary_path(target_dir):
     return Path(target_dir) / CARGO_TARGET / 'debug' / 'auth-lab.exe'
 
 
+def owned_auth_lab_binary_path(owner_directory, checkout_identity, source_identity):
+    """Tạo đường dẫn executable riêng theo checkout và fingerprint source chính xác."""
+    if (not re.fullmatch(r'[0-9a-f]{64}', checkout_identity)
+            or not re.fullmatch(r'[0-9a-f]{64}', source_identity)):
+        raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_IDENTITY')
+    return Path(owner_directory) / checkout_identity / source_identity / 'auth-lab.exe'
+
+
+def auth_binary_file_sha256(binary):
+    binary = Path(binary)
+    assert_no_reparse_components(binary)
+    if not binary.is_file():
+        raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY')
+    with binary.open('rb') as built:
+        return hashlib.file_digest(built, 'sha256').hexdigest()
+
+
+def copy_auth_lab_binary(source, destination):
+    """Sao chép artifact vừa build vào path riêng và xác minh hash hai phía."""
+    source, destination = Path(source), Path(destination)
+    source_digest = auth_binary_file_sha256(source)
+    assert_no_reparse_components(destination.parent)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    assert_no_reparse_components(destination.parent)
+    created = False
+    try:
+        descriptor = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0),
+            0o600,
+        )
+        created = True
+        with os.fdopen(descriptor, 'wb') as copied, source.open('rb') as source_file:
+            shutil.copyfileobj(source_file, copied)
+            copied.flush()
+            os.fsync(copied.fileno())
+        destination_digest = auth_binary_file_sha256(destination)
+        if (auth_binary_file_sha256(source) != source_digest
+                or destination_digest != source_digest):
+            raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_CHANGED')
+        return destination_digest
+    except BaseException:
+        if created:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def auth_lab_binary_sha256(target_dir):
     """Hash đúng auth-lab.exe sau khi từ chối reparse path và kiểm tra file tồn tại.
 
@@ -786,15 +880,10 @@ def auth_lab_binary_sha256(target_dir):
     Output: SHA-256 của binary auth-lab GNU vừa được Cargo xác nhận.
     Errors: RuntimeError nếu executable thiếu hoặc đường dẫn đi qua reparse point.
     """
-    binary = auth_lab_binary_path(target_dir)
-    assert_no_reparse_components(binary)
-    if not binary.is_file():
-        raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY')
-    with binary.open('rb') as built:
-        return hashlib.file_digest(built, 'sha256').hexdigest()
+    return auth_binary_file_sha256(auth_lab_binary_path(target_dir))
 
 
-def validate_auth_lab_binary(binary, target_dir, expected_digest):
+def validate_auth_lab_binary(binary, target_dir, expected_digest, expected_path=None):
     """Xác nhận path/hash không đổi ngay trước khi trao executable cho launcher.
 
     Input
@@ -803,9 +892,48 @@ def validate_auth_lab_binary(binary, target_dir, expected_digest):
     Param: expected_digest — SHA-256 đã ghi nhận ngay sau build.
     Errors: RuntimeError nếu path khác binary GNU dự kiến hoặc bytes đã đổi.
     """
-    if (Path(binary) != auth_lab_binary_path(target_dir)
-            or auth_lab_binary_sha256(target_dir) != expected_digest):
+    expected = Path(expected_path) if expected_path is not None else auth_lab_binary_path(target_dir)
+    if Path(binary) != expected or auth_binary_file_sha256(expected) != expected_digest:
         raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_CHANGED')
+
+
+def cleanup_owned_auth_binary(owner_directory, custody):
+    """Chỉ xóa executable đã sở hữu và thư mục rỗng sau khi process dừng."""
+    owner_directory = Path(owner_directory)
+    if custody.get('binaryMayBeRunning'):
+        return
+    assert_no_reparse_components(owner_directory)
+    binary = custody.pop('_ownedBinaryPath', None)
+    if binary is not None:
+        binary = Path(binary)
+        try:
+            binary.relative_to(owner_directory)
+        except ValueError:
+            raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_CUSTODY') from None
+        assert_no_reparse_components(binary)
+        binary.unlink(missing_ok=True)
+        directories = (binary.parent, binary.parent.parent, binary.parent.parent.parent)
+    else:
+        directories = (owner_directory,)
+    for directory in directories:
+        if directory.exists():
+            assert_no_reparse_components(directory)
+            directory.rmdir()
+
+
+@contextmanager
+def integrated_build_scope(custody):
+    """Giữ executable opt-in trong vùng sở hữu của run, tách khỏi bucket Cargo chia sẻ."""
+    target_dir = integrated_build_target()
+    owner_directory = None
+    try:
+        if is_shared_cargo_target(target_dir, ROOT / 'backend'):
+            owner_directory = Path(tempfile.mkdtemp(prefix='aims-int0508-auth-owned-')).resolve()
+            assert_no_reparse_components(owner_directory)
+        yield target_dir, owner_directory
+    finally:
+        if owner_directory is not None:
+            cleanup_owned_auth_binary(owner_directory, custody)
 
 
 def integrated_build_environment(target_dir):
@@ -922,7 +1050,7 @@ def run_device_detail_path_smoke(target_dir, config, fixture_evidence):
     return {'outcome': 'PASS', 'checks': 4}
 
 
-def build_integrated_binary(target_dir):
+def build_integrated_binary(target_dir, owned_binary_directory=None, custody=None):
     """Build auth-lab offline rồi trả path/hash khớp source lock và checkout hiện tại.
 
     Input
@@ -939,6 +1067,12 @@ def build_integrated_binary(target_dir):
     lock_digest = cargo_lock_sha256()
     source_identity = cargo_source_identity()
     bucket_identity = cargo_compatibility_identity()
+    checkout_identity = cargo_checkout_identity(ROOT)
+    shared_mode = is_shared_cargo_target(target_dir, ROOT / 'backend')
+    if shared_mode:
+        if owned_binary_directory is None:
+            raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_CUSTODY')
+        assert_no_reparse_tree(target_dir)
     result = subprocess.run(
         [str(cargo), *INTEGRATED_CARGO_BUILD],
         cwd=ROOT / 'backend', env=environment,
@@ -949,15 +1083,33 @@ def build_integrated_binary(target_dir):
         raise RuntimeError('INTEGRATED_LAB_BACKEND_BUILD')
     validate_cargo_source_identity(lock_digest, source_identity)
     target = Path(environment['CARGO_TARGET_DIR'])
-    binary = auth_lab_binary_path(target)
-    binary_digest = auth_lab_binary_sha256(target)
+    cargo_binary = auth_lab_binary_path(target)
+    cargo_digest = auth_lab_binary_sha256(target)
+    binary = cargo_binary
+    binary_digest = cargo_digest
+    binary_relative = cargo_binary.relative_to(target).as_posix()
+    custody_kind = 'cargo-target'
+    if shared_mode:
+        binary = owned_auth_lab_binary_path(
+            owned_binary_directory, checkout_identity, source_identity,
+        )
+        binary_digest = copy_auth_lab_binary(cargo_binary, binary)
+        custody_kind = 'run-owned-copy'
+        binary_relative = Path(checkout_identity, source_identity, binary.name).as_posix()
+    if shared_mode:
+        if custody is None:
+            raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_CUSTODY')
+        custody['_ownedBinaryPath'] = str(binary)
     identity = {
-        'cargoCheckoutId': cargo_checkout_identity(ROOT),
+        'cargoCheckoutId': checkout_identity,
         'cargoCacheBucketId': bucket_identity,
         'cargoSourceSha256': source_identity,
         'cargoLockSha256': lock_digest,
         'cargoTarget': CARGO_TARGET,
-        'binaryPath': binary.relative_to(target).as_posix(),
+        'cargoArtifactPath': cargo_binary.relative_to(target).as_posix(),
+        'cargoArtifactSha256': cargo_digest,
+        'binaryCustody': custody_kind,
+        'binaryPath': binary_relative,
         'binarySha256': binary_digest,
     }
     return binary, identity
@@ -2205,6 +2357,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     custody = {
         'runtimeTouched': False,
         'safeToRemove': False,
+        'binaryMayBeRunning': False,
         'pickerCleanupSafe': True,
         'pickerApiPort': port if browser_smoke else None,
         'denialApiPort': port if denial_smoke else None,
@@ -2216,9 +2369,11 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     denial_smoke_complete = False
     acceptance_smoke_complete = False
     acceptance_evidence = None
-    with nullcontext(integrated_build_target()) as target_dir:
+    with integrated_build_scope(custody) as (target_dir, owned_binary_directory):
         print('INTEGRATED_LAB_STAGE_OFFLINE_BUILD', flush=True)
-        binary, build_identity = build_integrated_binary(target_dir)
+        binary, build_identity = build_integrated_binary(
+            target_dir, owned_binary_directory, custody,
+        )
         print('INTEGRATED_LAB_BUILD_IDENTITY '
               + json.dumps(build_identity, separators=(',', ':')), flush=True)
         print('INTEGRATED_LAB_STAGE_DISPOSABLE_POSTGRES', flush=True)
@@ -2275,9 +2430,31 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 validate_cargo_source_identity(
                     build_identity['cargoLockSha256'], build_identity['cargoSourceSha256'],
                 )
-                validate_auth_lab_binary(binary, target_dir, build_identity['binarySha256'])
+                expected_cargo_path = auth_lab_binary_path(target_dir).relative_to(target_dir).as_posix()
+                expected_custody = 'run-owned-copy' if owned_binary_directory is not None else 'cargo-target'
+                expected_binary_relative = (
+                    Path(build_identity['cargoCheckoutId'], build_identity['cargoSourceSha256'], 'auth-lab.exe').as_posix()
+                    if owned_binary_directory is not None else expected_cargo_path
+                )
+                if (build_identity['cargoArtifactPath'] != expected_cargo_path
+                        or build_identity['binaryCustody'] != expected_custody
+                        or build_identity['binaryPath'] != expected_binary_relative
+                        or build_identity['cargoCheckoutId'] != cargo_checkout_identity(ROOT)
+                        or build_identity['cargoCacheBucketId'] != cargo_compatibility_identity()
+                        or build_identity['cargoArtifactSha256'] != build_identity['binarySha256']):
+                    raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_IDENTITY')
+                expected_binary = (
+                    owned_auth_lab_binary_path(
+                        owned_binary_directory, build_identity['cargoCheckoutId'],
+                        build_identity['cargoSourceSha256'],
+                    ) if owned_binary_directory is not None else None
+                )
+                validate_auth_lab_binary(
+                    binary, target_dir, build_identity['binarySha256'], expected_binary,
+                )
                 role_attestation = {}
                 denial_acl_attestation = {} if denial_smoke else None
+                custody['binaryMayBeRunning'] = True
                 if denial_smoke:
                     backend = launcher.start_lab(
                         config, binary_path=binary, role_attestation=role_attestation,
@@ -2474,6 +2651,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                         backend_exit_code = backend.returncode
                     try:
                         launcher.stop_lab(backend)
+                        custody['binaryMayBeRunning'] = False
                     except (OSError, subprocess.SubprocessError, RuntimeError):
                         backend_stopped = False
                 if server is not None:

@@ -14,10 +14,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     future::{Future, poll_fn},
+    num::NonZeroU64,
     pin::pin,
     sync::{
         Arc,
@@ -31,6 +34,126 @@ use tokio::{
     time,
 };
 use uuid::Uuid;
+
+const DEVICE_PRESENCE_EVENT_TYPE: &str = "device.presence.changed";
+
+/** Connectivity v1 state nguồn của transition đã được persist. */
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum PresenceState {
+    Unknown,
+    Online,
+    Offline,
+}
+
+/** Connectivity v1 state đích, không cho transition kết thúc ở UNKNOWN. */
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum PresenceTarget {
+    Online,
+    Offline,
+}
+
+/** Lý do đã được contract v1 cho phép trên presence transition. */
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum PresenceReason {
+    Normal,
+    OtaMaintenance,
+}
+
+/** Bản ghi transition đã commit; event ID và thời gian phải được cấp từ outbox bền vững. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommittedPresenceTransition {
+    event_id: Uuid,
+    workspace_id: Uuid,
+    device_id: Uuid,
+    transition_id: Uuid,
+    presence_version: NonZeroU64,
+    from: PresenceState,
+    to: PresenceTarget,
+    reason: PresenceReason,
+    occurred_at: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+    maintenance_job_id: Option<Uuid>,
+}
+
+/** Payload data đúng WS v1; clock status thuộc snapshot và không nằm trong transition frame này. */
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PresenceEventData {
+    transition_id: Uuid,
+    from: PresenceState,
+    to: PresenceTarget,
+    reason: PresenceReason,
+    last_seen: DateTime<Utc>,
+    maintenance_job_id: Option<Uuid>,
+}
+
+/** Envelope WS v1 từ committed outbox item, chỉ là mapping và không tự gửi hay fanout. */
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PresenceEventFrame {
+    event_id: Uuid,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    workspace_id: Uuid,
+    resource_id: Uuid,
+    revision: NonZeroU64,
+    occurred_at: DateTime<Utc>,
+    data: PresenceEventData,
+}
+
+/** Lỗi mapping nội bộ khi persisted edge không thuộc các transition được schema v1 chấp nhận. */
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresenceEventMappingError {
+    InvalidTransition,
+}
+
+/**
+ * Chiếu transition đã commit sang envelope WS v1 mà không tạo ID, timestamp, subscription hay side effect.
+ *
+ * # Input
+ * Param: transition — record đã commit, có event ID ổn định và presence version riêng khỏi config revision.
+ *
+ * # Output
+ * Event frame typed; replay cùng record giữ nguyên ID, revision và thời gian.
+ *
+ * # Errors
+ * Trả lỗi nếu cạnh `from → to` không được phép bởi schema presence v1.
+ */
+fn map_committed_transition(
+    transition: &CommittedPresenceTransition,
+) -> Result<PresenceEventFrame, PresenceEventMappingError> {
+    // V1 chỉ nhận ONLINE→OFFLINE hoặc UNKNOWN/OFFLINE→ONLINE; không tự sửa state mâu thuẫn.
+    if !matches!(
+        (transition.from, transition.to),
+        (PresenceState::Online, PresenceTarget::Offline)
+            | (
+                PresenceState::Unknown | PresenceState::Offline,
+                PresenceTarget::Online
+            )
+    ) {
+        return Err(PresenceEventMappingError::InvalidTransition);
+    }
+
+    Ok(PresenceEventFrame {
+        event_id: transition.event_id,
+        event_type: DEVICE_PRESENCE_EVENT_TYPE,
+        workspace_id: transition.workspace_id,
+        resource_id: transition.device_id,
+        revision: transition.presence_version,
+        occurred_at: transition.occurred_at.clone(),
+        data: PresenceEventData {
+            transition_id: transition.transition_id,
+            from: transition.from,
+            to: transition.to,
+            reason: transition.reason,
+            last_seen: transition.last_seen.clone(),
+            maintenance_job_id: transition.maintenance_job_id,
+        },
+    })
+}
 
 // Giữ giới hạn server ở4 giây để chừa1giây cho event loop/network, bảo đảm client quan sát close trong5giây.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
@@ -673,11 +796,13 @@ async fn close_with_policy(socket: &mut WebSocket) {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_ACTIVE_REALTIME_SOCKETS, MAX_CONCURRENT_HANDSHAKE_DB_CHECKS,
-        MAX_PENDING_REALTIME_HANDSHAKES, RealtimeHub, handshake_db_capacity,
-        reconcile_session_check, run_handshake_db_operation, valid_ticket_shape,
-        within_handshake_deadline,
+        CommittedPresenceTransition, MAX_ACTIVE_REALTIME_SOCKETS,
+        MAX_CONCURRENT_HANDSHAKE_DB_CHECKS, MAX_PENDING_REALTIME_HANDSHAKES,
+        PresenceEventMappingError, PresenceReason, PresenceState, PresenceTarget, RealtimeHub,
+        handshake_db_capacity, map_committed_transition, reconcile_session_check,
+        run_handshake_db_operation, valid_ticket_shape, within_handshake_deadline,
     };
+    use chrono::{TimeZone, Utc};
     use iot_application::{error::ApplicationError, ports::RealtimeSessionStore};
     use iot_postgres::PgIdentityStore;
     use serde::Deserialize;
@@ -722,6 +847,61 @@ mod tests {
         assert_eq!(handshake_db_capacity(1), 0);
         assert_eq!(handshake_db_capacity(2), 1);
         assert_eq!(handshake_db_capacity(8), MAX_CONCURRENT_HANDSHAKE_DB_CHECKS);
+    }
+
+    /** Fixture synthetic khớp transition đầu trong contract WS v1, không đại diện producer runtime. */
+    fn committed_presence_fixture() -> CommittedPresenceTransition {
+        CommittedPresenceTransition {
+            event_id: Uuid::parse_str("00000000-0000-4000-8000-000000000301").unwrap(),
+            workspace_id: Uuid::parse_str("00000000-0000-4000-8000-000000000101").unwrap(),
+            device_id: Uuid::parse_str("00000000-0000-4000-8000-000000000201").unwrap(),
+            transition_id: Uuid::parse_str("00000000-0000-4000-8000-000000000401").unwrap(),
+            presence_version: std::num::NonZeroU64::new(2).unwrap(),
+            from: PresenceState::Online,
+            to: PresenceTarget::Offline,
+            reason: PresenceReason::Normal,
+            occurred_at: Utc.with_ymd_and_hms(2026, 11, 28, 9, 0, 0).unwrap(),
+            last_seen: Utc.with_ymd_and_hms(2026, 11, 28, 8, 59, 29).unwrap(),
+            maintenance_job_id: None,
+        }
+    }
+
+    /** Mapping giữ đúng envelope fixture, field camelCase và frame v1 không có clockStatus. */
+    #[test]
+    fn committed_transition_maps_to_existing_ws_v1_fixture() {
+        let transition = committed_presence_fixture();
+        let frame = map_committed_transition(&transition).unwrap();
+        let serialized = serde_json::to_value(frame).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/messaging/device-presence-changed.v1.json"
+        ))
+        .unwrap();
+        let expected = fixture["scenarios"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|scenario| scenario["id"] == "CT-PRESENCE-001-ONLINE-TO-OFFLINE")
+            .map(|scenario| &scenario["wsFrame"])
+            .unwrap();
+
+        assert_eq!(&serialized, expected);
+        assert!(serialized["data"].get("clockStatus").is_none());
+        assert_eq!(
+            serialized,
+            serde_json::to_value(map_committed_transition(&transition).unwrap()).unwrap()
+        );
+    }
+
+    /** Không tạo frame cho edge ngoài v1, kể cả khi một caller đưa state typed nhưng mâu thuẫn. */
+    #[test]
+    fn committed_transition_rejects_invalid_v1_edge() {
+        let mut transition = committed_presence_fixture();
+        transition.from = PresenceState::Unknown;
+
+        assert!(matches!(
+            map_committed_transition(&transition),
+            Err(PresenceEventMappingError::InvalidTransition)
+        ));
     }
 
     /** Admission socket trước upgrade phải có giới hạn và nhả slot khi handshake kết thúc. */

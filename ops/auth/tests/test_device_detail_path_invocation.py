@@ -11,11 +11,55 @@ sys.path.insert(0, str(AUTH_DIR))
 
 from run_integrated_lab import (
     _device_detail_path_smoke_selected,
+    _device_detail_path_smoke_succeeded,
     _device_detail_path_test_payload,
 )
 
 
 class DeviceDetailPathInvocationTests(unittest.TestCase):
+    def test_smoke_accepts_normal_and_interleaved_libtest_output(self):
+        """Chấp nhận marker cuối dù libtest chèn output giữa tên test và kết quả ok."""
+        stages = (
+            b"DEVICE_DETAIL_PATH_STAGE_TEST_STARTED\n"
+            b"DEVICE_DETAIL_PATH_STAGE_INPUT_READY\n"
+            b"DEVICE_DETAIL_PATH_STAGE_DB_CONNECTING\n"
+            b"DEVICE_DETAIL_PATH_STAGE_POOL_CONNECTED\n"
+            b"DEVICE_DETAIL_PATH_STAGE_DATABASE_READY\n"
+            b"DEVICE_DETAIL_PATH_STAGE_SESSION_READY\n"
+            b"DEVICE_DETAIL_PATH_STAGE_AUTH_PRECEDENCE\n"
+            b"DEVICE_DETAIL_PATH_STAGE_SCOPE_PRECEDENCE\n"
+            b"DEVICE_DETAIL_PATH_STAGE_MALFORMED_PATH\n"
+            b"DEVICE_DETAIL_PATH_STAGE_VALID_PINNED_READ\n"
+        )
+        normal = (
+            b"test device_detail_path ...\n"
+            + stages
+            + b"test device_detail_path ... ok\n"
+        )
+        interleaved = (
+            b"test device_detail_path ... DEVICE_DETAIL_PATH_STAGE_TEST_STARTED\n"
+            b"DEVICE_DETAIL_PATH_STAGE_INPUT_READY\n"
+            b"libtest progress output\n"
+            + stages[len(b"DEVICE_DETAIL_PATH_STAGE_TEST_STARTED\n"):]
+            + b"test device_detail_path ... ok\n"
+        )
+
+        self.assertTrue(_device_detail_path_smoke_succeeded(0, normal))
+        self.assertTrue(_device_detail_path_smoke_succeeded(0, interleaved))
+
+    def test_smoke_rejects_missing_wrong_final_stage_and_nonzero_exit(self):
+        """Từ chối thiếu stage cuối, stage sai sau stage hợp lệ và tiến trình lỗi."""
+        missing = b"DEVICE_DETAIL_PATH_STAGE_MALFORMED_PATH\n"
+        wrong_final = (
+            b"DEVICE_DETAIL_PATH_STAGE_VALID_PINNED_READ\n"
+            b"DEVICE_DETAIL_PATH_STAGE_MALFORMED_PATH\n"
+        )
+        failed_after_final = b"DEVICE_DETAIL_PATH_STAGE_VALID_PINNED_READ\n"
+
+        self.assertFalse(_device_detail_path_smoke_succeeded(0, missing))
+        self.assertFalse(_device_detail_path_smoke_succeeded(0, wrong_final))
+        self.assertFalse(_device_detail_path_smoke_succeeded(1, failed_after_final))
+
     def test_target_runs_only_for_explicit_device_acceptance(self):
         self.assertFalse(_device_detail_path_smoke_selected(None))
         self.assertFalse(_device_detail_path_smoke_selected("template"))

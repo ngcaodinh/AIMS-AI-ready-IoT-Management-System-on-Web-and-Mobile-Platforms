@@ -620,6 +620,26 @@ def _device_detail_path_test_payload(config, fixture_evidence):
     }, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
+def _device_detail_path_smoke_succeeded(return_code, output):
+    """Chỉ chấp nhận path smoke khi tiến trình thành công và stage pin là marker cuối cùng.
+
+    Param: return_code — mã thoát từ cargo test, phải bằng không.
+    Param: output — stdout/stderr đã ghép của test; thứ tự tên test không được xem là receipt.
+    Output: True khi marker chính xác `VALID_PINNED_READ` đứng cuối chuỗi stage.
+    """
+    if return_code != 0:
+        return False
+    marker_prefix = b'DEVICE_DETAIL_PATH_STAGE_'
+    final_marker = b'DEVICE_DETAIL_PATH_STAGE_VALID_PINNED_READ'
+    marker_at = output.rfind(marker_prefix)
+    if marker_at < 0 or not output.startswith(final_marker, marker_at):
+        return False
+    if marker_at and output[marker_at - 1] not in b' \t\r\n':
+        return False
+    marker_end = marker_at + len(final_marker)
+    return marker_end == len(output) or output[marker_end] in b' \t\r\n'
+
+
 def run_device_detail_path_smoke(target_dir, config, fixture_evidence):
     """Run the tracked HTTP path regression against this lab's bridge and seeded device.
 
@@ -650,11 +670,8 @@ def run_device_detail_path_smoke(target_dir, config, fixture_evidence):
         )
     except (OSError, subprocess.TimeoutExpired):
         raise RuntimeError('DEVICE_DETAIL_PATH_HTTP_TEST_RUNNER') from None
-    expected = (
-        b'test device_detail_path_errors_preserve_auth_scope_precedence_and_valid_read ... ok'
-    )
     output = result.stdout + b'\n' + result.stderr
-    if result.returncode != 0 or expected not in output:
+    if not _device_detail_path_smoke_succeeded(result.returncode, output):
         stages = (
             'TEST_STARTED', 'INPUT_READY', 'DB_CONNECTING', 'POOL_CONNECTED',
             'DATABASE_READY', 'SESSION_READY', 'AUTH_PRECEDENCE',

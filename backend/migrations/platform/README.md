@@ -6,10 +6,10 @@
 
 | Artifact | Cách dùng |
 | --- | --- |
-| [../platform.sql](../platform.sql) | Một file psql đầy đủ 25 migration, target guard, ledger/checksum và transaction từng version |
-| `0001_identity.sql`…`0026_template_publication_guard.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
+| [../platform.sql](../platform.sql) | Một file psql đầy đủ 26 migration đến version 0027, target guard, ledger/checksum và transaction từng version |
+| `0001_identity.sql`…`0026_template_publication_guard.sql`, `0027_workspace_ota_quota.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
 | [schema.sql](schema.sql) | Schema-only snapshot có mục đích tiếng Việt trước từng bảng và công dụng từng cột; không chứa row/credential hoặc ledger history; chỉ dựng DB trống thay cho numbered migration |
-| [manifest.json](manifest.json) |91 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ87 relation catalog và4 bảng enum/capability chuẩn hóa |
+| [manifest.json](manifest.json) | 92 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ88 relation catalog và4 bảng enum/capability chuẩn hóa |
 
 Verifier đọc [bản chiếu catalog](../../../ops/database/schema-catalog-grains.json) từ Git để lấy tên bảng và grain. Catalog thiết kế `docs/plan/database/schema-catalog.md` là nguồn để reviewer đối chiếu. Checkout chạy verifier chỉ cần bản chiếu. `source.sha256` ghi SHA-256 byte gốc của catalog, còn manifest và evidence ghi thêm SHA-256 bản chiếu sau khi chuẩn hóa LF.
 
@@ -58,6 +58,31 @@ Trước khi ghi ledger, 0026 kiểm owner chỉ đọc được đúng bốn c�
 nhận qua `PUBLIC`. Trên lab dùng một lần đã áp tới 0025 và đã bootstrap owner,
 chạy `python ops/database/verify_platform.py verify-template-guard-upgrade-drift`
 để thử quyền SELECT ngoài allowlist qua `PUBLIC` và xác nhận schema, ledger rollback.
+
+### Quota OTA theo workspace (FEAT-TN-065-B)
+
+Migration `0027_workspace_ota_quota.sql` thêm `active_ota_jobs` với invariant
+0/1. Migration khóa bảng liên quan trước backfill, chỉ cập nhật counter OTA ở
+quota đã có và giữ `active_execution_count`/`revision`; chỉ dựng quota thiếu khi
+ledger còn OTA chưa settle, không seed workspace rỗng. Trigger `SECURITY DEFINER`
+có `search_path=pg_catalog` cập nhật ledger projection nguyên tử khi admission và
+settlement; `RECOVERY_REQUIRED` vẫn giữ slot. Các partial unique index OTA hiện có
+được giữ làm rào cuối, không cấp runtime quyền ghi counter, gọi trigger hoặc
+truncate.
+
+Database run `972086f1-19d6-4224-8c90-5ec784402261` đã kiểm clean/upgrade,
+rollback, race hai kết nối, ACL, index và catalogue khi quota còn mang version
+0026. DB-08 hiện dùng 0026 nên quota đã được xếp lại thành 0027; run trước không
+thay cho kiểm chứng thứ tự mới. `schema.sql`, `manifest.json`, `relations.md` và
+`platform.sql` cần được xác nhận từ một lượt disposable mới chạy đủ DB-08 0026 và
+quota 0027 trước khi xem snapshot là hiện hành.
+
+Bài upgrade phải áp prefix đến 0026, tạo fixture legacy rồi áp riêng 0027. Verifier
+dùng hai database logic trong cùng một container disposable, bootstrap các role
+lab bằng SQL nguồn đã có, kiểm quyền hiệu lực của `iot_runtime`, đọc lại chính xác
+hai active index và chạy admission race bằng hai connection. Catalogue export giữ
+inspection ACL theo policy cột hiện hữu; chỉ tạo bundle sau khi restore và
+fingerprint từ PostgreSQL thật khớp.
 
 Để áp file tổng hợp đã có, chuẩn bị owner trước, rồi sao chép nguyên file UTF-8 vào container và dùng psql:
 

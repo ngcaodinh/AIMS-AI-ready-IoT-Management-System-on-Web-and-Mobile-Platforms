@@ -632,6 +632,8 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
     def test_numeric_error_correlation_still_reads_post_request_database_snapshot(self):
         """Correlation sai kiểu tạo marker cố định nhưng vẫn chạy projection sau HTTP 422."""
         workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        user_workspace_id = uuid4()
+        self.assertNotEqual(workspace_id, user_workspace_id)
         streams = [
             {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
              "direction": "READ_WRITE", "default": True},
@@ -701,6 +703,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                 "Synthetic-only-Password-42!",
                 {
                     "workspaceId": str(workspace_id),
+                    "userWorkspaceId": str(user_workspace_id),
                     "adminUserId": str(actor_id),
                     "adminEmail": "synthetic@example.invalid",
                 },
@@ -716,6 +719,8 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
     def test_create_201_dto_order_or_typed_mismatch_has_distinct_marker_and_stops(self):
         """201 DTO phải khớp chính xác; sai order hoặc typed value dừng trước negative cases."""
         workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        user_workspace_id = uuid4()
+        self.assertNotEqual(workspace_id, user_workspace_id)
         streams = [
             {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
              "direction": "READ_WRITE", "default": True},
@@ -758,6 +763,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                         "synthetic-only",
                         {
                             "workspaceId": str(workspace_id),
+                            "userWorkspaceId": str(user_workspace_id),
                             "adminUserId": str(actor_id),
                             "adminEmail": "synthetic@example.invalid",
                         },
@@ -770,6 +776,8 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
     def test_template_runner_checks_all_three_negative_cases_without_db_changes(self):
         """Runner enforces POST validation, matching If-Match PATCH and complete DB equality."""
         workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        user_workspace_id = uuid4()
+        self.assertNotEqual(workspace_id, user_workspace_id)
         streams = [
             {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
              "direction": "READ_WRITE", "default": True},
@@ -849,6 +857,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "Synthetic-only-Password-42!",
             {
                 "workspaceId": str(workspace_id),
+                "userWorkspaceId": str(user_workspace_id),
                 "adminUserId": str(actor_id),
                 "adminEmail": "synthetic@example.invalid",
             },

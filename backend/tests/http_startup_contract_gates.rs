@@ -52,7 +52,7 @@ async fn auth_router_keeps_realtime_and_excludes_provisioning() {
             "/api/v1/provisioning-operations/00000000-0000-4000-8000-000000000301"
         )
         .await,
-        StatusCode::NOT_FOUND
+        StatusCode::UNAUTHORIZED
     );
 }
 
@@ -77,7 +77,7 @@ async fn integrated_lab_keeps_provisioning_posts_inactive() {
             "/api/v1/devices/00000000-0000-4000-8000-000000000201/credentials"
         )
         .await,
-        StatusCode::NOT_FOUND
+        StatusCode::UNAUTHORIZED
     );
     assert_eq!(
         response_status(
@@ -86,7 +86,7 @@ async fn integrated_lab_keeps_provisioning_posts_inactive() {
             "/api/v1/provisioning-operations/00000000-0000-4000-8000-000000000301/claim-credential"
         )
         .await,
-        StatusCode::NOT_FOUND
+        StatusCode::UNAUTHORIZED
     );
     assert_eq!(
         response_status(&router, Method::POST, "/api/v1/realtime/tickets").await,

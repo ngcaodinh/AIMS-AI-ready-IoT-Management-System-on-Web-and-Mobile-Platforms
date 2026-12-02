@@ -12,12 +12,14 @@ import platform_concurrency
 import schema_documentation as documentation
 import sql_source_documentation as source_documentation
 import publication_checks
+from concurrency_checks import SqlSession
 
 
 DATABASE = "iot_platform_lab"
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS = ROOT / "backend/migrations/platform"
 TEST_ROOT = ROOT / "backend/tests/database/platform"
+TEMPLATE_GUARD_MIGRATION_NAME = "0026_template_publication_guard.sql"
 SOURCE_NAMES = (
     "0001_identity.sql", "0002_devices.sql", "0003_automation.sql", "0004_events.sql",
     "0005_mobile.sql", "0006_integrations.sql", "0007_guards.sql",
@@ -34,6 +36,7 @@ SOURCE_NAMES = (
     "0023_provisioning_poll_metadata.sql",
     "0024_template_stream_defaults.sql",
     "0025_template_source_revision.sql",
+    TEMPLATE_GUARD_MIGRATION_NAME,
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (
@@ -57,6 +60,13 @@ WITH entries(entry) AS (
  WHERE relation.relnamespace='public'::regnamespace AND relation.relkind='v'
 )
 SELECT md5(coalesce(string_agg(entry,E'\\n' ORDER BY entry),'')) FROM entries;
+"""
+# pg_dump --no-owner áp cho các object khác; chuyển riêng guard sau khi nạp trigger/ACL.
+TEMPLATE_GUARD_OWNER_HANDOFF = """
+/* Chuyển owner riêng sau restore; CREATE chỉ tồn tại trong transaction restore. */
+GRANT CREATE ON SCHEMA public TO iot_template_guard_owner;
+ALTER FUNCTION public.enforce_template_published_child_insert() OWNER TO iot_template_guard_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_template_guard_owner;
 """
 EMPTY_GUARD = """
 /* Chỉ kiểm có hàng; không đọc/in verifier, token hoặc dữ liệu người dùng. */
@@ -104,16 +114,83 @@ def migration_identity(path):
     return "platform-" + path.stem.replace("_", "-"), hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def run_migration(path, check=True):
+    """Chạy một migration để DDL và ledger cùng transaction.
+    Input
+    Param: path — nguồn canonical do sources chọn.
+    Param: check — yêu cầu raise khi runner lỗi; tắt để kiểm SQLSTATE trong fixture.
+    Output: CompletedProcess và checksum của nguồn canonical.
+    """
+    version, checksum = migration_identity(path)
+    script = lab.migration_script(path.read_text(encoding="utf-8"), checksum, version)
+    result = lab.sql("\\set VERBOSITY verbose\n" + script, database=DATABASE, check=check,
+                     variables=(("migration_version", version), ("migration_checksum", checksum)))
+    return result, checksum
+
+
 # Mỗi version atomic với ledger, khóa chung với auth runner nhưng target DB cố định.
 def apply():
     """Output: trạng thái/hash từng migration. Side effects: áp forward DDL chưa có; drift fail."""
     results = {}
     for path in sources():
-        version, checksum = migration_identity(path)
-        script = lab.migration_script(path.read_text(encoding="utf-8"), checksum, version)
-        result = lab.sql(script, database=DATABASE, variables=(("migration_version", version), ("migration_checksum", checksum)))
+        result, checksum = run_migration(path)
         results[path.name] = {"status": result.stdout.strip(), "sha256": checksum}
     return results
+
+
+# Giữ role chưa commit để chứng minh bootstrap thứ hai chờ đúng khóa của runner.
+def verify_template_guard_bootstrap():
+    """Kiểm hai phiên cluster admin trên lab 0025 dùng một lần, chưa có guard owner.
+
+    Output: PASS khi cả hai bootstrap thành công và contender chờ khóa migration.
+    Side effects: tạo và giữ role đã duyệt cho lần áp 0026 tiếp theo.
+    Errors: RuntimeError khi baseline, khóa hoặc kết quả bootstrap không đúng.
+    """
+    role_sql = (lab.MIGRATION_ROOT / "lab/template_guard_role.sql").read_text(encoding="utf-8")
+    first = second = None
+    try:
+        first = SqlSession(lab.CONTAINER, lab.ADMIN, DATABASE, "READ COMMITTED")
+        # Chỉ chạy trên baseline 0025 chưa có role, để cả hai phiên đi qua đường bootstrap thật.
+        first.send("""SELECT to_regrole('iot_template_guard_owner') IS NULL
+            AND EXISTS (SELECT FROM migration_control.applied_migrations
+                        WHERE version = 'platform-0025-template-source-revision')
+            AND NOT EXISTS (SELECT FROM migration_control.applied_migrations
+                            WHERE version = 'platform-0026-template-publication-guard') AS baseline \\gset
+            \\echo GUARD_BASELINE :baseline""")
+        if first.wait_for("GUARD_BASELINE ") != "GUARD_BASELINE t":
+            raise RuntimeError("Expected a disposable 0025 lab without the guard owner")
+        second = SqlSession(lab.CONTAINER, lab.ADMIN, DATABASE, "READ COMMITTED")
+        first.send(role_sql + "\n\\echo GUARD_CREATED")
+        first.wait_for("GUARD_CREATED")
+        second.send(role_sql)
+        # Dùng chính phiên giữ khóa làm observer; PID lấy từ backend và đã chuyển sang int.
+        # Chờ tối đa 5 giây để còn dư thời gian trước lock_timeout 10 giây của SqlSession.
+        first.send(f"""DO $$
+        DECLARE deadline timestamptz := clock_timestamp() + interval '5 seconds';
+        BEGIN
+            WHILE NOT pg_backend_pid() = ANY(pg_blocking_pids({second.backend_pid})) LOOP
+                IF clock_timestamp() >= deadline THEN
+                    RAISE EXCEPTION 'Second guard bootstrap did not wait for the first';
+                END IF;
+                PERFORM pg_sleep(0.05);
+            END LOOP;
+        END $$;
+        SELECT coalesce((SELECT locktype = 'advisory' AND classid = 17001
+                                AND objid = 1 AND objsubid = 2 AND mode = 'ExclusiveLock'
+                         FROM pg_locks WHERE pid = {second.backend_pid} AND NOT granted), false)
+            AS waits_for_migration_lock \\gset
+        \\echo GUARD_WAIT :waits_for_migration_lock""")
+        waiter = first.wait_for("GUARD_WAIT ")
+        first_status, first_output = first.finish()
+        second_status, second_output = second.finish()
+        if waiter != "GUARD_WAIT t" or first_status or second_status:
+            raise RuntimeError(f"Concurrent guard bootstrap failed ({waiter}): {first_output}{second_output}")
+        return "PASS:concurrent_template_guard_bootstrap_from_0025"
+    finally:
+        if first is not None:
+            first.close()
+        if second is not None:
+            second.close()
 
 
 # Một file psql đầy đủ numbered migrations và ledger; rerun cùng checksum không tạo object lầnhai.
@@ -147,6 +224,10 @@ def verify_sql():
         role = lab.ADMIN if path.name == "0011_audit_ingestion.sql" else lab.MIGRATOR
         output = sql(prefix + path.read_text(encoding="utf-8") + "\nSET CONSTRAINTS ALL IMMEDIATE;\nROLLBACK;", role=role).stdout
         results.extend(line for line in output.splitlines() if line)
+    # Admin chỉ dựng fixture và đổi session authorization sang runtime; mọi quyền thử nghiệm rollback.
+    guard_test = (TEST_ROOT / "template_guard_acl.sql").read_text(encoding="utf-8")
+    output = sql(prefix + guard_test + "\nSET CONSTRAINTS ALL IMMEDIATE;\nROLLBACK;", role=lab.ADMIN).stdout
+    results.extend(line for line in output.splitlines() if line)
     lab.validate_sql_results(results)
     return results
 
@@ -294,6 +375,54 @@ DROP SCHEMA migration_control CASCADE;
 """
 
 
+def template_guard_catalog_check():
+    """Trả SQL kiểm owner, ACL và binding trên schema chính, dựng sạch và restore."""
+    return """
+DO $$
+DECLARE
+    guard_owner oid := 'iot_template_guard_owner'::regrole;
+    guard_function oid := 'public.enforce_template_published_child_insert()'::regprocedure;
+BEGIN
+    -- Kiểm trực tiếp pg_proc vì chức năng SECURITY DEFINER phụ thuộc chính xác vào owner.
+    IF NOT EXISTS (SELECT FROM pg_proc WHERE oid = guard_function AND proowner = guard_owner
+                   AND prosecdef AND proconfig = ARRAY['search_path=pg_catalog, pg_temp'])
+       OR (SELECT count(*) FROM pg_proc CROSS JOIN LATERAL aclexplode(proacl) AS acl
+           WHERE oid = guard_function) <> 1
+       OR NOT EXISTS (
+           SELECT FROM pg_proc CROSS JOIN LATERAL aclexplode(proacl) AS acl
+           WHERE oid = guard_function AND acl.grantee = guard_owner AND acl.grantor = guard_owner
+             AND acl.privilege_type = 'EXECUTE' AND NOT acl.is_grantable
+       )
+       OR (SELECT array_agg(tgrelid ORDER BY tgrelid) FROM pg_trigger WHERE tgfoid = guard_function)
+           IS DISTINCT FROM (SELECT array_agg(relation::oid ORDER BY relation::oid)
+             FROM unnest(ARRAY['public.datastream_definitions'::regclass,
+                               'public.datastream_enum_values'::regclass,
+                               'public.datastream_capabilities'::regclass]) AS relation)
+       OR EXISTS (SELECT FROM pg_trigger WHERE tgfoid = guard_function
+                  AND (tgname <> 'tr_published_child' OR tgtype <> 7 OR tgargs <> ''::bytea
+                       OR tgenabled <> 'O' OR tgisinternal OR tgqual IS NOT NULL)) THEN
+        RAISE EXCEPTION 'Template guard owner, ACL or trigger binding differs';
+    END IF;
+
+    -- Kiểm quyền ngoài SELECT và đường SET/EXECUTE của các lane ứng dụng/inspection.
+    IF NOT has_schema_privilege(guard_owner, 'public', 'USAGE')
+       OR has_schema_privilege(guard_owner, 'public', 'CREATE,USAGE WITH GRANT OPTION')
+       OR has_table_privilege(guard_owner, 'public.template_versions',
+                              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+       OR has_any_column_privilege(guard_owner, 'public.template_versions',
+                                   'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
+       OR EXISTS (
+           SELECT FROM pg_roles WHERE rolname IN ('iot_runtime', 'iot_dbeaver_reader', 'iot_repository_probe')
+             AND (has_function_privilege(oid, guard_function, 'EXECUTE')
+                  OR pg_has_role(oid, guard_owner, 'MEMBER'))
+       )
+       OR pg_has_role('iot_migrator', guard_owner, 'USAGE') THEN
+        RAISE EXCEPTION 'Template guard effective authority differs';
+    END IF;
+END $$;
+""" + template_guard_assertion("template_guard_parent_acl")
+
+
 # Kiểm clean DDL cùng DB, không lưu reset vì transaction rollback cả schema/data/ACL.
 def verify_clean_schema(expected_fingerprint, inspection_policy=""):
     """Input
@@ -305,11 +434,25 @@ def verify_clean_schema(expected_fingerprint, inspection_policy=""):
     script += (ROOT / "backend/migrations/runner/ledger.sql").read_text(encoding="utf-8")
     for path in sources():
         script += path.read_text(encoding="utf-8") + "\n"
-    script += inspection_policy
+    script += inspection_policy + template_guard_catalog_check()
     output = sql(script + FINGERPRINT + "\nROLLBACK;").stdout.strip()
     if output != expected_fingerprint:
         raise RuntimeError(f"Clean DDL fingerprint differs: {output} vs {expected_fingerprint}")
     return "PASS:clean_ddl_same_database_rollback"
+
+
+def template_guard_assertion(block_name):
+    """Trích assertion 0026 để kiểm cùng chính sách khi apply, restore và đối chiếu catalog.
+    Input
+    Param: block_name — tên dollar quote cố định của khối assertion trong migration.
+    Output: SQL có thể chạy trong transaction. Errors: RuntimeError nếu thiếu khối nguồn.
+    """
+    migration = (MIGRATIONS / TEMPLATE_GUARD_MIGRATION_NAME).read_text(encoding="utf-8")
+    tag = re.escape(f"${block_name}$")
+    match = re.search(rf"(?ms)^DO {tag}\n.*?^END {tag};$", migration)
+    if not match:
+        raise RuntimeError(f"Template guard assertion missing from migration: {block_name}")
+    return match[0] + "\n"
 
 
 # Dump chỉ schema/ACL; không account/hash/ciphertext hoặc ledger rows thật đi vào artifact.
@@ -319,7 +462,20 @@ def snapshot_sql():
                           "-d", DATABASE, "--schema-only", "--no-owner", "--schema=public", "--schema=migration_control").stdout
     # pg_dump bỏ ACL mặc định của public; dựng schema mới phải khôi phục USAGE giống initdb.
     snapshot = snapshot.replace("CREATE SCHEMA public;", "CREATE SCHEMA IF NOT EXISTS public AUTHORIZATION pg_database_owner;")
-    return snapshot + "\n/* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */\nGRANT USAGE ON SCHEMA public TO PUBLIC;\n"
+    # Giữ chú thích nguồn cho index 0025 và guard mới vì pg_dump bỏ comment ngoài catalog.
+    snapshot = snapshot.replace(
+        "CREATE UNIQUE INDEX ux_template_versions_source_revision ",
+        "-- Một revision đã biết chỉ xuất bản một lần trong mỗi workspace và family.\n"
+        "CREATE UNIQUE INDEX ux_template_versions_source_revision ",
+    ).replace(
+        "CREATE FUNCTION public.enforce_template_published_child_insert()",
+        "-- Kiểm marker của đúng workspace/version trước khi chấp nhận child trong cùng transaction.\n"
+        "CREATE FUNCTION public.enforce_template_published_child_insert()",
+    )
+    return (snapshot + "\n/* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */\n"
+            "GRANT USAGE ON SCHEMA public TO PUBLIC;\n" + TEMPLATE_GUARD_OWNER_HANDOFF
+            + template_guard_assertion("template_guard_function_acl") + "\n"
+            + template_guard_assertion("template_guard_parent_acl"))
 
 
 # Restore metadata kiểm cùng DB trống trong transaction, rollback khôi phục ledger và schema gốc.
@@ -331,10 +487,137 @@ def verify_snapshot(snapshot, expected_fingerprint):
     """
     # Public do pg_database_owner sở hữu như initdb; no-owner không được làm khác ACL grantor.
     restore = snapshot.replace("CREATE SCHEMA public;", "CREATE SCHEMA public AUTHORIZATION pg_database_owner;")
-    output = sql(temporary_schema_prefix() + restore + FINGERPRINT + "\nROLLBACK;").stdout.strip()
+    output = sql(temporary_schema_prefix() + restore + template_guard_catalog_check() + FINGERPRINT + "\nROLLBACK;").stdout.strip()
     if output != expected_fingerprint:
         raise RuntimeError(f"Snapshot restore fingerprint differs: {output} vs {expected_fingerprint}")
     return "PASS:snapshot_restore_same_database_rollback"
+
+
+# So cả nội dung ledger để rollback không thể thay một version bằng version khác.
+LEDGER_CONTENTS = """
+SELECT version, checksum, applied_at FROM migration_control.applied_migrations ORDER BY version;
+"""
+
+
+def verify_snapshot_default_acl_drift(snapshot):
+    """Kiểm snapshot tự từ chối default EXECUTE ACL ngoài owner.
+    Input
+    Param: snapshot — SQL schema-only đã sinh, giữ nguyên assertion cuối file.
+    Output: PASS khi lỗi P0001 và schema, ledger gốc vẫn nguyên vẹn.
+    """
+    # Dùng role đọc có sẵn để kiểm cả grant ngoài các lane mà verifier biết tên.
+    drift = "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO pg_read_all_data;\n"
+    baseline = sql(FINGERPRINT + LEDGER_CONTENTS).stdout
+    result = sql("\\set VERBOSITY verbose\n" + temporary_schema_prefix() + drift
+                 + snapshot + "\nROLLBACK;", check=False)
+    if (result.returncode != 3
+            or not re.search(r"ERROR:\s+P0001:\s+Template publication guard has unexpected privileges", result.stderr)
+            or sql(FINGERPRINT + LEDGER_CONTENTS).stdout != baseline):
+        raise RuntimeError("Snapshot default function ACL drift did not roll back schema and ledger")
+    return "PASS:snapshot_default_function_acl_drift_rolls_back"
+
+
+def verify_snapshot_parent_acl_drift():
+    """Chạy file snapshot bằng psql trên lab rỗng đã bootstrap để kiểm rollback độc lập.
+    Output: PASS khi lỗi P0001 giữ nguyên catalog, ledger vắng mặt và default ACL đã commit.
+    Errors: RuntimeError nếu đích không rỗng hoặc snapshot không từ chối quyền SELECT rộng.
+    """
+    # Xác minh đích trống trước khi cài fixture có hiệu lực qua connection riêng.
+    ready = sql("""
+SELECT to_regnamespace('migration_control') IS NULL
+   AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace)
+   AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace = 'public'::regnamespace)
+   AND NOT has_schema_privilege('iot_template_guard_owner', 'public', 'CREATE');
+""").stdout.strip()
+    if ready != "t":
+        raise RuntimeError("Expected a bootstrapped empty platform lab for standalone restore")
+
+    # Lưu cả ACL mặc định độc lập với catalog được tạo trong transaction restore.
+    default_acl = """
+SELECT defaclrole, defaclnamespace, defaclobjtype, defaclacl FROM pg_default_acl
+ORDER BY defaclrole, defaclnamespace, defaclobjtype;
+"""
+    catalog = """
+SELECT nspname, nspowner, nspacl FROM pg_namespace ORDER BY nspname;
+SELECT oid, relname, relnamespace, relkind FROM pg_class ORDER BY oid;
+SELECT oid, proname, pronamespace FROM pg_proc ORDER BY oid;
+SELECT extname, extversion FROM pg_extension ORDER BY extname;
+""" + default_acl
+    baseline = sql(catalog).stdout
+    public_default_select = """
+SELECT EXISTS (
+    SELECT FROM pg_default_acl CROSS JOIN LATERAL aclexplode(defaclacl) AS acl
+    WHERE defaclrole = 'iot_migrator'::regrole AND defaclnamespace = 0 AND defaclobjtype = 'r'
+      AND acl.grantee = 0 AND acl.privilege_type = 'SELECT'
+);
+"""
+    if sql(public_default_select).stdout.strip() != "f":
+        raise RuntimeError("Expected no existing global PUBLIC table SELECT default")
+
+    # Thư mục do postgres sở hữu để dọn được file Docker chép vào sau khi chạy restore thật.
+    directory = lab.docker("exec", lab.CONTAINER, "mktemp", "-d", "/tmp/iot-platform-restore.XXXXXXXXXX").stdout.strip()
+    if not re.fullmatch(r"/tmp/iot-platform-restore\.[A-Za-z0-9]{10}", directory):
+        raise RuntimeError("Unexpected standalone restore fixture directory")
+    target = directory + "/schema.sql"
+    try:
+        lab.docker("cp", str(MIGRATIONS / "schema.sql"), f"{lab.CONTAINER}:{target}")
+        sql("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;")
+        try:
+            if sql(public_default_select).stdout.strip() != "t":
+                raise RuntimeError("PUBLIC table SELECT default fixture was not installed")
+            drifted_baseline = sql(catalog).stdout
+            result = lab.docker("exec", lab.CONTAINER, "psql", "-X", "-q", "-w",
+                                "--single-transaction", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+                                "-h", "/tmp", "-U", lab.MIGRATOR, "-d", DATABASE, "-f", target, check=False)
+            if (result.returncode != 3
+                    or not re.search(r"ERROR:\s+P0001:\s+Template publication guard has unexpected readable parent columns",
+                                     result.stderr)
+                    or sql(catalog).stdout != drifted_baseline):
+                raise RuntimeError("Standalone restore did not roll back for PUBLIC table SELECT default ACL drift")
+        finally:
+            sql("ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM PUBLIC;")
+    finally:
+        lab.docker("exec", lab.CONTAINER, "rm", "-f", target)
+        lab.docker("exec", lab.CONTAINER, "rmdir", directory)
+    if sql(catalog).stdout != baseline:
+        raise RuntimeError("Empty lab catalog or defaults differ after removing the PUBLIC SELECT fixture")
+    return "PASS:standalone_snapshot_parent_acl_drift_rolls_back"
+
+
+def verify_template_guard_upgrade_drift():
+    """Chạy runner 0026 trên lab dùng một lần ở 0025 với một cột SELECT kế thừa từ PUBLIC.
+    Output: PASS khi schema, ACL và ledger ở 0025 được giữ nguyên.
+    Errors: RuntimeError nếu lab sai baseline hoặc runner không từ chối drift.
+    """
+    sql("BEGIN;\n" + EMPTY_GUARD + "\nROLLBACK;")
+    # Cột name ở ngoài allowlist và chưa có quyền hiệu lực trước khi dựng fixture.
+    ready = sql("""
+SELECT EXISTS (SELECT FROM migration_control.applied_migrations
+               WHERE version = 'platform-0025-template-source-revision')
+   AND NOT EXISTS (SELECT FROM migration_control.applied_migrations
+                   WHERE version = 'platform-0026-template-publication-guard')
+   AND to_regprocedure('public.enforce_template_published_child_insert()') IS NULL
+   AND NOT has_column_privilege('iot_template_guard_owner', 'public.template_versions', 'name', 'SELECT');
+""").stdout.strip()
+    if ready != "t":
+        raise RuntimeError("Expected a disposable 0025 lab with an ungranted name column")
+
+    baseline = sql(FINGERPRINT + LEDGER_CONTENTS).stdout
+    # Grant được commit cho phiên runner khác thấy drift; luôn thu hồi sau khi kiểm.
+    sql("GRANT SELECT (name) ON public.template_versions TO PUBLIC;")
+    try:
+        drifted_baseline = sql(FINGERPRINT + LEDGER_CONTENTS).stdout
+        result, _ = run_migration(MIGRATIONS / TEMPLATE_GUARD_MIGRATION_NAME, check=False)
+        if (result.returncode != 3
+                or not re.search(r"ERROR:\s+P0001:\s+Template publication guard has unexpected readable parent columns",
+                                 result.stderr)
+                or sql(FINGERPRINT + LEDGER_CONTENTS).stdout != drifted_baseline):
+            raise RuntimeError("0026 did not roll back DDL and ledger for inherited parent column ACL drift")
+    finally:
+        sql("REVOKE SELECT (name) ON public.template_versions FROM PUBLIC;")
+    if sql(FINGERPRINT + LEDGER_CONTENTS).stdout != baseline:
+        raise RuntimeError("0025 schema or ledger differs after removing the PUBLIC ACL fixture")
+    return "PASS:template_guard_inherited_column_acl_drift_rolls_back"
 
 
 # Chứng minh runner fail drift và rollback toàn DDL+ledger khi SQL lỗi, không thay checksum thật.
@@ -397,9 +680,20 @@ def main():
     Errors: dừng ngay khi identity, dữ liệu, checksum, constraint hoặc restore không khớp.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("apply", "verify", "status"), nargs="?", default="verify")
+    parser.add_argument("action", choices=("apply", "verify", "status", "verify-template-guard-bootstrap",
+                                           "verify-template-guard-upgrade-drift", "verify-snapshot-parent-acl-drift"),
+                        nargs="?", default="verify")
     action = parser.parse_args().action
     lab.inspect_lab()
+    if action == "verify-template-guard-bootstrap":
+        print(verify_template_guard_bootstrap())
+        return
+    if action == "verify-template-guard-upgrade-drift":
+        print(verify_template_guard_upgrade_drift())
+        return
+    if action == "verify-snapshot-parent-acl-drift":
+        print(verify_snapshot_parent_acl_drift())
+        return
     if action == "status":
         print(json.dumps(schema_manifest(), ensure_ascii=True))
         return
@@ -417,13 +711,16 @@ def main():
     fingerprint = sql(FINGERPRINT).stdout.strip()
     manifest = schema_manifest()
     documentation_coverage = documentation.verify_native_comments(sql, manifest)
+    sql(template_guard_catalog_check())
     checks = verify_sql() + verify_runner() + verify_permissions()
+    checks.append("PASS:template_guard_owner_acl_and_bindings")
     checks.append("PASS:all_native_table_view_and_column_comments_match_dictionary")
     checks += platform_concurrency.verify(sql, (TEST_ROOT / "fixture.sql").read_text(encoding="utf-8"))
     checks += publication_checks.verify(sql)
     checks.append(verify_clean_schema(fingerprint,inspection_policy))
     snapshot = source_documentation.annotate_tables(documentation.annotate_snapshot(snapshot_sql(), manifest), manifest)
     checks.append(verify_snapshot(snapshot, fingerprint))
+    checks.append(verify_snapshot_default_acl_drift(snapshot))
     # Kiểm chính file tổng hợp trên engine bằng re-run ledger, không chỉ nối text rồi giao.
     bundle_result = sql(bundle).stdout
     if bundle_result.count("ALREADY_APPLIED") != len(SOURCE_NAMES):

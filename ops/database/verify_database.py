@@ -225,6 +225,11 @@ def bootstrap_database(database):
     validate_database_name(database)
     docker("exec", "-i", CONTAINER, "psql", "-X", "-q", "-w", "-v", "ON_ERROR_STOP=1", "--set", f"lab_database={database}", "-h", "/tmp", "-U", ADMIN, "-d", "postgres", input_text=(MIGRATION_ROOT / "lab/bootstrap.sql").read_text(encoding="utf-8"))
 
+    # Chỉ cluster admin của đích platform cố định được chuẩn bị owner cho guard.
+    if database == "iot_platform_lab":
+        role_sql = (MIGRATION_ROOT / "lab/template_guard_role.sql").read_text(encoding="utf-8")
+        sql(role_sql, role=ADMIN, database=database)
+
 
 # Evidence phải fail nếu còn GAP hoặc tên ca trùng, không xuất báo cáo thành công giả.
 def validate_sql_results(results):

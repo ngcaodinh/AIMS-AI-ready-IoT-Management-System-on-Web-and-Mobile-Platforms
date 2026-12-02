@@ -11765,7 +11765,7 @@
     }
   ],
   "trigger_count": 271,
-  "function_count": 40,
+  "function_count": 41,
   "internal_tables": [
     {
       "name": "applied_migrations",

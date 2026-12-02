@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlencode
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from uuid import UUID, uuid4
 
 import run_local as launcher
@@ -31,6 +32,13 @@ DATABASE = launcher.DATABASE
 RUN_LABEL = 'com.iot.integrated-lab-run'
 CONTAINER_PREFIX = 'iot-integrated-lab-'
 FIXTURE_CONTENT_DIGEST = 'a71f5eb9a300535bdea7b8261896ae285f9117dc69e6725707ff5d8398dbc591'
+CARGO_SHARED_CACHE_ENV = 'AIMS_SHARED_CARGO_TARGET_DIR'
+CARGO_SHARED_CACHE_ROOT = PureWindowsPath('C:/ao-cargo-target')
+CARGO_TARGET = 'x86_64-pc-windows-gnu'
+INTEGRATED_CARGO_BUILD = (
+    'build', '--bin', 'auth-lab', '--features', 'http-server,integrated-lab',
+    '--target', CARGO_TARGET, '--locked', '--offline',
+)
 # Cổng và deadline của smoke browser được cố định để khớp Vite proxy và giới hạn QA.
 PICKER_WEB_PORT = 5173
 PICKER_CHILD_TIMEOUT_SECONDS = 120
@@ -573,6 +581,132 @@ def _revoke_integrated_role(run_id):
     return launcher.repository.owns_probe(run_id)
 
 
+def cargo_checkout_identity(checkout_root=ROOT):
+    """Tạo danh tính ổn định theo đường dẫn checkout để tách cache giữa các worktree.
+
+    Input
+    Param: checkout_root — thư mục repository cần nhận diện.
+    Output: SHA-256 của đường dẫn tuyệt đối đã chuẩn hóa theo quy tắc Windows.
+    """
+    resolved = Path(checkout_root).resolve(strict=True)
+    if not resolved.is_dir():
+        raise RuntimeError('INTEGRATED_LAB_CARGO_CHECKOUT_PATH')
+    normalized = os.path.normcase(str(resolved))
+    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
+
+
+def shared_cargo_target_path(configured_root, checkout_root=ROOT):
+    """Chỉ nhận cache Windows đã duyệt và tạo target con riêng cho checkout hiện tại.
+
+    Input
+    Param: configured_root — giá trị opt-in lấy từ biến môi trường của launcher.
+    Param: checkout_root — repository dùng làm danh tính độc lập của Cargo.
+    Output: đường dẫn target riêng của checkout hoặc None khi opt-in vắng mặt.
+    Errors: RuntimeError nếu máy không phải Windows hoặc đường dẫn không đúng allowlist.
+    """
+    if configured_root is None:
+        return None
+    if (os.name != 'nt'
+            or PureWindowsPath(configured_root) != CARGO_SHARED_CACHE_ROOT):
+        raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
+    return Path(str(CARGO_SHARED_CACHE_ROOT)) / cargo_checkout_identity(checkout_root)
+
+
+def assert_no_reparse_components(path):
+    """Từ chối đường dẫn đi qua symlink hoặc reparse point trước khi ghi/đọc cache.
+
+    Input
+    Param: path — đường dẫn tuyệt đối cần kiểm tra từng thành phần tồn tại.
+    Errors: RuntimeError nếu đường dẫn tương đối hoặc có thành phần reparse.
+    """
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
+    current = Path(candidate.anchor)
+    # Cờ Windows này nhận diện junction/symlink dù tên path trông như thư mục thường.
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    for component in candidate.parts[1:]:
+        current /= component
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            continue
+        if current.is_symlink() or getattr(metadata, 'st_file_attributes', 0) & reparse_flag:
+            raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_REPARSE')
+
+
+def prepare_shared_cargo_target(target_dir):
+    """Tạo duy nhất thư mục checkout nằm dưới cache allowlist sau khi kiểm tra reparse.
+
+    Input
+    Param: target_dir — target đã suy ra từ root cố định và SHA-256 checkout.
+    Output: thư mục target chia sẻ đã được kiểm tra trước và sau khi tạo.
+    Errors: RuntimeError nếu target không thuộc namespace đã duyệt hoặc là reparse point.
+    Side effects: tạo thư mục cache nếu thiếu; không xóa hay dọn nội dung cache.
+    """
+    target = Path(target_dir)
+    cache_root = Path(str(CARGO_SHARED_CACHE_ROOT))
+    if target.parent != cache_root or not re.fullmatch(r'[0-9a-f]{64}', target.name):
+        raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
+    assert_no_reparse_components(target)
+    target.mkdir(parents=True, exist_ok=True)
+    assert_no_reparse_components(target)
+    if not target.is_dir():
+        raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
+    return target
+
+
+def cargo_lock_sha256(backend_root=ROOT / 'backend'):
+    """Tính fingerprint lockfile của đúng checkout để receipt gắn với source đã build.
+
+    Input
+    Param: backend_root — thư mục backend chứa Cargo.lock hiện hành.
+    Output: SHA-256 của Cargo.lock.
+    """
+    with (Path(backend_root) / 'Cargo.lock').open('rb') as lockfile:
+        return hashlib.file_digest(lockfile, 'sha256').hexdigest()
+
+
+def auth_lab_binary_path(target_dir):
+    """Dựng đường dẫn duy nhất của auth-lab cho target GNU đã pin.
+
+    Input
+    Param: target_dir — CARGO_TARGET_DIR được launcher chọn.
+    Output: đường dẫn auth-lab.exe dưới target GNU/debug.
+    """
+    return Path(target_dir) / CARGO_TARGET / 'debug' / 'auth-lab.exe'
+
+
+def auth_lab_binary_sha256(target_dir):
+    """Hash đúng auth-lab.exe sau khi từ chối reparse path và kiểm tra file tồn tại.
+
+    Input
+    Param: target_dir — CARGO_TARGET_DIR chứa kết quả build của checkout hiện tại.
+    Output: SHA-256 của binary auth-lab GNU vừa được Cargo xác nhận.
+    Errors: RuntimeError nếu executable thiếu hoặc đường dẫn đi qua reparse point.
+    """
+    binary = auth_lab_binary_path(target_dir)
+    assert_no_reparse_components(binary)
+    if not binary.is_file():
+        raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY')
+    with binary.open('rb') as built:
+        return hashlib.file_digest(built, 'sha256').hexdigest()
+
+
+def validate_auth_lab_binary(binary, target_dir, expected_digest):
+    """Xác nhận path/hash không đổi ngay trước khi trao executable cho launcher.
+
+    Input
+    Param: binary — path Cargo build trả về.
+    Param: target_dir — CARGO_TARGET_DIR được chọn cho checkout.
+    Param: expected_digest — SHA-256 đã ghi nhận ngay sau build.
+    Errors: RuntimeError nếu path khác binary GNU dự kiến hoặc bytes đã đổi.
+    """
+    if (Path(binary) != auth_lab_binary_path(target_dir)
+            or auth_lab_binary_sha256(target_dir) != expected_digest):
+        raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY_CHANGED')
+
+
 def integrated_build_environment(target_dir):
     """Dựng env Cargo có allowlist, không chuyển tiếp biến môi trường ambient.
 
@@ -688,35 +822,53 @@ def run_device_detail_path_smoke(target_dir, config, fixture_evidence):
 
 
 def build_integrated_binary(target_dir):
-    """Build feature opt-in bằng Cargo offline và env giới hạn, tách khỏi target IAM.
+    """Build auth-lab offline rồi trả path/hash khớp source lock và checkout hiện tại.
 
-    Param: target_dir — Cargo cache disposable riêng cho runner.
-    Output: binary auth-lab exact path đã kiểm tra.
-    Errors: lỗi cố định nếu compiler, linker hoặc binary không đạt.
-    Side effects: ghi build output chỉ vào target_dir.
+    Input
+    Param: target_dir — Cargo target của phiên hoặc cache riêng checkout đã duyệt.
+    Output: đường dẫn binary GNU và metadata build đã lọc, gồm hash executable/lockfile.
+    Errors: lỗi cố định nếu compiler, linker, source lock hoặc binary không đạt.
+    Side effects: ghi build output chỉ vào CARGO_TARGET_DIR đã chọn.
     """
     environment = integrated_build_environment(target_dir)
     cargo_home = Path(environment['CARGO_HOME'])
     cargo = cargo_home / 'bin' / 'cargo.exe'
     if not cargo.is_file():
         raise RuntimeError('INTEGRATED_LAB_CARGO_TOOLCHAIN')
+    lock_digest = cargo_lock_sha256()
     result = subprocess.run(
-        [str(cargo), 'build', '--bin', 'auth-lab', '--features', 'http-server,integrated-lab',
-         '--locked', '--offline'],
+        [str(cargo), *INTEGRATED_CARGO_BUILD],
         cwd=ROOT / 'backend', env=environment,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         timeout=300,
     )
     if result.returncode:
         raise RuntimeError('INTEGRATED_LAB_BACKEND_BUILD')
-    binary = Path(target_dir) / 'x86_64-pc-windows-gnu/debug/auth-lab.exe'
-    if not binary.is_file():
-        raise RuntimeError('INTEGRATED_LAB_BACKEND_BINARY')
-    return binary
+    if cargo_lock_sha256() != lock_digest:
+        raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE_CHANGED')
+    target = Path(environment['CARGO_TARGET_DIR'])
+    binary = auth_lab_binary_path(target)
+    binary_digest = auth_lab_binary_sha256(target)
+    identity = {
+        'checkoutId': cargo_checkout_identity(ROOT),
+        'cargoLockSha256': lock_digest,
+        'cargoTarget': CARGO_TARGET,
+        'binaryPath': binary.relative_to(target).as_posix(),
+        'binarySha256': binary_digest,
+    }
+    return binary, identity
 
 
 def integrated_build_target():
-    """Tạo hoặc lấy Cargo cache riêng theo session và checkout, ngoài source tree."""
+    """Chọn target mặc định cũ hoặc target chia sẻ đã cô lập theo checkout.
+
+    Output: Cargo target ngoài source tree; target chia sẻ không thuộc cleanup của run.
+    Side effects: chỉ tạo thư mục cache khi opt-in hợp lệ được bật.
+    """
+    shared_target = shared_cargo_target_path(os.environ.get(CARGO_SHARED_CACHE_ENV), ROOT)
+    if shared_target is not None:
+        # Cache bền vững nằm ngoài custody của database run và không bao giờ bị xóa tại đây.
+        return prepare_shared_cargo_target(shared_target)
     session_id = os.environ.get('AO_SESSION_ID', 'local')
     if not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', session_id):
         session_id = 'local'
@@ -1960,7 +2112,9 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     acceptance_evidence = None
     with nullcontext(integrated_build_target()) as target_dir:
         print('INTEGRATED_LAB_STAGE_OFFLINE_BUILD', flush=True)
-        binary = build_integrated_binary(target_dir)
+        binary, build_identity = build_integrated_binary(target_dir)
+        print('INTEGRATED_LAB_BUILD_IDENTITY '
+              + json.dumps(build_identity, separators=(',', ':')), flush=True)
         print('INTEGRATED_LAB_STAGE_DISPOSABLE_POSTGRES', flush=True)
         with disposable_database(run_id, custody) as database:
             backend = None
@@ -2012,6 +2166,9 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     'denialSmoke': denial_smoke,
                 }
                 print('INTEGRATED_LAB_STAGE_BACKEND_START', flush=True)
+                if cargo_lock_sha256() != build_identity['cargoLockSha256']:
+                    raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE_CHANGED')
+                validate_auth_lab_binary(binary, target_dir, build_identity['binarySha256'])
                 role_attestation = {}
                 denial_acl_attestation = {} if denial_smoke else None
                 if denial_smoke:

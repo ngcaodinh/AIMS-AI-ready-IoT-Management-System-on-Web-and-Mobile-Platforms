@@ -8,9 +8,10 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
 from repository_probe_database import DATABASE, ROLE, ProbeDatabase
@@ -20,6 +21,8 @@ from repository_probe_runtime import IMAGE, Bridge, DatabaseContainer, Docker, P
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = 'x86_64-pc-windows-gnu'
 BUILD = ('build', '--locked', '--offline', '--features', 'repository-probe', '--bin', 'repository-probe')
+CARGO_SHARED_CACHE_ENV = 'AIMS_SHARED_CARGO_TARGET_DIR'
+CARGO_SHARED_CACHE_ROOT = PureWindowsPath('C:/ao-cargo-target')
 TEMPLATE_CHECKS = (
     'PASS: normalized template create/read and two-pool publish CAS commit one complete version and audit',
     'PASS: direct template-version reads deny USER without an assigned device instead of granting tenant-wide schema access',
@@ -75,6 +78,163 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def cargo_checkout_identity(checkout_root=ROOT):
+    """Tạo danh tính SHA-256 theo đường dẫn checkout đã chuẩn hóa trên Windows.
+
+    Input
+    Param: checkout_root — thư mục repository chứa backend cần build.
+    Output: SHA-256 ổn định dùng để tách target của các checkout.
+    """
+    resolved = Path(checkout_root).resolve(strict=True)
+    if not resolved.is_dir():
+        raise ProbeError('CARGO_CHECKOUT_PATH')
+    normalized = os.path.normcase(str(resolved))
+    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
+
+
+def shared_cargo_target_path(configured_root, checkout_root=ROOT):
+    """Chỉ nhận root cache đã duyệt và trả target con riêng của checkout hiện hành.
+
+    Input
+    Param: configured_root — giá trị opt-in từ môi trường parent.
+    Param: checkout_root — root dùng làm identity của target Cargo.
+    Output: target chia sẻ đã định danh hoặc None nếu opt-in chưa bật.
+    Errors: ProbeError nếu platform hoặc đường dẫn không khớp allowlist.
+    """
+    if configured_root is None:
+        return None
+    if (os.name != 'nt'
+            or PureWindowsPath(configured_root) != CARGO_SHARED_CACHE_ROOT):
+        raise ProbeError('SHARED_CARGO_CACHE_PATH')
+    return Path(str(CARGO_SHARED_CACHE_ROOT)) / cargo_checkout_identity(checkout_root)
+
+
+def assert_no_reparse_components(path):
+    """Từ chối symlink/junction trên mọi thành phần tồn tại của target cache.
+
+    Input
+    Param: path — đường dẫn tuyệt đối được kiểm tra trước khi Cargo đọc hoặc ghi.
+    Errors: ProbeError nếu path tương đối hoặc chứa thành phần reparse.
+    """
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise ProbeError('SHARED_CARGO_CACHE_PATH')
+    current = Path(candidate.anchor)
+    # Cờ 0x400 là FILE_ATTRIBUTE_REPARSE_POINT trên Windows, gồm cả junction.
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    for component in candidate.parts[1:]:
+        current /= component
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            continue
+        if current.is_symlink() or getattr(metadata, 'st_file_attributes', 0) & reparse_flag:
+            raise ProbeError('SHARED_CARGO_CACHE_REPARSE')
+
+
+def prepare_shared_cargo_target(target_dir):
+    """Tạo target con đã allowlist sau kiểm tra reparse trước và sau khi tạo.
+
+    Input
+    Param: target_dir — child path được suy ra từ root cố định và checkout identity.
+    Output: thư mục target chia sẻ sẵn sàng cho Cargo.
+    Errors: ProbeError nếu path không nằm đúng namespace hoặc có reparse point.
+    Side effects: tạo cache nếu thiếu; runner không xóa nội dung cache này.
+    """
+    target = Path(target_dir)
+    cache_root = Path(str(CARGO_SHARED_CACHE_ROOT))
+    if target.parent != cache_root or not re.fullmatch(r'[0-9a-f]{64}', target.name):
+        raise ProbeError('SHARED_CARGO_CACHE_PATH')
+    assert_no_reparse_components(target)
+    target.mkdir(parents=True, exist_ok=True)
+    assert_no_reparse_components(target)
+    if not target.is_dir():
+        raise ProbeError('SHARED_CARGO_CACHE_PATH')
+    return target
+
+
+def cargo_target_directory(run_directory, shared_target):
+    """Giữ target per-run mặc định hoặc trả target chia sẻ đã phân vùng.
+
+    Input
+    Param: run_directory — thư mục temp do probe sở hữu.
+    Param: shared_target — target allowlist hoặc None khi chạy mặc định.
+    Output: target directory sẽ được truyền tường minh vào Cargo.
+    """
+    return Path(shared_target) if shared_target is not None else Path(run_directory) / 'target'
+
+
+def cargo_build_environment(target_dir, run_directory, system_root, linker, cargo_home, rustup_home):
+    """Tạo child environment allowlist và buộc Cargo chỉ dùng một build job.
+
+    Input
+    Param: target_dir — output Cargo đã chọn cho run hoặc checkout cache.
+    Param: run_directory — TEMP/TMP và Docker config riêng của probe.
+    Param: system_root — Windows runtime cần để mở công cụ.
+    Param: linker — GCC UCRT đã pin trong backend toolchain.
+    Param: cargo_home — toolchain Cargo đã kiểm tra trước khi gọi.
+    Param: rustup_home — Rustup home cần resolve toolchain đã pin.
+    Output: biến môi trường duy nhất được cấp cho Cargo, Docker và binary con.
+    """
+    return {
+        'SystemRoot': str(system_root), 'TEMP': str(run_directory), 'TMP': str(run_directory),
+        'PATH': os.pathsep.join(map(str, (linker, Path(system_root) / 'System32', system_root))),
+        'CARGO_HOME': str(cargo_home), 'RUSTUP_HOME': str(rustup_home),
+        'CARGO_TARGET_DIR': str(target_dir), 'CARGO_BUILD_JOBS': '1', 'CARGO_NET_OFFLINE': 'true',
+    }
+
+
+def repository_probe_binary_path(target_dir):
+    """Dựng path đúng của repository-probe cho target Windows GNU đã pin.
+
+    Input
+    Param: target_dir — CARGO_TARGET_DIR được runner chọn.
+    Output: executable repository-probe.exe trong thư mục GNU/debug.
+    """
+    return Path(target_dir) / TARGET / 'debug' / 'repository-probe.exe'
+
+
+def repository_probe_binary_sha256(target_dir):
+    """Hash executable đúng sau khi kiểm tra path không qua symlink/reparse.
+
+    Input
+    Param: target_dir — CARGO_TARGET_DIR chứa artifact của checkout hiện tại.
+    Output: SHA-256 của repository-probe.exe.
+    Errors: ProbeError nếu artifact thiếu hoặc path có reparse point.
+    """
+    binary = repository_probe_binary_path(target_dir)
+    assert_no_reparse_components(binary)
+    if not binary.is_file():
+        raise ProbeError('PROBE_BUILD_FAILED')
+    with binary.open('rb') as built:
+        return hashlib.file_digest(built, 'sha256').hexdigest()
+
+
+def validate_repository_probe_binary(binary, target_dir, expected_digest):
+    """Kiểm tra path/hash được build vẫn giữ nguyên ngay trước khi spawn probe.
+
+    Input
+    Param: binary — executable do build_binary trả về.
+    Param: target_dir — CARGO_TARGET_DIR của run hoặc checkout cache.
+    Param: expected_digest — SHA-256 được lưu trong receipt sau build.
+    Errors: ProbeError nếu path hoặc nội dung khác artifact GNU đã xác nhận.
+    """
+    if (Path(binary) != repository_probe_binary_path(target_dir)
+            or repository_probe_binary_sha256(target_dir) != expected_digest):
+        raise ProbeError('PROBE_BINARY_CHANGED')
+
+
+def cargo_lock_sha256(backend_root=ROOT / 'backend'):
+    """Fingerprint Cargo.lock của backend để receipt chứng minh source lock đã dùng.
+
+    Input
+    Param: backend_root — backend checkout chứa Cargo.lock.
+    Output: SHA-256 của Cargo.lock hiện tại.
+    """
+    with (Path(backend_root) / 'Cargo.lock').open('rb') as lockfile:
+        return hashlib.file_digest(lockfile, 'sha256').hexdigest()
+
+
 # Config tổng hợp đúng wire contract, password/key chỉ tồn tại trong bộ nhớ và private stdin.
 def new_fixture():
     """Output: run UUID, config probe (private) và hai workspace UUID synthetic."""
@@ -91,7 +251,7 @@ def new_fixture():
 # Chỉ chạy target Windows GNU pin bởi backend; toolchain/probe không kế thừa env ứng dụng.
 def tool_environment(directory):
     """Input
-    Param: directory — run directory chứa build target riêng và config Docker rỗng.
+    Param: directory — run directory chứa TEMP/Docker config và target mặc định.
     Output: env allowlist cùng đường dẫn tuyệt đối Docker/Cargo.
     Errors: thiếu prerequisite thì không tạo cluster hoặc mở port.
     """
@@ -105,25 +265,32 @@ def tool_environment(directory):
     cargo = cargo_home / 'bin/cargo.exe'
     if not all(path.is_file() for path in (docker, cargo, linker / 'gcc.exe')):
         raise ProbeError('WINDOWS_TOOLCHAIN_OR_DOCKER_REQUIRED')
-    environment = {
-        'SystemRoot': str(system_root), 'TEMP': str(directory), 'TMP': str(directory),
-        'PATH': os.pathsep.join(map(str, (linker, system_root / 'System32', system_root))),
-        'CARGO_HOME': str(cargo_home), 'RUSTUP_HOME': str(rustup_home),
-        'CARGO_TARGET_DIR': str(directory / 'target'), 'CARGO_NET_OFFLINE': 'true',
-    }
+    shared_target = shared_cargo_target_path(os.environ.get(CARGO_SHARED_CACHE_ENV), ROOT)
+    target_dir = cargo_target_directory(directory, shared_target)
+    if shared_target is not None:
+        target_dir = prepare_shared_cargo_target(target_dir)
+    environment = cargo_build_environment(
+        target_dir, directory, system_root, linker, cargo_home, rustup_home,
+    )
     return environment, docker, cargo
 
 
-# Build từ checkout hiện tại vào target trống để binary chính xác không thể là artifact cũ.
+# Cargo đối chiếu fingerprint của source checkout hiện tại kể cả khi target cache được tái dùng.
 def build_binary(directory, environment, cargo, receipt):
     """Input
-    Param: directory — target build riêng của run.
+    Param: directory — run directory do probe sở hữu.
     Param: environment — biến allowlist của Rustup/Cargo/Windows.
     Param: cargo — đường dẫn tuyệt đối của Cargo.
-    Param: receipt — lưu trạng thái và SHA-256 để QA đối chiếu executable.
+    Param: receipt — lưu trạng thái build, checkout, lockfile và SHA-256 executable.
     Output: đường dẫn tới đúng binary repository-probe.
     """
-    receipt.record(build='started')
+    target_dir = Path(environment['CARGO_TARGET_DIR'])
+    lock_digest = cargo_lock_sha256()
+    checkout_id = cargo_checkout_identity(ROOT)
+    binary = repository_probe_binary_path(target_dir)
+    binary_relative = binary.relative_to(target_dir).as_posix()
+    receipt.record(build='started', cargoCheckoutId=checkout_id, cargoLockSha256=lock_digest,
+                   cargoTarget=TARGET, binaryPath=binary_relative)
     try:
         process = subprocess.Popen([str(cargo), *BUILD, '--target', TARGET], cwd=ROOT / 'backend',
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -141,12 +308,14 @@ def build_binary(directory, environment, cargo, receipt):
             process.wait(timeout=10)
         raise
     receipt.record(build='exited', cargoExitCode=exit_code)
-    binary = directory / 'target' / TARGET / 'debug/repository-probe.exe'
-    if exit_code or not binary.is_file():
+    if exit_code:
         raise ProbeError('PROBE_BUILD_FAILED')
-    with binary.open('rb') as built:
-        digest = hashlib.file_digest(built, 'sha256').hexdigest()
-    receipt.record(build='passed', binarySha256=digest, cargoTarget=TARGET)
+    if cargo_lock_sha256() != lock_digest:
+        raise ProbeError('PROBE_CARGO_SOURCE_CHANGED')
+    digest = repository_probe_binary_sha256(target_dir)
+    receipt.record(build='passed', binarySha256=digest, cargoTarget=TARGET,
+                   cargoCheckoutId=checkout_id, cargoLockSha256=lock_digest,
+                   binaryPath=binary_relative)
     return binary
 
 
@@ -179,12 +348,17 @@ def probe_check_count(code, output):
 # Child thuộc runner từ khi spawn tới khi reap, kể cả timeout hoặc cancellation.
 async def run_template(binary, config, environment, receipt):
     """Input
-    Param: binary — executable vừa build và hash cho exact target.
+    Param: binary — executable vừa build, được đối chiếu lại path/hash trước spawn.
     Param: config — JSON private feed qua pipe, bao gồm port của bridge.
     Param: environment — env tối thiểu để Windows mở executable.
-    Param: receipt — custody lưu PID và kết quả reap, không lưu config.
+    Param: receipt — custody lưu PID, source lock và hash build; không lưu config.
     Output: số check Template được phép ghi vào evidence.
     """
+    if cargo_lock_sha256() != receipt.data.get('cargoLockSha256'):
+        raise ProbeError('PROBE_CARGO_SOURCE_CHANGED')
+    validate_repository_probe_binary(
+        binary, environment['CARGO_TARGET_DIR'], receipt.data.get('binarySha256'),
+    )
     receipt.record(process='spawnPending', probe='started')
     process = None
     try:

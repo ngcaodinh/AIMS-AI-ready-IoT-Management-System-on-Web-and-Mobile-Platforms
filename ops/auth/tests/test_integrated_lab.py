@@ -1,8 +1,10 @@
 """Kiểm tra ACL, identity runtime và ownership của runner integrated lab."""
 
+import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -240,14 +242,85 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
         with patch.dict(os.environ, {
                 'CARGO_HOME': str(AUTH_ROOT / 'cargo-home'),
                 'RUSTUP_HOME': str(AUTH_ROOT / 'rustup-home'),
+                'AIMS_SHARED_CARGO_TARGET_DIR': 'C:/ao-cargo-target',
                 'INT0508_UNAPPROVED_TEST_SECRET': 'not-forwarded',
         }):
             environment = integrated.integrated_build_environment(target)
         self.assertNotIn('INT0508_UNAPPROVED_TEST_SECRET', environment)
+        self.assertNotIn('AIMS_SHARED_CARGO_TARGET_DIR', environment)
         self.assertEqual(environment['CARGO_TARGET_DIR'], str(target))
         self.assertEqual(environment['CARGO_NET_OFFLINE'], 'true')
+        self.assertEqual(environment['CARGO_BUILD_JOBS'], '1')
         self.assertIn('PATH', environment)
         self.assertNotIn('not-forwarded', environment['PATH'])
+
+    def test_shared_cache_is_fixed_and_partitioned_by_checkout(self):
+        """Opt-in chỉ định danh target dưới root cho phép và tách hai checkout."""
+        first = integrated.shared_cargo_target_path('C:/ao-cargo-target', integrated.ROOT)
+        self.assertEqual(first.parent, Path(r'C:\ao-cargo-target'))
+        self.assertEqual(first.name, integrated.cargo_checkout_identity(integrated.ROOT))
+        self.assertIsNone(integrated.shared_cargo_target_path(None, integrated.ROOT))
+        self.assertNotEqual(
+            first,
+            integrated.shared_cargo_target_path('C:\\ao-cargo-target', AUTH_ROOT),
+        )
+        for invalid in ('C:/other-cache', 'C:/ao-cargo-target/../ao-cargo-target', r'\\server\share\cache', ''):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                integrated.shared_cargo_target_path(invalid, integrated.ROOT)
+
+    def test_reparse_components_are_rejected_without_touching_shared_cache(self):
+        """Guard thử symlink thật trong temp, không truy cập root cache đã duyệt."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'cache'
+            root.mkdir()
+            integrated.assert_no_reparse_components(root)
+            link = Path(temporary) / 'cache-link'
+            try:
+                link.symlink_to(root, target_is_directory=True)
+            except (NotImplementedError, OSError):
+                self.skipTest('Directory symlink creation is unavailable')
+            with self.assertRaisesRegex(RuntimeError, 'CARGO_CACHE_REPARSE'):
+                integrated.assert_no_reparse_components(link)
+
+    def test_exact_gnu_binary_path_and_hash(self):
+        """Hash lấy từ file auth-lab chính xác dưới target GNU được chọn."""
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary)
+            binary = integrated.auth_lab_binary_path(target)
+            self.assertEqual(binary, target / 'x86_64-pc-windows-gnu' / 'debug' / 'auth-lab.exe')
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'auth-lab test artifact')
+            self.assertEqual(
+                integrated.auth_lab_binary_sha256(target),
+                hashlib.sha256(b'auth-lab test artifact').hexdigest(),
+            )
+        self.assertIn('--locked', integrated.INTEGRATED_CARGO_BUILD)
+        self.assertIn('--offline', integrated.INTEGRATED_CARGO_BUILD)
+        self.assertIn('--target', integrated.INTEGRATED_CARGO_BUILD)
+
+    def test_binary_identity_is_rechecked_before_launch(self):
+        """Phát hiện thay đổi bytes trong cache sau build trước khi spawn backend."""
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary)
+            binary = integrated.auth_lab_binary_path(target)
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'auth-lab artifact')
+            digest = integrated.auth_lab_binary_sha256(target)
+            integrated.validate_auth_lab_binary(binary, target, digest)
+            binary.write_bytes(b'replaced artifact')
+            with self.assertRaisesRegex(RuntimeError, 'BINARY_CHANGED'):
+                integrated.validate_auth_lab_binary(binary, target, digest)
+
+    def test_lockfile_fingerprint_tracks_current_checkout(self):
+        """Fingerprint thay đổi khi lockfile checkout đổi, không gọi Cargo."""
+        with tempfile.TemporaryDirectory() as temporary:
+            backend = Path(temporary) / 'backend'
+            backend.mkdir()
+            lockfile = backend / 'Cargo.lock'
+            lockfile.write_bytes(b'locked-source-a')
+            first = integrated.cargo_lock_sha256(backend)
+            lockfile.write_bytes(b'locked-source-b')
+            self.assertNotEqual(first, integrated.cargo_lock_sha256(backend))
 
 
 class DisposableDatabaseCancellationTests(unittest.TestCase):

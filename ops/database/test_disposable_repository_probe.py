@@ -1,6 +1,7 @@
 """Kiểm tra các hàng rào của runner trên host, không gọi Docker hoặc Cargo."""
 
 import asyncio
+import hashlib
 import io
 import json
 import tempfile
@@ -74,6 +75,108 @@ class RepositoryProbeTests(unittest.TestCase):
                 prove_port_closed(port)
         prove_port_closed(port)
 
+
+class CargoCachePolicyTests(unittest.TestCase):
+    """Kiểm tra chính sách target Cargo bằng path và file tạm, không gọi tool ngoài."""
+
+    def test_shared_cache_is_fixed_checkout_scoped_and_opt_in(self):
+        """Chỉ chấp nhận root allowlist và tạo namespace khác cho checkout khác."""
+        first = runner.shared_cargo_target_path('C:/ao-cargo-target', runner.ROOT)
+        self.assertEqual(first.parent, Path(r'C:\ao-cargo-target'))
+        self.assertEqual(first.name, runner.cargo_checkout_identity(runner.ROOT))
+        self.assertIsNone(runner.shared_cargo_target_path(None, runner.ROOT))
+        self.assertNotEqual(first, runner.shared_cargo_target_path('C:/ao-cargo-target', Path(tempfile.gettempdir())))
+        self.assertEqual(runner.cargo_target_directory(Path('run'), None), Path('run') / 'target')
+        self.assertEqual(runner.cargo_target_directory(Path('run'), first), first)
+        for invalid in ('C:/other-cache', 'C:/ao-cargo-target/../ao-cargo-target', r'\\server\share\cache', ''):
+            with self.subTest(invalid=invalid), self.assertRaises(ProbeError):
+                runner.shared_cargo_target_path(invalid, runner.ROOT)
+
+    def test_build_environment_is_allowlisted_and_uses_one_job(self):
+        """Child environment giữ đủ toolchain nhưng không nhận biến parent tự do."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            target = directory / 'target'
+            environment = runner.cargo_build_environment(
+                target, directory, Path(r'C:\Windows'), Path(r'C:\msys64\ucrt64\bin'),
+                directory / 'cargo-home', directory / 'rustup-home',
+            )
+        self.assertEqual(set(environment), {
+            'SystemRoot', 'TEMP', 'TMP', 'PATH', 'CARGO_HOME', 'RUSTUP_HOME',
+            'CARGO_TARGET_DIR', 'CARGO_BUILD_JOBS', 'CARGO_NET_OFFLINE',
+        })
+        self.assertEqual(environment['CARGO_BUILD_JOBS'], '1')
+        self.assertEqual(environment['CARGO_NET_OFFLINE'], 'true')
+        self.assertIn('--locked', runner.BUILD)
+        self.assertIn('--offline', runner.BUILD)
+
+    def test_reparse_components_are_rejected_using_temporary_symlink(self):
+        """Kiểm tra reparse guard bằng symlink tạm, không chạm shared cache."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'cache'
+            root.mkdir()
+            runner.assert_no_reparse_components(root)
+            link = Path(temporary) / 'cache-link'
+            try:
+                link.symlink_to(root, target_is_directory=True)
+            except (NotImplementedError, OSError):
+                self.skipTest('Directory symlink creation is unavailable')
+            with self.assertRaisesRegex(ProbeError, 'SHARED_CARGO_CACHE_REPARSE'):
+                runner.assert_no_reparse_components(link)
+
+    def test_exact_gnu_binary_path_and_hash(self):
+        """SHA-256 chỉ đọc executable đúng trong thư mục GNU/debug."""
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary)
+            binary = runner.repository_probe_binary_path(target)
+            self.assertEqual(binary, target / runner.TARGET / 'debug' / 'repository-probe.exe')
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'repository-probe test artifact')
+            self.assertEqual(
+                runner.repository_probe_binary_sha256(target),
+                hashlib.sha256(b'repository-probe test artifact').hexdigest(),
+            )
+
+    def test_binary_identity_is_rechecked_before_probe_spawn(self):
+        """Phát hiện executable bị thay bytes sau build trước khi probe chạy."""
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary)
+            binary = runner.repository_probe_binary_path(target)
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'repository-probe artifact')
+            digest = runner.repository_probe_binary_sha256(target)
+            runner.validate_repository_probe_binary(binary, target, digest)
+            binary.write_bytes(b'replaced artifact')
+            with self.assertRaisesRegex(ProbeError, 'PROBE_BINARY_CHANGED'):
+                runner.validate_repository_probe_binary(binary, target, digest)
+
+    def test_lockfile_fingerprint_tracks_current_checkout(self):
+        """Lockfile digest thay đổi khi source lock thay đổi, không gọi Cargo."""
+        with tempfile.TemporaryDirectory() as temporary:
+            backend = Path(temporary) / 'backend'
+            backend.mkdir()
+            lockfile = backend / 'Cargo.lock'
+            lockfile.write_bytes(b'locked-source-a')
+            first = runner.cargo_lock_sha256(backend)
+            lockfile.write_bytes(b'locked-source-b')
+            self.assertNotEqual(first, runner.cargo_lock_sha256(backend))
+
+    def test_run_cleanup_preserves_external_cache_files(self):
+        """Cleanup chỉ xóa target/config nằm trong run directory và giữ cache ngoài."""
+        with tempfile.TemporaryDirectory() as run_temp, tempfile.TemporaryDirectory() as cache_temp:
+            directory = Path(run_temp).resolve()
+            cache = Path(cache_temp).resolve()
+            (directory / 'target').mkdir()
+            (directory / 'docker').mkdir()
+            sentinel = cache / 'artifact.bin'
+            sentinel.write_bytes(b'preserved cache data')
+            receipt = SimpleNamespace(path=directory / 'custody.json')
+
+            runner.remove_work_files(directory, receipt)
+
+            self.assertFalse((directory / 'target').exists())
+            self.assertFalse((directory / 'docker').exists())
+            self.assertEqual(sentinel.read_bytes(), b'preserved cache data')
 
 class CleanupTests(unittest.IsolatedAsyncioTestCase):
     # Ownership role chưa xác nhận phải giữ container nguyên và ghi trạng thái retained.

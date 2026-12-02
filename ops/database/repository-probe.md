@@ -9,8 +9,20 @@ python -B -E -S -W error -m unittest discover -s ops/database -p 'test_*.py'
 python -B -E -S ops/database/run_repository_probe.py --disposable --phase template
 ```
 
-Runner build offline với `--locked --features repository-probe --bin repository-probe` vào target mới. Container có nhãn run, `network=none`, tmpfs, Docker port bindings rỗng và PostgreSQL chỉ mở Unix socket. Migrations nguồn áp theo số, checksum đọc lại từ ledger. Hai workspace và ba tài khoản thuộc run do owner seed. Role probe có PostgreSQL SCRAM và ACL dành riêng cho Template. Binary đọc JSON từ stdin qua pipe riêng, kết nối `127.0.0.1` qua bridge do runner giữ. Relay chạy dưới OS user `nobody`, còn session quản trị cần peer `postgres` trong container.
+Runner build offline với `--locked --offline --features repository-probe --bin repository-probe` vào target run-local mặc định. Trên Windows có thể opt-in target chung bằng biến môi trường:
 
-Exit `0` yêu cầu đủ năm check của binary, đọc lại hai published version và xác nhận device vẫn pin v1, cùng proof cleanup. Receipt JSON ở thư mục temp ghi image, daemon, run/container ID, role OID, cổng, PID đã reap, migration checksums và trạng thái. Password, key và raw output chỉ tồn tại trong bộ nhớ hoặc pipe. Build target và Docker config tạm được dọn khi custody đã xác minh.
+```powershell
+$env:AIMS_SHARED_CARGO_TARGET_DIR = 'C:/ao-cargo-target'
+$env:CARGO_BUILD_JOBS = '1'
+python -B -E -S ops/database/run_repository_probe.py --disposable --phase template
+Remove-Item Env:AIMS_SHARED_CARGO_TARGET_DIR
+Remove-Item Env:CARGO_BUILD_JOBS
+```
+
+Chỉ root `C:/ao-cargo-target` được chấp nhận; path tùy ý hoặc thành phần symlink/junction/reparse bị từ chối. Target con dùng SHA-256 của đường dẫn backend checkout đã chuẩn hóa, giữ identity theo đúng checkout. Child environment vẫn allowlisted và Cargo luôn chạy với một build job, `--locked` và `--offline`; Cargo fingerprint source hiện tại trước khi tái dùng artifact. Receipt ghi checkout ID, Cargo.lock SHA-256, path GNU tương đối và hash của binary đúng dưới `x86_64-pc-windows-gnu/debug/repository-probe.exe`; path/hash và lockfile được kiểm lại trước spawn.
+
+Chỉ dùng một Cargo/Docker lane cho cả repository probe và integrated auth lab; không chạy hai launcher cùng lúc. Shared cache nằm ngoài run directory, receipt và Docker config; runner không xóa cache. Khi biến opt-in vắng mặt, target tiếp tục nằm trong thư mục disposable của run. Cargo semantics được ghi tại [build cache](https://doc.rust-lang.org/cargo/reference/build-cache.html), [environment variables](https://doc.rust-lang.org/cargo/reference/environment-variables.html) và [cargo build options](https://doc.rust-lang.org/cargo/commands/cargo-build.html). Container có nhãn run, `network=none`, tmpfs, Docker port bindings rỗng và PostgreSQL chỉ mở Unix socket. Migrations nguồn áp theo số, checksum đọc lại từ ledger. Hai workspace và ba tài khoản thuộc run do owner seed. Role probe có PostgreSQL SCRAM và ACL dành riêng cho Template. Binary đọc JSON từ stdin qua pipe riêng, kết nối `127.0.0.1` qua bridge do runner giữ. Relay chạy dưới OS user `nobody`, còn session quản trị cần peer `postgres` trong container.
+
+Exit `0` yêu cầu đủ năm check của binary, đọc lại hai published version và xác nhận device vẫn pin v1, cùng proof cleanup. Receipt JSON ở thư mục temp ghi image, daemon, run/container ID, role OID, cổng, PID đã reap, migration checksums, build identity và trạng thái. Password, key và raw output chỉ tồn tại trong bộ nhớ hoặc pipe. Target run-local và Docker config tạm được dọn khi custody đã xác minh; shared cache không thuộc cleanup này.
 
 Nếu `cleanup` là `retained` hoặc `pending`, giữ receipt và dùng đúng daemon, full container ID, nhãn run, role OID/marker và port từ receipt khi điều tra. Runner dừng khi chưa có bằng chứng sở hữu hoặc teardown. Không chạy lại để thay thế proof của lượt trước. `probe=notRun` cùng `build=passed` chỉ xác nhận build. Phase audit fault, các phase repository khác và HTTP/browser acceptance có test entry point riêng.

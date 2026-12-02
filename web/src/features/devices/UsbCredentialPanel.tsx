@@ -105,6 +105,7 @@ export function UsbCredentialPanel({ ctx, device, setupMethod, onAuthError }: Us
       setStatusMessage('Operation đang ở trạng thái PENDING. Đang tự động thăm dò metadata có giới hạn…');
 
       let attempts = 1;
+      let settled = false;
       while (attempts < MAX_AUTO_POLLS && generation === generationRef.current && !controller.signal.aborted) {
         await new Promise<void>((resolve) => {
           const timer = window.setTimeout(resolve, POLL_INTERVAL_MS);
@@ -126,8 +127,13 @@ export function UsbCredentialPanel({ ctx, device, setupMethod, onAuthError }: Us
         setOperation(nextPoll.operation);
         if (nextPoll.operation.kind !== 'CREDENTIAL' || nextPoll.operation.status !== 'PENDING') {
           setStatusMessage('Operation đã rời trạng thái PENDING.');
+          settled = true;
           break;
         }
+      }
+      if (!settled && generation === generationRef.current && !controller.signal.aborted) {
+        // Cập nhật thông báo trung tính khi hết trần poll tự động mà operation vẫn PENDING.
+        setStatusMessage('Operation vẫn đang ở trạng thái PENDING sau giới hạn tự động thăm dò; nhấn "Kiểm tra lại trạng thái" để cập nhật metadata.');
       }
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
@@ -154,7 +160,7 @@ export function UsbCredentialPanel({ ctx, device, setupMethod, onAuthError }: Us
    */
   async function handlePollFormSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (isBusy) return;
+    if (isBusy || isPolling) return;
     const trimmed = operationIdInput.trim();
     if (!isContractUuid(trimmed)) {
       setInputError('Cần nhập Operation ID dạng UUID hợp lệ.');
@@ -228,7 +234,7 @@ export function UsbCredentialPanel({ ctx, device, setupMethod, onAuthError }: Us
                 aria-invalid={Boolean(inputError)}
                 aria-describedby={inputError ? 'dev-poll-op-error' : undefined}
                 placeholder="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-                disabled={isBusy}
+                disabled={isBusy || isPolling}
               />
               <button type="submit" className="dev-btn" disabled={isBusy || isPolling}>
                 {isBusy || isPolling ? 'Đang thăm dò…' : 'Thăm dò metadata operation'}

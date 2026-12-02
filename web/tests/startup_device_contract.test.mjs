@@ -616,10 +616,52 @@ test('presence state defaults wsReady to false, gates unsafe revisions before tr
 
     // Chỉ sau khi transport được đánh dấu sẵn sàng mới xử lý frame hoặc yêu cầu refetch với unsafe revision.
     state = setDevicePresenceTransportReady(state, true);
+
+    // Frame đúng scope nhưng thiếu eventId/occurredAt/data với revision: 0 phải bị loại như INVALID_FRAME_REJECTED, không bật recovery hay chặn transition hợp lệ kế tiếp.
+    const malformedRevZero = applyDevicePresenceWsFrame(state, {
+      type: 'device.presence.changed',
+      workspaceId: WORKSPACE_A,
+      resourceId: DEVICE_A,
+      revision: 0,
+    });
+    assert.equal(malformedRevZero.outcome, 'INVALID_FRAME_REJECTED');
+    assert.equal(malformedRevZero.shouldRefetchSnapshot, false);
+    assert.equal(malformedRevZero.state.requiresSnapshotRefetch, false);
+    state = malformedRevZero.state;
+
+    // Frame đúng scope có unsafe revision nhưng transition data sai hợp đồng (OFFLINE -> OFFLINE) cũng phải bị loại như INVALID_FRAME_REJECTED.
+    const malformedUnsafeDataRaw = JSON.stringify(makePresenceFrame({
+      eventId: '00000000-0000-4000-8000-000000000615',
+      data: {
+        transitionId: '00000000-0000-4000-8000-000000000715',
+        from: 'OFFLINE',
+        to: 'OFFLINE',
+      },
+    })).replace('"revision":2', '"revision":9007199254740993');
+    const malformedUnsafeRes = applyDevicePresenceWsFrame(state, malformedUnsafeDataRaw);
+    assert.equal(malformedUnsafeRes.outcome, 'INVALID_FRAME_REJECTED');
+    assert.equal(malformedUnsafeRes.shouldRefetchSnapshot, false);
+    assert.equal(malformedUnsafeRes.state.requiresSnapshotRefetch, false);
+    state = malformedUnsafeRes.state;
+
+    // Ngược lại, frame có envelope và transition data hợp lệ nhưng mang unsafe numeric revision (hoặc revision 0) vẫn phải yêu cầu refetch snapshot.
     const unsafeWhenReady = applyDevicePresenceWsFrame(state, gatedUnsafeRaw);
     assert.equal(unsafeWhenReady.outcome, 'UNSAFE_REVISION_REFETCH_SNAPSHOT');
     assert.equal(unsafeWhenReady.shouldRefetchSnapshot, true);
     assert.equal(unsafeWhenReady.state.requiresSnapshotRefetch, true);
+
+    const revZeroValidEnvelope = applyDevicePresenceWsFrame(state, makePresenceFrame({
+      eventId: '00000000-0000-4000-8000-000000000616',
+      revision: 0,
+      data: {
+        transitionId: '00000000-0000-4000-8000-000000000716',
+        from: 'OFFLINE',
+        to: 'ONLINE',
+      },
+    }));
+    assert.equal(revZeroValidEnvelope.outcome, 'UNSAFE_REVISION_REFETCH_SNAPSHOT');
+    assert.equal(revZeroValidEnvelope.shouldRefetchSnapshot, true);
+    assert.equal(revZeroValidEnvelope.state.requiresSnapshotRefetch, true);
 
     // (3) Transition hợp lệ từ V2 snapshot có `clockStatus: null` phải đánh dấu `clockSnapshotInvalidated: true`.
     const onlineTransition = applyDevicePresenceWsFrame(state, makePresenceFrame({

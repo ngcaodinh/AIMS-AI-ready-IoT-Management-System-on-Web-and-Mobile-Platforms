@@ -1181,15 +1181,14 @@ function parsePresenceJsonText(rawText: string): unknown {
 }
 
 /**
- * Parse frame WS v1 `device.presence.changed` nghiêm ngặt theo `device-presence-event.v1.json`;
- * từ chối payload domain phẳng, tên webhook `device.connectivity`, transition cùng trạng thái,
- * `clockStatus` bị chèn vào v1 và số `revision` không an toàn.
+ * Xác thực phần envelope và transition `data` của frame WS v1 `device.presence.changed` trước khi kiểm tra `revision`;
+ * dùng chung cho parser chuẩn và bước gate unsafe revision để frame thiếu/sai cấu trúc không tự kích hoạt recovery.
  * Input
  * Param: raw — đối tượng JSON frame WS chưa tin cậy.
- * Output: `WsDevicePresenceChangedEvent` đã xác thực đầy đủ envelope và dữ liệu chuyển trạng thái.
- * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu vi phạm bất kỳ quy tắc schema v1 nào.
+ * Output: khung envelope và `data` đã chuẩn hóa (chưa gồm `revision`).
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu envelope hoặc `data` vi phạm hợp đồng v1.
  */
-export function parseDevicePresenceChangedFrame(raw: unknown): WsDevicePresenceChangedEvent {
+function parseDevicePresenceChangedEnvelopeAndData(raw: unknown): Omit<WsDevicePresenceChangedEvent, 'revision'> {
   if (!isJsonRecord(raw)) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
@@ -1199,7 +1198,6 @@ export function parseDevicePresenceChangedFrame(raw: unknown): WsDevicePresenceC
     || raw.type !== 'device.presence.changed'
     || !isContractUuid(raw.workspaceId)
     || !isContractUuid(raw.resourceId)
-    || !isPositiveInt(raw.revision)
     || !isStrictUtcTimestamp(raw.occurredAt)
     || !isJsonRecord(raw.data)
   ) {
@@ -1229,7 +1227,6 @@ export function parseDevicePresenceChangedFrame(raw: unknown): WsDevicePresenceC
     type: 'device.presence.changed',
     workspaceId: raw.workspaceId,
     resourceId: raw.resourceId,
-    revision: raw.revision,
     occurredAt: raw.occurredAt,
     data: {
       transitionId,
@@ -1239,6 +1236,27 @@ export function parseDevicePresenceChangedFrame(raw: unknown): WsDevicePresenceC
       lastSeen,
       maintenanceJobId,
     },
+  };
+}
+
+/**
+ * Parse frame WS v1 `device.presence.changed` nghiêm ngặt theo `device-presence-event.v1.json`;
+ * từ chối payload domain phẳng, tên webhook `device.connectivity`, transition cùng trạng thái,
+ * `clockStatus` bị chèn vào v1 và số `revision` không an toàn.
+ * Input
+ * Param: raw — đối tượng JSON frame WS chưa tin cậy.
+ * Output: `WsDevicePresenceChangedEvent` đã xác thực đầy đủ envelope và dữ liệu chuyển trạng thái.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu vi phạm bất kỳ quy tắc schema v1 nào.
+ */
+export function parseDevicePresenceChangedFrame(raw: unknown): WsDevicePresenceChangedEvent {
+  const envelopeAndData = parseDevicePresenceChangedEnvelopeAndData(raw);
+  const revision = (raw as Record<string, unknown>).revision;
+  if (!isPositiveInt(revision)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  return {
+    ...envelopeAndData,
+    revision,
   };
 }
 
@@ -1481,38 +1499,43 @@ export function applyDevicePresenceWsFrame(
     ) {
       return { outcome: 'FOREIGN_SCOPE_REJECTED', shouldRefetchSnapshot: false, state };
     }
-    // Chặn mọi xử lý frame (kể cả nhánh unsafe revision có thể đặt requiresSnapshotRefetch) trước khi transport được xác thực và ack.
-    if (!state.wsReady) {
-      return { outcome: 'TRANSPORT_NOT_READY_DROPPED', shouldRefetchSnapshot: false, state };
-    }
-    // Nếu frame nhắm vào đúng workspace/device và mang `revision` kiểu số không an toàn hoặc <= 0, buộc refetch snapshot.
-    if (
-      candidate.type === 'device.presence.changed'
-      && hasWorkspace
-      && hasResource
-      && (candidate.revision instanceof UnsafeNumericRevisionToken
-        || (typeof candidate.revision === 'number' && !isPositiveInt(candidate.revision)))
-    ) {
-      return {
-        outcome: 'UNSAFE_REVISION_REFETCH_SNAPSHOT',
-        shouldRefetchSnapshot: true,
-        state: { ...state, requiresSnapshotRefetch: true },
-      };
-    }
-  } else if (!state.wsReady) {
+  }
+  // Chặn mọi xử lý frame (kể cả nhánh unsafe revision có thể đặt requiresSnapshotRefetch) trước khi transport được xác thực và ack.
+  if (!state.wsReady) {
     return { outcome: 'TRANSPORT_NOT_READY_DROPPED', shouldRefetchSnapshot: false, state };
   }
 
-  let frame: WsDevicePresenceChangedEvent;
+  let validatedEnvelope: Omit<WsDevicePresenceChangedEvent, 'revision'>;
   try {
-    frame = parseDevicePresenceChangedFrame(candidate);
+    validatedEnvelope = parseDevicePresenceChangedEnvelopeAndData(candidate);
   } catch {
     return { outcome: 'INVALID_FRAME_REJECTED', shouldRefetchSnapshot: false, state };
   }
 
-  if (frame.workspaceId !== state.contextKey.workspaceId || frame.resourceId !== state.contextKey.deviceId) {
+  if (validatedEnvelope.workspaceId !== state.contextKey.workspaceId || validatedEnvelope.resourceId !== state.contextKey.deviceId) {
     return { outcome: 'FOREIGN_SCOPE_REJECTED', shouldRefetchSnapshot: false, state };
   }
+
+  const rawRevision = (candidate as Record<string, unknown>).revision;
+  // Chỉ kích hoạt recovery khi envelope và transition data đều hợp lệ nhưng `revision` là số không an toàn hoặc <= 0.
+  if (
+    rawRevision instanceof UnsafeNumericRevisionToken
+    || (typeof rawRevision === 'number' && !isPositiveInt(rawRevision))
+  ) {
+    return {
+      outcome: 'UNSAFE_REVISION_REFETCH_SNAPSHOT',
+      shouldRefetchSnapshot: true,
+      state: { ...state, requiresSnapshotRefetch: true },
+    };
+  }
+  if (!isPositiveInt(rawRevision)) {
+    return { outcome: 'INVALID_FRAME_REJECTED', shouldRefetchSnapshot: false, state };
+  }
+
+  const frame: WsDevicePresenceChangedEvent = {
+    ...validatedEnvelope,
+    revision: rawRevision,
+  };
   if (state.seenEventIds.includes(frame.eventId)) {
     return { outcome: 'DUPLICATE_EVENT_ID_DROPPED', shouldRefetchSnapshot: false, state };
   }

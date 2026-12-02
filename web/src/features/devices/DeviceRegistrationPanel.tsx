@@ -208,6 +208,8 @@ export function DeviceRegistrationPanel({
   const recoveryComparison = outcome?.kind === 'unknown_recovery' && outcome.recoveredDevice
     ? assessSerialRecoveryOutcome(outcome.intent, outcome.recoveredDevice)
     : null;
+  const isRegistrationRecoveryPending = outcome?.kind === 'unknown_recovery'
+    && outcome.status === 'PENDING';
 
   return (
     <div className="dev-stack">
@@ -449,7 +451,11 @@ export function DeviceRegistrationPanel({
           </div>
 
           <div className="dev-actions-row dev-field-full">
-            <button type="submit" className="dev-btn dev-btn-primary" disabled={isLoadingDeps || isSubmitting}>
+            <button
+              type="submit"
+              className="dev-btn dev-btn-primary"
+              disabled={isLoadingDeps || isSubmitting || isRegistrationRecoveryPending}
+            >
               {isSubmitting ? 'Đang đăng ký thiết bị…' : 'Đăng ký thiết bị'}
             </button>
           </div>
@@ -476,7 +482,7 @@ export function DeviceRegistrationPanel({
               className="dev-input dev-mono"
               type="text"
               value={lookupSerial}
-              disabled={isSubmitting}
+              disabled={isSubmitting || isRegistrationRecoveryPending}
               aria-invalid={Boolean(lookupError)}
               aria-describedby={lookupError ? 'dev-lookup-serial-error' : undefined}
               placeholder="synthetic-room-001"
@@ -494,7 +500,7 @@ export function DeviceRegistrationPanel({
               </p>
             ) : null}
           </div>
-          <button type="submit" className="dev-btn" disabled={isSubmitting}>
+          <button type="submit" className="dev-btn" disabled={isSubmitting || isRegistrationRecoveryPending}>
             Tra cứu theo serial
           </button>
         </form>

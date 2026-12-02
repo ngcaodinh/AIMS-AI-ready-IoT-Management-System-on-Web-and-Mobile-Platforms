@@ -144,7 +144,7 @@ export function DevicesPage({
 
   /** Gửi đăng ký thiết bị mới (`POST /api/v1/devices`) và đối soát `GET /devices?serial=` khi mất ACK 201. */
   async function handleSubmitRegister(input: DeviceCreateInput): Promise<void> {
-    if (isSubmitting) return;
+    if (isSubmitting || (outcome?.kind === 'unknown_recovery' && outcome.status === 'PENDING')) return;
     const generation = generationRef.current;
     actionAbortRef.current?.abort();
     const controller = new AbortController();
@@ -229,15 +229,18 @@ export function DevicesPage({
     }
   }
 
-  /** Tra cứu trực tiếp thiết bị theo exact canonical `serial` để tiếp tục cài đặt USB/QR_BLE. */
+  /** Tra cứu exact canonical `serial`; giữ kết quả POST chưa xác định cho tới khi API xác nhận có hoặc không có bản ghi. */
   async function handleLookupBySerial(serialQuery: string): Promise<void> {
     if (isSubmitting) return;
+    const pendingRecovery = outcome?.kind === 'unknown_recovery' && outcome.status === 'PENDING'
+      ? outcome
+      : null;
     const generation = generationRef.current;
     actionAbortRef.current?.abort();
     const controller = new AbortController();
     actionAbortRef.current = controller;
     setIsSubmitting(true);
-    setOutcome(null);
+    if (!pendingRecovery) setOutcome(null);
     setSelectedSetupMethod(null);
 
     try {
@@ -245,10 +248,31 @@ export function DevicesPage({
       if (generation !== generationRef.current || controller.signal.aborted) return;
       const found = page.items[0] ?? null;
       if (!found) {
+        if (pendingRecovery) {
+          setSelectedDevice(null);
+          setOutcome({
+            ...pendingRecovery,
+            status: 'NOT_FOUND_IN_SCOPE',
+            recoveredDevice: null,
+            message: 'Tra cứu exact serial chưa thấy bản ghi trong workspace hiện tại; có thể kiểm tra lại thông tin trước khi gửi đăng ký mới.',
+          });
+          return;
+        }
         setSelectedDevice(null);
         setOutcome({
           kind: 'not_found_404',
           message: 'Không tìm thấy thiết bị có serial này trong workspace hiện tại.',
+        });
+        return;
+      }
+      if (pendingRecovery) {
+        const status = assessSerialRecoveryOutcome(pendingRecovery.intent, found);
+        setSelectedDevice(status === 'MATCHES_INTENT' ? found : null);
+        setOutcome({
+          ...pendingRecovery,
+          status,
+          recoveredDevice: found,
+          message: 'Tra cứu exact serial đã xác nhận bản ghi trong workspace hiện tại.',
         });
         return;
       }
@@ -257,10 +281,18 @@ export function DevicesPage({
       if (error instanceof DOMException && error.name === 'AbortError') return;
       if (generation !== generationRef.current) return;
       if (!forwardAuthBoundary(error)) {
-        setOutcome({
-          kind: 'error',
-          message: `Không thể tra cứu serial (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
-        });
+        if (pendingRecovery) {
+          // Giữ trạng thái chưa xác định và chặn POST mới khi lookup chưa xác nhận được kết quả trong workspace.
+          setOutcome({
+            ...pendingRecovery,
+            message: 'Không thể xác nhận kết quả đăng ký qua tra cứu serial. Trạng thái vẫn chưa xác định; hãy tra cứu lại trước khi đăng ký tiếp.',
+          });
+        } else {
+          setOutcome({
+            kind: 'error',
+            message: `Không thể tra cứu serial (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
+          });
+        }
       }
     } finally {
       if (generation === generationRef.current && !controller.signal.aborted) {

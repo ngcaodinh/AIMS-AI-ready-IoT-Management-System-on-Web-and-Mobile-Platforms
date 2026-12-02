@@ -6,6 +6,7 @@ enum AppAuthFailureKind {
   rateLimited,
   permissionDenied,
   conflict,
+  workspaceRequired,
   cursorInvalid,
   resourceNotFound,
   validation,
@@ -37,12 +38,14 @@ final class AppAuthFailure implements Exception {
   /// Param: headers — headers trong RAM, kiểm case-insensitive và không giữ lại.
   /// Param: body — JSON untrusted đã bị giới hạn byte ở transport.
   /// Param: mutation — true cho POST để lỗi protocol/503 giữ trạng thái chưa chắc chắn.
+  /// Param: expectedCacheControl — chính sách Cache-Control bắt buộc của route (`no-store` hoặc `private, no-store`).
   /// Output: failure cố định; malformed không bị giả là credential rejected hoặc success.
   factory AppAuthFailure.fromResponse(
     int status,
     Map<String, String> headers,
     Object? body, {
     bool mutation = false,
+    String expectedCacheControl = 'no-store',
   }) {
     final malformed = AppAuthFailure(
       AppAuthFailureKind.protocol,
@@ -55,7 +58,7 @@ final class AppAuthFailure implements Exception {
       normalized[name] = entry.value;
     }
     // App không nhận cookie hoặc capability Web, kể cả giá trị header rỗng.
-    if (normalized['cache-control'] != 'no-store' ||
+    if (normalized['cache-control'] != expectedCacheControl ||
         normalized.containsKey('set-cookie') ||
         normalized.containsKey('x-auth-context-id') ||
         normalized.containsKey('x-csrf-token') ||
@@ -80,10 +83,11 @@ final class AppAuthFailure implements Exception {
       (403, 'FORBIDDEN' || 'CSRF_INVALID') =>
         AppAuthFailureKind.permissionDenied,
       (409, 'AUTH_CONTEXT_MISMATCH') => AppAuthFailureKind.conflict,
+      (400, 'WORKSPACE_REQUIRED') => AppAuthFailureKind.workspaceRequired,
       (400, 'CURSOR_INVALID') => AppAuthFailureKind.cursorInvalid,
       (404, 'RESOURCE_NOT_FOUND') => AppAuthFailureKind.resourceNotFound,
-      (400 || 413 || 415 || 422, 'VALIDATION_ERROR') =>
-        AppAuthFailureKind.validation,
+      (400 || 413 || 415 || 422, 'VALIDATION_ERROR') ||
+      (422, 'STREAM_INVALID') => AppAuthFailureKind.validation,
       (429, 'RATE_LIMITED') => AppAuthFailureKind.rateLimited,
       (503, 'SERVICE_UNAVAILABLE') => AppAuthFailureKind.unavailable,
       _ => AppAuthFailureKind.protocol,
@@ -136,6 +140,10 @@ bool _validDetails(Object? value) {
     'BODY_TOO_LARGE',
     'CONTENT_TYPE',
     'SAME_AS_CURRENT',
+    'DUPLICATE',
+    'INVALID_BOUNDS',
+    'INCOMPATIBLE',
+    'INVALID_VALUE',
   };
   for (final field in fields) {
     if (field is! Map<String, dynamic> ||

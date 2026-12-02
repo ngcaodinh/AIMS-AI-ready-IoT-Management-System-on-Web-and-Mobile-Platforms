@@ -22,6 +22,8 @@ final class AppSessionState {
   /// Input
   /// Param: phase — trạng thái đã được repository quyết định.
   /// Param: generation — phiên intent để consumer bỏ snapshot đã lỗi thời.
+  /// Param: sessionGeneration — thế hệ phiên đăng nhập hiện hành, tách khỏi chuyển workspace.
+  /// Param: contextGeneration — thế hệ ngữ cảnh workspace tăng mỗi lần chuyển/xóa workspace.
   /// Param: profile — chỉ có khi full đã admission, không dùng thay server authorization.
   /// Param: failure — mã lỗi đã khử dữ liệu nhạy cảm, không exception native.
   /// Param: workspaces — các summary tích lũy đã kiểm, copy immutable để UI không sửa snapshot.
@@ -31,6 +33,8 @@ final class AppSessionState {
   AppSessionState({
     required this.phase,
     required this.generation,
+    this.sessionGeneration = 0,
+    this.contextGeneration = 0,
     this.profile,
     this.failure,
     List<AvailableWorkspaceSummary> workspaces = const [],
@@ -41,6 +45,8 @@ final class AppSessionState {
 
   final AppSessionPhase phase;
   final int generation;
+  final int sessionGeneration;
+  final int contextGeneration;
   final FullSessionProfile? profile;
   final AppAuthFailure? failure;
   final List<AvailableWorkspaceSummary> workspaces;

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../../../core/validation/uuid_validation.dart';
+import '../../devices/data/device_detail_snapshot.dart';
+import '../../devices/data/device_realtime_client.dart';
 import '../../workspaces/data/available_workspace_page.dart';
 import '../../workspaces/data/workspace_access_detail.dart';
 import 'app_auth_failure.dart';
@@ -66,7 +68,7 @@ abstract interface class AppPasswordApi {
 
 /// Adapter HTTPS dùng chung guards, sở hữu client riêng và không giữ token/cookie giữa các intent.
 final class HttpAppAuthApi
-    implements AppAuthApi, AppWorkspaceApi, AppPasswordApi {
+    implements AppAuthApi, AppWorkspaceApi, AppPasswordApi, AppDeviceApi {
   /// Chốt origin cố định và boundary tạo client để kiểm lỗi mạng mà không dùng server giả làm E2E.
   /// Input
   /// Param: baseUri — origin-only HTTPS đã được cấu hình, không query/path/userInfo/fragment.
@@ -210,6 +212,55 @@ final class HttpAppAuthApi
     );
   }
 
+  /// Đọc chi tiết thiết bị đã gắn pin template theo UUID và workspace scope (`GET /api/v1/devices/{id}`).
+  /// Input
+  /// Param: token — bearer thuộc phiên hiện hành do repository sở hữu.
+  /// Param: workspaceId — UUID workspace gửi qua `X-Workspace-Id`.
+  /// Param: deviceId — UUID thiết bị cần đọc; không cấp quyền.
+  /// Output: `DeviceDetailSnapshot` đã đối khớp `id` và `workspaceId` với request.
+  /// Errors: typed failure (`private, no-store`), không dùng `404` để phân biệt lỗi quyền hay thiếu thiết bị.
+  @override
+  Future<DeviceDetailSnapshot> getDeviceDetail(
+    String token,
+    String workspaceId,
+    String deviceId,
+  ) => _request(
+    _AuthOperation.deviceDetail,
+
+    /// Kiểm khớp identity và workspace trước khi đưa snapshot lên tầng state/UI.
+    /// Input
+    /// Param: value — body 200 đã qua kiểm `private, no-store`.
+    /// Output: snapshot bất biến khớp đúng `deviceId` và `workspaceId` yêu cầu.
+    (value) {
+      final result = DeviceDetailSnapshot.fromJson(value);
+      if (result.id.toLowerCase() != deviceId.toLowerCase() ||
+          result.workspaceId.toLowerCase() != workspaceId.toLowerCase()) {
+        throw const FormatException('PROTOCOL_ERROR');
+      }
+      return result;
+    },
+    token: token,
+    workspaceId: workspaceId,
+    deviceId: deviceId,
+  );
+
+  /// Xin ticket WebSocket dùng một lần trong 30 giây (`POST /api/v1/realtime/tickets`, body rỗng).
+  /// Input
+  /// Param: token — bearer thuộc phiên hiện hành.
+  /// Param: workspaceId — UUID workspace cần kết nối realtime qua `X-Workspace-Id`.
+  /// Output: `RealtimeTicketResponse` giữ trong RAM tới khi gửi frame WebSocket đầu tiên.
+  /// Errors: typed failure (`no-store`), không làm kẹt phiên toàn cục khi lỗi mạng.
+  @override
+  Future<RealtimeTicketResponse> createRealtimeTicket(
+    String token,
+    String workspaceId,
+  ) => _request(
+    _AuthOperation.realtimeTicket,
+    RealtimeTicketResponse.fromJson,
+    token: token,
+    workspaceId: workspaceId,
+  );
+
   /// Sở hữu deadline/client tới cuối một operation; không chia sẻ state hoặc tự retry.
   /// Input
   /// Param: operation — enum nội bộ giữ method/path/success status cố định.
@@ -217,7 +268,8 @@ final class HttpAppAuthApi
   /// Param: token — bearer của operation, null riêng login.
   /// Param: body — body JSON literal của operation, không là URL hoặc authority.
   /// Param: cursor — opaque cursor chỉ dùng list, null không tự thành empty query.
-  /// Param: workspaceId — UUID detail, kiểm trước URI build/factory để không chèn path.
+  /// Param: workspaceId — UUID detail hoặc header `X-Workspace-Id`, kiểm trước URI build.
+  /// Param: deviceId — UUID thiết bị cho `GET /api/v1/devices/{id}`, kiểm trước URI build.
   /// Output: DTO/empty ACK; Errors: failure an toàn, POST mất kết quả giữ unknown.
   Future<T> _request<T>(
     _AuthOperation operation,
@@ -226,6 +278,7 @@ final class HttpAppAuthApi
     Map<String, Object?>? body,
     String? cursor,
     String? workspaceId,
+    String? deviceId,
   }) async {
     final budget = _RequestBudget(_timeout);
     HttpClient? client;
@@ -233,18 +286,27 @@ final class HttpAppAuthApi
       if (token != null && !_isBearer(token)) {
         throw const AppAuthFailure(AppAuthFailureKind.protocol);
       }
-      if (operation == _AuthOperation.workspaceDetail &&
+      if ((operation == _AuthOperation.workspaceDetail ||
+              operation == _AuthOperation.deviceDetail ||
+              operation == _AuthOperation.realtimeTicket) &&
           (workspaceId == null ||
               workspaceId.length != 36 ||
               !isUuid(workspaceId))) {
         throw const AppAuthFailure(AppAuthFailureKind.validation);
       }
+      if (operation == _AuthOperation.deviceDetail &&
+          (deviceId == null || deviceId.length != 36 || !isUuid(deviceId))) {
+        throw const AppAuthFailure(AppAuthFailureKind.validation);
+      }
       // URI build/percent-encoding nằm trong Stopwatch chung; không nối cursor untrusted vào URL thô.
       // https://api.dart.dev/dart-core/Uri/replace.html
+      final path = switch (operation) {
+        _AuthOperation.workspaceDetail => '${operation.path}/$workspaceId',
+        _AuthOperation.deviceDetail => '${operation.path}/$deviceId',
+        _ => operation.path,
+      };
       final uri = _baseUri.replace(
-        path: operation == _AuthOperation.workspaceDetail
-            ? '${operation.path}/$workspaceId'
-            : operation.path,
+        path: path,
         queryParameters: cursor == null ? null : {'cursor': cursor},
       );
       if (utf8.encode(uri.toString()).length > 64 * 1024) {
@@ -261,6 +323,11 @@ final class HttpAppAuthApi
       // Tắt proxy mặc định của SDK để không đọc environment hoặc chuyển bearer qua proxy ngoài cấu hình.
       client.findProxy = null;
       client.connectionTimeout = _timeout;
+      final workspaceHeader =
+          (operation == _AuthOperation.deviceDetail ||
+              operation == _AuthOperation.realtimeTicket)
+          ? workspaceId
+          : null;
       final pending = _exchange(
         client,
         operation,
@@ -269,6 +336,7 @@ final class HttpAppAuthApi
         token,
         bytes,
         budget,
+        workspaceHeader: workspaceHeader,
       );
       final remaining = _timeout - budget.watch.elapsed;
       final result = await pending.timeout(
@@ -299,6 +367,7 @@ final class HttpAppAuthApi
   /// Param: token — bearer đã kiểm, không đưa vào query/cookie.
   /// Param: bytes — JSON bytes đã cap64KiB, null khi body phải vắng.
   /// Param: budget — Stopwatch/cancellation fence chung, không reset theo read.
+  /// Param: workspaceHeader — giá trị header `X-Workspace-Id` cho các route scoped thiết bị/realtime.
   /// Output: result đã kiểm hoặc failure; body cap áp dụng sau decompression của SDK.
   Future<T> _exchange<T>(
     HttpClient client,
@@ -307,8 +376,9 @@ final class HttpAppAuthApi
     T Function(Object?) decode,
     String? token,
     List<int>? bytes,
-    _RequestBudget budget,
-  ) async {
+    _RequestBudget budget, {
+    String? workspaceHeader,
+  }) async {
     final request = await client.openUrl(operation.method, uri);
     budget.check(); // openUrl có thể hoàn tất sau timeout dù client đã được force-close.
     request.followRedirects = false;
@@ -319,6 +389,8 @@ final class HttpAppAuthApi
     request.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
     if (token != null)
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+    if (workspaceHeader != null)
+      request.headers.set('x-workspace-id', workspaceHeader);
     request.contentLength = bytes?.length ?? 0;
     if (bytes != null) request.headers.contentType = ContentType.json;
     budget.check();
@@ -330,7 +402,7 @@ final class HttpAppAuthApi
     try {
       final headers = response.headers;
       if (_singleHeader(headers, HttpHeaders.cacheControlHeader) !=
-              'no-store' ||
+              operation.expectedCacheControl ||
           headers[HttpHeaders.setCookieHeader] != null ||
           headers['x-auth-context-id'] != null ||
           headers['x-csrf-token'] != null) {
@@ -371,12 +443,13 @@ final class HttpAppAuthApi
         throw AppAuthFailure.fromResponse(
           response.statusCode,
           {
-            'cache-control': 'no-store',
+            'cache-control': operation.expectedCacheControl,
             if (headers['retry-after'] != null)
               'retry-after': _singleHeader(headers, 'retry-after')!,
           },
           body,
           mutation: operation.isMutation,
+          expectedCacheControl: operation.expectedCacheControl,
         );
       }
       final result = decode(body);
@@ -398,7 +471,9 @@ enum _AuthOperation {
   logout('POST', '/api/v1/auth/logout', 204),
   workspaceList('GET', '/api/v1/workspaces', 200),
   workspaceDetail('GET', '/api/v1/workspaces', 200),
-  password('POST', '/api/v1/auth/password', 204);
+  password('POST', '/api/v1/auth/password', 204),
+  deviceDetail('GET', '/api/v1/devices', 200),
+  realtimeTicket('POST', '/api/v1/realtime/tickets', 201);
 
   /// Ghép route literal với đúng status để response của operation khác không bị nhận nhầm.
   /// Input
@@ -410,8 +485,12 @@ enum _AuthOperation {
   final String path;
   final int successStatus;
 
-  /// Output: POST có thể commit khi mất response; GET không được coi là mutation.
-  bool get isMutation => method == 'POST';
+  /// Output: chính sách Cache-Control bắt buộc theo OpenAPI của từng endpoint.
+  String get expectedCacheControl =>
+      this == deviceDetail ? 'private, no-store' : 'no-store';
+
+  /// Output: chỉ các mutation tài khoản/phiên mới giữ `outcomeUnknown` khi mất phản hồi.
+  bool get isMutation => this == login || this == logout || this == password;
 
   /// Chặn status/code đúng toàn cục nhưng sai operation, trước khi coordinator suy session hoặc credential.
   /// Input
@@ -422,6 +501,30 @@ enum _AuthOperation {
     if (body is! Map<String, dynamic> || body['error'] is! Map<String, dynamic>)
       return false;
     final code = (body['error'] as Map<String, dynamic>)['code'];
+    if (this == deviceDetail) {
+      return switch ((status, code)) {
+        (400, 'WORKSPACE_REQUIRED' || 'VALIDATION_ERROR') ||
+        (401, 'AUTH_INVALID' || 'SESSION_EXPIRED' || 'SESSION_REVOKED') ||
+        (403, 'CSRF_INVALID' || 'PASSWORD_CHANGE_REQUIRED' || 'FORBIDDEN') ||
+        (404, 'RESOURCE_NOT_FOUND') ||
+        (409, 'AUTH_CONTEXT_MISMATCH') ||
+        (422, 'STREAM_INVALID' || 'VALIDATION_ERROR') ||
+        (503, 'SERVICE_UNAVAILABLE') => true,
+        _ => false,
+      };
+    }
+    if (this == realtimeTicket) {
+      return switch ((status, code)) {
+        (400, 'VALIDATION_ERROR') ||
+        (401, 'SESSION_EXPIRED' || 'SESSION_REVOKED') ||
+        (403, 'PASSWORD_CHANGE_REQUIRED' || 'FORBIDDEN' || 'CSRF_INVALID') ||
+        (404, 'RESOURCE_NOT_FOUND') ||
+        (409, 'AUTH_CONTEXT_MISMATCH') ||
+        (422, 'VALIDATION_ERROR') ||
+        (503, 'SERVICE_UNAVAILABLE') => true,
+        _ => false,
+      };
+    }
     // Capability mới có allowlist riêng; không dùng predicate kiểu !=profile làm nới ba endpoint cũ.
     if (this == workspaceList) {
       return switch ((status, code)) {

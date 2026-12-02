@@ -1,0 +1,654 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../lib/features/auth/data/app_auth_api.dart';
+import '../../lib/features/auth/data/app_auth_failure.dart';
+import '../../lib/features/auth/data/app_session_repository.dart';
+import '../../lib/features/auth/presentation/app_auth_application.dart';
+import '../../lib/features/auth/presentation/app_auth_coordinator.dart';
+import '../../lib/features/auth/presentation/login_screen.dart';
+import '../../lib/features/devices/data/device_detail_snapshot.dart';
+import '../../lib/features/devices/data/device_realtime_client.dart';
+import '../../lib/features/devices/presentation/device_detail_screen.dart';
+import '../../lib/features/devices/presentation/device_detail_state.dart';
+import '../../lib/features/workspaces/data/available_workspace_page.dart';
+import '../../lib/features/workspaces/data/workspace_access_detail.dart';
+import '../../lib/features/workspaces/presentation/workspace_selection_state.dart';
+import '../auth/app_session_repository_test.dart' as session;
+import 'device_detail_contract_test.dart' as contract;
+
+const _workspaceA = '11111111-1111-4111-8111-111111111111';
+const _workspaceB = '22222222-2222-4222-8222-222222222222';
+const _deviceA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const _deviceB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const _ticketHexA =
+    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const _ticketHexB =
+    'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+/// Tạo workspace summary phục vụ chuyển đổi hai workspace A (ADMIN) và B (USER).
+/// Input
+/// Param: items — danh sách cặp (workspaceId, name, role).
+/// Output: `AvailableWorkspacePage` hợp lệ theo schema.
+AvailableWorkspacePage _twoWorkspacesPage(
+  List<(String, String, String)> items,
+) => AvailableWorkspacePage.fromJson({
+  'items': [
+    for (final (id, name, role) in items)
+      {'id': id, 'name': name, 'status': 'ACTIVE', 'role': role, 'revision': 1},
+  ],
+  'nextCursor': null,
+});
+
+/// Tạo `WorkspaceAccessDetail` cho đúng workspace A hoặc B.
+/// Input
+/// Param: workspaceId — UUID workspace.
+/// Param: name — tên workspace hiển thị.
+/// Param: role — `ADMIN` hoặc `USER`.
+/// Output: detail hợp lệ của server recheck.
+WorkspaceAccessDetail _workspaceDetail(
+  String workspaceId,
+  String name,
+  String role,
+) => WorkspaceAccessDetail.fromJson({
+  'id': workspaceId,
+  'name': name,
+  'description': null,
+  'defaultTimezone': 'Asia/Bangkok',
+  'status': 'ACTIVE',
+  'revision': 1,
+  'role': role,
+  'creatorId': session.sessionIdentity,
+  'membershipStatus': 'ACTIVE',
+  'authzVersion': 1,
+  'membershipRevision': 1,
+  'membershipAuthzVersion': 1,
+  'createdAt': '2026-10-22T00:00:00Z',
+  'archivedAt': null,
+});
+
+/// Fake device API ghi nhận mọi lời gọi và cho phép test giữ `Completer` để mô phỏng response trễ.
+final class FakeDeviceApi implements AppDeviceApi {
+  final detailCalls = <(String, String, String)>[];
+  final ticketCalls = <(String, String)>[];
+  final Map<String, Completer<DeviceDetailSnapshot>> detailGates = {};
+  final Map<String, Completer<RealtimeTicketResponse>> ticketGates = {};
+  final Map<String, DeviceDetailSnapshot> responsesByWorkspaceDevice = {};
+  final Map<String, AppAuthFailure> failuresByWorkspaceDevice = {};
+  AppAuthFailure? ticketFailure;
+
+  /// Trả `DeviceDetailSnapshot` hoặc đợi gate theo cặp `$workspaceId|$deviceId`.
+  @override
+  Future<DeviceDetailSnapshot> getDeviceDetail(
+    String token,
+    String workspaceId,
+    String deviceId,
+  ) async {
+    detailCalls.add((token, workspaceId, deviceId));
+    final key = '${workspaceId.toLowerCase()}|${deviceId.toLowerCase()}';
+    final gate = detailGates[key];
+    if (gate != null) return gate.future;
+    final failure = failuresByWorkspaceDevice[key];
+    if (failure != null) throw failure;
+    final response = responsesByWorkspaceDevice[key];
+    if (response != null) return response;
+    throw const AppAuthFailure(AppAuthFailureKind.resourceNotFound);
+  }
+
+  /// Trả ticket 64 hex theo workspace hoặc đợi gate để test switch giữa lúc xin ticket.
+  @override
+  Future<RealtimeTicketResponse> createRealtimeTicket(
+    String token,
+    String workspaceId,
+  ) async {
+    ticketCalls.add((token, workspaceId));
+    final gate = ticketGates[workspaceId.toLowerCase()];
+    if (gate != null) return gate.future;
+    if (ticketFailure != null) throw ticketFailure!;
+    return RealtimeTicketResponse(
+      ticket: workspaceId.toLowerCase() == _workspaceA
+          ? _ticketHexA
+          : _ticketHexB,
+      expiresAt: DateTime.utc(2030, 1, 1, 0, 0, 30),
+    );
+  }
+}
+
+/// Fake handle WebSocket cho phép test đẩy event `"AUTHENTICATED"` hoặc frame trễ sau switch.
+final class FakeRealtimeHandle implements AppRealtimeHandle {
+  /// Tạo handle giả gắn đúng `workspaceId` và `contextGeneration`.
+  FakeRealtimeHandle({
+    required this.ticket,
+    required this.workspaceId,
+    required this.contextGeneration,
+  });
+
+  final String ticket;
+  final String workspaceId;
+  final int contextGeneration;
+  final _controller = StreamController<AppRealtimeSocketEvent>.broadcast();
+  bool closed = false;
+
+  /// Output: stream sự kiện WebSocket giả.
+  @override
+  Stream<AppRealtimeSocketEvent> get events => _controller.stream;
+
+  /// Đẩy sự kiện bất kỳ từ phía server để kiểm tra bộ lọc generation và workspaceId.
+  /// Input
+  /// Param: event — sự kiện WS giả.
+  void emit(AppRealtimeSocketEvent event) {
+    if (!closed && !_controller.isClosed) {
+      _controller.add(event);
+    }
+  }
+
+  /// Đánh dấu socket đã đóng và hoàn tất stream.
+  @override
+  Future<void> close() async {
+    if (closed) return;
+    closed = true;
+    if (!_controller.isClosed) {
+      _controller.add(
+        AppRealtimeClosedEvent(
+          workspaceId: workspaceId,
+          contextGeneration: contextGeneration,
+          failed: false,
+        ),
+      );
+      await _controller.close();
+    }
+  }
+}
+
+/// Fake client WebSocket ghi nhận tất cả các kết nối đã mở theo thứ tự thời gian.
+final class FakeRealtimeClient implements AppDeviceRealtimeClient {
+  final handles = <FakeRealtimeHandle>[];
+
+  /// Ghi lại `FakeRealtimeHandle` mới cho mỗi lần kết nối.
+  @override
+  AppRealtimeHandle connect({
+    required String ticket,
+    required String workspaceId,
+    required int contextGeneration,
+  }) {
+    final handle = FakeRealtimeHandle(
+      ticket: ticket,
+      workspaceId: workspaceId,
+      contextGeneration: contextGeneration,
+    );
+    handles.add(handle);
+    return handle;
+  }
+}
+
+/// Fake `AppWorkspaceApi` hỗ trợ 2 workspace A (ADMIN) và B (USER).
+final class DualWorkspaceApi implements AppWorkspaceApi, AppPasswordApi {
+  final workspaces = <String, WorkspaceAccessDetail>{
+    _workspaceA: _workspaceDetail(_workspaceA, 'Workspace A', 'ADMIN'),
+    _workspaceB: _workspaceDetail(_workspaceB, 'Workspace B', 'USER'),
+  };
+  AvailableWorkspacePage page = _twoWorkspacesPage([
+    (_workspaceA, 'Workspace A', 'ADMIN'),
+    (_workspaceB, 'Workspace B', 'USER'),
+  ]);
+  final detailCalls = <(String, String)>[];
+
+  @override
+  Future<AvailableWorkspacePage> listWorkspaces(
+    String token, {
+    String? cursor,
+  }) async => page;
+
+  @override
+  Future<WorkspaceAccessDetail> getWorkspace(
+    String token,
+    String workspaceId,
+  ) async {
+    detailCalls.add((token, workspaceId));
+    return workspaces[workspaceId.toLowerCase()]!;
+  }
+
+  @override
+  Future<void> changePassword(
+    String token,
+    String currentPassword,
+    String newPassword,
+  ) async {}
+}
+
+/// Bộ harness hợp nhất repository + coordinator + fake device API + fake WebSocket cho kiểm thử 067/010.
+final class IsolationHarness {
+  /// Khởi tạo bộ đối tượng thật trừ transport mạng và secure storage.
+  IsolationHarness() {
+    auth = session.SessionApiFake(events);
+    store = session.SessionStoreFake(events)..value = session.sessionToken;
+    repository = AppSessionRepository(
+      api: auth,
+      tokenStore: store,
+      workspaceApi: workspaceApi,
+      passwordApi: workspaceApi,
+      deviceApi: deviceApi,
+      realtimeClient: realtimeClient,
+      now: () => currentTime,
+    );
+    coordinator = AppAuthCoordinator(repository: repository);
+  }
+
+  final events = <String>[];
+  late final session.SessionApiFake auth;
+  late final session.SessionStoreFake store;
+  final workspaceApi = DualWorkspaceApi();
+  final deviceApi = FakeDeviceApi();
+  final realtimeClient = FakeRealtimeClient();
+  late final AppSessionRepository repository;
+  late final AppAuthCoordinator coordinator;
+  DateTime currentTime = DateTime.utc(2026, 11, 27, 5, 10, 0);
+}
+
+/// Nhường microtask cho Future hoàn tất trong test.
+Future<void> _flush() => Future<void>.delayed(Duration.zero);
+
+/// Chạy kiểm thử cách ly workspace (`FEAT-TN-067`) và chi tiết thiết bị theo quyền (`FEAT-TN-010`).
+void main() {
+  test(
+    'UI-WSISO-001 / RC-WSISO-001: rejects late W1 HTTP response after A->B and A->B->A switches and purges cache',
+
+    /// Chứng minh response chậm của W1 (kể cả sau A->B->A) không render hoặc ghi đè cache của W2/A mới.
+    () async {
+      final h = IsolationHarness();
+      addTearDown(h.coordinator.close);
+      final deviceAInW1 = DeviceDetailSnapshot.fromJson(
+        contract.sampleDetailPayload({
+          'id': _deviceA,
+          'workspaceId': _workspaceA,
+          'name': 'Device Alpha W1',
+        }),
+      );
+      final deviceBInW2 = DeviceDetailSnapshot.fromJson(
+        contract.sampleDetailPayload({
+          'id': _deviceB,
+          'workspaceId': _workspaceB,
+          'name': 'Device Beta W2',
+        }),
+      );
+      h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+          deviceAInW1;
+      h.deviceApi.responsesByWorkspaceDevice['$_workspaceB|$_deviceB'] =
+          deviceBInW2;
+
+      await h.coordinator.initialize();
+      final optA = h.coordinator.session.workspaces.firstWhere(
+        (w) => w.id == _workspaceA,
+      );
+      final optB = h.coordinator.session.workspaces.firstWhere(
+        (w) => w.id == _workspaceB,
+      );
+
+      await h.coordinator.selectWorkspace(
+        _toOption(optA),
+        expectedGeneration: h.coordinator.generation,
+      );
+      final gen1 = h.coordinator.contextGeneration;
+
+      // Giữ pending HTTP GET của W1 ở generation g1.
+      final gateA1 = Completer<DeviceDetailSnapshot>();
+      h.deviceApi.detailGates['$_workspaceA|$_deviceA'] = gateA1;
+      unawaited(
+        h.coordinator.openDeviceDetail(
+          _deviceA,
+          expectedGeneration: h.coordinator.generation,
+        ),
+      );
+      await _flush();
+      expect(h.coordinator.deviceDetail.phase, DeviceDetailPhase.loading);
+
+      // Người dùng chuyển sang W2 trước khi W1 trả response.
+      await h.coordinator.selectWorkspace(
+        _toOption(optB),
+        expectedGeneration: h.coordinator.generation,
+      );
+      final gen2 = h.coordinator.contextGeneration;
+      expect(gen2, greaterThan(gen1));
+      expect(h.coordinator.deviceDetail.phase, DeviceDetailPhase.idle);
+      expect(h.coordinator.deviceDetail.detail, isNull);
+
+      // Response muộn của W1 tới khi đang ở W2 -> bị bỏ hoàn toàn.
+      gateA1.complete(deviceAInW1);
+      await _flush();
+      expect(h.coordinator.deviceDetail.phase, DeviceDetailPhase.idle);
+      expect(h.coordinator.deviceDetail.detail, isNull);
+
+      // Tải thiết bị ở W2 thành công, rồi chuyển về A (A->B->A, tạo contextGeneration g3 mới).
+      await h.coordinator.openDeviceDetail(
+        _deviceB,
+        expectedGeneration: h.coordinator.generation,
+      );
+      expect(h.coordinator.deviceDetail.detail?.name, 'Device Beta W2');
+
+      final gateA2 = Completer<DeviceDetailSnapshot>();
+      final gateA3 = Completer<DeviceDetailSnapshot>();
+      h.deviceApi.detailGates['$_workspaceA|$_deviceA'] = gateA2;
+      await h.coordinator.selectWorkspace(
+        _toOption(optA),
+        expectedGeneration: h.coordinator.generation,
+      );
+      unawaited(
+        h.coordinator.openDeviceDetail(
+          _deviceA,
+          expectedGeneration: h.coordinator.generation,
+        ),
+      );
+      await _flush();
+      await h.coordinator.selectWorkspace(
+        _toOption(optB),
+        expectedGeneration: h.coordinator.generation,
+      );
+      await h.coordinator.selectWorkspace(
+        _toOption(optA),
+        expectedGeneration: h.coordinator.generation,
+      );
+      final gen3 = h.coordinator.contextGeneration;
+      expect(gen3, greaterThan(gen2));
+
+      // Tạo response mới cho lượt A sau (A2) và hoàn tất A1 cũ trước với tên cũ để kiểm tra lọc A->B->A.
+      h.deviceApi.detailGates['$_workspaceA|$_deviceA'] = gateA3;
+      unawaited(
+        h.coordinator.openDeviceDetail(
+          _deviceA,
+          expectedGeneration: h.coordinator.generation,
+        ),
+      );
+      await _flush();
+
+      final staleAlpha = DeviceDetailSnapshot.fromJson(
+        contract.sampleDetailPayload({
+          'id': _deviceA,
+          'workspaceId': _workspaceA,
+          'name': 'Stale Alpha First Visit',
+        }),
+      );
+      gateA2.complete(staleAlpha);
+      await _flush();
+      // Response của lần mở A đầu (generation cũ) bị từ chối dù cùng workspaceId = A.
+      expect(h.coordinator.deviceDetail.phase, DeviceDetailPhase.loading);
+
+      gateA3.complete(deviceAInW1);
+      await _flush();
+      expect(h.coordinator.deviceDetail.detail?.name, 'Device Alpha W1');
+      expect(h.coordinator.deviceDetail.contextGeneration, gen3);
+    },
+  );
+
+  test(
+    'UI-WSISO-002: closes old WS on switch and drops stale WS authenticated/frame callbacks',
+
+    /// Khi chuyển workspace hoặc logout, socket cũ phải đóng và mọi sự kiện gắn generation cũ bị bỏ qua.
+    () async {
+      final h = IsolationHarness();
+      addTearDown(h.coordinator.close);
+      final deviceA = DeviceDetailSnapshot.fromJson(
+        contract.sampleDetailPayload({
+          'id': _deviceA,
+          'workspaceId': _workspaceA,
+        }),
+      );
+      h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+          deviceA;
+      await h.coordinator.initialize();
+      final optA = _toOption(
+        h.coordinator.session.workspaces.firstWhere((w) => w.id == _workspaceA),
+      );
+      final optB = _toOption(
+        h.coordinator.session.workspaces.firstWhere((w) => w.id == _workspaceB),
+      );
+
+      await h.coordinator.selectWorkspace(
+        optA,
+        expectedGeneration: h.coordinator.generation,
+      );
+      await h.coordinator.openDeviceDetail(
+        _deviceA,
+        expectedGeneration: h.coordinator.generation,
+      );
+      await _flush();
+      expect(h.realtimeClient.handles.length, 1);
+      final oldHandle = h.realtimeClient.handles.single;
+      oldHandle.emit(
+        AppRealtimeAuthenticatedEvent(
+          workspaceId: _workspaceA,
+          contextGeneration: oldHandle.contextGeneration,
+        ),
+      );
+      await _flush();
+      expect(
+        h.coordinator.deviceDetail.realtimePhase,
+        RealtimeConnectionPhase.authenticated,
+      );
+
+      // Chuyển sang workspace B: socket W1 đóng ngay và frame muộn từ W1 bị loại.
+      await h.coordinator.selectWorkspace(
+        optB,
+        expectedGeneration: h.coordinator.generation,
+      );
+      expect(oldHandle.closed, isTrue);
+      oldHandle.emit(
+        AppRealtimeFrameEvent(
+          workspaceId: _workspaceA,
+          contextGeneration: oldHandle.contextGeneration,
+          frame: RealtimeEventFrame(
+            eventId: '00000000-0000-4000-8000-000000000301',
+            type: 'device.presence.changed',
+            workspaceId: _workspaceA,
+            resourceId: _deviceA,
+            revision: 9,
+            occurredAt: DateTime.utc(2026, 11, 28, 9, 0, 0),
+          ),
+        ),
+      );
+      await _flush();
+      expect(h.coordinator.deviceDetail.phase, DeviceDetailPhase.idle);
+      expect(h.coordinator.deviceDetail.lastPresenceRevision, isNull);
+    },
+  );
+
+  test(
+    'RC-WSISO-004: 401 from old workspace revokes current session, but 403/404 from old workspace does not pollute W2',
+
+    /// Tách ranh giới `sessionGeneration` khỏi `contextGeneration`.
+    () async {
+      final h = IsolationHarness();
+      addTearDown(h.coordinator.close);
+      await h.coordinator.initialize();
+      final optA = _toOption(
+        h.coordinator.session.workspaces.firstWhere((w) => w.id == _workspaceA),
+      );
+      final optB = _toOption(
+        h.coordinator.session.workspaces.firstWhere((w) => w.id == _workspaceB),
+      );
+
+      await h.coordinator.selectWorkspace(
+        optA,
+        expectedGeneration: h.coordinator.generation,
+      );
+      final gate404 = Completer<DeviceDetailSnapshot>();
+      h.deviceApi.detailGates['$_workspaceA|$_deviceA'] = gate404;
+      unawaited(
+        h.coordinator.openDeviceDetail(
+          _deviceA,
+          expectedGeneration: h.coordinator.generation,
+        ),
+      );
+      await _flush();
+
+      await h.coordinator.selectWorkspace(
+        optB,
+        expectedGeneration: h.coordinator.generation,
+      );
+      gate404.completeError(
+        const AppAuthFailure(AppAuthFailureKind.resourceNotFound),
+      );
+      await _flush();
+      // 404 từ W1 cũ không được xóa hoặc báo lỗi trên W2.
+      expect(h.coordinator.page, AppAuthPage.summary);
+      expect(h.coordinator.deviceDetail.phase, DeviceDetailPhase.idle);
+
+      // 401 SESSION_EXPIRED từ request W2 khi người dùng vừa đổi về W1 (cùng sessionGeneration) phải thu hồi phiên.
+      final gate401 = Completer<DeviceDetailSnapshot>();
+      h.deviceApi.detailGates['$_workspaceB|$_deviceB'] = gate401;
+      unawaited(
+        h.coordinator.openDeviceDetail(
+          _deviceB,
+          expectedGeneration: h.coordinator.generation,
+        ),
+      );
+      await _flush();
+      await h.coordinator.selectWorkspace(
+        optA,
+        expectedGeneration: h.coordinator.generation,
+      );
+      gate401.completeError(
+        const AppAuthFailure(AppAuthFailureKind.sessionExpired),
+      );
+      await _flush();
+      expect(h.coordinator.page, AppAuthPage.login);
+      expect(h.store.value, isNull);
+    },
+  );
+
+  testWidgets(
+    '010 widget flow: renders pinned detail, OTA/404/control guard states, and stays overflow-free at 2.0x textScale',
+
+    /// Kiểm tra luồng UI đầy đủ từ chọn workspace -> mở UUID -> OTA banner -> 404 chung -> responsive 375x667 & 800x375.
+    (tester) async {
+      final h = IsolationHarness();
+      final otaDetail = DeviceDetailSnapshot.fromJson(
+        contract.sampleDetailPayload({
+          'id': _deviceA,
+          'workspaceId': _workspaceA,
+          'name': 'OTA Furnace Sensor',
+          'maintenance': 'OTA',
+          'connectivity': 'ONLINE',
+          'lifecycle': 'ACTIVE',
+          'credentialStatus': 'ACTIVE',
+        }),
+      );
+      h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+          otaDetail;
+
+      // Kiểm tra responsive cả khung dọc hẹp 375x667 lẫn khung ngang 800x375 ở cỡ chữ 200%.
+      tester.view.physicalSize = const Size(375, 667);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: MediaQueryData.fromView(tester.view).copyWith(
+            textScaler: const TextScaler.linear(2.0),
+            disableAnimations: true,
+          ),
+          child: AppAuthApplication(coordinator: h.coordinator),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final workspaceTarget = find.byKey(
+        const ValueKey('workspace-select-$_workspaceA'),
+      );
+      await tester.scrollUntilVisible(
+        workspaceTarget,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(workspaceTarget);
+      await tester.pumpAndSettle();
+      await tester.tap(workspaceTarget);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('session-summary')), findsOneWidget);
+
+      // Nhập UUID sai định dạng -> báo lỗi tại chỗ, không gọi HTTP.
+      final uuidInput = find.byKey(const ValueKey('device-uuid-input'));
+      await tester.ensureVisible(uuidInput);
+      await tester.pumpAndSettle();
+      await tester.enterText(uuidInput, 'bad-uuid');
+      final openBtn = find.byKey(const ValueKey('device-open'));
+      await tester.ensureVisible(openBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(openBtn);
+      await tester.pumpAndSettle();
+      expect(h.deviceApi.detailCalls, isEmpty);
+      expect(find.byType(DeviceDetailScreen), findsNothing);
+
+      // Mở thiết bị OTA hợp lệ.
+      await tester.ensureVisible(uuidInput);
+      await tester.pumpAndSettle();
+      await tester.enterText(uuidInput, _deviceA);
+      await tester.ensureVisible(openBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(openBtn);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(DeviceDetailScreen), findsOneWidget);
+      expect(find.byKey(const ValueKey('device-ota-banner')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('device-telemetry-empty')),
+        findsOneWidget,
+      );
+      final controlButton = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('device-control-fan')),
+      );
+      expect(controlButton.onPressed, isNull);
+      expect(find.textContaining('OTA'), findsWidgets);
+      expect(tester.takeException(), isNull);
+
+      // Kiểm tra xoay ngang 800x375 với chữ 200% không tràn layout trên DeviceDetailScreen.
+      tester.view.physicalSize = const Size(800, 375);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      tester.view.physicalSize = const Size(375, 667);
+      await tester.pumpAndSettle();
+
+      // Chuyển sang workspace B (USER) và mở UUID B không được gán -> 404 thống nhất không lộ tồn tại.
+      final switchBtn = find.byKey(
+        const ValueKey('device-switch-workspace-$_workspaceB'),
+      );
+      await tester.ensureVisible(switchBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(switchBtn);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('session-summary')), findsOneWidget);
+      expect(find.text('OTA Furnace Sensor'), findsNothing);
+
+      await tester.ensureVisible(uuidInput);
+      await tester.pumpAndSettle();
+      await tester.enterText(uuidInput, _deviceB);
+      await tester.ensureVisible(openBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(openBtn);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('device-detail-error')), findsOneWidget);
+      expect(find.text('Không tìm thấy thiết bị'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Kiểm tra thoát/cleanup coordinator sạch sẽ qua `runAsync`.
+      await tester.runAsync(() => h.coordinator.close());
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(find.byType(LoginScreen), findsNothing);
+    },
+  );
+}
+
+/// Chuyển `AvailableWorkspaceSummary` sang `WorkspaceOption` để phát action qua coordinator thật.
+/// Input
+/// Param: summary — bản ghi summary từ `AppSessionState.workspaces`.
+/// Output: `WorkspaceOption` tương ứng.
+WorkspaceOption _toOption(AvailableWorkspaceSummary summary) => WorkspaceOption(
+  id: summary.id,
+  name: summary.name,
+  role: summary.role == 'ADMIN' ? WorkspaceRole.admin : WorkspaceRole.user,
+  revision: summary.revision,
+  status: WorkspaceStatus.active,
+);

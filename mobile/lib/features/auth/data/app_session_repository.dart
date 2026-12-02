@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:math';
 
+import '../../../core/validation/uuid_validation.dart';
+import '../../devices/data/device_detail_snapshot.dart';
+import '../../devices/data/device_realtime_client.dart';
+import '../../devices/presentation/device_detail_state.dart';
 import '../../workspaces/data/available_workspace_page.dart';
 import '../../workspaces/data/workspace_access_detail.dart';
 import 'app_auth_api.dart';
@@ -20,6 +24,8 @@ final class AppSessionRepository {
   /// Param: retryTimerFactory — bộ lập lịch retry; production dùng Timer, test có thể cấp clock giả.
   /// Param: workspaceApi — capability thật chỉ khi composition đã nối; không tự mock thành công.
   /// Param: passwordApi — capability password riêng để limited không có workspace API mặc định.
+  /// Param: deviceApi — capability đọc chi tiết thiết bị và xin ticket realtime theo workspace.
+  /// Param: realtimeClient — client WebSocket dùng chung TLS factory cho kênh realtime.
   AppSessionRepository({
     required AppAuthApi api,
     required SessionTokenStore tokenStore,
@@ -27,12 +33,16 @@ final class AppSessionRepository {
     Timer Function(Duration, void Function())? retryTimerFactory,
     AppWorkspaceApi? workspaceApi,
     AppPasswordApi? passwordApi,
+    AppDeviceApi? deviceApi,
+    AppDeviceRealtimeClient? realtimeClient,
   }) : _api = api,
        _store = tokenStore,
        _now = now ?? DateTime.now,
        _retryTimerFactory = retryTimerFactory ?? _createLogoutRetryTimer,
        _workspaceApi = workspaceApi,
-       _passwordApi = passwordApi;
+       _passwordApi = passwordApi,
+       _deviceApi = deviceApi,
+       _realtimeClient = realtimeClient;
 
   final AppAuthApi _api;
   final SessionTokenStore _store;
@@ -40,12 +50,23 @@ final class AppSessionRepository {
   final Timer Function(Duration, void Function()) _retryTimerFactory;
   final AppWorkspaceApi? _workspaceApi;
   final AppPasswordApi? _passwordApi;
+  final AppDeviceApi? _deviceApi;
+  final AppDeviceRealtimeClient? _realtimeClient;
   final _events = StreamController<AppSessionState>.broadcast();
+  final _deviceEvents = StreamController<DeviceDetailState>.broadcast();
   AppSessionState _state = AppSessionState(
     phase: AppSessionPhase.checking,
     generation: 0,
   );
+  DeviceDetailState _deviceState = const DeviceDetailState.idle();
   int _generation = 0;
+  int _sessionGeneration = 0;
+  int _contextGeneration = 0;
+  int _deviceRequestCounter = 0;
+  int _realtimeAttemptCounter = 0;
+  final _deviceCache = <String, _CachedDeviceEntry>{};
+  AppRealtimeHandle? _realtimeHandle;
+  StreamSubscription<AppRealtimeSocketEvent>? _realtimeSubscription;
   String? _token;
   (String, String)? _identity;
   String? _orphanToken;
@@ -75,6 +96,24 @@ final class AppSessionRepository {
     /// Output: chỉ snapshot hiện tại được chuyển tiếp tới từng subscriber.
     (snapshot) => !_disposed && identical(snapshot, _state),
   );
+
+  /// Output: snapshot chi tiết thiết bị hiện tại gắn với `contextGeneration` đang hoạt động.
+  DeviceDetailState get deviceState => _deviceState;
+
+  /// Output: stream cập nhật chi tiết thiết bị đã lọc stale `contextGeneration`.
+  Stream<DeviceDetailState> get deviceChanges => _deviceEvents.stream.where(
+    /// Chỉ phát tiếp snapshot thiết bị khớp trạng thái hiện hành để chặn callback cũ.
+    /// Input
+    /// Param: snapshot — bản ghi trạng thái chi tiết thiết bị vừa phát sinh.
+    /// Output: true khi repository chưa dispose và snapshot là bản mới nhất.
+    (snapshot) => !_disposed && identical(snapshot, _deviceState),
+  );
+
+  /// Output: thế hệ phiên đăng nhập hiện hành (tăng khi login/logout/expire).
+  int get sessionGeneration => _sessionGeneration;
+
+  /// Output: thế hệ ngữ cảnh workspace hiện hành (tăng trước mọi chuyển/xóa workspace).
+  int get contextGeneration => _contextGeneration;
 
   /// Output: true khi intent đang giữ ownership; không queue password cho thao tác trùng.
   bool get busy => _active != null || _resumeFuture != null;
@@ -113,13 +152,11 @@ final class AppSessionRepository {
     if (!_canStart) return Future<void>.value();
     return _start(
       AppSessionPhase.checking,
+
       /// Đọc lại intent tồn tại trước khi kiểm session để khởi động retry có giới hạn.
       /// Input
       /// Param: generation — phiên restore hiện hành được phép cập nhật state.
-      (generation) => _restore(
-        generation,
-        beginLogoutRetryCycle: true,
-      ),
+      (generation) => _restore(generation, beginLogoutRetryCycle: true),
     );
   }
 
@@ -128,6 +165,7 @@ final class AppSessionRepository {
     if (!_canStart) return Future<void>.value();
     return _start(
       AppSessionPhase.checking,
+
       /// Đọc outbox trước active session; recovery không mở lại account khi còn revoke intent.
       /// Input
       /// Param: generation — intent recovery chủ động của người dùng.
@@ -160,6 +198,8 @@ final class AppSessionRepository {
     final previous = _state;
     final token = _token!;
     if (!loadMore) {
+      // Quay lại/tải lại danh sách workspace phải tăng contextGeneration và dọn sạch dữ liệu thiết bị cũ trước teardown.
+      _advanceContextAndPurgeDeviceState();
       _workspaceCursors.clear();
       _workspacePageCount = 0;
     }
@@ -222,6 +262,10 @@ final class AppSessionRepository {
       return Future<void>.value();
     final previous = _state;
     final token = _token!;
+    // FEAT-TN-067 §8.3: tăng contextGeneration đồng bộ trước teardown, đóng WS cũ và xóa sạch state/cache cũ.
+    _advanceContextAndPurgeDeviceState();
+    final targetContextGeneration = _contextGeneration;
+    final targetSessionGeneration = _sessionGeneration;
     return _start(
       AppSessionPhase.checking,
 
@@ -232,7 +276,12 @@ final class AppSessionRepository {
         try {
           if (_workspaceApi == null) throw _protocolFailure;
           final selected = await _workspaceApi.getWorkspace(token, id);
-          if (!_isCurrent(generation)) return;
+          // Kiểm cả generation thao tác lẫn session/contextGeneration để chặn response A muộn sau A->B->A.
+          if (!_isCurrent(generation) ||
+              targetContextGeneration != _contextGeneration ||
+              targetSessionGeneration != _sessionGeneration) {
+            return;
+          }
           if (selected.id.toLowerCase() != id.toLowerCase())
             throw _protocolFailure;
           if (!selected.isOperational)
@@ -250,6 +299,215 @@ final class AppSessionRepository {
           await _workspaceFailure(generation, failure, previous.profile);
         }
       },
+    );
+  }
+
+  /// Đọc chi tiết thiết bị theo UUID trong workspace đang chọn và kết nối realtime theo `contextGeneration`.
+  /// Input
+  /// Param: deviceId — UUID thiết bị cần xem (Admin hoặc User sở hữu).
+  /// Param: bypassCache — true khi người dùng chủ động làm mới để luôn gọi server.
+  Future<void> openDeviceDetail(
+    String deviceId, {
+    bool bypassCache = false,
+  }) async {
+    final workspace = _state.selectedWorkspace;
+    final identity = _identity;
+    final token = _token;
+    if (_disposed ||
+        _suspended ||
+        _quarantined ||
+        _logoutPending ||
+        _passwordPending ||
+        token == null ||
+        identity == null ||
+        _state.phase != AppSessionPhase.full ||
+        workspace == null ||
+        !workspace.isOperational) {
+      return;
+    }
+
+    final contextGen = _contextGeneration;
+    final sessionGen = _sessionGeneration;
+    final accountId = identity.$1;
+    final requestId = ++_deviceRequestCounter;
+    _realtimeAttemptCounter++;
+    unawaited(_closeRealtimeHandle());
+
+    if (deviceId.length != 36 || !isUuid(deviceId)) {
+      _publishDeviceState(
+        DeviceDetailState(
+          contextGeneration: contextGen,
+          workspaceId: workspace.id,
+          deviceId: deviceId,
+          phase: DeviceDetailPhase.validationError,
+        ),
+      );
+      return;
+    }
+
+    final cacheKey = _deviceCacheKey(
+      accountId: accountId,
+      workspace: workspace,
+      deviceId: deviceId,
+    );
+    if (!bypassCache) {
+      final cached = _deviceCache[cacheKey];
+      if (cached != null &&
+          _now().toUtc().difference(cached.cachedAt) <=
+              const Duration(minutes: 15)) {
+        _publishDeviceState(
+          DeviceDetailState(
+            contextGeneration: contextGen,
+            workspaceId: workspace.id,
+            deviceId: deviceId,
+            phase: DeviceDetailPhase.ready,
+            detail: cached.snapshot,
+            realtimePhase: RealtimeConnectionPhase.disconnected,
+          ),
+        );
+        unawaited(
+          _connectDeviceRealtime(
+            accountId: accountId,
+            sessionGeneration: sessionGen,
+            workspaceId: workspace.id,
+            contextGeneration: contextGen,
+            deviceId: deviceId,
+            token: token,
+          ),
+        );
+        return;
+      }
+    }
+
+    if (_deviceApi == null) {
+      _publishDeviceState(
+        DeviceDetailState(
+          contextGeneration: contextGen,
+          workspaceId: workspace.id,
+          deviceId: deviceId,
+          phase: DeviceDetailPhase.unavailable,
+        ),
+      );
+      return;
+    }
+
+    _publishDeviceState(
+      DeviceDetailState(
+        contextGeneration: contextGen,
+        workspaceId: workspace.id,
+        deviceId: deviceId,
+        phase: DeviceDetailPhase.loading,
+      ),
+    );
+
+    try {
+      final snapshot = await _deviceApi.getDeviceDetail(
+        token,
+        workspace.id,
+        deviceId,
+      );
+      // FEAT-TN-067 §8.3: nếu contextGeneration/workspace/session đã đổi trong lúc chờ HTTP, hủy kết quả ngay.
+      if (!_isDeviceScopeCurrent(
+        accountId: accountId,
+        sessionGeneration: sessionGen,
+        workspaceId: workspace.id,
+        contextGeneration: contextGen,
+        requestId: requestId,
+      )) {
+        return;
+      }
+      _deviceCache[cacheKey] = _CachedDeviceEntry(
+        snapshot: snapshot,
+        cachedAt: _now().toUtc(),
+      );
+      _publishDeviceState(
+        DeviceDetailState(
+          contextGeneration: contextGen,
+          workspaceId: workspace.id,
+          deviceId: deviceId,
+          phase: DeviceDetailPhase.ready,
+          detail: snapshot,
+          realtimePhase: _realtimeClient == null
+              ? RealtimeConnectionPhase.disconnected
+              : RealtimeConnectionPhase.connecting,
+        ),
+      );
+      if (_realtimeClient != null) {
+        await _connectDeviceRealtime(
+          accountId: accountId,
+          sessionGeneration: sessionGen,
+          workspaceId: workspace.id,
+          contextGeneration: contextGen,
+          deviceId: deviceId,
+          token: token,
+        );
+      }
+    } on AppAuthFailure catch (failure) {
+      await _handleDeviceFailure(
+        failure: failure,
+        accountId: accountId,
+        sessionGeneration: sessionGen,
+        workspaceId: workspace.id,
+        contextGeneration: contextGen,
+        requestId: requestId,
+        deviceId: deviceId,
+      );
+    } catch (_) {
+      if (!_isDeviceScopeCurrent(
+        accountId: accountId,
+        sessionGeneration: sessionGen,
+        workspaceId: workspace.id,
+        contextGeneration: contextGen,
+        requestId: requestId,
+      )) {
+        return;
+      }
+      _publishDeviceState(
+        DeviceDetailState(
+          contextGeneration: contextGen,
+          workspaceId: workspace.id,
+          deviceId: deviceId,
+          phase: DeviceDetailPhase.protocolError,
+        ),
+      );
+    }
+  }
+
+  /// Đóng kết nối WS và quay về màn workspace đã chọn mà không đổi workspace đang hoạt động.
+  void closeDeviceDetail() {
+    if (_disposed) return;
+    _deviceRequestCounter++;
+    _realtimeAttemptCounter++;
+    _closeRealtimeHandle();
+    _publishDeviceState(
+      DeviceDetailState.idle(contextGeneration: _contextGeneration),
+    );
+  }
+
+  /// Chủ động kết nối lại WebSocket cho thiết bị đang mở bằng ticket mới trong cùng `contextGeneration`.
+  Future<void> reconnectDeviceRealtime() async {
+    final workspace = _state.selectedWorkspace;
+    final identity = _identity;
+    final token = _token;
+    final detail = _deviceState.detail;
+    if (_disposed ||
+        _suspended ||
+        _quarantined ||
+        token == null ||
+        identity == null ||
+        workspace == null ||
+        detail == null ||
+        _deviceState.phase != DeviceDetailPhase.ready ||
+        _deviceState.contextGeneration != _contextGeneration) {
+      return;
+    }
+    await _connectDeviceRealtime(
+      accountId: identity.$1,
+      sessionGeneration: _sessionGeneration,
+      workspaceId: workspace.id,
+      contextGeneration: _contextGeneration,
+      deviceId: detail.id,
+      token: token,
     );
   }
 
@@ -361,16 +619,19 @@ final class AppSessionRepository {
     }
   }
 
-  /// Khóa UI ngay, hủy timer retry và giữ ownership của I/O cũ tới khi Future drain.
+  /// Khóa UI ngay, hủy timer retry, đóng WS cũ và giữ ownership của I/O cũ tới khi Future drain.
   void suspend() {
     if (_disposed) return;
     _logoutRetryTimer?.cancel();
     _logoutRetryTimer = null;
     _suspended = true;
     _generation++;
+    _advanceContextAndPurgeDeviceState();
     _state = AppSessionState(
       phase: AppSessionPhase.checking,
       generation: _generation,
+      sessionGeneration: _sessionGeneration,
+      contextGeneration: _contextGeneration,
     );
     _events.add(_state);
   }
@@ -385,7 +646,7 @@ final class AppSessionRepository {
     return _resumeFuture = _resumeAfterDrain();
   }
 
-  /// Hủy timer, chặn publish muộn, drain I/O rồi đóng stream mà không tự xóa stable session.
+  /// Hủy timer, chặn publish muộn, đóng WS, drain I/O rồi đóng stream mà không tự xóa stable session.
   Future<void> dispose() {
     if (_disposeFuture != null) return _disposeFuture!;
     _disposed = true;
@@ -393,11 +654,22 @@ final class AppSessionRepository {
     _logoutRetryTimer?.cancel();
     _logoutRetryTimer = null;
     _generation++;
+    _sessionGeneration++;
+    _contextGeneration++;
+    _deviceRequestCounter++;
+    _realtimeAttemptCounter++;
+    _deviceCache.clear();
+    _deviceState = DeviceDetailState.idle(
+      contextGeneration: _contextGeneration,
+    );
+    final realtimeClosing = _closeRealtimeHandle();
     _state = AppSessionState(
       phase: AppSessionPhase.checking,
       generation: _generation,
+      sessionGeneration: _sessionGeneration,
+      contextGeneration: _contextGeneration,
     );
-    return _disposeFuture = _closeAfterDrain();
+    return _disposeFuture = _closeAfterDrain(realtimeClosing);
   }
 
   /// Output: không cho intent mới đi qua intent đang chạy hoặc lifecycle lock.
@@ -547,6 +819,8 @@ final class AppSessionRepository {
     _token = candidate.token;
     _identity = (candidate.userId, candidate.email);
     _sessionExpiresAt = candidate.expiresAt;
+    _sessionGeneration++;
+    _advanceContextAndPurgeDeviceState();
     _publish(
       generation,
       candidate.limited ? AppSessionPhase.limited : AppSessionPhase.full,
@@ -722,15 +996,13 @@ final class AppSessionRepository {
     _identity = null;
     _sessionExpiresAt = null;
     _passwordPending = false;
+    _sessionGeneration++;
+    _advanceContextAndPurgeDeviceState();
     if (!await _deleteKey()) {
       _publish(generation, AppSessionPhase.storageFailure);
       return;
     }
-    await _processPendingLogout(
-      generation,
-      intent,
-      activeSessionDeleted: true,
-    );
+    await _processPendingLogout(generation, intent, activeSessionDeleted: true);
   }
 
   /// Drain outbox; worker chỉ dùng bearer cho logout nhưng server vẫn coi là credential đầy quyền.
@@ -859,6 +1131,8 @@ final class AppSessionRepository {
     _token = null;
     _identity = null;
     _sessionExpiresAt = null;
+    _sessionGeneration++;
+    _advanceContextAndPurgeDeviceState();
     _logoutRetryTimer?.cancel();
     _logoutRetryTimer = null;
     _publish(generation, AppSessionPhase.signedOut);
@@ -893,6 +1167,7 @@ final class AppSessionRepository {
     if (!_canStart || !_logoutPending) return;
     _start(
       AppSessionPhase.pending,
+
       /// Callback timer đọc lại durable state để không dùng snapshot đã bị thay thế.
       /// Input
       /// Param: generation — generation mới chỉ của worker retry hiện hành.
@@ -998,6 +1273,8 @@ final class AppSessionRepository {
     _logoutServerResolved = false;
     _passwordPending = false;
     _quarantined = false;
+    _sessionGeneration++;
+    _advanceContextAndPurgeDeviceState();
     _publish(generation, AppSessionPhase.signedOut);
   }
 
@@ -1059,11 +1336,419 @@ final class AppSessionRepository {
     }
   }
 
-  /// Đóng stream sau cleanup của intent đã sở hữu, không tự revoke stable session khi app chết.
-  Future<void> _closeAfterDrain() async {
+  /// Đóng stream và kết nối realtime sau cleanup của intent đã sở hữu, không tự revoke stable session khi app chết.
+  /// Input
+  /// Param: realtimeClosing — future đóng socket realtime đã khởi phát trước khi drain.
+  Future<void> _closeAfterDrain(Future<void> realtimeClosing) async {
+    await realtimeClosing;
     await _active;
     await _resumeFuture;
     await _events.close();
+    await _deviceEvents.close();
+  }
+
+  /// Xin ticket single-use 30s rồi mở WebSocket gắn chặt `contextGeneration` hiện hành.
+  /// Input
+  /// Param: accountId — UUID account sở hữu phiên.
+  /// Param: sessionGeneration — thế hệ phiên đăng nhập lúc mở kết nối.
+  /// Param: workspaceId — UUID workspace đích.
+  /// Param: contextGeneration — thế hệ ngữ cảnh để bỏ callback/frame cũ sau switch.
+  /// Param: deviceId — UUID thiết bị đang hiển thị.
+  /// Param: token — bearer thuộc phiên hiện hành.
+  Future<void> _connectDeviceRealtime({
+    required String accountId,
+    required int sessionGeneration,
+    required String workspaceId,
+    required int contextGeneration,
+    required String deviceId,
+    required String token,
+  }) async {
+    final deviceApi = _deviceApi;
+    final realtimeClient = _realtimeClient;
+    if (deviceApi == null || realtimeClient == null) return;
+    final attemptId = ++_realtimeAttemptCounter;
+    unawaited(_closeRealtimeHandle());
+    if (_deviceState.detail != null &&
+        _deviceState.contextGeneration == contextGeneration) {
+      _publishDeviceState(
+        _deviceState.copyWithRealtime(
+          realtimePhase: RealtimeConnectionPhase.connecting,
+        ),
+      );
+    }
+
+    RealtimeTicketResponse ticket;
+    try {
+      ticket = await deviceApi.createRealtimeTicket(token, workspaceId);
+    } on AppAuthFailure catch (failure) {
+      await _handleRealtimeTicketFailure(
+        failure: failure,
+        accountId: accountId,
+        sessionGeneration: sessionGeneration,
+        workspaceId: workspaceId,
+        contextGeneration: contextGeneration,
+        attemptId: attemptId,
+      );
+      return;
+    } catch (_) {
+      if (_isRealtimeScopeCurrent(
+            accountId: accountId,
+            sessionGeneration: sessionGeneration,
+            workspaceId: workspaceId,
+            contextGeneration: contextGeneration,
+            attemptId: attemptId,
+          ) &&
+          _deviceState.detail != null) {
+        _publishDeviceState(
+          _deviceState.copyWithRealtime(
+            realtimePhase: RealtimeConnectionPhase.failed,
+          ),
+        );
+      }
+      return;
+    }
+
+    // Kiểm tra lại ngữ cảnh sau await ticket: nếu user đã đổi workspace, hủy ticket ngay không mở socket.
+    if (!_isRealtimeScopeCurrent(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      workspaceId: workspaceId,
+      contextGeneration: contextGeneration,
+      attemptId: attemptId,
+    )) {
+      return;
+    }
+
+    final handle = realtimeClient.connect(
+      ticket: ticket.ticket,
+      workspaceId: workspaceId,
+      contextGeneration: contextGeneration,
+    );
+    _realtimeHandle = handle;
+    _realtimeSubscription = handle.events.listen(
+      /// Lọc mọi sự kiện WebSocket theo `contextGeneration`, `workspaceId` và `deviceId` hiện hành.
+      /// Input
+      /// Param: event — sự kiện kết nối hoặc frame sự kiện từ socket.
+      (event) {
+        if (!_isRealtimeScopeCurrent(
+              accountId: accountId,
+              sessionGeneration: sessionGeneration,
+              workspaceId: workspaceId,
+              contextGeneration: contextGeneration,
+              attemptId: attemptId,
+            ) ||
+            event.contextGeneration != _contextGeneration ||
+            event.workspaceId.toLowerCase() != workspaceId.toLowerCase()) {
+          unawaited(handle.close());
+          return;
+        }
+        switch (event) {
+          case AppRealtimeAuthenticatedEvent():
+            _publishDeviceState(
+              _deviceState.copyWithRealtime(
+                realtimePhase: RealtimeConnectionPhase.authenticated,
+              ),
+            );
+          case AppRealtimeFrameEvent(:final frame):
+            if (frame.workspaceId.toLowerCase() != workspaceId.toLowerCase() ||
+                frame.resourceId.toLowerCase() != deviceId.toLowerCase()) {
+              return;
+            }
+            final previousRev = _deviceState.lastPresenceRevision ?? 0;
+            if (frame.revision < previousRev) {
+              // Bỏ qua sự kiện presence có revision cũ hơn để tránh lùi trạng thái.
+              return;
+            }
+            _publishDeviceState(
+              _deviceState.copyWithRealtime(
+                realtimePhase: RealtimeConnectionPhase.authenticated,
+                lastPresenceRevision: frame.revision,
+                lastRealtimeEventAt: frame.occurredAt,
+              ),
+            );
+          case AppRealtimeClosedEvent(:final failed):
+            if (identical(_realtimeHandle, handle)) {
+              _realtimeHandle = null;
+              _realtimeSubscription = null;
+            }
+            _publishDeviceState(
+              _deviceState.copyWithRealtime(
+                realtimePhase: failed
+                    ? RealtimeConnectionPhase.failed
+                    : RealtimeConnectionPhase.disconnected,
+              ),
+            );
+        }
+      },
+    );
+  }
+
+  /// Xử lý lỗi HTTP từ `GET /api/v1/devices/{id}` với ranh giới session vs workspace `contextGeneration`.
+  /// Input
+  /// Param: failure — lỗi đã phân loại an toàn.
+  /// Param: accountId — UUID account lúc gửi request.
+  /// Param: sessionGeneration — thế hệ phiên đăng nhập lúc gửi request.
+  /// Param: workspaceId — UUID workspace lúc gửi request.
+  /// Param: contextGeneration — thế hệ ngữ cảnh lúc gửi request.
+  /// Param: requestId — số thứ tự yêu cầu chi tiết thiết bị.
+  /// Param: deviceId — UUID thiết bị đã yêu cầu.
+  Future<void> _handleDeviceFailure({
+    required AppAuthFailure failure,
+    required String accountId,
+    required int sessionGeneration,
+    required String workspaceId,
+    required int contextGeneration,
+    required int requestId,
+    required String deviceId,
+  }) async {
+    if (_disposed ||
+        _suspended ||
+        sessionGeneration != _sessionGeneration ||
+        _identity?.$1 != accountId) {
+      return;
+    }
+    // FEAT-TN-067 RC-WSISO-004: 401 hoặc PASSWORD_CHANGE_REQUIRED của session hiện hành vẫn thu hồi/chuyển limited kể cả từ W cũ.
+    if (failure.kind == AppAuthFailureKind.sessionExpired ||
+        failure.kind == AppAuthFailureKind.invalidCredentials) {
+      await _expireCurrentSession(sessionGeneration);
+      return;
+    }
+    if (failure.kind == AppAuthFailureKind.passwordChangeRequired) {
+      await _requirePasswordChangeCurrentSession(sessionGeneration);
+      return;
+    }
+    if (!_isDeviceScopeCurrent(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      workspaceId: workspaceId,
+      contextGeneration: contextGeneration,
+      requestId: requestId,
+    )) {
+      return;
+    }
+    final phase = switch (failure.kind) {
+      AppAuthFailureKind.resourceNotFound => DeviceDetailPhase.notFound,
+      AppAuthFailureKind.validation => DeviceDetailPhase.validationError,
+      AppAuthFailureKind.permissionDenied ||
+      AppAuthFailureKind.conflict => DeviceDetailPhase.permissionDenied,
+      AppAuthFailureKind.workspaceRequired =>
+        DeviceDetailPhase.workspaceRequired,
+      AppAuthFailureKind.unavailable => DeviceDetailPhase.unavailable,
+      AppAuthFailureKind.networkUnavailable =>
+        DeviceDetailPhase.networkUnavailable,
+      _ => DeviceDetailPhase.protocolError,
+    };
+    _publishDeviceState(
+      DeviceDetailState(
+        contextGeneration: contextGeneration,
+        workspaceId: workspaceId,
+        deviceId: deviceId,
+        phase: phase,
+      ),
+    );
+  }
+
+  /// Xử lý lỗi xin ticket realtime: 401/limited tác động session hiện hành, lỗi khác giữ snapshot xem đọc.
+  /// Input
+  /// Param: failure — lỗi HTTP đã chuẩn hóa từ `POST /api/v1/realtime/tickets`.
+  /// Param: accountId — UUID account lúc gọi.
+  /// Param: sessionGeneration — thế hệ phiên lúc gọi.
+  /// Param: workspaceId — UUID workspace đích.
+  /// Param: contextGeneration — thế hệ ngữ cảnh lúc gọi.
+  /// Param: attemptId — mã lượt kết nối realtime hiện tại.
+  Future<void> _handleRealtimeTicketFailure({
+    required AppAuthFailure failure,
+    required String accountId,
+    required int sessionGeneration,
+    required String workspaceId,
+    required int contextGeneration,
+    required int attemptId,
+  }) async {
+    if (_disposed ||
+        _suspended ||
+        sessionGeneration != _sessionGeneration ||
+        _identity?.$1 != accountId) {
+      return;
+    }
+    if (failure.kind == AppAuthFailureKind.sessionExpired ||
+        failure.kind == AppAuthFailureKind.invalidCredentials) {
+      await _expireCurrentSession(sessionGeneration);
+      return;
+    }
+    if (failure.kind == AppAuthFailureKind.passwordChangeRequired) {
+      await _requirePasswordChangeCurrentSession(sessionGeneration);
+      return;
+    }
+    if (!_isRealtimeScopeCurrent(
+          accountId: accountId,
+          sessionGeneration: sessionGeneration,
+          workspaceId: workspaceId,
+          contextGeneration: contextGeneration,
+          attemptId: attemptId,
+        ) ||
+        _deviceState.detail == null) {
+      return;
+    }
+    _publishDeviceState(
+      _deviceState.copyWithRealtime(
+        realtimePhase: RealtimeConnectionPhase.failed,
+      ),
+    );
+  }
+
+  /// Kích hoạt dọn phiên và về trạng thái signedOut/recovery khi phiên hiện tại bị thu hồi/hết hạn.
+  /// Input
+  /// Param: expectedSessionGeneration — thế hệ phiên phải khớp để không xóa nhầm phiên mới.
+  Future<void> _expireCurrentSession(int expectedSessionGeneration) async {
+    if (_disposed ||
+        _suspended ||
+        expectedSessionGeneration != _sessionGeneration) {
+      return;
+    }
+    if (_canStart) {
+      await _start(AppSessionPhase.checking, _clearQuarantine);
+      return;
+    }
+    await _active;
+    if (!_disposed &&
+        !_suspended &&
+        expectedSessionGeneration == _sessionGeneration &&
+        _canStart) {
+      await _start(AppSessionPhase.checking, _clearQuarantine);
+    }
+  }
+
+  /// Chuyển phiên hiện tại sang `limited` khi server trả `403 PASSWORD_CHANGE_REQUIRED`.
+  /// Input
+  /// Param: expectedSessionGeneration — thế hệ phiên phải khớp để tránh áp dụng cho phiên khác.
+  Future<void> _requirePasswordChangeCurrentSession(
+    int expectedSessionGeneration,
+  ) async {
+    if (_disposed ||
+        _suspended ||
+        expectedSessionGeneration != _sessionGeneration) {
+      return;
+    }
+    if (_canStart) {
+      await _start(
+        AppSessionPhase.checking,
+
+        /// Xóa ngữ cảnh workspace cũ và ép màn hình đổi mật khẩu cho đúng phiên hiện tại.
+        /// Input
+        /// Param: generation — generation thao tác mới trong repository.
+        (generation) async {
+          _advanceContextAndPurgeDeviceState();
+          _publish(generation, AppSessionPhase.limited);
+        },
+      );
+    }
+  }
+
+  /// Tăng `contextGeneration`, đóng WS cũ và xóa sạch mọi cache/state thiết bị của workspace trước.
+  void _advanceContextAndPurgeDeviceState() {
+    _contextGeneration++;
+    _deviceRequestCounter++;
+    _realtimeAttemptCounter++;
+    _deviceCache.clear();
+    unawaited(_closeRealtimeHandle());
+    _publishDeviceState(
+      DeviceDetailState.idle(contextGeneration: _contextGeneration),
+    );
+  }
+
+  /// Đóng đồng thời subscription và socket WebSocket đang giữ (idempotent).
+  /// Output: Future hoàn tất đóng transport socket để `dispose` có thể chờ gọn.
+  Future<void> _closeRealtimeHandle() async {
+    // Gọi cancel trực tiếp trên trường _realtimeSubscription để đảm bảo không rò listener khi switch/dispose.
+    await _realtimeSubscription?.cancel();
+    _realtimeSubscription = null;
+    final handle = _realtimeHandle;
+    _realtimeHandle = null;
+    await handle?.close();
+  }
+
+  /// Tạo khóa bộ nhớ đệm gắn chặt account, workspace, device và cặp authzVersion.
+  /// Input
+  /// Param: accountId — UUID người dùng đang đăng nhập.
+  /// Param: workspace — chi tiết workspace đang hoạt động kèm hai authzVersion.
+  /// Param: deviceId — UUID thiết bị.
+  /// Output: chuỗi khóa phân tách các ngữ cảnh với nhau.
+  String _deviceCacheKey({
+    required String accountId,
+    required WorkspaceAccessDetail workspace,
+    required String deviceId,
+  }) =>
+      '${accountId.toLowerCase()}|${workspace.id.toLowerCase()}|${deviceId.toLowerCase()}|${workspace.authzVersion}|${workspace.membershipAuthzVersion}';
+
+  /// Kiểm tra toàn bộ tuple ngữ cảnh cho lời gọi HTTP chi tiết thiết bị.
+  /// Input
+  /// Param: accountId — account lúc gửi request.
+  /// Param: sessionGeneration — thế hệ phiên lúc gửi request.
+  /// Param: workspaceId — workspace lúc gửi request.
+  /// Param: contextGeneration — thế hệ ngữ cảnh lúc gửi request.
+  /// Param: requestId — mã request chi tiết thiết bị.
+  /// Output: true chỉ khi mọi thành phần vẫn khớp hiện tại và workspace còn operational.
+  bool _isDeviceScopeCurrent({
+    required String accountId,
+    required int sessionGeneration,
+    required String workspaceId,
+    required int contextGeneration,
+    required int requestId,
+  }) {
+    final selected = _state.selectedWorkspace;
+    return !_disposed &&
+        !_suspended &&
+        !_quarantined &&
+        _token != null &&
+        _identity?.$1 == accountId &&
+        _sessionGeneration == sessionGeneration &&
+        _contextGeneration == contextGeneration &&
+        _deviceRequestCounter == requestId &&
+        _state.phase == AppSessionPhase.full &&
+        selected != null &&
+        selected.isOperational &&
+        selected.id.toLowerCase() == workspaceId.toLowerCase();
+  }
+
+  /// Kiểm tra toàn bộ tuple ngữ cảnh cho vòng đời kết nối và sự kiện WebSocket.
+  /// Input
+  /// Param: accountId — account lúc mở kết nối.
+  /// Param: sessionGeneration — thế hệ phiên lúc mở kết nối.
+  /// Param: workspaceId — workspace lúc mở kết nối.
+  /// Param: contextGeneration — thế hệ ngữ cảnh lúc mở kết nối.
+  /// Param: attemptId — mã lượt kết nối WS.
+  /// Output: true chỉ khi kết nối vẫn thuộc ngữ cảnh hiện tại và chi tiết thiết bị đang mở.
+  bool _isRealtimeScopeCurrent({
+    required String accountId,
+    required int sessionGeneration,
+    required String workspaceId,
+    required int contextGeneration,
+    required int attemptId,
+  }) {
+    final selected = _state.selectedWorkspace;
+    return !_disposed &&
+        !_suspended &&
+        !_quarantined &&
+        _token != null &&
+        _identity?.$1 == accountId &&
+        _sessionGeneration == sessionGeneration &&
+        _contextGeneration == contextGeneration &&
+        _realtimeAttemptCounter == attemptId &&
+        _state.phase == AppSessionPhase.full &&
+        selected != null &&
+        selected.isOperational &&
+        selected.id.toLowerCase() == workspaceId.toLowerCase() &&
+        _deviceState.phase == DeviceDetailPhase.ready &&
+        _deviceState.contextGeneration == contextGeneration;
+  }
+
+  /// Phát trạng thái chi tiết thiết bị mới nếu chưa bị dispose.
+  /// Input
+  /// Param: next — snapshot bất biến mới của chi tiết thiết bị.
+  void _publishDeviceState(DeviceDetailState next) {
+    if (_disposed) return;
+    _deviceState = next;
+    _deviceEvents.add(_deviceState);
   }
 
   /// Cập nhật snapshot không secret chỉ khi generation vẫn hiện hành.
@@ -1090,6 +1775,8 @@ final class AppSessionRepository {
     _state = AppSessionState(
       phase: phase,
       generation: generation,
+      sessionGeneration: _sessionGeneration,
+      contextGeneration: _contextGeneration,
       profile: phase == AppSessionPhase.full ? profile : null,
       failure: failure,
       workspaces: phase == AppSessionPhase.full ? workspaces : const [],
@@ -1103,6 +1790,18 @@ final class AppSessionRepository {
     );
     _events.add(_state);
   }
+}
+
+/// Mục lưu trữ tạm trong RAM cho snapshot chi tiết thiết bị kèm mốc thời gian hết hạn 15 phút.
+final class _CachedDeviceEntry {
+  /// Tạo bản ghi cache bất biến theo thời điểm fetch, không sliding TTL.
+  /// Input
+  /// Param: snapshot — DTO thiết bị đã xác thực từ máy chủ.
+  /// Param: cachedAt — mốc UTC khi lưu vào RAM.
+  const _CachedDeviceEntry({required this.snapshot, required this.cachedAt});
+
+  final DeviceDetailSnapshot snapshot;
+  final DateTime cachedAt;
 }
 
 /// Dùng timer của Dart cho retry production; repository có thể thay clock scheduler trong test.

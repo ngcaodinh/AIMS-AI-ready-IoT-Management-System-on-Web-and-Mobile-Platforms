@@ -359,6 +359,7 @@ def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None
     process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', env={'SystemRoot': r'C:\Windows'}, creationflags=subprocess.CREATE_NO_WINDOW)
     if binary_custody is not None:
         binary_custody['binaryMayBeRunning'] = True
+        binary_custody['backendShutdownState'] = 'RUNNING'
     reader = None
     capture = None
     try:
@@ -398,9 +399,15 @@ def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None
         return process
     except BaseException:
         # Kể cả Ctrl+C trước return, caller chưa có handle nên helper phải thu hồi child này.
-        stop_lab(process)
+        try:
+            stop_lab(process)
+        except BaseException:
+            if binary_custody is not None:
+                binary_custody['backendShutdownState'] = 'UNCERTAIN'
+            raise
         if binary_custody is not None:
             binary_custody['binaryMayBeRunning'] = False
+            binary_custody['backendShutdownState'] = 'VERIFIED'
         if capture is not None:
             try:
                 capture.finish(process, ())

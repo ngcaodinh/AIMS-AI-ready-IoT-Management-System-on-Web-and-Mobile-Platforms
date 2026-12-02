@@ -19,7 +19,11 @@ class CargoCachePolicyError(RuntimeError):
     """Lỗi chính sách không gắn với runner; caller đổi reason sang mã lỗi sở hữu."""
 
     def __init__(self, reason):
-        """Param: reason — mã cố định mô tả hàng rào chính sách bị vi phạm."""
+        """Tạo lỗi chính sách với reason cố định.
+
+        Input
+        Param: reason — mã cố định mô tả hàng rào chính sách bị vi phạm.
+        """
         self.reason = reason
         super().__init__(reason)
 
@@ -27,6 +31,7 @@ class CargoCachePolicyError(RuntimeError):
 def checkout_identity(checkout_root):
     """Nhận diện chính xác checkout để receipt không nhầm hai worktree.
 
+    Input
     Param: checkout_root — thư mục repository cần nhận diện.
     Output: SHA-256 của đường dẫn tuyệt đối đã chuẩn hóa theo host.
     Errors: CargoCachePolicyError khi checkout không phải thư mục.
@@ -40,6 +45,7 @@ def checkout_identity(checkout_root):
 def compatibility_identity(backend_root):
     """Hash manifest, lockfile và toolchain để chọn bucket tương thích tuần tự.
 
+    Input
     Param: backend_root — workspace backend đang chứa cấu hình Cargo đã ghim.
     Output: SHA-256 độc lập với đường dẫn worktree nhưng gắn với dependency/toolchain.
     Errors: CargoCachePolicyError khi thiếu hoặc symlink một compatibility input.
@@ -67,6 +73,7 @@ def compatibility_identity(backend_root):
 def source_identity(backend_root):
     """Tính fingerprint source Cargo và API compile-time mà không đọc file bí mật.
 
+    Input
     Param: backend_root — workspace chứa Rust source và cấu hình Cargo.
     Output: SHA-256 của relative path đã chuẩn hóa và bytes source.
     Errors: CargoCachePolicyError khi gặp reparse hoặc thiếu source được hỗ trợ.
@@ -117,6 +124,7 @@ def source_identity(backend_root):
 def shared_target_path(configured_root, backend_root):
     """Chỉ đổi root cache Windows đã duyệt thành bucket compatibility ổn định.
 
+    Input
     Param: configured_root — giá trị opt-in thừa kế từ môi trường caller.
     Param: backend_root — workspace dùng tạo compatibility identity.
     Output: target path được duyệt hoặc None khi cache dùng chung chưa bật.
@@ -133,6 +141,7 @@ def shared_target_path(configured_root, backend_root):
 def is_shared_target(target_dir, backend_root):
     """Chỉ nhận diện đúng bucket đã duyệt, không phụ thuộc env thay đổi về sau.
 
+    Input
     Param: target_dir — target path do runner chọn.
     Param: backend_root — workspace dùng tính lại compatibility bucket.
     Output: True cho shared bucket chính xác, False cho target thuộc run.
@@ -153,6 +162,7 @@ def is_shared_target(target_dir, backend_root):
 def assert_no_reparse_components(path):
     """Từ chối symlink và Windows reparse point trên mọi thành phần path tồn tại.
 
+    Input
     Param: path — đường dẫn tuyệt đối cần kiểm tra trước khi truy cập cache.
     Errors: CargoCachePolicyError khi path tương đối hoặc có thành phần reparse.
     """
@@ -174,6 +184,7 @@ def assert_no_reparse_components(path):
 def assert_no_reparse_tree(root):
     """Quét cache không đi theo thư mục con và từ chối khi có lỗi scan.
 
+    Input
     Param: root — bucket target hoặc thư mục executable riêng của run.
     Errors: CargoCachePolicyError khi path sai, gặp reparse hoặc không đọc được entry.
     """
@@ -208,6 +219,7 @@ def assert_no_reparse_tree(root):
 def prepare_shared_target(target_dir, backend_root):
     """Xác minh, tạo và quét lại bucket chính xác mà không xóa nội dung dùng chung.
 
+    Input
     Param: target_dir — bucket suy ra từ root allowlist và identity hiện tại.
     Param: backend_root — workspace dùng xác minh bucket identity.
     Output: thư mục shared target đã kiểm tra.
@@ -233,6 +245,7 @@ def prepare_shared_target(target_dir, backend_root):
 def cargo_lock_sha256(backend_root):
     """Hash chính xác file Cargo.lock được dùng trong run hiện tại.
 
+    Input
     Param: backend_root — checkout chứa lockfile.
     Output: SHA-256 của bytes Cargo.lock.
     """
@@ -243,6 +256,7 @@ def cargo_lock_sha256(backend_root):
 def validate_source_identity(expected_lock_digest, expected_source_digest, backend_root):
     """Bắt buộc lockfile và source identity khớp trước khi chạy executable.
 
+    Input
     Param: expected_lock_digest — hash lockfile ghi sau bước build.
     Param: expected_source_digest — hash source ghi sau bước build.
     Param: backend_root — checkout cần xác minh ngay trước khi chạy.
@@ -256,6 +270,7 @@ def validate_source_identity(expected_lock_digest, expected_source_digest, backe
 def binary_path(target_dir, target, executable_name):
     """Dựng path target/debug chính xác cho executable của runner.
 
+    Input
     Param: target_dir — thư mục output Cargo do runner chọn.
     Param: target — target triple đã ghim.
     Param: executable_name — tên binary cố định do runner sở hữu.
@@ -267,6 +282,7 @@ def binary_path(target_dir, target, executable_name):
 def owned_binary_path(owner_directory, checkout_digest, source_digest, executable_name):
     """Dựng path executable thuộc run sau khi xác thực digest source và checkout.
 
+    Input
     Param: owner_directory — thư mục riêng được tạo cho run hiện tại.
     Param: checkout_digest — identity đã chuẩn hóa của checkout cụ thể.
     Param: source_digest — source identity chụp sau khi Cargo hoàn tất.
@@ -283,6 +299,7 @@ def owned_binary_path(owner_directory, checkout_digest, source_digest, executabl
 def binary_sha256(binary):
     """Hash executable sau khi từ chối path có thành phần reparse.
 
+    Input
     Param: binary — path executable chính xác do runner chọn.
     Output: SHA-256 của bytes executable.
     Errors: CargoCachePolicyError khi thiếu file hoặc path không an toàn.
@@ -298,6 +315,7 @@ def binary_sha256(binary):
 def copy_verified_binary(source, destination):
     """Copy độc quyền artifact Cargo và xác minh hash nguồn lẫn bản sao.
 
+    Input
     Param: source — executable output chính xác của Cargo.
     Param: destination — path mới thuộc run; không ghi đè file đã tồn tại.
     Output: SHA-256 của bytes đã copy.
@@ -337,6 +355,7 @@ def copy_verified_binary(source, destination):
 def validate_binary(binary, expected_path, expected_digest):
     """Kiểm tra lại custody và bytes executable ngay trước khi tạo process.
 
+    Input
     Param: binary — path trả về từ Cargo build hoặc bước copy riêng.
     Param: expected_path — path artifact checkout hoặc executable riêng chính xác.
     Param: expected_digest — digest ghi ngay sau build/copy.

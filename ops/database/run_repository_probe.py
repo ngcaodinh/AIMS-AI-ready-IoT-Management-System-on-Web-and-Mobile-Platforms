@@ -104,6 +104,7 @@ _CARGO_CACHE_ERROR_CODES = {
 def _cargo_cache_call(function, *args, **kwargs):
     """Gọi chính sách cache chung và đổi reason sang marker probe an toàn.
 
+    Input
     Param: function — thao tác cache đã được chọn trong module chính sách.
     Param: args — đối số vị trí truyền cho thao tác đó.
     Param: kwargs — đối số có tên truyền cho thao tác đó.
@@ -119,6 +120,7 @@ def _cargo_cache_call(function, *args, **kwargs):
 def cargo_checkout_identity(checkout_root=ROOT):
     """Nhận diện chính xác worktree chứa repository-probe.
 
+    Input
     Param: checkout_root — thư mục repository cần fingerprint.
     Output: SHA-256 của đường dẫn tuyệt đối đã chuẩn hóa theo host.
     """
@@ -128,6 +130,7 @@ def cargo_checkout_identity(checkout_root=ROOT):
 def cargo_compatibility_identity(backend_root=ROOT / 'backend'):
     """Tính bucket dùng chung từ manifest, lockfile, toolchain và target đã ghim.
 
+    Input
     Param: backend_root — workspace backend chứa cấu hình Cargo.
     Output: SHA-256 tương thích, không phụ thuộc đường dẫn worktree.
     """
@@ -137,6 +140,7 @@ def cargo_compatibility_identity(backend_root=ROOT / 'backend'):
 def cargo_source_identity(backend_root=ROOT / 'backend'):
     """Hash source Cargo/contract hiện tại mà không đọc cache hoặc file bí mật.
 
+    Input
     Param: backend_root — workspace chứa Rust source và lockfile.
     Output: SHA-256 của relative path và bytes source/contract được hỗ trợ.
     """
@@ -146,6 +150,7 @@ def cargo_source_identity(backend_root=ROOT / 'backend'):
 def shared_cargo_target_path(configured_root, backend_root=ROOT / 'backend'):
     """Chọn đúng bucket allowlist khi opt-in bật, hoặc None khi target per-run.
 
+    Input
     Param: configured_root — giá trị opt-in thừa kế từ caller.
     Param: backend_root — workspace dùng fingerprint compatibility.
     Output: target bucket cố định hoặc None nếu cache dùng chung chưa bật.
@@ -158,6 +163,7 @@ def shared_cargo_target_path(configured_root, backend_root=ROOT / 'backend'):
 def is_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
     """Phân loại đúng bucket compatibility, độc lập với env sau khởi tạo.
 
+    Input
     Param: target_dir — CARGO_TARGET_DIR do probe chọn.
     Param: backend_root — workspace dùng xác minh bucket compatibility.
     Output: True cho shared target hợp lệ, False cho target của run hiện tại.
@@ -168,6 +174,7 @@ def is_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
 def assert_no_reparse_components(path):
     """Từ chối symlink/junction trên từng thành phần path trước khi Cargo truy cập.
 
+    Input
     Param: path — đường dẫn tuyệt đối cần kiểm tra.
     Errors: ProbeError với marker cố định khi path không an toàn.
     """
@@ -177,6 +184,7 @@ def assert_no_reparse_components(path):
 def assert_no_reparse_tree(root):
     """Quét cache không đi theo junction và từ chối lỗi đọc thư mục.
 
+    Input
     Param: root — target bucket cần quét trước khi Cargo đọc hoặc ghi.
     Errors: ProbeError với marker cố định khi phát hiện reparse hoặc lỗi scan.
     """
@@ -186,6 +194,7 @@ def assert_no_reparse_tree(root):
 def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
     """Tạo rồi quét đúng bucket allowlist; runner không xóa cache dùng chung.
 
+    Input
     Param: target_dir — path bucket từ root/project/toolchain/target đã ghim.
     Param: backend_root — workspace xác minh compatibility hiện hành.
     Output: thư mục shared target đã qua kiểm tra reparse.
@@ -229,6 +238,7 @@ def cargo_build_environment(target_dir, run_directory, system_root, linker, carg
 def repository_probe_binary_path(target_dir):
     """Dựng path chính xác của repository-probe.exe trong target GNU/debug.
 
+    Input
     Param: target_dir — CARGO_TARGET_DIR do runner chọn.
     Output: executable Cargo cần tạo cho target Windows GNU.
     """
@@ -238,6 +248,7 @@ def repository_probe_binary_path(target_dir):
 def owned_repository_probe_binary_path(owner_directory, checkout_identity, source_identity):
     """Tạo executable riêng trong thư mục run sau khi kiểm tra source identity.
 
+    Input
     Param: owner_directory — thư mục riêng do probe sở hữu.
     Param: checkout_identity — SHA-256 nhận diện worktree đã build.
     Param: source_identity — SHA-256 source đã ghi vào receipt.
@@ -252,6 +263,7 @@ def owned_repository_probe_binary_path(owner_directory, checkout_identity, sourc
 def repository_probe_file_sha256(binary):
     """Hash executable sau khi loại trừ path qua symlink hoặc reparse point.
 
+    Input
     Param: binary — executable path chính xác cần đọc.
     Output: SHA-256 của bytes executable.
     Errors: ProbeError khi file thiếu hoặc đường dẫn không an toàn.
@@ -262,6 +274,7 @@ def repository_probe_file_sha256(binary):
 def copy_repository_probe_binary(source, destination):
     """Copy artifact Cargo sang file độc quyền của run và đối chiếu hai hash.
 
+    Input
     Param: source — repository-probe.exe chính xác vừa build.
     Param: destination — path mới trong thư mục sở hữu của run.
     Output: SHA-256 của bản sao đã xác minh.
@@ -272,6 +285,7 @@ def copy_repository_probe_binary(source, destination):
 def repository_probe_binary_sha256(target_dir):
     """Hash executable repository-probe đúng trong thư mục GNU/debug.
 
+    Input
     Param: target_dir — CARGO_TARGET_DIR của build hiện tại.
     Output: SHA-256 của repository-probe.exe.
     """
@@ -281,6 +295,7 @@ def repository_probe_binary_sha256(target_dir):
 def validate_repository_probe_binary(binary, target_dir, expected_digest, expected_path=None):
     """Đối chiếu lại path/hash binary ngay trước khi spawn repository-probe.
 
+    Input
     Param: binary — path Cargo hoặc bản copy run-owned từ build hiện tại.
     Param: target_dir — CARGO_TARGET_DIR được chọn cho checkout.
     Param: expected_digest — hash receipt ghi sau build/copy.
@@ -296,6 +311,7 @@ def validate_repository_probe_binary(binary, target_dir, expected_digest, expect
 def cargo_lock_sha256(backend_root=ROOT / 'backend'):
     """Hash Cargo.lock hiện tại để receipt ràng buộc binary với dependency graph.
 
+    Input
     Param: backend_root — checkout backend chứa lockfile.
     Output: SHA-256 của bytes Cargo.lock.
     """
@@ -306,6 +322,7 @@ def validate_cargo_source_identity(expected_lock_digest, expected_source_digest,
                                    backend_root=ROOT / 'backend'):
     """Từ chối spawn nếu lockfile hoặc source khác workspace đã build.
 
+    Input
     Param: expected_lock_digest — hash lockfile ghi trong receipt sau build.
     Param: expected_source_digest — hash source ghi trong receipt sau build.
     Param: backend_root — checkout cần xác minh trước khi chạy binary.

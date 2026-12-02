@@ -20,6 +20,7 @@ from repository_probe_runtime import ProbeError, admitted_container, bind_loopba
 def _create_test_junction(link, target):
     """Tạo junction Windows trong temp test, không chạm shared cache.
 
+    Input
     Param: link — path junction chỉ thuộc fixture hiện tại.
     Param: target — thư mục temp làm đích kiểm tra.
     Output: True nếu junction được tạo, False nếu host không hỗ trợ.

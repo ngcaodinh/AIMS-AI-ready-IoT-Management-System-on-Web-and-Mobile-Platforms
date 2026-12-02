@@ -42,6 +42,10 @@ CARGO_SHARED_CACHE_ROOT = cargo_cache_policy.CACHE_ROOT
 CARGO_SHARED_CACHE_PROJECT = cargo_cache_policy.CACHE_PROJECT
 CARGO_SHARED_CACHE_LAYOUT = cargo_cache_policy.CACHE_LAYOUT
 CARGO_TARGET = cargo_cache_policy.TARGET
+BACKEND_SHUTDOWN_NOT_STARTED = 'NOT_STARTED'
+BACKEND_SHUTDOWN_RUNNING = 'RUNNING'
+BACKEND_SHUTDOWN_VERIFIED = 'VERIFIED'
+BACKEND_SHUTDOWN_UNCERTAIN = 'UNCERTAIN'
 INTEGRATED_CARGO_BUILD = (
     'build', '--bin', 'auth-lab', '--features', 'http-server,integrated-lab',
     '--target', CARGO_TARGET, '--locked', '--offline',
@@ -436,7 +440,9 @@ def _ownership_journal_path(run_id):
 def _retain_ownership_journal(run_id, custody):
     """Giữ lại identity container khi runner không chứng minh được cleanup an toàn.
 
+    Input
     Param: run_id, custody — provenance UUID và ID container đã đọc từ Docker.
+    Output: journal có liveness/shutdown state và trạng thái safeToRemove.
     Side effects: chỉ ghi journal trong ops/auth/ownership; không xóa tài nguyên chưa xác minh.
     """
     record = {
@@ -453,6 +459,11 @@ def _retain_ownership_journal(run_id, custody):
         'pickerApiPort': custody.get('pickerApiPort'),
         'denialApiPort': custody.get('denialApiPort'),
         'pickerWebPort': PICKER_WEB_PORT,
+        'backendShutdownState': custody.get(
+            'backendShutdownState', BACKEND_SHUTDOWN_UNCERTAIN,
+        ),
+        'binaryMayBeRunning': custody.get('binaryMayBeRunning'),
+        'safeToRemove': custody.get('safeToRemove', False),
         'state': 'CLEANUP_UNVERIFIED',
     }
     path = _ownership_journal_path(run_id)
@@ -487,10 +498,50 @@ def _remove_owned_container(database, identity, run_id):
         raise RuntimeError('INTEGRATED_LAB_CONTAINER_REMOVAL')
 
 
+def _backend_shutdown_is_proven(custody):
+    """Chỉ cho cleanup tiếp tục khi launch state chứng minh Auth child đã dừng.
+
+    Input
+    Param: custody — receipt của run chứa liveness và trạng thái shutdown.
+    Output: True khi child chưa từng chạy hoặc đã được reap xác nhận.
+    """
+    return (
+        custody.get('binaryMayBeRunning') is False
+        and custody.get('backendShutdownState') in (
+            BACKEND_SHUTDOWN_NOT_STARTED, BACKEND_SHUTDOWN_VERIFIED,
+        )
+    )
+
+
+def _stop_integrated_backend(backend, custody):
+    """Dừng child thuộc run hoặc giữ trạng thái chưa rõ khi không chứng minh được shutdown.
+
+    Input
+    Param: backend — Popen handle chỉ được trả khi launcher khởi động thành công.
+    Param: custody — receipt run dùng quyết định cleanup binary, role và container.
+    Output: True nếu child chưa chạy hoặc stop/reap hoàn tất thành công.
+    Side effects: cập nhật custody; stop thất bại được ghi thành UNCERTAIN.
+    """
+    if backend is None:
+        if _backend_shutdown_is_proven(custody):
+            return True
+        custody['backendShutdownState'] = BACKEND_SHUTDOWN_UNCERTAIN
+        return False
+    try:
+        launcher.stop_lab(backend)
+    except BaseException:
+        custody['backendShutdownState'] = BACKEND_SHUTDOWN_UNCERTAIN
+        return False
+    custody['binaryMayBeRunning'] = False
+    custody['backendShutdownState'] = BACKEND_SHUTDOWN_VERIFIED
+    return True
+
+
 @contextmanager
 def disposable_database(run_id, custody, cancel_requested=None):
     """Tạo PostgreSQL mới, network-isolated và có nhãn; không kết nối/reset DB dùng chung.
 
+    Input
     Param: run_id, custody — provenance và trạng thái cleanup thuộc runner.
     Param: cancel_requested — predicate trusted của owner; None giữ behavior cũ, chỉ kiểm tra giữa các phase đã settle.
     Output: database handle chỉ trong vòng đời context manager.
@@ -562,7 +613,9 @@ def disposable_database(run_id, custody, cancel_requested=None):
         ensure_not_cancelled()
         yield database
     finally:
-        if custody.get('safeToRemove') or not custody.get('runtimeTouched'):
+        shutdown_proven = _backend_shutdown_is_proven(custody)
+        if (shutdown_proven
+                and (custody.get('safeToRemove') is True or not custody.get('runtimeTouched'))):
             try:
                 _remove_owned_container(database, identity, run_id)
             except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -585,6 +638,7 @@ def _close_bridge(server):
 def _revoke_integrated_role(run_id):
     """Thu hồi quyền của role chỉ sau xác nhận role marker thuộc lượt hiện tại.
 
+    Input
     Param: run_id — UUID provenance của role lab.
     Output: true khi role đã biến mất.
     Errors: truyền lỗi DB cố định nếu DROP OWNED hoặc revoke thất bại.
@@ -615,6 +669,7 @@ _CARGO_CACHE_ERROR_CODES = {
 def _cargo_cache_call(function, *args, **kwargs):
     """Gọi chính sách chung và giữ mã lỗi cố định riêng của Auth runner.
 
+    Input
     Param: function — thao tác cache đã được chọn trong module chính sách.
     Param: args — đối số vị trí cần truyền cho thao tác đó.
     Param: kwargs — đối số có tên cần truyền cho thao tác đó.
@@ -630,6 +685,7 @@ def _cargo_cache_call(function, *args, **kwargs):
 def cargo_checkout_identity(checkout_root=ROOT):
     """Nhận diện worktree Auth để receipt không nhầm executable giữa các checkout.
 
+    Input
     Param: checkout_root — thư mục repository cần nhận diện.
     Output: SHA-256 của đường dẫn tuyệt đối đã chuẩn hóa theo host.
     """
@@ -639,6 +695,7 @@ def cargo_checkout_identity(checkout_root=ROOT):
 def cargo_compatibility_identity(backend_root=ROOT / 'backend'):
     """Tính bucket ổn định từ manifest, lockfile, toolchain, config và target đã ghim.
 
+    Input
     Param: backend_root — workspace backend cần fingerprint.
     Output: SHA-256 tương thích, không phụ thuộc đường dẫn worktree.
     """
@@ -648,6 +705,7 @@ def cargo_compatibility_identity(backend_root=ROOT / 'backend'):
 def cargo_source_identity(backend_root=ROOT / 'backend'):
     """Fingerprint source Cargo hiện tại mà không đọc cache hay file bí mật.
 
+    Input
     Param: backend_root — workspace chứa Rust source và cấu hình Cargo.
     Output: SHA-256 của relative path và bytes source/contract được hỗ trợ.
     """
@@ -657,6 +715,7 @@ def cargo_source_identity(backend_root=ROOT / 'backend'):
 def shared_cargo_target_path(configured_root, backend_root=ROOT / 'backend'):
     """Chỉ chọn bucket chia sẻ cố định khi opt-in và compatibility identity hợp lệ.
 
+    Input
     Param: configured_root — giá trị opt-in được truyền từ môi trường cha.
     Param: backend_root — workspace dùng tạo compatibility identity.
     Output: target bucket đã duyệt hoặc None khi opt-in vắng mặt.
@@ -669,6 +728,7 @@ def shared_cargo_target_path(configured_root, backend_root=ROOT / 'backend'):
 def is_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
     """Phân loại đúng bucket chia sẻ, không dựa vào env đổi sau khi chọn target.
 
+    Input
     Param: target_dir — CARGO_TARGET_DIR do runner chọn.
     Param: backend_root — workspace dùng xác minh compatibility bucket.
     Output: True nếu path đúng bucket; False nếu target thuộc run hiện tại.
@@ -679,6 +739,7 @@ def is_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
 def assert_no_reparse_components(path):
     """Từ chối symlink/junction trên mọi thành phần path tồn tại trước khi truy cập.
 
+    Input
     Param: path — đường dẫn tuyệt đối cần kiểm tra.
     Errors: RuntimeError với mã cố định khi path không an toàn.
     """
@@ -688,6 +749,7 @@ def assert_no_reparse_components(path):
 def assert_no_reparse_tree(root):
     """Quét target không đi theo junction và từ chối lỗi đọc thư mục theo fail-closed.
 
+    Input
     Param: root — bucket chia sẻ cần kiểm tra trước khi Cargo chạy.
     Errors: RuntimeError với mã cố định khi scan gặp reparse hoặc lỗi truy cập.
     """
@@ -697,6 +759,7 @@ def assert_no_reparse_tree(root):
 def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
     """Tạo và quét lại đúng bucket allowlist; không dọn file cache dùng chung.
 
+    Input
     Param: target_dir — bucket suy ra từ root/project/toolchain/target đã ghim.
     Param: backend_root — workspace xác minh compatibility hiện hành.
     Output: thư mục shared target đã qua kiểm tra reparse.
@@ -709,6 +772,7 @@ def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
 def cargo_lock_sha256(backend_root=ROOT / 'backend'):
     """Hash Cargo.lock của checkout đang build để receipt gắn với dependency graph.
 
+    Input
     Param: backend_root — workspace backend chứa lockfile.
     Output: SHA-256 của bytes Cargo.lock.
     """
@@ -719,6 +783,7 @@ def validate_cargo_source_identity(expected_lock_digest, expected_source_digest,
                                    backend_root=ROOT / 'backend'):
     """Từ chối chạy binary nếu lockfile hoặc source đổi sau lần build hiện tại.
 
+    Input
     Param: expected_lock_digest — hash lockfile ghi sau Cargo build.
     Param: expected_source_digest — hash source ghi sau Cargo build.
     Param: backend_root — workspace cần xác minh ngay trước khi spawn.
@@ -743,6 +808,7 @@ def auth_lab_binary_path(target_dir):
 def owned_auth_lab_binary_path(owner_directory, checkout_identity, source_identity):
     """Tạo path auth-lab riêng bên trong thư mục run sau kiểm tra hai identity.
 
+    Input
     Param: owner_directory — thư mục temp độc quyền của run hiện tại.
     Param: checkout_identity — SHA-256 nhận diện worktree đã build.
     Param: source_identity — SHA-256 source đã ghi vào receipt.
@@ -757,6 +823,7 @@ def owned_auth_lab_binary_path(owner_directory, checkout_identity, source_identi
 def auth_binary_file_sha256(binary):
     """Hash auth-lab.exe sau khi kiểm tra path không đi qua symlink/reparse.
 
+    Input
     Param: binary — path executable chính xác do runner chọn.
     Output: SHA-256 của executable.
     Errors: RuntimeError với mã cố định nếu file thiếu hoặc path không an toàn.
@@ -767,6 +834,7 @@ def auth_binary_file_sha256(binary):
 def copy_auth_lab_binary(source, destination):
     """Copy artifact hiện tại sang run directory và xác minh hash trước/sau copy.
 
+    Input
     Param: source — auth-lab.exe Cargo vừa tạo trong target đã kiểm tra.
     Param: destination — path mới chỉ thuộc run hiện tại.
     Output: SHA-256 của bản sao đã xác minh.
@@ -777,6 +845,7 @@ def copy_auth_lab_binary(source, destination):
 def auth_lab_binary_sha256(target_dir):
     """Hash executable đúng ở target GNU/debug sau khi Cargo hoàn tất.
 
+    Input
     Param: target_dir — CARGO_TARGET_DIR được chọn cho checkout hiện tại.
     Output: SHA-256 của auth-lab.exe trong target GNU.
     """
@@ -786,13 +855,12 @@ def auth_lab_binary_sha256(target_dir):
 def validate_auth_lab_binary(binary, target_dir, expected_digest, expected_path=None):
     """Xác minh lại path/hash auth-lab ngay trước khi giao cho launcher.
 
+    Input
     Param: binary — executable path trả về bởi bước build/copy.
     Param: target_dir — CARGO_TARGET_DIR được chọn cho checkout.
     Param: expected_digest — hash ghi nhận sau build/copy.
     Param: expected_path — path exact tùy chọn của bản sao thuộc run.
     Errors: RuntimeError nếu path hoặc bytes executable đã đổi.
-    Param: expected_path ? path exact t?y ch?n c?a b?n copy thu?c run.
-    Errors: RuntimeError n?u path ho?c bytes executable ?? ??i.
     """
     expected = Path(expected_path) if expected_path is not None else auth_lab_binary_path(target_dir)
     return _cargo_cache_call(
@@ -803,12 +871,13 @@ def validate_auth_lab_binary(binary, target_dir, expected_digest, expected_path=
 def cleanup_owned_auth_binary(owner_directory, custody):
     """Chỉ dọn binary riêng khi trạng thái child đã được chứng minh là dừng.
 
+    Input
     Param: owner_directory — thư mục riêng do integrated run tạo.
     Param: custody — receipt nội bộ chứa path binary và trạng thái liveness.
     Side effects: xóa executable thuộc run và chỉ xóa thư mục nếu nó rỗng.
     """
     owner_directory = Path(owner_directory)
-    if custody.get('binaryMayBeRunning') is not False:
+    if not _backend_shutdown_is_proven(custody):
         return
     assert_no_reparse_components(owner_directory)
     binary = custody.pop('_ownedBinaryPath', None)
@@ -833,6 +902,7 @@ def cleanup_owned_auth_binary(owner_directory, custody):
 def integrated_build_scope(custody):
     """Giữ binary opt-in ngoài bucket dùng chung và chỉ xóa khi custody an toàn.
 
+    Input
     Param: custody — trạng thái process dùng quyết định có thể xóa executable hay không.
     Output: target Cargo cùng owner directory riêng, hoặc None nếu dùng target per-run.
     Side effects: tạo và dọn đúng thư mục binary riêng; không sửa shared target.
@@ -852,6 +922,7 @@ def integrated_build_scope(custody):
 def integrated_build_environment(target_dir):
     """Dựng env Cargo có allowlist, không chuyển tiếp biến môi trường ambient.
 
+    Input
     Param: target_dir — target per-run hoặc bucket compatibility đã allowlist.
     Output: chỉ các path/config cần cho Rustup, Cargo, linker Windows và temp directory.
     """
@@ -2227,6 +2298,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
        denial_smoke=False, write_acceptance_smoke=None):
     """Khởi chạy router opt-in trên DB disposable và ACL runtime đã readback.
 
+    Input
     Param: verify — bật probe HTTP detail/register sau khi seed; server vẫn chờ browser QA.
     Param: port — port loopback đã kiểm tra, mặc định tương thích Vite proxy.
     Param: picker_smoke — chỉ chạy picker Chrome một lần bằng fixture synthetic khi được opt-in.
@@ -2271,6 +2343,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
         'runtimeTouched': False,
         'safeToRemove': False,
         'binaryMayBeRunning': False,
+        'backendShutdownState': BACKEND_SHUTDOWN_NOT_STARTED,
         'pickerCleanupSafe': True,
         'pickerApiPort': port if browser_smoke else None,
         'denialApiPort': port if denial_smoke else None,
@@ -2558,15 +2631,10 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
             except KeyboardInterrupt:
                 pass
             finally:
-                backend_stopped = True
-                if backend is not None:
-                    if bounded_smoke and backend_exit_code is None and backend.poll() is not None:
-                        backend_exit_code = backend.returncode
-                    try:
-                        launcher.stop_lab(backend)
-                        custody['binaryMayBeRunning'] = False
-                    except (OSError, subprocess.SubprocessError, RuntimeError):
-                        backend_stopped = False
+                if (backend is not None and bounded_smoke and backend_exit_code is None
+                        and backend.poll() is not None):
+                    backend_exit_code = backend.returncode
+                backend_stopped = _stop_integrated_backend(backend, custody)
                 if server is not None:
                     try:
                         _close_bridge(server)

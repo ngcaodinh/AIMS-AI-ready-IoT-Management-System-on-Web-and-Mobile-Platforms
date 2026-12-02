@@ -3,12 +3,14 @@
 import base64
 import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -23,6 +25,7 @@ import run_local as launcher
 def _create_test_junction(link, target):
     """Tạo junction Windows trong temp test, không chạm vào shared cache.
 
+    Input
     Param: link — path junction chỉ thuộc fixture hiện tại.
     Param: target — thư mục temp làm đích kiểm tra.
     Output: True nếu junction được tạo, False nếu host không hỗ trợ.
@@ -657,7 +660,11 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
             binary = integrated.owned_auth_lab_binary_path(owner, 'a' * 64, 'b' * 64)
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b'run-owned executable')
-            custody = {'_ownedBinaryPath': str(binary), 'binaryMayBeRunning': True}
+            custody = {
+                '_ownedBinaryPath': str(binary),
+                'binaryMayBeRunning': True,
+                'backendShutdownState': integrated.BACKEND_SHUTDOWN_UNCERTAIN,
+            }
             integrated.cleanup_owned_auth_binary(owner, custody)
             self.assertTrue(binary.is_file())
             self.assertTrue(owner.is_dir())
@@ -666,6 +673,14 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
             self.assertTrue(binary.is_file())
             self.assertTrue(owner.is_dir())
             custody['binaryMayBeRunning'] = False
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertTrue(binary.is_file())
+            self.assertTrue(owner.is_dir())
+            custody.pop('backendShutdownState')
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertTrue(binary.is_file())
+            self.assertTrue(owner.is_dir())
+            custody['backendShutdownState'] = integrated.BACKEND_SHUTDOWN_VERIFIED
             integrated.cleanup_owned_auth_binary(owner, custody)
             self.assertFalse(owner.exists())
             self.assertEqual(outside.read_bytes(), b'preserve')
@@ -702,6 +717,7 @@ class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
     def _owned_fixture(directory):
         """Tạo binary giả và receipt custody bên trong một thư mục temp riêng.
 
+        Input
         Param: directory — thư mục temp chỉ dành cho test hiện tại.
         Output: tuple owner path, executable path và trạng thái custody ban đầu.
         """
@@ -712,6 +728,7 @@ class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
         return owner, binary, {
             '_ownedBinaryPath': str(binary),
             'binaryMayBeRunning': False,
+            'backendShutdownState': integrated.BACKEND_SHUTDOWN_NOT_STARTED,
         }
 
     def test_popen_failure_proves_no_child_and_allows_owned_binary_cleanup(self):
@@ -725,6 +742,9 @@ class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, 'spawn failed'):
                     launcher.start_lab({}, binary_path=binary, binary_custody=custody)
             self.assertFalse(custody['binaryMayBeRunning'])
+            self.assertEqual(
+                custody['backendShutdownState'], integrated.BACKEND_SHUTDOWN_NOT_STARTED,
+            )
             integrated.cleanup_owned_auth_binary(owner, custody)
             self.assertFalse(owner.exists())
 
@@ -742,8 +762,76 @@ class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'failed to initialize'):
                     launcher.start_lab({}, binary_path=binary, binary_custody=custody)
             self.assertFalse(custody['binaryMayBeRunning'])
+            self.assertEqual(
+                custody['backendShutdownState'], integrated.BACKEND_SHUTDOWN_VERIFIED,
+            )
             integrated.cleanup_owned_auth_binary(owner, custody)
             self.assertFalse(owner.exists())
+
+    def test_never_started_backend_still_allows_disposable_container_cleanup(self):
+        """Child chưa từng spawn vẫn cho phép dọn container thuộc disposable run.
+
+        Output: container cleanup được gọi khi cả hai custody signal chứng minh an toàn.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            run_id = uuid4()
+            container_id = 'a' * 64
+            database = SimpleNamespace(
+                ADMIN='iot_lab_owner', IMAGE='postgres:test', PURPOSE='integrated-test',
+                DATA_DIRECTORY='/var/lib/postgresql/data', CONTAINER=None,
+                docker=MagicMock(side_effect=lambda *args, **_kwargs: SimpleNamespace(
+                    stdout=(container_id if args[0] == 'create' else str(run_id)
+                            if args[0] == 'inspect' else ''),
+                    returncode=0,
+                )),
+                inspect_lab=lambda: None,
+                bootstrap_database=lambda _name: None,
+                sql=lambda *_args, **_kwargs: SimpleNamespace(stdout='', returncode=0),
+            )
+            custody = {
+                'runtimeTouched': False,
+                'safeToRemove': False,
+                'binaryMayBeRunning': False,
+                'backendShutdownState': integrated.BACKEND_SHUTDOWN_NOT_STARTED,
+            }
+            journal = Path(temporary) / 'ownership.json'
+            with patch.object(integrated.launcher, 'lab', database), \
+                    patch.object(integrated.launcher.repository.platform, 'apply'), \
+                    patch.object(integrated, 'restrict_disposable_public_defaults'), \
+                    patch.object(integrated, '_ownership_journal_path', return_value=journal), \
+                    patch.object(integrated, '_remove_owned_container') as remove_container:
+                with integrated.disposable_database(run_id, custody):
+                    pass
+            remove_container.assert_called_once_with(database, container_id, run_id)
+            self.assertFalse(journal.exists())
+
+    def test_possible_live_child_signal_alone_retains_owned_binary(self):
+        """binaryMayBeRunning chặn cleanup kể cả shutdown state khác mâu thuẫn.
+
+        Output: executable vẫn còn nếu receipt nói child có thể đang chạy.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            owner, binary, custody = self._owned_fixture(Path(temporary))
+            custody['binaryMayBeRunning'] = True
+            custody['backendShutdownState'] = integrated.BACKEND_SHUTDOWN_VERIFIED
+            self.assertFalse(integrated._backend_shutdown_is_proven(custody))
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertTrue(binary.is_file())
+            self.assertTrue(owner.is_dir())
+
+    def test_unverified_shutdown_state_alone_retains_owned_binary(self):
+        """Shutdown state chưa xác minh chặn cleanup dù cờ liveness đã hạ.
+
+        Output: executable vẫn còn khi status là UNCERTAIN.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            owner, binary, custody = self._owned_fixture(Path(temporary))
+            custody['binaryMayBeRunning'] = False
+            custody['backendShutdownState'] = integrated.BACKEND_SHUTDOWN_UNCERTAIN
+            self.assertFalse(integrated._backend_shutdown_is_proven(custody))
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertTrue(binary.is_file())
+            self.assertTrue(owner.is_dir())
 
     def test_unverified_child_shutdown_retains_owned_binary(self):
         """Không xác minh được reap thì giữ custody và không xóa executable.
@@ -760,9 +848,138 @@ class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'reap uncertain'):
                     launcher.start_lab({}, binary_path=binary, binary_custody=custody)
             self.assertTrue(custody['binaryMayBeRunning'])
+            self.assertEqual(
+                custody['backendShutdownState'], integrated.BACKEND_SHUTDOWN_UNCERTAIN,
+            )
             integrated.cleanup_owned_auth_binary(owner, custody)
             self.assertTrue(binary.is_file())
             self.assertTrue(owner.is_dir())
+
+    def test_outer_reap_failure_marks_uncertain_and_retains_owned_binary(self):
+        """Outer cleanup ghi UNCERTAIN nếu không thể reap child có handle.
+
+        Output: binary riêng vẫn tồn tại và không thể mở khóa DB cleanup.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            owner, binary, custody = self._owned_fixture(Path(temporary))
+            custody['binaryMayBeRunning'] = True
+            custody['backendShutdownState'] = integrated.BACKEND_SHUTDOWN_RUNNING
+            with patch.object(launcher, 'stop_lab', side_effect=OSError('wait failed')):
+                stopped = integrated._stop_integrated_backend(SimpleNamespace(), custody)
+            self.assertFalse(stopped)
+            self.assertEqual(
+                custody['backendShutdownState'], integrated.BACKEND_SHUTDOWN_UNCERTAIN,
+            )
+            self.assertTrue(custody['binaryMayBeRunning'])
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertTrue(binary.is_file())
+            self.assertTrue(owner.is_dir())
+
+    def test_integrated_startup_uncertainty_retains_binary_journal_and_container(self):
+        """Startup dừng không rõ phải chặn role/container cleanup và giữ custody journal.
+
+        Output: binary và journal được giữ; role revoke và container removal không chạy.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            target = base / 'shared-target'
+            owner = base / 'auth-owner'
+            journal = base / 'ownership.json'
+            state = {'owner': owner, 'binary': None, 'runId': None}
+            container_id = 'a' * 64
+
+            def make_owner(*_args, **_kwargs):
+                owner.mkdir()
+                return str(owner)
+
+            def build(_target, owned_binary_directory, custody):
+                binary = integrated.owned_auth_lab_binary_path(
+                    owned_binary_directory, 'b' * 64, 'c' * 64,
+                )
+                binary.write_bytes(b'private integrated binary')
+                custody['_ownedBinaryPath'] = str(binary)
+                state['binary'] = binary
+                return binary, {
+                    'cargoArtifactPath': integrated.auth_lab_binary_path(_target).relative_to(_target).as_posix(),
+                    'binaryCustody': 'run-owned-copy',
+                    'binaryPath': 'auth-lab.exe',
+                    'cargoCheckoutId': 'b' * 64,
+                    'cargoCacheBucketId': 'd' * 64,
+                    'cargoSourceSha256': 'c' * 64,
+                    'cargoLockSha256': 'e' * 64,
+                    'cargoTarget': integrated.CARGO_TARGET,
+                    'binarySha256': 'f' * 64,
+                    'cargoArtifactSha256': 'f' * 64,
+                }
+
+            def docker(*args, **_kwargs):
+                if args[0] == 'create':
+                    for index, value in enumerate(args[:-1]):
+                        if value == '--label' and args[index + 1].startswith(integrated.RUN_LABEL + '='):
+                            state['runId'] = args[index + 1].split('=', 1)[1]
+                    return SimpleNamespace(stdout=container_id, returncode=0)
+                if args[0] == 'inspect':
+                    return SimpleNamespace(stdout=state['runId'], returncode=0)
+                return SimpleNamespace(stdout='', returncode=0)
+
+            fake_database = SimpleNamespace(
+                ADMIN='iot_lab_owner', IMAGE='postgres:test', PURPOSE='integrated-test',
+                DATA_DIRECTORY='/var/lib/postgresql/data', CONTAINER=None,
+                docker=docker, inspect_lab=lambda: None, bootstrap_database=lambda _name: None,
+                sql=lambda *_args, **_kwargs: SimpleNamespace(
+                    stdout=str(len(integrated.launcher.repository.platform.SOURCE_NAMES)),
+                    returncode=0,
+                ),
+            )
+            fake_server = SimpleNamespace(
+                server_address=('127.0.0.1', 55432), serve_forever=lambda: None,
+                allowed_user=None, read_only=False,
+            )
+
+            def fail_start(_config, **kwargs):
+                custody = kwargs['binary_custody']
+                custody['binaryMayBeRunning'] = True
+                custody['backendShutdownState'] = integrated.BACKEND_SHUTDOWN_UNCERTAIN
+                raise RuntimeError('startup shutdown unverified')
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(integrated, 'integrated_build_target', return_value=target))
+                stack.enter_context(patch.object(integrated, 'is_shared_cargo_target', return_value=True))
+                stack.enter_context(patch.object(integrated.tempfile, 'mkdtemp', side_effect=make_owner))
+                stack.enter_context(patch.object(integrated, 'build_integrated_binary', side_effect=build))
+                stack.enter_context(patch.object(integrated, 'cargo_checkout_identity', return_value='b' * 64))
+                stack.enter_context(patch.object(integrated, 'cargo_compatibility_identity', return_value='d' * 64))
+                stack.enter_context(patch.object(integrated, 'validate_cargo_source_identity'))
+                stack.enter_context(patch.object(integrated, 'validate_auth_lab_binary'))
+                stack.enter_context(patch.object(integrated, 'ensure_denial_port_available'))
+                stack.enter_context(patch.object(integrated, 'ensure_denial_port_closed'))
+                stack.enter_context(patch.object(
+                    integrated, 'verify_effective_acl', return_value={'verified': True},
+                ))
+                stack.enter_context(patch.object(integrated, 'restrict_disposable_public_defaults'))
+                stack.enter_context(patch.object(integrated, '_ownership_journal_path', return_value=journal))
+                revoke_role = stack.enter_context(patch.object(integrated, '_revoke_integrated_role'))
+                remove_container = stack.enter_context(patch.object(integrated, '_remove_owned_container'))
+                stack.enter_context(patch.object(integrated, '_close_bridge'))
+                stack.enter_context(patch.object(integrated.launcher, 'provision'))
+                stack.enter_context(patch.object(integrated.launcher, 'lab', fake_database))
+                stack.enter_context(patch.object(integrated.launcher, 'start_lab', side_effect=fail_start))
+                stack.enter_context(patch.object(
+                    integrated.launcher.bridge, 'InspectionServer', return_value=fake_server,
+                ))
+                stack.enter_context(patch.object(integrated.launcher.repository.platform, 'apply'))
+                with self.assertRaisesRegex(RuntimeError, 'INTEGRATED_LAB_CLEANUP_UNVERIFIED'):
+                    integrated.run(verify=True, port=3000, denial_smoke=True)
+
+            self.assertIsNotNone(state['binary'])
+            self.assertTrue(state['binary'].is_file())
+            self.assertTrue(journal.is_file())
+            receipt = json.loads(journal.read_text(encoding='utf-8'))
+            self.assertEqual(receipt['backendShutdownState'], integrated.BACKEND_SHUTDOWN_UNCERTAIN)
+            self.assertIs(receipt['binaryMayBeRunning'], True)
+            self.assertIs(receipt['safeToRemove'], False)
+            revoke_role.assert_not_called()
+            remove_container.assert_not_called()
 
 
 class DisposableDatabaseCancellationTests(unittest.TestCase):
@@ -846,7 +1063,12 @@ class DisposableDatabaseCancellationTests(unittest.TestCase):
             raise AssertionError('unexpected fake Docker operation')
 
         database = integrated.launcher.lab
-        custody = {'runtimeTouched': False, 'safeToRemove': False}
+        custody = {
+            'runtimeTouched': False,
+            'safeToRemove': False,
+            'binaryMayBeRunning': False,
+            'backendShutdownState': integrated.BACKEND_SHUTDOWN_NOT_STARTED,
+        }
         with (
             patch.object(database, 'CONTAINER', 'legacy-container'),
             patch.object(database, 'docker', side_effect=fake_docker),

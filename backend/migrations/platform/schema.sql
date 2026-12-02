@@ -865,11 +865,15 @@ BEGIN
         selected_workspace:=NEW.workspace_id;
         active_delta:=1;
     ELSIF TG_OP='UPDATE' THEN
+        IF TG_WHEN<>'BEFORE' THEN
+            RAISE EXCEPTION 'OTA settlement accounting must precede ledger mutation'
+                USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+        END IF;
         IF OLD.settled_at IS NULL AND NEW.settled_at IS NOT NULL THEN
             selected_workspace:=OLD.workspace_id;
             active_delta:=-1;
         ELSE
-            RETURN NULL;
+            RETURN NEW;
         END IF;
     ELSE
         RETURN NULL;
@@ -884,11 +888,15 @@ BEGIN
             USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
     END IF;
 
-    /* AFTER trigger nhìn thấy trạng thái ledger sau statement; suy occupancy cũ từ delta, không dùng counter để quyết định admission. */
+    /* BEFORE settlement thấy occupancy cũ; AFTER admission chỉ tăng sau khi INSERT thành công. */
     SELECT pg_catalog.count(*) INTO active_ledger_count
     FROM public.ota_jobs AS job
     WHERE job.workspace_id=selected_workspace AND job.settled_at IS NULL;
-    expected_previous_count:=active_ledger_count-active_delta;
+    IF TG_OP='UPDATE' THEN
+        expected_previous_count:=active_ledger_count;
+    ELSE
+        expected_previous_count:=active_ledger_count-active_delta;
+    END IF;
     IF active_ledger_count NOT BETWEEN 0 AND 1 OR expected_previous_count NOT BETWEEN 0 AND 1 THEN
         RAISE EXCEPTION 'Active OTA ledger is outside the one-slot invariant'
             USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
@@ -946,6 +954,9 @@ BEGIN
             USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
     END IF;
 
+    IF TG_OP='UPDATE' THEN
+        RETURN NEW;
+    END IF;
     RETURN NULL;
 END
 $$;
@@ -955,7 +966,8 @@ $$;
 -- Name: FUNCTION maintain_ota_workspace_quota(); Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON FUNCTION public.maintain_ota_workspace_quota() IS 'Giữ active_ota_jobs đồng bộ với ota_jobs theo settled_at; RECOVERY_REQUIRED và OTA chưa settle giữ slot, terminal settlement nhả đúng một lần.';
+COMMENT ON FUNCTION public.maintain_ota_workspace_quota() IS
+    'Giữ active_ota_jobs đồng bộ với ota_jobs theo settled_at; settlement kiểm occupancy trước UPDATE, admission chỉ tăng sau INSERT thành công; RECOVERY_REQUIRED vẫn giữ slot.';
 
 
 --
@@ -22888,17 +22900,32 @@ CREATE TRIGGER tr_ota_ticket_expiry BEFORE INSERT ON public.ota_download_tickets
 -- Name: ota_jobs tr_ota_workspace_quota_counter; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER tr_ota_workspace_quota_counter AFTER INSERT OR DELETE OR UPDATE ON public.ota_jobs FOR EACH ROW EXECUTE FUNCTION public.maintain_ota_workspace_quota();
+CREATE TRIGGER tr_ota_workspace_quota_counter AFTER INSERT OR DELETE ON public.ota_jobs FOR EACH ROW EXECUTE FUNCTION public.maintain_ota_workspace_quota();
 
 
 --
 -- Name: TRIGGER tr_ota_workspace_quota_counter ON ota_jobs; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TRIGGER tr_ota_workspace_quota_counter ON public.ota_jobs IS 'Cập nhật counter/revision OTA cùng transaction; giữ active job kể cả RECOVERY_REQUIRED và từ chối xóa job chưa settled.';
+COMMENT ON TRIGGER tr_ota_workspace_quota_counter ON public.ota_jobs IS
+    'Ghi nhận admission chỉ sau INSERT thành công; giữ RECOVERY_REQUIRED chiếm slot và từ chối xóa job chưa settled.';
 
 
 --
+-- Name: ota_jobs tr_ota_workspace_quota_settlement; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER tr_ota_workspace_quota_settlement BEFORE UPDATE ON public.ota_jobs FOR EACH ROW EXECUTE FUNCTION public.maintain_ota_workspace_quota();
+
+
+--
+-- Name: TRIGGER tr_ota_workspace_quota_settlement ON ota_jobs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TRIGGER tr_ota_workspace_quota_settlement ON public.ota_jobs IS
+    'Kiểm ledger trước settlement và nhả đúng một lần; UPDATE quay lui nếu mutation tiếp theo trong statement thất bại.';
+
+
 -- Name: password_change_attempt_buckets tr_password_change_attempt_bucket_identity; Type: TRIGGER; Schema: public; Owner: -
 --
 

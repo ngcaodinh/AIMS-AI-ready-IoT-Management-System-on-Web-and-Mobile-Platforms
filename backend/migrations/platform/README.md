@@ -65,19 +65,28 @@ Migration `0027_workspace_ota_quota.sql` thêm `active_ota_jobs` với invariant
 0/1. Migration khóa bảng liên quan trước backfill, chỉ cập nhật counter OTA ở
 quota đã có và giữ `active_execution_count`/`revision`; chỉ dựng quota thiếu khi
 ledger còn OTA chưa settle, không seed workspace rỗng. Trigger `SECURITY DEFINER`
-có `search_path=pg_catalog` cập nhật ledger projection nguyên tử khi admission và
-settlement; `RECOVERY_REQUIRED` vẫn giữ slot. Các partial unique index OTA hiện có
+có `search_path=pg_catalog` kiểm occupancy settlement trước `UPDATE`, rồi chỉ ghi
+admission sau `INSERT` thành công; hai bước của handoff cùng transaction giữ đúng
+một slot. `RECOVERY_REQUIRED` vẫn giữ slot. Các partial unique index OTA hiện có
 được giữ làm rào cuối, không cấp runtime quyền ghi counter, gọi trigger hoặc
 truncate.
 
 Disposable PostgreSQL 17.11 run `0ef9735f-d0ba-4193-961b-3547c9656578` đã kiểm
 clean/upgrade, rollback, race hai kết nối, ACL, active index và catalogue restore
-sau DB-08 0026 rồi quota 0027; cả 27 phase đều đạt và cleanup được xác nhận.
-`manifest.json` và `platform.sql` khớp byte với catalogue/bundle đã kiểm. Snapshot
-`schema.sql` chỉ khác dump mới ở cặp nonce `\restrict`/`\unrestrict` do pg_dump
-sinh cho từng lần capture; `relations.md` trong bundle có thêm một LF cuối so với
-canonical renderer. Sau chuẩn hóa hai chi tiết capture này, nội dung catalogue
-khớp; đây không phải drift schema.
+sau DB-08 0026 rồi quota 0027 trên shipping commit
+`3a920ba534a07f210abb3e1d3f8ef92bfaded5d8` (tree
+`0065f096726c1ec3fcfb89ae24e78edf983609c9`); cả 27 phase đều đạt và cleanup
+được xác nhận. Kết quả này chỉ chứng minh source của commit đó, trước PR28-001;
+nó chưa xác minh cách settlement/admission mới. `manifest.json` và `platform.sql`
+khớp byte với catalogue/bundle đã kiểm ở commit đó. Snapshot `schema.sql` chỉ khác
+dump mới ở cặp nonce `\restrict`/`\unrestrict` do pg_dump sinh cho từng lần capture;
+`relations.md` trong bundle có thêm một LF cuối so với canonical renderer.
+
+PR28-001 hiện là source-only correction. `platform.sql` được dựng lại bằng pure
+bundle renderer; `schema.sql` và `manifest.json` được chiếu từ migration source
+(một quota trigger đổi thành hai, nên trigger count tăng một). Các output này cần
+được đối chiếu bằng clean/upgrade PostgreSQL thật và canonical catalogue export
+trước khi dùng làm engine evidence; chưa có run nào chứng minh source đã sửa.
 
 Bài upgrade phải áp prefix đến 0026, tạo fixture legacy rồi áp riêng 0027. Verifier
 dùng hai database logic trong cùng một container disposable, bootstrap các role

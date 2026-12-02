@@ -1,0 +1,377 @@
+{
+  "contractVersion": "0.1.0",
+  "fixtureKind": "synthetic-contract-example",
+  "compatibility": {
+    "baseRegistrationScenario": "CT-DEVICE-REGISTERED",
+    "baseSchema": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device",
+    "pinnedTemplateVersionId": "00000000-0000-4000-8000-000000000003",
+    "notes": [
+      "Detail retains every FEAT-TN-007 Device field and its type.",
+      "The only detail additions are the exact immutable templateSnapshot and server-generated snapshotAt.",
+      "The template snapshot id equals Device.templateVersionId and its commands equal Device.capabilities.",
+      "Latest telemetry, presenceVersion, clockStatus, metadata mutation, and UI behavior are outside this slice."
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "CT-DETAIL-OWNER-200",
+      "operationId": "getDeviceDetail",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "USER",
+        "deviceOwnerId": "00000000-0000-4000-8000-000000000005"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      "expectedRequestValid": true,
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "id": "00000000-0000-4000-8000-000000000006",
+          "workspaceId": "00000000-0000-4000-8000-000000000001",
+          "ownerId": "00000000-0000-4000-8000-000000000005",
+          "templateVersionId": "00000000-0000-4000-8000-000000000003",
+          "serial": "synthetic-room-001",
+          "name": "Room device",
+          "model": "SYNTHETIC-ROOM",
+          "room": null,
+          "tags": [],
+          "lifecycle": "REGISTERED",
+          "connectivity": "UNKNOWN",
+          "lastSeen": null,
+          "firmwareVersion": null,
+          "firmwareDigest": null,
+          "hardwareRevision": null,
+          "credentialStatus": "PROVISIONING",
+          "maintenance": "NONE",
+          "capabilities": [
+            {
+              "type": "SET_VALUE",
+              "stream": "fan",
+              "safeValue": false
+            }
+          ],
+          "revision": 1,
+          "createdAt": "2026-11-27T05:00:00Z",
+          "updatedAt": "2026-11-27T05:00:00Z",
+          "templateSnapshot": {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "schemaVersion": 1,
+            "model": "SYNTHETIC-ROOM",
+            "streams": [
+              {
+                "key": "temperature",
+                "type": "NUMBER",
+                "channelKind": "TELEMETRY",
+                "direction": "READ",
+                "unit": "C",
+                "min": -20,
+                "max": 100
+              },
+              {
+                "key": "fan_reported",
+                "type": "BOOLEAN",
+                "channelKind": "STATE",
+                "direction": "READ"
+              },
+              {
+                "key": "fan",
+                "type": "BOOLEAN",
+                "channelKind": "STATE",
+                "direction": "READ_WRITE",
+                "default": true
+              }
+            ],
+            "commands": [
+              {
+                "type": "SET_VALUE",
+                "stream": "fan",
+                "safeValue": false
+              }
+            ]
+          },
+          "snapshotAt": "2026-11-27T05:00:01Z"
+        }
+      },
+      "assertions": [
+        "device-identity-and-template-pin-match-feat-007",
+        "template-snapshot-is-the-pinned-published-version-projection",
+        "capabilities-derive-from-pinned-commands",
+        "unassigned-or-secret-material-is-not-returned"
+      ]
+    },
+    {
+      "id": "CT-DETAIL-OTA-200",
+      "operationId": "getDeviceDetail",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000001",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceOwnerId": "00000000-0000-4000-8000-000000000005"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      "expectedRequestValid": true,
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "id": "00000000-0000-4000-8000-000000000006",
+          "workspaceId": "00000000-0000-4000-8000-000000000001",
+          "ownerId": "00000000-0000-4000-8000-000000000005",
+          "templateVersionId": "00000000-0000-4000-8000-000000000003",
+          "serial": "synthetic-room-001",
+          "name": "Room device",
+          "model": "SYNTHETIC-ROOM",
+          "room": null,
+          "tags": [],
+          "lifecycle": "ACTIVE",
+          "connectivity": "ONLINE",
+          "lastSeen": "2026-11-27T05:10:00Z",
+          "firmwareVersion": "1.2.3",
+          "firmwareDigest": null,
+          "hardwareRevision": null,
+          "credentialStatus": "ACTIVE",
+          "maintenance": "OTA",
+          "capabilities": [
+            {
+              "type": "SET_VALUE",
+              "stream": "fan",
+              "safeValue": false
+            }
+          ],
+          "revision": 7,
+          "createdAt": "2026-11-27T05:00:00Z",
+          "updatedAt": "2026-11-27T05:00:00Z",
+          "templateSnapshot": {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "schemaVersion": 1,
+            "model": "SYNTHETIC-ROOM",
+            "streams": [
+              {
+                "key": "temperature",
+                "type": "NUMBER",
+                "channelKind": "TELEMETRY",
+                "direction": "READ",
+                "unit": "C",
+                "min": -20,
+                "max": 100
+              },
+              {
+                "key": "fan_reported",
+                "type": "BOOLEAN",
+                "channelKind": "STATE",
+                "direction": "READ"
+              },
+              {
+                "key": "fan",
+                "type": "BOOLEAN",
+                "channelKind": "STATE",
+                "direction": "READ_WRITE",
+                "default": true
+              }
+            ],
+            "commands": [
+              {
+                "type": "SET_VALUE",
+                "stream": "fan",
+                "safeValue": false
+              }
+            ]
+          },
+          "snapshotAt": "2026-11-27T05:10:01Z"
+        }
+      },
+      "assertions": [
+        "ota-maintenance-is-visible-in-detail",
+        "detail-read-does-not-imply-control-eligibility"
+      ]
+    },
+    {
+      "id": "CT-DETAIL-MISSING-404",
+      "operationId": "getDeviceDetail",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000001",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "relation": "MISSING"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000099"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      "expectedRequestValid": true,
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Không tìm thấy tài nguyên.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000090"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-DETAIL-FOREIGN-404",
+      "operationId": "getDeviceDetail",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000001",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "relation": "FOREIGN_WORKSPACE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000010"
+        }
+      },
+      "expectedRequestValid": true,
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Không tìm thấy tài nguyên.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000091"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-DETAIL-NONOWNER-404",
+      "operationId": "getDeviceDetail",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000011",
+        "membership": "ACTIVE",
+        "role": "USER",
+        "relation": "SAME_WORKSPACE_OTHER_OWNER"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      "expectedRequestValid": true,
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Không tìm thấy tài nguyên.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000092"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-DETAIL-WORKSPACE-MISSING-400",
+      "operationId": "getDeviceDetail",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "USER"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {}
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "WORKSPACE_REQUIRED",
+            "message": "Thiếu workspace đang chọn.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000093"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-DETAIL-MALFORMED-UTF8-400",
+      "operationId": "getDeviceDetail",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN"
+      },
+      "request": {
+        "path": {
+          "id": "%FF"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "/id",
+                  "code": "FORMAT"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000094"
+          }
+        }
+      }
+    }
+  ]
+}

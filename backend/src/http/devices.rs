@@ -8,8 +8,8 @@ use super::{
 use axum::{
     Router,
     extract::{Query, Request, State, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode},
-    response::Response,
+    http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use chrono::{DateTime, Utc};
@@ -17,6 +17,7 @@ use iot_application::error::ApplicationError;
 use iot_domain::{
     device::{DeviceDraft, DeviceRecord, valid_device_serial},
     template::TemplateDraft,
+    template_snapshot::TemplateVersionSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -28,7 +29,9 @@ use uuid::Uuid;
  * Router có hai endpoint; handlers tự yêu cầu session/workspace và mutation CSRF thích hợp.
  */
 pub(super) fn routes() -> Router<HttpState> {
-    Router::new().route("/api/v1/devices", get(recover).post(register))
+    Router::new()
+        .route("/api/v1/devices", get(recover).post(register))
+        .route("/api/v1/devices/{id}", get(detail))
 }
 
 #[derive(Serialize)]
@@ -97,6 +100,50 @@ impl<'a> DeviceDto<'a> {
             revision: device.revision,
             created_at: device.created_at,
             updated_at: device.updated_at,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PinnedTemplateSnapshotDto<'a> {
+    id: Uuid,
+    schema_version: u8,
+    #[serde(flatten)]
+    configuration: template_wire::PinnedConfiguration<'a>,
+}
+
+impl<'a> PinnedTemplateSnapshotDto<'a> {
+    /// Serialize content từ version UUID đã pin, không đọc draft/root hiện hành.
+    fn from_snapshot(snapshot: &'a TemplateVersionSnapshot) -> Result<Self, HttpError> {
+        Ok(Self {
+            id: snapshot.template_version_id,
+            schema_version: 1,
+            configuration: template_wire::pinned_configuration(snapshot.content.draft())?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceDetailDto<'a> {
+    #[serde(flatten)]
+    device: DeviceDto<'a>,
+    template_snapshot: PinnedTemplateSnapshotDto<'a>,
+    snapshot_at: DateTime<Utc>,
+}
+
+impl<'a> DeviceDetailDto<'a> {
+    /// Mở rộng đúng Device DTO FEAT-007 bằng pin immutable và server read time.
+    fn from_record(
+        device: &'a DeviceRecord,
+        template: &'a TemplateVersionSnapshot,
+        snapshot_at: DateTime<Utc>,
+    ) -> Result<Self, HttpError> {
+        Ok(Self {
+            device: DeviceDto::from_record(device, template.content.draft())?,
+            template_snapshot: PinnedTemplateSnapshotDto::from_snapshot(template)?,
+            snapshot_at,
         })
     }
 }
@@ -254,4 +301,85 @@ async fn recover(
             next_cursor: None,
         },
     ))
+}
+
+/**
+ * Đọc UUID detail bằng current workspace và serializer của immutable template pin.
+ *
+ * # Input
+ * Param: state — service đã composition dưới auth/runtime repository hiện hành.
+ * Param: headers — session và workspace selector cần resolve lại.
+ * Param: id — UUID device; không cấp quyền và không chọn template version.
+ *
+ * # Output
+ * Device DTO FEAT-007 cùng template snapshot đúng pin và `snapshotAt`; không có telemetry riêng.
+ * Mọi response của route dùng `Cache-Control: private, no-store`, kể cả lỗi JSON.
+ *
+ * # Errors
+ * Missing, foreign hoặc không được assign đều dùng `RESOURCE_NOT_FOUND`.
+ */
+async fn detail(State(state): State<HttpState>, headers: HeaderMap, request: Request) -> Response {
+    // Chuyển extractor vào future theo giá trị để Request<Body> không bị mượn qua await trong Handler.
+    let result: Result<Response, HttpError> = async move {
+        let scope = scope(&state, &headers, false).await?;
+        let raw_id = request.uri().path().rsplit('/').next().unwrap_or_default();
+        let id = decode_path_segment(raw_id)?;
+        let device_id = exact_uuid(&id, "/id", 400)?;
+        let detail = state
+            .devices
+            .detail(&scope.proof, scope.workspace_id, device_id)
+            .await
+            .map_err(api_error)?;
+        Ok(json_response(
+            StatusCode::OK,
+            DeviceDetailDto::from_record(&detail.device, &detail.template, detail.snapshot_at)?,
+        ))
+    }
+    .await;
+    let mut response = match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    };
+    // Gắn policy tại route boundary sau serialization để lỗi auth, scope và validation không bị lưu cache.
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
+}
+
+fn decode_path_segment(value: &str) -> Result<String, HttpError> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = bytes
+                .get(index + 1)
+                .and_then(|byte| hex_digit(*byte))
+                .ok_or_else(invalid_device_id)?;
+            let low = bytes
+                .get(index + 2)
+                .and_then(|byte| hex_digit(*byte))
+                .ok_or_else(invalid_device_id)?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| invalid_device_id())
+}
+
+fn hex_digit(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn invalid_device_id() -> HttpError {
+    field_error(400, "VALIDATION_ERROR", "/id", "FORMAT")
 }

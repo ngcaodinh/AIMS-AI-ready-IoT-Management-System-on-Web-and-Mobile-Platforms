@@ -10,8 +10,7 @@ use iot_application::{
 use iot_domain::{
     device::{ApprovedDeviceModels, DeviceDraft, DevicePin, DeviceRecord, RegisteredDevice},
     identity::{
-        AccountStatus, ActorAccountSnapshot, AuditRecord, ClientType, SessionProof,
-        SessionSnapshot,
+        AccountStatus, ActorAccountSnapshot, AuditRecord, ClientType, SessionProof, SessionSnapshot,
     },
     template_snapshot::TemplateVersionSnapshot,
     workspace::{WorkspaceRole, WorkspaceSnapshot},
@@ -78,6 +77,15 @@ impl DeviceTransaction for SpyTransaction {
         _serial: &str,
     ) -> Result<Option<DeviceRecord>, ApplicationError> {
         panic!("unexpected serial recovery lookup")
+    }
+
+    /// Registry mutation không được chuyển sang UUID detail read.
+    async fn device_detail(
+        &mut self,
+        _workspace_id: Uuid,
+        _device_id: Uuid,
+    ) -> Result<Option<DeviceRecord>, ApplicationError> {
+        panic!("unexpected UUID detail lookup")
     }
 
     /// Cấp session Android ACTIVE còn hạn tại thời điểm khóa để chỉ cô lập kiểm tra sau lúc chờ.

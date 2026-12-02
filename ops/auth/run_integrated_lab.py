@@ -592,11 +592,99 @@ def integrated_build_environment(target_dir):
         'CARGO_HOME': str(cargo_home),
         'RUSTUP_HOME': str(rustup_home),
         'CARGO_TARGET_DIR': str(target_dir),
+        'CARGO_BUILD_JOBS': '1',
         'CARGO_NET_OFFLINE': 'true',
         'TEMP': temp_dir,
         'TMP': temp_dir,
         'PATH': path,
     }
+
+
+def _device_detail_path_smoke_selected(phase):
+    """Run path admission coverage only for the explicitly selected device phase."""
+    return phase == 'device'
+
+
+def _device_detail_path_test_payload(config, fixture_evidence):
+    """Encode this run's narrow fixture and role credentials for the test's private stdin pipe."""
+    return json.dumps({
+        'databasePort': config['databasePort'],
+        'databasePassword': config['databasePassword'],
+        'signingKey': config['signingKey'],
+        'runId': config['runId'],
+        'adminEmail': fixture_evidence['adminEmail'],
+        'fixturePassword': config['fixturePassword'],
+        'workspaceId': fixture_evidence['workspaceId'],
+        'deviceId': fixture_evidence['pollDeviceId'],
+        'templateVersionId': fixture_evidence['templateVersionId'],
+    }, separators=(',', ':')).encode('utf-8') + b'\n'
+
+
+def _device_detail_path_smoke_succeeded(return_code, output):
+    """Chỉ chấp nhận path smoke khi tiến trình thành công và stage pin là marker cuối cùng.
+
+    Param: return_code — mã thoát từ cargo test, phải bằng không.
+    Param: output — stdout/stderr đã ghép của test; thứ tự tên test không được xem là receipt.
+    Output: True khi marker chính xác `VALID_PINNED_READ` đứng cuối chuỗi stage.
+    """
+    if return_code != 0:
+        return False
+    marker_prefix = b'DEVICE_DETAIL_PATH_STAGE_'
+    final_marker = b'DEVICE_DETAIL_PATH_STAGE_VALID_PINNED_READ'
+    marker_at = output.rfind(marker_prefix)
+    if marker_at < 0 or not output.startswith(final_marker, marker_at):
+        return False
+    if marker_at and output[marker_at - 1] not in b' \t\r\n':
+        return False
+    marker_end = marker_at + len(final_marker)
+    return marker_end == len(output) or output[marker_end] in b' \t\r\n'
+
+
+def run_device_detail_path_smoke(target_dir, config, fixture_evidence):
+    """Run the tracked HTTP path regression against this lab's bridge and seeded device.
+
+    Credentials and the signing key travel only through this subprocess's stdin. Output is
+    reduced to fixed markers so runner or database diagnostics cannot disclose fixture data.
+    """
+    environment = integrated_build_environment(target_dir)
+    cargo = Path(environment['CARGO_HOME']) / 'bin' / 'cargo.exe'
+    if not cargo.is_file():
+        raise RuntimeError('DEVICE_DETAIL_PATH_HTTP_TEST_RUNNER')
+    payload = _device_detail_path_test_payload(config, fixture_evidence)
+    command = [
+        str(cargo), 'test', '--locked', '--offline', '-p', 'iot-platform-backend',
+        '--features', 'integrated-lab', '--test', 'http_device_detail_path',
+        'device_detail_path_errors_preserve_auth_scope_precedence_and_valid_read',
+        '--', '--ignored', '--exact', '--nocapture',
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=ROOT / 'backend',
+            env=environment,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError('DEVICE_DETAIL_PATH_HTTP_TEST_RUNNER') from None
+    output = result.stdout + b'\n' + result.stderr
+    if not _device_detail_path_smoke_succeeded(result.returncode, output):
+        stages = (
+            'TEST_STARTED', 'INPUT_READY', 'DB_CONNECTING', 'POOL_CONNECTED',
+            'DATABASE_READY', 'SESSION_READY', 'AUTH_PRECEDENCE',
+            'SCOPE_PRECEDENCE', 'MALFORMED_PATH', 'VALID_PINNED_READ',
+        )
+        last_stage = next(
+            (stage for stage in reversed(stages)
+             if f'DEVICE_DETAIL_PATH_STAGE_{stage}'.encode('ascii') in output),
+            'NOT_STARTED',
+        )
+        print(f'INTEGRATED_LAB_DEVICE_DETAIL_PATH_FAILED_AT_{last_stage}', flush=True)
+        raise RuntimeError('DEVICE_DETAIL_PATH_HTTP_TEST')
+    return {'outcome': 'PASS', 'checks': 4}
 
 
 def build_integrated_binary(target_dir):
@@ -2009,6 +2097,17 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     except (RuntimeError, ValueError, KeyError, TypeError, OSError,
                             subprocess.SubprocessError) as error:
                         raise RuntimeError(_template_acceptance_failure_marker(error)) from None
+                    if _device_detail_path_smoke_selected(write_acceptance_smoke):
+                        print('INTEGRATED_LAB_STAGE_DEVICE_DETAIL_PATH_HTTP', flush=True)
+                        try:
+                            acceptance_evidence['deviceDetailPath'] = (
+                                run_device_detail_path_smoke(
+                                    target_dir, config, fixture_evidence,
+                                )
+                            )
+                        except (RuntimeError, KeyError, TypeError, ValueError, OSError,
+                                subprocess.SubprocessError):
+                            raise RuntimeError('DEVICE_DETAIL_PATH_HTTP_TEST') from None
                     http_evidence = {'phase': write_acceptance_smoke}
                     verification_complete = True
                     acceptance_smoke_complete = True

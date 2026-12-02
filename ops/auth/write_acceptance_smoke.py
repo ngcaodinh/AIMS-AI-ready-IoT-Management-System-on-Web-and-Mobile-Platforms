@@ -5,8 +5,9 @@ import json
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+import urllib.error
 import urllib.request
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 PROJECTION_FIELDS = (
@@ -25,6 +26,12 @@ CREATE_ERROR_CODE_ALLOWLIST = frozenset((
     "FORBIDDEN", "IMMUTABLE_SCHEMA", "PASSWORD_CHANGE_REQUIRED", "RATE_LIMITED",
     "RESOURCE_NOT_FOUND", "SESSION_EXPIRED", "SESSION_REVOKED", "SERVICE_UNAVAILABLE",
     "STREAM_INVALID", "VALIDATION_ERROR", "VERSION_CONFLICT", "WORKSPACE_REQUIRED",
+))
+DEVICE_DETAIL_BASE_FIELDS = frozenset((
+    "id", "workspaceId", "ownerId", "templateVersionId", "serial", "name", "model",
+    "room", "tags", "lifecycle", "connectivity", "lastSeen", "firmwareVersion",
+    "firmwareDigest", "hardwareRevision", "credentialStatus", "maintenance", "capabilities",
+    "revision", "createdAt", "updatedAt",
 ))
 # Oracle độc lập chỉ đọc các bảng cần đối soát; biến psql nhận UUID đã chuẩn hóa và mọi mảng có thứ tự ổn định.
 READ_ONLY_PROJECTION_SQL = r"""BEGIN READ ONLY;
@@ -777,6 +784,171 @@ def _request(http_json, opener, backend_url, path, method, token, workspace_id,
     return http_json(opener, request, stage)
 
 
+def _device_detail_request(opener, backend_url, device_id, token, workspace_id, stage):
+    """Gửi GET detail loopback và giữ Cache-Control cạnh JSON để kiểm tra private, no-store."""
+    request = urllib.request.Request(
+        backend_url + "/api/v1/devices/" + str(UUID(str(device_id))),
+        headers={
+            "Authorization": "Bearer " + token,
+            "X-Workspace-Id": str(UUID(str(workspace_id))),
+        },
+        method="GET",
+    )
+    body = b""
+    try:
+        with opener.open(request, timeout=15) as response:
+            status = response.getcode()
+            cache_control = response.headers.get("Cache-Control")
+            body = response.read(65_537)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        cache_control = error.headers.get("Cache-Control") if error.headers else None
+        try:
+            body = error.read(65_537)
+        except (OSError, TimeoutError):
+            raise RuntimeError(stage + "_UNAVAILABLE") from None
+        finally:
+            error.close()
+    except (urllib.error.URLError, OSError, TimeoutError):
+        raise RuntimeError(stage + "_UNAVAILABLE") from None
+    if len(body) > 65_536:
+        raise RuntimeError(stage + "_BODY_LIMIT")
+    try:
+        value = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RuntimeError(stage + "_BODY") from None
+    if not isinstance(value, dict):
+        raise RuntimeError(stage + "_BODY")
+    return status, value, cache_control
+
+
+def _device_detail_404_signature(status, value, stage):
+    """Kiểm tra envelope 404 và trả signature bỏ qua duy nhất correlation UUID."""
+    error = value.get("error") if isinstance(value, dict) else None
+    error_code = error.get("code") if isinstance(error, dict) else None
+    if error_code not in {
+            "AUTH_CONTEXT_MISMATCH", "FORBIDDEN", "PASSWORD_CHANGE_REQUIRED",
+            "RESOURCE_NOT_FOUND", "SERVICE_UNAVAILABLE", "SESSION_EXPIRED",
+            "SESSION_REVOKED", "VALIDATION_ERROR"}:
+        error_code = "UNKNOWN"
+    if status != 404:
+        raise RuntimeError(f"{stage}_STATUS_{status}_{error_code}")
+    if set(value) != {"error"} or not isinstance(error, dict):
+        raise RuntimeError(f"{stage}_ENVELOPE")
+    if set(error) != {"code", "message", "details", "correlationId"}:
+        raise RuntimeError(f"{stage}_FIELDS")
+    if error["code"] != "RESOURCE_NOT_FOUND":
+        raise RuntimeError(f"{stage}_CODE_{error_code}")
+    if not isinstance(error["message"], str) or error["details"] != {}:
+        raise RuntimeError(f"{stage}_DETAILS")
+    try:
+        UUID(error["correlationId"])
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError(stage + "_CORRELATION") from None
+    return error["code"], error["message"], json.dumps(
+        error["details"], sort_keys=True, separators=(",", ":")
+    )
+
+
+def _seed_device_detail_nonowner(database, database_name, workspace_id, admin_email):
+    """Thêm USER run-owned vào workspace test để kiểm tra same-workspace owner guard thật."""
+    match = re.fullmatch(r"integrated-([0-9a-fA-F-]{36})-0@example\.invalid", admin_email)
+    if match is None:
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_NONOWNER_FIXTURE")
+    try:
+        run_id = str(UUID(match.group(1)))
+        workspace = str(UUID(str(workspace_id)))
+    except (TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_NONOWNER_FIXTURE") from None
+    emails = [f"integrated-{run_id}-{index}@example.invalid" for index in range(1, 5)]
+    email_list = ",".join("'" + email + "'" for email in emails)
+    lookup = database.sql(
+        "SELECT account.user_id::text || '|' || account.email_normalized "
+        "FROM public.users AS account "
+        f"WHERE account.email_normalized IN ({email_list}) AND account.account_status='ACTIVE' "
+        "AND NOT account.must_change_password "
+        "AND NOT EXISTS (SELECT 1 FROM public.memberships AS member "
+        f"WHERE member.workspace_id='{workspace}'::uuid AND member.user_id=account.user_id) "
+        "ORDER BY account.email_normalized LIMIT 1;",
+        role=database.ADMIN,
+        database=database_name,
+        check=False,
+    )
+    if lookup.returncode:
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_NONOWNER_FIXTURE")
+    try:
+        user_id_text, email = lookup.stdout.strip().split("|", 1)
+        user_id = str(UUID(user_id_text))
+        if email not in emails:
+            raise ValueError
+    except (AttributeError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_NONOWNER_FIXTURE") from None
+    seeded = database.sql(
+        "BEGIN;"
+        "INSERT INTO public.memberships(workspace_id,user_id,role,current_grant_generation) "
+        f"VALUES('{workspace}'::uuid,'{user_id}'::uuid,'USER',1);"
+        "INSERT INTO public.membership_grants(workspace_id,user_id,grant_generation) "
+        f"VALUES('{workspace}'::uuid,'{user_id}'::uuid,1);"
+        "COMMIT;",
+        role=database.ADMIN,
+        database=database_name,
+        check=False,
+    )
+    if seeded.returncode:
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_NONOWNER_FIXTURE")
+    return email, user_id
+
+
+def _validate_device_detail(value, workspace_id, owner_id, template_version_id, serial,
+                            expected_capabilities):
+    """Kiểm tra exact base DTO, exact pin, stream/command projection và read timestamp."""
+    try:
+        if not isinstance(value, dict) or set(value) != DEVICE_DETAIL_BASE_FIELDS | {
+                "templateSnapshot", "snapshotAt"}:
+            raise ValueError
+        if (str(UUID(value["id"])) != value["id"]
+                or str(UUID(value["workspaceId"])) != str(UUID(str(workspace_id)))
+                or str(UUID(value["ownerId"])) != str(UUID(str(owner_id)))
+                or str(UUID(value["templateVersionId"])) != str(UUID(str(template_version_id)))
+                or value["serial"] != serial or value["name"] != "Synthetic device acceptance race"
+                or value["model"] != "G1_TEST_MODEL" or value["room"] is not None
+                or value["tags"] != [] or value["lifecycle"] != "REGISTERED"
+                or value["connectivity"] != "UNKNOWN" or value["lastSeen"] is not None
+                or value["firmwareVersion"] is not None or value["firmwareDigest"] is not None
+                or value["hardwareRevision"] is not None
+                or value["credentialStatus"] != "PROVISIONING" or value["maintenance"] != "NONE"
+                or type(value["revision"]) is not int or value["revision"] != 1
+                or not isinstance(value["createdAt"], str) or not value["createdAt"]
+                or not isinstance(value["updatedAt"], str) or not value["updatedAt"]
+                or not _json_bytes_equal(value["capabilities"], expected_capabilities)):
+            raise ValueError
+        snapshot = value["templateSnapshot"]
+        if (not isinstance(snapshot, dict)
+                or set(snapshot) != {"id", "schemaVersion", "model", "streams", "commands"}
+                or str(UUID(snapshot["id"])) != str(UUID(str(template_version_id)))
+                or type(snapshot["schemaVersion"]) is not int or snapshot["schemaVersion"] != 1
+                or snapshot["model"] != value["model"]
+                or not isinstance(snapshot["streams"], list) or len(snapshot["streams"]) != 1
+                or not isinstance(snapshot["commands"], list)
+                or not _json_bytes_equal(snapshot["commands"], expected_capabilities)):
+            raise ValueError
+        stream = snapshot["streams"][0]
+        if (set(stream) != {"key", "type", "channelKind", "direction", "default"}
+                or stream["key"] != "fan" or stream["type"] != "BOOLEAN"
+                or stream["channelKind"] != "STATE" or stream["direction"] != "READ_WRITE"
+                or stream["default"] is not True):
+            raise ValueError
+        if (not isinstance(value["snapshotAt"], str)
+                or re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z",
+                    value["snapshotAt"],
+                ) is None):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DETAIL_DTO") from None
+    return str(UUID(value["id"]))
+
+
 def _validate_draft(value, workspace_id, expected_name, expected_streams=None,
                     expected_commands=None, stage="DRAFT"):
     """Kiểm tra chuỗi UUID và JSON types trong root DTO, rồi xác nhận PATCH read-back.
@@ -1221,6 +1393,67 @@ def run_device_acceptance_smoke(database, database_name, backend_url, opener,
     except (KeyError, TypeError, ValueError):
         raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_RECOVERY") from None
 
+    detail_status, detail_body, cache_control = _device_detail_request(
+        first_opener, backend_url, device_id, first_token, workspace_id,
+        "WRITE_ACCEPTANCE_DEVICE_DETAIL_OWNER",
+    )
+    if detail_status != 200:
+        error = detail_body.get("error")
+        error_code = error.get("code") if isinstance(error, dict) else None
+        if error_code not in {
+                "AUTH_INVALID", "AUTH_EXPIRED", "FORBIDDEN", "RESOURCE_NOT_FOUND",
+                "UNAVAILABLE", "INTERNAL_ERROR"}:
+            error_code = "UNKNOWN"
+        raise RuntimeError(
+            f"WRITE_ACCEPTANCE_DEVICE_DETAIL_OWNER_STATUS_{detail_status}_{error_code}"
+        )
+    if cache_control != "private, no-store":
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DETAIL_OWNER_CACHE_CONTROL")
+    if _validate_device_detail(
+            detail_body, workspace_id, actor_id, template_version_id, serial,
+            expected_capabilities) != device_id:
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DETAIL_OWNER_PIN")
+
+    unknown_id = uuid4()
+    while str(unknown_id) == device_id:
+        unknown_id = uuid4()
+    unknown_detail = _device_detail_request(
+        first_opener, backend_url, unknown_id, first_token, workspace_id,
+        "WRITE_ACCEPTANCE_DEVICE_DETAIL_MISSING",
+    )
+    foreign_detail = _device_detail_request(
+        first_opener, backend_url, device_id, first_token, secondary_workspace_id,
+        "WRITE_ACCEPTANCE_DEVICE_DETAIL_FOREIGN",
+    )
+    unknown_signature = _device_detail_404_signature(
+        unknown_detail[0], unknown_detail[1], "WRITE_ACCEPTANCE_DEVICE_DETAIL_MISSING",
+    )
+    foreign_signature = _device_detail_404_signature(
+        foreign_detail[0], foreign_detail[1], "WRITE_ACCEPTANCE_DEVICE_DETAIL_FOREIGN",
+    )
+    if foreign_signature != unknown_signature:
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DETAIL_DENIALS")
+
+    nonowner_email, nonowner_id = _seed_device_detail_nonowner(
+        database, database_name, workspace_id, fixture["adminEmail"],
+    )
+    nonowner_opener = opener_factory()
+    if nonowner_opener is first_opener or nonowner_opener is second_opener:
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_NONOWNER_CLIENT")
+    nonowner_token = login(
+        nonowner_opener, backend_url, nonowner_email, fixture_password,
+        nonowner_id, "WRITE_ACCEPTANCE_DEVICE_NONOWNER",
+    )
+    nonowner_detail = _device_detail_request(
+        nonowner_opener, backend_url, device_id, nonowner_token, workspace_id,
+        "WRITE_ACCEPTANCE_DEVICE_DETAIL_NONOWNER",
+    )
+    nonowner_signature = _device_detail_404_signature(
+        nonowner_detail[0], nonowner_detail[1], "WRITE_ACCEPTANCE_DEVICE_DETAIL_NONOWNER",
+    )
+    if nonowner_signature != unknown_signature:
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DETAIL_DENIALS")
+
     return {
         "phase": "device",
         "scopeCase": {
@@ -1236,6 +1469,18 @@ def run_device_acceptance_smoke(database, database_name, backend_url, opener,
             "oneDeviceRuntimeActuatorSetAudit": True,
             "secondaryScopeEmpty": True,
             "recoveryMatchesWinner": True,
+        },
+        "detail": {
+            "status": detail_status,
+            "cacheControl": cache_control,
+            "pinMatchesDevice": True,
+            "capabilitiesMatchPinnedCommands": True,
+        },
+        "detailDenials": {
+            "missingStatus": unknown_detail[0],
+            "foreignStatus": foreign_detail[0],
+            "sameWorkspaceNonOwnerStatus": nonowner_detail[0],
+            "sameResourceNotFound": True,
         },
         "finalDatabase": device_projection_receipt(after_race),
         "observer": "independent_owner_read_only_transaction",

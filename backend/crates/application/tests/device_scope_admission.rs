@@ -169,6 +169,15 @@ impl DeviceTransaction for SpyTransaction {
         panic!("unexpected serial lookup")
     }
 
+    /// Ca admission cũ phải dừng trước khi tra UUID detail.
+    async fn device_detail(
+        &mut self,
+        _workspace_id: Uuid,
+        _device_id: Uuid,
+    ) -> Result<Option<DeviceRecord>, ApplicationError> {
+        panic!("unexpected UUID detail lookup")
+    }
+
     /// Cấp full Android session ACTIVE còn hạn cho actor cố định để chỉ cô lập workspace admission.
     async fn lock_device_actor(
         &mut self,

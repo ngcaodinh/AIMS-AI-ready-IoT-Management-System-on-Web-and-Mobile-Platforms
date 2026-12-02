@@ -43,6 +43,84 @@ impl From<TemplateTransitionFailure> for ApplicationError {
     }
 }
 
+/// Giai đoạn đóng dùng để định vị lỗi publish 503 mà không ghi dữ liệu request.
+#[derive(Clone, Copy)]
+enum TemplatePublishFailureStage {
+    Admission,
+    VersionAllocation,
+    SnapshotRead,
+    SnapshotVerify,
+    SnapshotCompare,
+    Audit,
+    Commit,
+}
+
+impl TemplatePublishFailureStage {
+    /**
+     * Trả nhãn ASCII cố định để bộ thu Auth Lab chỉ nhận các bước đã duyệt.
+     *
+     * # Output
+     * Nhãn nội bộ không chứa SQL, định danh hoặc dữ liệu từ request.
+     */
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Admission => "ADMISSION",
+            Self::VersionAllocation => "VERSION_ALLOCATION",
+            Self::SnapshotRead => "SNAPSHOT_READ",
+            Self::SnapshotVerify => "SNAPSHOT_VERIFY",
+            Self::SnapshotCompare => "SNAPSHOT_COMPARE",
+            Self::Audit => "AUDIT",
+            Self::Commit => "COMMIT",
+        }
+    }
+}
+
+/**
+ * Ghi nhãn lỗi 503 của publish debug mà không đổi lỗi hoặc ánh xạ HTTP hiện hành.
+ *
+ * # Input
+ * Param: stage — enum đóng của bước publish, không nhận nhãn từ caller.
+ * Param: result — kết quả nghiệp vụ đã lọc, không chứa SQL hoặc payload.
+ *
+ * # Output
+ * Trả nguyên kết quả để giữ rollback và hợp đồng lỗi công khai.
+ *
+ * Side effects: bản debug chỉ ghi nhãn cố định vào stderr; bản release không ghi.
+ */
+fn observe_template_publish_result<T>(
+    stage: TemplatePublishFailureStage,
+    result: Result<T, ApplicationError>,
+) -> Result<T, ApplicationError> {
+    #[cfg(debug_assertions)]
+    if matches!(
+        &result,
+        Err(ApplicationError::Unavailable | ApplicationError::CommitUnknown)
+    ) {
+        eprintln!("TEMPLATE_PUBLISH_DIAGNOSTIC|{}", stage.label());
+    }
+
+    #[cfg(not(debug_assertions))]
+    let _ = stage;
+
+    result
+}
+
+/**
+ * Ghi stage khi phép tăng version tràn và vẫn giữ lỗi unavailable như trước.
+ *
+ * # Input
+ * Param: stage — stage enum cố định của bộ đếm version.
+ *
+ * Side effects: bản debug chỉ ghi nhãn cố định; bản release không phát chẩn đoán.
+ */
+fn record_template_publish_failure(stage: TemplatePublishFailureStage) {
+    #[cfg(debug_assertions)]
+    eprintln!("TEMPLATE_PUBLISH_DIAGNOSTIC|{}", stage.label());
+
+    #[cfg(not(debug_assertions))]
+    let _ = stage;
+}
+
 impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
     /**
      * Nhận store và SHA256 adapter đã cấu hình tại composition, không tự tạo pool hoặc đọc secret.
@@ -696,16 +774,36 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
         if expected_revision <= 0 {
             return Err(ApplicationError::InvalidInput);
         }
-        let (mut transaction, locked) = self.open(proof, workspace_id).await?;
-        let before = transaction.lock_template(workspace_id, template_id).await?;
-        let (principal, now) = Self::current(&mut transaction, &locked, proof).await?;
-        let revision = before.next_revision(expected_revision, TemplateMutation::Publish)?;
-        approve(&before.draft)?;
-        let version_number = transaction
-            .latest_version_number(workspace_id, template_id)
-            .await?
-            .checked_add(1)
-            .ok_or(ApplicationError::Unavailable)?;
+        let (mut transaction, locked) = observe_template_publish_result(
+            TemplatePublishFailureStage::Admission,
+            self.open(proof, workspace_id).await,
+        )?;
+        let before = observe_template_publish_result(
+            TemplatePublishFailureStage::Admission,
+            transaction.lock_template(workspace_id, template_id).await,
+        )?;
+        let (principal, now) = observe_template_publish_result(
+            TemplatePublishFailureStage::Admission,
+            Self::current(&mut transaction, &locked, proof).await,
+        )?;
+        let revision = observe_template_publish_result(
+            TemplatePublishFailureStage::Admission,
+            before.next_revision(expected_revision, TemplateMutation::Publish),
+        )?;
+        observe_template_publish_result(
+            TemplatePublishFailureStage::Admission,
+            approve(&before.draft),
+        )?;
+        let latest_version_number = observe_template_publish_result(
+            TemplatePublishFailureStage::VersionAllocation,
+            transaction
+                .latest_version_number(workspace_id, template_id)
+                .await,
+        )?;
+        let Some(version_number) = latest_version_number.checked_add(1) else {
+            record_template_publish_failure(TemplatePublishFailureStage::VersionAllocation);
+            return Err(ApplicationError::Unavailable);
+        };
         let intent = NewTemplateVersion {
             template_version_id: Uuid::new_v4(),
             version_number,
@@ -716,10 +814,16 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
         };
         let result = transaction.publish_template(&before, &intent).await?;
         let snapshot = if include_snapshot {
-            let snapshot = transaction
-                .load_published_version(workspace_id, intent.template_version_id)
-                .await?;
-            self.verify_version(&snapshot)?;
+            let snapshot = observe_template_publish_result(
+                TemplatePublishFailureStage::SnapshotRead,
+                transaction
+                    .load_published_version(workspace_id, intent.template_version_id)
+                    .await,
+            )?;
+            observe_template_publish_result(
+                TemplatePublishFailureStage::SnapshotVerify,
+                self.verify_version(&snapshot),
+            )?;
             if snapshot.workspace_id != result.workspace_id
                 || snapshot.template_id != result.template_id
                 || snapshot.template_version_id != result.template_version_id
@@ -729,27 +833,34 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
                 || snapshot.published_by_user_id != principal.user_id()
                 || snapshot.content_digest != result.content_digest
             {
+                record_template_publish_failure(TemplatePublishFailureStage::SnapshotCompare);
                 return Err(ApplicationError::Unavailable);
             }
             Some(snapshot)
         } else {
             None
         };
-        Self::audit(
-            &mut transaction,
-            &principal,
-            workspace_id,
-            correlation_id,
-            AuditDetail::TemplatePublished {
-                template_id,
-                template_version_id: intent.template_version_id,
-                version_number,
-                revision_before: before.revision,
-                revision_after: revision,
-            },
-        )
-        .await?;
-        transaction.commit_template().await?;
+        observe_template_publish_result(
+            TemplatePublishFailureStage::Audit,
+            Self::audit(
+                &mut transaction,
+                &principal,
+                workspace_id,
+                correlation_id,
+                AuditDetail::TemplatePublished {
+                    template_id,
+                    template_version_id: intent.template_version_id,
+                    version_number,
+                    revision_before: before.revision,
+                    revision_after: revision,
+                },
+            )
+            .await,
+        )?;
+        observe_template_publish_result(
+            TemplatePublishFailureStage::Commit,
+            transaction.commit_template().await,
+        )?;
         Ok((result, snapshot))
     }
 }

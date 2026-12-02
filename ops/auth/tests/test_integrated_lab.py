@@ -19,6 +19,42 @@ import run_local as launcher
 class IntegratedAclTests(unittest.TestCase):
     """Giữ role opt-in theo cột và buộc catalog readback khớp allowlist."""
 
+    def test_publish_acl_adds_only_approved_snapshot_and_child_columns(self):
+        """Kiểm tra role chỉ được INSERT các cột cần cho snapshot, không có quyền sửa hay đọc custody."""
+        statements = integrated.integrated_grants_sql().splitlines()
+        expected = (
+            'GRANT SELECT (workspace_id, template_version_id, template_id, version_number, name, model, '
+            'published_at, published_by_user_id, content_digest, source_revision) '
+            'ON TABLE public.template_versions TO iot_repository_probe;',
+            'GRANT INSERT (workspace_id, template_version_id, template_id, version_number, name, model, '
+            'published_at, published_by_user_id, content_digest, source_revision) '
+            'ON TABLE public.template_versions TO iot_repository_probe;',
+            'GRANT INSERT (workspace_id, template_version_id, stream_key, display_name, data_type, direction, '
+            'channel_kind, unit, min_value, max_value, string_max_length, default_value) '
+            'ON TABLE public.datastream_definitions TO iot_repository_probe;',
+            'GRANT INSERT (workspace_id, template_version_id, stream_key, enum_value) '
+            'ON TABLE public.datastream_enum_values TO iot_repository_probe;',
+            'GRANT INSERT (workspace_id, template_version_id, stream_key, command_type, safe_value) '
+            'ON TABLE public.datastream_capabilities TO iot_repository_probe;',
+        )
+        for statement in expected:
+            with self.subTest(statement=statement):
+                self.assertIn(statement, statements)
+        immutable_tables = (
+            'template_versions', 'datastream_definitions',
+            'datastream_enum_values', 'datastream_capabilities',
+        )
+        for table in immutable_tables:
+            self.assertFalse(any(
+                statement.startswith(('GRANT UPDATE ', 'GRANT DELETE '))
+                and f'public.{table}' in statement for statement in statements
+            ))
+            self.assertNotIn(table, integrated.DRAFT_DELETE_TABLES)
+        self.assertFalse(any(
+            'publication_transaction_id' in statement or 'publication_cluster_id' in statement
+            for statement in statements
+        ))
+
     def test_overlay_does_not_grant_devices_update_secrets_or_extra_routines(self):
         """Overlay không cấp devices UPDATE, secret columns hoặc routine ngoài scope."""
         statement = integrated.integrated_grants_sql()
@@ -48,6 +84,8 @@ class IntegratedAclTests(unittest.TestCase):
             'device_credentials|verifier_digest|f|f|f',
             'provisioning_operations|secret_ciphertext|f|f|f',
             'provisioning_operations|encryption_key_reference|f|f|f',
+            'template_versions|publication_transaction_id|f|f|f',
+            'template_versions|publication_cluster_id|f|f|f',
             'devices|description|f|f|t',
         ))
         database = SimpleNamespace(
@@ -77,6 +115,8 @@ class IntegratedAclTests(unittest.TestCase):
             'device_credentials|credential_identifier|f|f|f',
             'provisioning_operations|secret_ciphertext|f|f|f',
             'provisioning_operations|encryption_key_reference|f|f|f',
+            'template_versions|publication_transaction_id|f|f|f',
+            'template_versions|publication_cluster_id|f|f|f',
             'devices|description|f|f|f',
         ))
         database = SimpleNamespace(
@@ -91,9 +131,110 @@ class IntegratedAclTests(unittest.TestCase):
         evidence = integrated.verify_effective_acl(database)
         self.assertEqual(evidence['columnPrivilegesReadBack'], len(rows))
         self.assertEqual(evidence['unapprovedRoutineExecute'], 0)
+        self.assertIn('template_versions|source_revision|t|t|f', rows)
+        self.assertIn('template_versions|publication_transaction_id|f|f|f', rows)
+        self.assertIn('template_versions|publication_cluster_id|f|f|f', rows)
         boundary_query = database.sql.call_args_list[2].args[0]
         self.assertIn('public.assert_workspace_capable_admin(uuid)', boundary_query)
         self.assertIn('public.consume_websocket_ticket(bytea)', boundary_query)
+
+    def test_readback_rejects_source_revision_update_and_publication_custody_reads(self):
+        """Kiểm tra readback từ chối UPDATE provenance và quyền SELECT/INSERT lên cột custody."""
+        rows = []
+        for table, grants in integrated.COLUMN_PRIVILEGES.items():
+            columns = set().union(*(set(values) for values in grants.values()))
+            for column in sorted(columns):
+                expected = {privilege for privilege, values in grants.items() if column in values}
+                bits = ['t' if privilege in expected else 'f' for privilege in ('SELECT', 'INSERT', 'UPDATE')]
+                rows.append('|'.join((table, column, *bits)))
+        rows.extend((
+            'template_versions|publication_transaction_id|f|f|f',
+            'template_versions|publication_cluster_id|f|f|f',
+        ))
+        rows.extend((
+            'device_credentials|verifier_digest|f|f|f',
+            'device_credentials|credential_identifier|f|f|f',
+            'provisioning_operations|secret_ciphertext|f|f|f',
+            'provisioning_operations|encryption_key_reference|f|f|f',
+            'devices|description|f|f|f',
+        ))
+        invalid_rows = (
+            (
+                'template_versions|source_revision|t|t|t',
+                r'^INTEGRATED_LAB_ACL_MISMATCH:template_versions\.source_revision:'
+                r'expected=INSERT,SELECT:actual=INSERT,SELECT,UPDATE$',
+            ),
+            (
+                'template_versions|publication_transaction_id|t|f|f',
+                r'^INTEGRATED_LAB_ACL_MISMATCH:template_versions\.publication_transaction_id:'
+                r'expected=NONE:actual=SELECT$',
+            ),
+            (
+                'template_versions|publication_cluster_id|f|t|f',
+                r'^INTEGRATED_LAB_ACL_MISMATCH:template_versions\.publication_cluster_id:'
+                r'expected=NONE:actual=INSERT$',
+            ),
+        )
+        # Bật từng quyền bị cấm riêng lẻ để readback phải phát hiện đúng cột vi phạm.
+        for invalid, message in invalid_rows:
+            changed_rows = [row for row in rows if row.split('|')[:2] != invalid.split('|')[:2]]
+            changed_rows.append(invalid)
+            database = SimpleNamespace(
+                ADMIN='iot_lab_owner',
+                sql=MagicMock(return_value=SimpleNamespace(stdout='\n'.join(changed_rows))),
+            )
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, message):
+                integrated.verify_effective_acl(database)
+
+    def test_readback_rejects_update_and_delete_on_immutable_publish_tables(self):
+        """Kiểm tra readback từ chối UPDATE hoặc DELETE trên snapshot và mọi bảng con bất biến."""
+        rows = []
+        for table, grants in integrated.COLUMN_PRIVILEGES.items():
+            columns = set().union(*(set(values) for values in grants.values()))
+            for column in sorted(columns):
+                expected = {privilege for privilege, values in grants.items() if column in values}
+                bits = ['t' if privilege in expected else 'f' for privilege in ('SELECT', 'INSERT', 'UPDATE')]
+                rows.append('|'.join((table, column, *bits)))
+        rows.extend((
+            'template_versions|publication_transaction_id|f|f|f',
+            'template_versions|publication_cluster_id|f|f|f',
+            'device_credentials|verifier_digest|f|f|f',
+            'provisioning_operations|secret_ciphertext|f|f|f',
+        ))
+
+        immutable_tables = (
+            'template_versions', 'datastream_definitions',
+            'datastream_enum_values', 'datastream_capabilities',
+        )
+        # Mỗi bảng nhận một quyền UPDATE giả lập để xác nhận mọi snapshot đều bất biến.
+        for table in immutable_tables:
+            column = next(column for column in integrated.COLUMN_PRIVILEGES[table]['INSERT']
+                          if column not in ('workspace_id', 'template_version_id'))
+            changed_rows = [row for row in rows if row.split('|')[:2] != [table, column]]
+            changed_rows.append(f'{table}|{column}|t|t|t')
+            database = SimpleNamespace(
+                ADMIN='iot_lab_owner',
+                sql=MagicMock(return_value=SimpleNamespace(stdout='\n'.join(changed_rows))),
+            )
+            with self.subTest(table=table), self.assertRaisesRegex(
+                    RuntimeError, f'^INTEGRATED_LAB_ACL_MISMATCH:{table}\\.{column}:'):
+                integrated.verify_effective_acl(database)
+
+        # DELETE là quyền cấp ở mức bảng nên được kiểm tra riêng cho từng bảng bất biến.
+        for table in immutable_tables:
+            delete_bits = ['t' if feature == table else 't' if feature in integrated.DRAFT_DELETE_TABLES else 'f'
+                           for feature in integrated.FEATURE_TABLES]
+            database = SimpleNamespace(
+                ADMIN='iot_lab_owner',
+                sql=MagicMock(side_effect=[
+                    SimpleNamespace(stdout='\n'.join(rows)),
+                    SimpleNamespace(stdout='|'.join(delete_bits)),
+                ]),
+            )
+            with self.subTest(table=table, privilege='DELETE'), self.assertRaisesRegex(
+                    RuntimeError,
+                    f'^INTEGRATED_LAB_ACL_DELETE:{table}:expected=NONE:actual=DELETE$'):
+                integrated.verify_effective_acl(database)
 
 
 class IntegratedFixtureTests(unittest.TestCase):

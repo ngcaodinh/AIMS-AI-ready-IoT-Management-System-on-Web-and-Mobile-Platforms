@@ -5,6 +5,7 @@ use crate::{
     error::ApplicationError,
     template_ports::TemplateDigest,
 };
+use chrono::{DateTime, Utc};
 use iot_domain::{
     audit_write::AuditDetail,
     device::{
@@ -16,6 +17,13 @@ use iot_domain::{
     template_snapshot::TemplateVersionSnapshot,
 };
 use uuid::Uuid;
+
+/// Kết quả đọc device cùng nội dung immutable đúng version đang được pin.
+pub struct DeviceDetailRead {
+    pub device: DeviceRecord,
+    pub template: TemplateVersionSnapshot,
+    pub snapshot_at: DateTime<Utc>,
+}
 
 /// Composition phải truyền policy model đã duyệt; không cho template tự quyết model phần cứng hợp lệ.
 #[derive(Clone)]
@@ -326,5 +334,63 @@ impl<S: DeviceStore, C: TemplateDigest> DeviceService<S, C> {
             .authorize_actor(&locked.account, proof, now, false)?;
         transaction.commit_device().await?;
         Ok(schema)
+    }
+
+    /**
+     * Đọc device trong workspace hiện hành rồi mới kiểm assignment/Admin trước khi tải exact pin.
+     *
+     * # Input
+     * Param: proof — session/context hiện hành của actor.
+     * Param: `workspace_id` — tenant selector cần admission hiện hành.
+     * Param: `device_id` — UUID không cấp quyền và không được dùng để tra cứu ngoài tenant.
+     *
+     * # Output
+     * Device DTO source, snapshot immutable đúng pin và thời điểm đọc từ database.
+     *
+     * # Errors
+     * Device thiếu, foreign hoặc không được assign cho USER đều trả `ResourceNotFound`.
+     */
+    pub async fn detail(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        device_id: Uuid,
+    ) -> Result<DeviceDetailRead, ApplicationError> {
+        let mut transaction = self.store.begin_device().await?;
+        let locked = transaction.lock_device_actor(proof, None).await?;
+        let principal =
+            locked
+                .session
+                .authorize_actor(&locked.account, proof, locked.observed_at, false)?;
+        let admission = transaction
+            .lock_device_scope(workspace_id, principal.user_id())
+            .await?
+            .authorize(&principal, false)?;
+        let device = transaction
+            .device_detail(workspace_id, device_id)
+            .await?
+            .ok_or(ApplicationError::ResourceNotFound)?;
+        if !device.pin.permits_schema(&admission) {
+            return Err(ApplicationError::ResourceNotFound);
+        }
+        let template = transaction
+            .pinned_schema(workspace_id, device.pin.template_version_id)
+            .await?;
+        self.verify_digest(&template)?;
+        if template.workspace_id != workspace_id
+            || template.template_version_id != device.pin.template_version_id
+        {
+            return Err(ApplicationError::Unavailable);
+        }
+        let snapshot_at = transaction.device_now().await?;
+        locked
+            .session
+            .authorize_actor(&locked.account, proof, snapshot_at, false)?;
+        transaction.commit_device().await?;
+        Ok(DeviceDetailRead {
+            device,
+            template,
+            snapshot_at,
+        })
     }
 }

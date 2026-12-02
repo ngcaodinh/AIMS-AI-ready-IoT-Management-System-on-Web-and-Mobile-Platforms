@@ -598,6 +598,14 @@ pub(super) struct Configuration<'a> {
     commands: Vec<CommandOutput<'a>>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PinnedConfiguration<'a> {
+    model: &'a str,
+    streams: Vec<StreamOutput<'a>>,
+    commands: Vec<CommandOutput<'a>>,
+}
+
 /// Serialize scalar giữ numeric literal đã validate, kể cả ENUM số lịch sử lớn hơn safe integer.
 fn json_scalar(value: &StreamValue) -> Result<Box<RawValue>, HttpError> {
     match value {
@@ -669,6 +677,18 @@ pub(super) fn configuration(draft: &TemplateDraft) -> Result<Configuration<'_>, 
         model: &draft.model,
         streams,
         commands: capabilities(draft)?,
+    })
+}
+
+/// Dựng phần content public của pin, không thêm tên root hoặc metadata phiên bản không thuộc snapshot.
+pub(super) fn pinned_configuration(
+    draft: &TemplateDraft,
+) -> Result<PinnedConfiguration<'_>, HttpError> {
+    let configuration = configuration(draft)?;
+    Ok(PinnedConfiguration {
+        model: configuration.model,
+        streams: configuration.streams,
+        commands: configuration.commands,
     })
 }
 

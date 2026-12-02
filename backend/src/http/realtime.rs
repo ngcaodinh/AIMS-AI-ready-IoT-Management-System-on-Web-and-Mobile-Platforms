@@ -898,10 +898,10 @@ mod tests {
         let mut transition = committed_presence_fixture();
         transition.from = PresenceState::Unknown;
 
-        assert_eq!(
+        assert!(matches!(
             map_committed_transition(&transition),
             Err(PresenceEventMappingError::InvalidTransition)
-        );
+        ));
     }
 
     /** Admission socket trước upgrade phải có giới hạn và nhả slot khi handshake kết thúc. */

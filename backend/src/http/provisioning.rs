@@ -291,7 +291,7 @@ mod tests {
         let device_id = "00000000-0000-4000-8000-000000000201";
         let parsed = parse_issue_request(device_id, &headers, empty_request())
             .await
-            .unwrap();
+            .unwrap_or_else(|_| panic!("valid issue selectors should parse"));
 
         assert_eq!(parsed.device_id.to_string(), device_id);
         assert_eq!(
@@ -308,7 +308,7 @@ mod tests {
         let operation_id = "00000000-0000-4000-8000-000000000301";
         let parsed = parse_claim_request(operation_id, &headers, empty_request())
             .await
-            .unwrap();
+            .unwrap_or_else(|_| panic!("valid claim selectors should parse"));
 
         assert_eq!(parsed.operation_id.to_string(), operation_id);
         assert_eq!(

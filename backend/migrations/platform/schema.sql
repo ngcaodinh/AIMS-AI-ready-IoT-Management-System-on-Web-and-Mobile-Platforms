@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict CihQMKbhJe7YgHPoOe8L4GeqA6UUTK1oTiUXlgHVhDJ5AWF1yXIjjJWfq3e3xcc
+\restrict S1h5eUNuRTb9juV3jTqZqmZBdseq5E9Nc9YjAsPyQv3A5QJF0247cI63MQg38t2
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -966,8 +966,7 @@ $$;
 -- Name: FUNCTION maintain_ota_workspace_quota(); Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON FUNCTION public.maintain_ota_workspace_quota() IS
-    'Giữ active_ota_jobs đồng bộ với ota_jobs theo settled_at; settlement kiểm occupancy trước UPDATE, admission chỉ tăng sau INSERT thành công; RECOVERY_REQUIRED vẫn giữ slot.';
+COMMENT ON FUNCTION public.maintain_ota_workspace_quota() IS 'Giữ active_ota_jobs đồng bộ với ota_jobs theo settled_at; settlement kiểm occupancy trước UPDATE, admission chỉ tăng sau INSERT thành công; RECOVERY_REQUIRED vẫn giữ slot.';
 
 
 --
@@ -22907,8 +22906,7 @@ CREATE TRIGGER tr_ota_workspace_quota_counter AFTER INSERT OR DELETE ON public.o
 -- Name: TRIGGER tr_ota_workspace_quota_counter ON ota_jobs; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TRIGGER tr_ota_workspace_quota_counter ON public.ota_jobs IS
-    'Ghi nhận admission chỉ sau INSERT thành công; giữ RECOVERY_REQUIRED chiếm slot và từ chối xóa job chưa settled.';
+COMMENT ON TRIGGER tr_ota_workspace_quota_counter ON public.ota_jobs IS 'Ghi nhận admission chỉ sau INSERT thành công; giữ RECOVERY_REQUIRED chiếm slot và từ chối xóa job chưa settled.';
 
 
 --
@@ -22922,10 +22920,10 @@ CREATE TRIGGER tr_ota_workspace_quota_settlement BEFORE UPDATE ON public.ota_job
 -- Name: TRIGGER tr_ota_workspace_quota_settlement ON ota_jobs; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TRIGGER tr_ota_workspace_quota_settlement ON public.ota_jobs IS
-    'Kiểm ledger trước settlement và nhả đúng một lần; UPDATE quay lui nếu mutation tiếp theo trong statement thất bại.';
+COMMENT ON TRIGGER tr_ota_workspace_quota_settlement ON public.ota_jobs IS 'Kiểm ledger trước settlement và nhả đúng một lần; UPDATE quay lui nếu mutation tiếp theo trong statement thất bại.';
 
 
+--
 -- Name: password_change_attempt_buckets tr_password_change_attempt_bucket_identity; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -31580,7 +31578,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict CihQMKbhJe7YgHPoOe8L4GeqA6UUTK1oTiUXlgHVhDJ5AWF1yXIjjJWfq3e3xcc
+\unrestrict S1h5eUNuRTb9juV3jTqZqmZBdseq5E9Nc9YjAsPyQv3A5QJF0247cI63MQg38t2
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */
 GRANT USAGE ON SCHEMA public TO PUBLIC;
 

@@ -201,6 +201,32 @@ class DevicePresenceEventContractTests(unittest.TestCase):
                 self.assertIn(case_id, self.rejected)
                 self.assertFalse(matches_schema(self.rejected[case_id]["frame"], self.schema_doc, SCHEMA_PATH))
 
+    def test_clock_snapshot_draft_preserves_legacy_snapshot_and_ws_shape(self):
+        """Kiểm tra snapshot draft mang clockStatus mà không đổi wire v1 hoặc làm tăng presenceVersion."""
+        draft = self.fixture["clockSnapshotDraft"]
+        schema = self.defs["DevicePresenceSnapshotV2Draft"]
+        self.assertEqual(draft["schemaVersion"], schema["x-schema-version"])
+        self.assertEqual(draft["contractStatus"], schema["x-contract-status"])
+        self.assertEqual(draft["contractStatus"], "DRAFT_G1")
+        legacy = self.scenarios["CT-PRESENCE-001-ORDERING-STALE-AND-GAP"]["given"]["snapshotRefetchResponse"]
+        self.assertNotIn("clockStatus", legacy)
+        self.assertTrue(matches_schema(legacy, self.defs["DevicePresenceSnapshot"], SCHEMA_PATH))
+        self.assertFalse(matches_schema(legacy, schema, SCHEMA_PATH))
+
+        for case in draft["cases"]:
+            with self.subTest(case=case["id"]):
+                snapshot = dict(legacy, clockStatus=case["clockStatus"])
+                self.assertEqual(matches_schema(snapshot, schema, SCHEMA_PATH), case["valid"])
+                self.assertFalse(matches_schema(snapshot, self.defs["DevicePresenceSnapshot"], SCHEMA_PATH))
+
+        frame = self.scenarios["CT-PRESENCE-001-ONLINE-TO-OFFLINE"]["wsFrame"]
+        self.assertTrue(matches_schema(frame, self.schema_doc, SCHEMA_PATH))
+        # Frame chuyển trạng thái v1 giữ clockStatus ngoài cả envelope lẫn data để client cũ đọc được.
+        self.assertFalse(matches_schema(dict(frame, clockStatus=None), self.schema_doc, SCHEMA_PATH))
+        self.assertFalse(matches_schema(
+            dict(frame, data=dict(frame["data"], clockStatus=None)), self.schema_doc, SCHEMA_PATH
+        ))
+
     def test_workspace_isolation_and_rejected_ws_frames(self):
         """
         Từ chối phát chéo workspace và từ chối payload domain phẳng hoặc frame sai hợp đồng ở ranh giới WebSocket.

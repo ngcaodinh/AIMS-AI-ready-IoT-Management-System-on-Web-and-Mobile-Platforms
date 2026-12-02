@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict YCSLmjW9Qxb1g87Yb06sYfwZjTKQeVZcepDAyWFNn47gEexb7jgfFE2L3aQcQK0
+\restrict JsKdUP2NoIzQ0wHYfymSvjevdCdjYqODEdSV0DDPGrbTNGG3RgdEfE44wIaCTAu
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -739,6 +739,31 @@ CREATE FUNCTION public.enforce_session_immutability() RETURNS trigger
   RAISE EXCEPTION 'Session cannot be unrevoked' USING ERRCODE='23514',CONSTRAINT='ck_sessions_revocation_monotonic';
  END IF;
  RETURN NEW;
+END $$;
+
+
+--
+-- Name: enforce_template_published_child_insert(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- Kiểm marker của đúng workspace/version trước khi chấp nhận child trong cùng transaction.
+CREATE FUNCTION public.enforce_template_published_child_insert() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+    -- Tra khóa ghép tĩnh; XID cấp cao nhất vẫn giữ nguyên qua SAVEPOINT.
+    IF NOT EXISTS (
+        SELECT FROM public.template_versions AS parent
+        WHERE parent.workspace_id = NEW.workspace_id
+          AND parent.template_version_id = NEW.template_version_id
+          AND parent.publication_transaction_id = pg_catalog.pg_current_xact_id()
+          AND parent.publication_cluster_id = (SELECT system_identifier FROM pg_catalog.pg_control_system())
+    ) THEN
+        RAISE EXCEPTION 'Published content cannot be extended'
+            USING ERRCODE = '23514', CONSTRAINT = 'ck_published_child_sealed';
+    END IF;
+    RETURN NEW;
 END $$;
 
 
@@ -23386,21 +23411,21 @@ CREATE TRIGGER tr_publication_origin BEFORE INSERT OR UPDATE ON public.template_
 -- Name: datastream_capabilities tr_published_child; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER tr_published_child BEFORE INSERT ON public.datastream_capabilities FOR EACH ROW EXECUTE FUNCTION public.enforce_published_child_insert('template_versions', 'template_version_id');
+CREATE TRIGGER tr_published_child BEFORE INSERT ON public.datastream_capabilities FOR EACH ROW EXECUTE FUNCTION public.enforce_template_published_child_insert();
 
 
 --
 -- Name: datastream_definitions tr_published_child; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER tr_published_child BEFORE INSERT ON public.datastream_definitions FOR EACH ROW EXECUTE FUNCTION public.enforce_published_child_insert('template_versions', 'template_version_id');
+CREATE TRIGGER tr_published_child BEFORE INSERT ON public.datastream_definitions FOR EACH ROW EXECUTE FUNCTION public.enforce_template_published_child_insert();
 
 
 --
 -- Name: datastream_enum_values tr_published_child; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER tr_published_child BEFORE INSERT ON public.datastream_enum_values FOR EACH ROW EXECUTE FUNCTION public.enforce_published_child_insert('template_versions', 'template_version_id');
+CREATE TRIGGER tr_published_child BEFORE INSERT ON public.datastream_enum_values FOR EACH ROW EXECUTE FUNCTION public.enforce_template_published_child_insert();
 
 
 --
@@ -24879,6 +24904,7 @@ GRANT USAGE ON SCHEMA migration_control TO iot_dbeaver_reader;
 -- Name: SCHEMA public; Type: ACL; Schema: -; Owner: -
 --
 
+GRANT USAGE ON SCHEMA public TO iot_template_guard_owner;
 GRANT USAGE ON SCHEMA public TO iot_dbeaver_reader;
 
 
@@ -25097,6 +25123,13 @@ REVOKE ALL ON FUNCTION public.enforce_published_child_insert() FROM PUBLIC;
 --
 
 REVOKE ALL ON FUNCTION public.enforce_session_immutability() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION enforce_template_published_child_insert(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.enforce_template_published_child_insert() FROM PUBLIC;
 
 
 --
@@ -30135,6 +30168,7 @@ GRANT SELECT(default_value) ON TABLE public.template_draft_streams TO iot_dbeave
 -- Name: COLUMN template_versions.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.template_versions TO iot_template_guard_owner;
 GRANT SELECT(workspace_id) ON TABLE public.template_versions TO iot_dbeaver_reader;
 
 
@@ -30142,6 +30176,7 @@ GRANT SELECT(workspace_id) ON TABLE public.template_versions TO iot_dbeaver_read
 -- Name: COLUMN template_versions.template_version_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(template_version_id) ON TABLE public.template_versions TO iot_template_guard_owner;
 GRANT SELECT(template_version_id) ON TABLE public.template_versions TO iot_dbeaver_reader;
 
 
@@ -30198,6 +30233,7 @@ GRANT SELECT(content_digest) ON TABLE public.template_versions TO iot_dbeaver_re
 -- Name: COLUMN template_versions.publication_transaction_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(publication_transaction_id) ON TABLE public.template_versions TO iot_template_guard_owner;
 GRANT SELECT(publication_transaction_id) ON TABLE public.template_versions TO iot_dbeaver_reader;
 
 
@@ -30205,6 +30241,7 @@ GRANT SELECT(publication_transaction_id) ON TABLE public.template_versions TO io
 -- Name: COLUMN template_versions.publication_cluster_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(publication_cluster_id) ON TABLE public.template_versions TO iot_template_guard_owner;
 GRANT SELECT(publication_cluster_id) ON TABLE public.template_versions TO iot_dbeaver_reader;
 
 
@@ -31346,8 +31383,13 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict YCSLmjW9Qxb1g87Yb06sYfwZjTKQeVZcepDAyWFNn47gEexb7jgfFE2L3aQcQK0
+\unrestrict JsKdUP2NoIzQ0wHYfymSvjevdCdjYqODEdSV0DDPGrbTNGG3RgdEfE44wIaCTAu
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */
 GRANT USAGE ON SCHEMA public TO PUBLIC;
+
+/* Chuyển owner riêng sau restore; CREATE chỉ tồn tại trong transaction restore. */
+GRANT CREATE ON SCHEMA public TO iot_template_guard_owner;
+ALTER FUNCTION public.enforce_template_published_child_insert() OWNER TO iot_template_guard_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_template_guard_owner;

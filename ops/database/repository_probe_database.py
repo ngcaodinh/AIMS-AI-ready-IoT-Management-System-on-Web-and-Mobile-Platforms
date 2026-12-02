@@ -223,6 +223,9 @@ CREATE ROLE iot_runtime NOLOGIN;
 CREATE DATABASE {DATABASE} OWNER {OWNER};
 REVOKE ALL ON DATABASE postgres,template0,template1,{DATABASE} FROM PUBLIC;
 ''', database='postgres')
+        # Dùng cùng hợp đồng owner trên cluster riêng trước khi chuyển sang migrator NOLOGIN.
+        self.sql('POSTGRES_TEMPLATE_GUARD_BOOTSTRAP',
+                 (directory / 'lab/template_guard_role.sql').read_text(encoding='utf-8'))
         template = (directory / 'runner/apply.sql').read_text(encoding='utf-8')
         ledger = (directory / 'runner/ledger.sql').read_text(encoding='utf-8')
         sources = migrations(directory)

@@ -34,6 +34,7 @@ SOURCE_NAMES = (
     "0023_provisioning_poll_metadata.sql",
     "0024_template_stream_defaults.sql",
     "0025_template_source_revision.sql",
+    "0026_template_publication_guard.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (
@@ -57,6 +58,13 @@ WITH entries(entry) AS (
  WHERE relation.relnamespace='public'::regnamespace AND relation.relkind='v'
 )
 SELECT md5(coalesce(string_agg(entry,E'\\n' ORDER BY entry),'')) FROM entries;
+"""
+# pg_dump --no-owner áp cho các object khác; chuyển riêng guard sau khi nạp trigger/ACL.
+TEMPLATE_GUARD_OWNER_HANDOFF = """
+/* Chuyển owner riêng sau restore; CREATE chỉ tồn tại trong transaction restore. */
+GRANT CREATE ON SCHEMA public TO iot_template_guard_owner;
+ALTER FUNCTION public.enforce_template_published_child_insert() OWNER TO iot_template_guard_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_template_guard_owner;
 """
 EMPTY_GUARD = """
 /* Chỉ kiểm có hàng; không đọc/in verifier, token hoặc dữ liệu người dùng. */
@@ -147,6 +155,10 @@ def verify_sql():
         role = lab.ADMIN if path.name == "0011_audit_ingestion.sql" else lab.MIGRATOR
         output = sql(prefix + path.read_text(encoding="utf-8") + "\nSET CONSTRAINTS ALL IMMEDIATE;\nROLLBACK;", role=role).stdout
         results.extend(line for line in output.splitlines() if line)
+    # Admin chỉ dựng fixture và đổi session authorization sang runtime; mọi quyền thử nghiệm rollback.
+    guard_test = (TEST_ROOT / "template_guard_acl.sql").read_text(encoding="utf-8")
+    output = sql(prefix + guard_test + "\nSET CONSTRAINTS ALL IMMEDIATE;\nROLLBACK;", role=lab.ADMIN).stdout
+    results.extend(line for line in output.splitlines() if line)
     lab.validate_sql_results(results)
     return results
 
@@ -294,6 +306,59 @@ DROP SCHEMA migration_control CASCADE;
 """
 
 
+def template_guard_catalog_check():
+    """Trả SQL kiểm owner, ACL và binding trên schema chính, dựng sạch và restore."""
+    return """
+DO $$
+DECLARE
+    guard_owner oid := 'iot_template_guard_owner'::regrole;
+    guard_function oid := 'public.enforce_template_published_child_insert()'::regprocedure;
+BEGIN
+    -- Kiểm trực tiếp pg_proc vì chức năng SECURITY DEFINER phụ thuộc chính xác vào owner.
+    IF NOT EXISTS (SELECT FROM pg_proc WHERE oid = guard_function AND proowner = guard_owner
+                   AND prosecdef AND proconfig = ARRAY['search_path=pg_catalog, pg_temp'])
+       OR (SELECT count(*) FROM pg_proc CROSS JOIN LATERAL aclexplode(proacl) AS acl
+           WHERE oid = guard_function) <> 1
+       OR NOT EXISTS (
+           SELECT FROM pg_proc CROSS JOIN LATERAL aclexplode(proacl) AS acl
+           WHERE oid = guard_function AND acl.grantee = guard_owner AND acl.grantor = guard_owner
+             AND acl.privilege_type = 'EXECUTE' AND NOT acl.is_grantable
+       )
+       OR (SELECT array_agg(tgrelid ORDER BY tgrelid) FROM pg_trigger WHERE tgfoid = guard_function)
+           IS DISTINCT FROM (SELECT array_agg(relation::oid ORDER BY relation::oid)
+             FROM unnest(ARRAY['public.datastream_definitions'::regclass,
+                               'public.datastream_enum_values'::regclass,
+                               'public.datastream_capabilities'::regclass]) AS relation)
+       OR EXISTS (SELECT FROM pg_trigger WHERE tgfoid = guard_function
+                  AND (tgname <> 'tr_published_child' OR tgtype <> 7 OR tgargs <> ''::bytea
+                       OR tgenabled <> 'O' OR tgisinternal OR tgqual IS NOT NULL)) THEN
+        RAISE EXCEPTION 'Template guard owner, ACL or trigger binding differs';
+    END IF;
+
+    -- Đối chiếu quyền cột hiệu lực và đường SET/EXECUTE của các lane ứng dụng/inspection.
+    IF NOT has_schema_privilege(guard_owner, 'public', 'USAGE')
+       OR has_schema_privilege(guard_owner, 'public', 'CREATE,USAGE WITH GRANT OPTION')
+       OR has_table_privilege(guard_owner, 'public.template_versions',
+                              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+       OR has_any_column_privilege(guard_owner, 'public.template_versions',
+                                   'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
+       OR (SELECT array_agg(attname::text ORDER BY attname) FROM pg_attribute
+           WHERE attrelid = 'public.template_versions'::regclass AND attnum > 0 AND NOT attisdropped
+             AND has_column_privilege(guard_owner, attrelid, attnum, 'SELECT'))
+           IS DISTINCT FROM ARRAY['publication_cluster_id','publication_transaction_id',
+                                  'template_version_id','workspace_id']
+       OR EXISTS (
+           SELECT FROM pg_roles WHERE rolname IN ('iot_runtime', 'iot_dbeaver_reader', 'iot_repository_probe')
+             AND (has_function_privilege(oid, guard_function, 'EXECUTE')
+                  OR pg_has_role(oid, guard_owner, 'MEMBER'))
+       )
+       OR pg_has_role('iot_migrator', guard_owner, 'USAGE') THEN
+        RAISE EXCEPTION 'Template guard effective authority differs';
+    END IF;
+END $$;
+"""
+
+
 # Kiểm clean DDL cùng DB, không lưu reset vì transaction rollback cả schema/data/ACL.
 def verify_clean_schema(expected_fingerprint, inspection_policy=""):
     """Input
@@ -305,7 +370,7 @@ def verify_clean_schema(expected_fingerprint, inspection_policy=""):
     script += (ROOT / "backend/migrations/runner/ledger.sql").read_text(encoding="utf-8")
     for path in sources():
         script += path.read_text(encoding="utf-8") + "\n"
-    script += inspection_policy
+    script += inspection_policy + template_guard_catalog_check()
     output = sql(script + FINGERPRINT + "\nROLLBACK;").stdout.strip()
     if output != expected_fingerprint:
         raise RuntimeError(f"Clean DDL fingerprint differs: {output} vs {expected_fingerprint}")
@@ -319,7 +384,17 @@ def snapshot_sql():
                           "-d", DATABASE, "--schema-only", "--no-owner", "--schema=public", "--schema=migration_control").stdout
     # pg_dump bỏ ACL mặc định của public; dựng schema mới phải khôi phục USAGE giống initdb.
     snapshot = snapshot.replace("CREATE SCHEMA public;", "CREATE SCHEMA IF NOT EXISTS public AUTHORIZATION pg_database_owner;")
-    return snapshot + "\n/* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */\nGRANT USAGE ON SCHEMA public TO PUBLIC;\n"
+    # Giữ chú thích nguồn cho index 0025 và guard mới vì pg_dump bỏ comment ngoài catalog.
+    snapshot = snapshot.replace(
+        "CREATE UNIQUE INDEX ux_template_versions_source_revision ",
+        "-- Một revision đã biết chỉ xuất bản một lần trong mỗi workspace và family.\n"
+        "CREATE UNIQUE INDEX ux_template_versions_source_revision ",
+    ).replace(
+        "CREATE FUNCTION public.enforce_template_published_child_insert()",
+        "-- Kiểm marker của đúng workspace/version trước khi chấp nhận child trong cùng transaction.\n"
+        "CREATE FUNCTION public.enforce_template_published_child_insert()",
+    )
+    return snapshot + "\n/* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */\nGRANT USAGE ON SCHEMA public TO PUBLIC;\n" + TEMPLATE_GUARD_OWNER_HANDOFF
 
 
 # Restore metadata kiểm cùng DB trống trong transaction, rollback khôi phục ledger và schema gốc.
@@ -331,7 +406,7 @@ def verify_snapshot(snapshot, expected_fingerprint):
     """
     # Public do pg_database_owner sở hữu như initdb; no-owner không được làm khác ACL grantor.
     restore = snapshot.replace("CREATE SCHEMA public;", "CREATE SCHEMA public AUTHORIZATION pg_database_owner;")
-    output = sql(temporary_schema_prefix() + restore + FINGERPRINT + "\nROLLBACK;").stdout.strip()
+    output = sql(temporary_schema_prefix() + restore + template_guard_catalog_check() + FINGERPRINT + "\nROLLBACK;").stdout.strip()
     if output != expected_fingerprint:
         raise RuntimeError(f"Snapshot restore fingerprint differs: {output} vs {expected_fingerprint}")
     return "PASS:snapshot_restore_same_database_rollback"
@@ -417,7 +492,9 @@ def main():
     fingerprint = sql(FINGERPRINT).stdout.strip()
     manifest = schema_manifest()
     documentation_coverage = documentation.verify_native_comments(sql, manifest)
+    sql(template_guard_catalog_check())
     checks = verify_sql() + verify_runner() + verify_permissions()
+    checks.append("PASS:template_guard_owner_acl_and_bindings")
     checks.append("PASS:all_native_table_view_and_column_comments_match_dictionary")
     checks += platform_concurrency.verify(sql, (TEST_ROOT / "fixture.sql").read_text(encoding="utf-8"))
     checks += publication_checks.verify(sql)

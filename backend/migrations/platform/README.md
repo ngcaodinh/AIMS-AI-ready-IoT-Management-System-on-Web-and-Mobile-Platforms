@@ -71,14 +71,20 @@ Nếu database có role inspection đã duyệt `iot_dbeaver_reader`, dùng `pyt
 Để restore `schema.sql` vào database trống đã chuẩn bị owner (và role inspection
 nếu dump chứa ACL đó), chạy psql với một transaction và dừng ngay khi có lỗi.
 Đoạn chuyển owner ở cuối snapshot phải nằm trong cùng transaction với phần tạo
-object và trigger. Snapshot kiểm ACL EXECUTE chỉ thuộc owner ngay sau khi
-chuyển ownership. Nếu default ACL của migrator để lại EXECUTE cho role khác,
-restore sẽ rollback. Chế độ `verify` kiểm ca drift này trên PostgreSQL thật.
+object và trigger. Trước commit, snapshot xác minh ACL EXECUTE chỉ thuộc owner
+và owner có SELECT hiệu lực trên đúng bốn cột của `template_versions`. Restore sẽ
+rollback nếu default ACL của migrator để lại EXECUTE cho role khác hoặc cấp
+SELECT trên toàn bảng cho PUBLIC.
 
 ```powershell
 docker cp backend/migrations/platform/schema.sql iot-postgres17-database:/tmp/iot-platform-schema.sql
 docker exec iot-postgres17-database psql -X -w --single-transaction -v ON_ERROR_STOP=1 -h /tmp -U iot_migrator -d iot_platform_lab -f /tmp/iot-platform-schema.sql
 ```
+
+Chế độ `verify` kiểm drift ACL của hàm. Trên lab dùng một lần, đã bootstrap và
+có catalog rỗng, chạy
+`python -B ops/database/verify_platform.py verify-snapshot-parent-acl-drift` để kiểm default PUBLIC SELECT trên PostgreSQL
+thật. Khởi tạo role inspection nếu snapshot chứa ACL của role đó.
 
 Lỗi preflight hoặc lỗi trong transaction phải giữ nguyên schema và ledger. Nếu đã
 commit, dùng migration sửa tiến đã được review. Chỉ dọn role sau khi xác minh role

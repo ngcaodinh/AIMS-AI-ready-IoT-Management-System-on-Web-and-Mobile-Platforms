@@ -82,7 +82,7 @@ BEGIN
     END IF;
 END $template_guard_function_acl$;
 
-DO $$
+DO $template_guard_parent_acl$
 BEGIN
     -- Kiểm quyền hiệu lực vì ACL của PUBLIC cũng áp dụng cho owner dù role có NOINHERIT.
     IF (SELECT array_agg(attname::text ORDER BY attname)
@@ -93,4 +93,4 @@ BEGIN
                                'template_version_id', 'workspace_id'] THEN
         RAISE EXCEPTION 'Template publication guard has unexpected readable parent columns';
     END IF;
-END $$;
+END $template_guard_parent_acl$;

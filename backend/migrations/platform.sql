@@ -4353,7 +4353,7 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 COMMIT;
 
 \set migration_version platform-0026-template-publication-guard
-\set migration_checksum 5df82b0d07a7289092073a83af52da41d1a636edb716d6eacb63d78c18b1d624
+\set migration_checksum 9ee4f0a01b902084495faf2127d437109c39c720ccb130e5be94da614021be46
 
 /* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
  * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
@@ -4461,7 +4461,7 @@ BEGIN
     END IF;
 END $template_guard_function_acl$;
 
-DO $$
+DO $template_guard_parent_acl$
 BEGIN
     -- Kiểm quyền hiệu lực vì ACL của PUBLIC cũng áp dụng cho owner dù role có NOINHERIT.
     IF (SELECT array_agg(attname::text ORDER BY attname)
@@ -4472,7 +4472,7 @@ BEGIN
                                'template_version_id', 'workspace_id'] THEN
         RAISE EXCEPTION 'Template publication guard has unexpected readable parent columns';
     END IF;
-END $$;
+END $template_guard_parent_acl$;
 
 INSERT INTO migration_control.applied_migrations(version,checksum)
     VALUES(:'migration_version',:'migration_checksum');

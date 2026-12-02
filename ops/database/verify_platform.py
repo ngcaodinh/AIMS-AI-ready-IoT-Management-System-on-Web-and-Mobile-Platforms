@@ -404,18 +404,13 @@ BEGIN
         RAISE EXCEPTION 'Template guard owner, ACL or trigger binding differs';
     END IF;
 
-    -- Đối chiếu quyền cột hiệu lực và đường SET/EXECUTE của các lane ứng dụng/inspection.
+    -- Kiểm quyền ngoài SELECT và đường SET/EXECUTE của các lane ứng dụng/inspection.
     IF NOT has_schema_privilege(guard_owner, 'public', 'USAGE')
        OR has_schema_privilege(guard_owner, 'public', 'CREATE,USAGE WITH GRANT OPTION')
        OR has_table_privilege(guard_owner, 'public.template_versions',
                               'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
        OR has_any_column_privilege(guard_owner, 'public.template_versions',
                                    'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
-       OR (SELECT array_agg(attname::text ORDER BY attname) FROM pg_attribute
-           WHERE attrelid = 'public.template_versions'::regclass AND attnum > 0 AND NOT attisdropped
-             AND has_column_privilege(guard_owner, attrelid, attnum, 'SELECT'))
-           IS DISTINCT FROM ARRAY['publication_cluster_id','publication_transaction_id',
-                                  'template_version_id','workspace_id']
        OR EXISTS (
            SELECT FROM pg_roles WHERE rolname IN ('iot_runtime', 'iot_dbeaver_reader', 'iot_repository_probe')
              AND (has_function_privilege(oid, guard_function, 'EXECUTE')
@@ -425,7 +420,7 @@ BEGIN
         RAISE EXCEPTION 'Template guard effective authority differs';
     END IF;
 END $$;
-"""
+""" + template_guard_assertion("template_guard_parent_acl")
 
 
 # Kiểm clean DDL cùng DB, không lưu reset vì transaction rollback cả schema/data/ACL.
@@ -446,14 +441,17 @@ def verify_clean_schema(expected_fingerprint, inspection_policy=""):
     return "PASS:clean_ddl_same_database_rollback"
 
 
-def template_guard_function_acl_assertion():
-    """Trích assertion 0026 để snapshot kiểm cùng ACL EXECUTE sau khi chuyển owner.
-    Output: khối SQL chạy trong transaction restore. Errors: RuntimeError nếu thiếu khối nguồn.
+def template_guard_assertion(block_name):
+    """Trích assertion 0026 để kiểm cùng chính sách khi apply, restore và đối chiếu catalog.
+    Input
+    Param: block_name — tên dollar quote cố định của khối assertion trong migration.
+    Output: SQL có thể chạy trong transaction. Errors: RuntimeError nếu thiếu khối nguồn.
     """
     migration = (MIGRATIONS / TEMPLATE_GUARD_MIGRATION_NAME).read_text(encoding="utf-8")
-    match = re.search(r"(?ms)^DO \$template_guard_function_acl\$\n.*?^END \$template_guard_function_acl\$;$", migration)
+    tag = re.escape(f"${block_name}$")
+    match = re.search(rf"(?ms)^DO {tag}\n.*?^END {tag};$", migration)
     if not match:
-        raise RuntimeError("Template guard function ACL assertion missing from migration")
+        raise RuntimeError(f"Template guard assertion missing from migration: {block_name}")
     return match[0] + "\n"
 
 
@@ -476,7 +474,8 @@ def snapshot_sql():
     )
     return (snapshot + "\n/* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */\n"
             "GRANT USAGE ON SCHEMA public TO PUBLIC;\n" + TEMPLATE_GUARD_OWNER_HANDOFF
-            + template_guard_function_acl_assertion())
+            + template_guard_assertion("template_guard_function_acl") + "\n"
+            + template_guard_assertion("template_guard_parent_acl"))
 
 
 # Restore metadata kiểm cùng DB trống trong transaction, rollback khôi phục ledger và schema gốc.
@@ -516,6 +515,73 @@ def verify_snapshot_default_acl_drift(snapshot):
             or sql(FINGERPRINT + LEDGER_CONTENTS).stdout != baseline):
         raise RuntimeError("Snapshot default function ACL drift did not roll back schema and ledger")
     return "PASS:snapshot_default_function_acl_drift_rolls_back"
+
+
+def verify_snapshot_parent_acl_drift():
+    """Chạy file snapshot bằng psql trên lab rỗng đã bootstrap để kiểm rollback độc lập.
+    Output: PASS khi lỗi P0001 giữ nguyên catalog, ledger vắng mặt và default ACL đã commit.
+    Errors: RuntimeError nếu đích không rỗng hoặc snapshot không từ chối quyền SELECT rộng.
+    """
+    # Xác minh đích trống trước khi cài fixture có hiệu lực qua connection riêng.
+    ready = sql("""
+SELECT to_regnamespace('migration_control') IS NULL
+   AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace)
+   AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace = 'public'::regnamespace)
+   AND NOT has_schema_privilege('iot_template_guard_owner', 'public', 'CREATE');
+""").stdout.strip()
+    if ready != "t":
+        raise RuntimeError("Expected a bootstrapped empty platform lab for standalone restore")
+
+    # Lưu cả ACL mặc định độc lập với catalog được tạo trong transaction restore.
+    default_acl = """
+SELECT defaclrole, defaclnamespace, defaclobjtype, defaclacl FROM pg_default_acl
+ORDER BY defaclrole, defaclnamespace, defaclobjtype;
+"""
+    catalog = """
+SELECT nspname, nspowner, nspacl FROM pg_namespace ORDER BY nspname;
+SELECT oid, relname, relnamespace, relkind FROM pg_class ORDER BY oid;
+SELECT oid, proname, pronamespace FROM pg_proc ORDER BY oid;
+SELECT extname, extversion FROM pg_extension ORDER BY extname;
+""" + default_acl
+    baseline = sql(catalog).stdout
+    public_default_select = """
+SELECT EXISTS (
+    SELECT FROM pg_default_acl CROSS JOIN LATERAL aclexplode(defaclacl) AS acl
+    WHERE defaclrole = 'iot_migrator'::regrole AND defaclnamespace = 0 AND defaclobjtype = 'r'
+      AND acl.grantee = 0 AND acl.privilege_type = 'SELECT'
+);
+"""
+    if sql(public_default_select).stdout.strip() != "f":
+        raise RuntimeError("Expected no existing global PUBLIC table SELECT default")
+
+    # Thư mục do postgres sở hữu để dọn được file Docker chép vào sau khi chạy restore thật.
+    directory = lab.docker("exec", lab.CONTAINER, "mktemp", "-d", "/tmp/iot-platform-restore.XXXXXXXXXX").stdout.strip()
+    if not re.fullmatch(r"/tmp/iot-platform-restore\.[A-Za-z0-9]{10}", directory):
+        raise RuntimeError("Unexpected standalone restore fixture directory")
+    target = directory + "/schema.sql"
+    try:
+        lab.docker("cp", str(MIGRATIONS / "schema.sql"), f"{lab.CONTAINER}:{target}")
+        sql("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;")
+        try:
+            if sql(public_default_select).stdout.strip() != "t":
+                raise RuntimeError("PUBLIC table SELECT default fixture was not installed")
+            drifted_baseline = sql(catalog).stdout
+            result = lab.docker("exec", lab.CONTAINER, "psql", "-X", "-q", "-w",
+                                "--single-transaction", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+                                "-h", "/tmp", "-U", lab.MIGRATOR, "-d", DATABASE, "-f", target, check=False)
+            if (result.returncode != 3
+                    or not re.search(r"ERROR:\s+P0001:\s+Template publication guard has unexpected readable parent columns",
+                                     result.stderr)
+                    or sql(catalog).stdout != drifted_baseline):
+                raise RuntimeError("Standalone restore did not roll back for PUBLIC table SELECT default ACL drift")
+        finally:
+            sql("ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM PUBLIC;")
+    finally:
+        lab.docker("exec", lab.CONTAINER, "rm", "-f", target)
+        lab.docker("exec", lab.CONTAINER, "rmdir", directory)
+    if sql(catalog).stdout != baseline:
+        raise RuntimeError("Empty lab catalog or defaults differ after removing the PUBLIC SELECT fixture")
+    return "PASS:standalone_snapshot_parent_acl_drift_rolls_back"
 
 
 def verify_template_guard_upgrade_drift():
@@ -615,7 +681,8 @@ def main():
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("apply", "verify", "status", "verify-template-guard-bootstrap",
-                                           "verify-template-guard-upgrade-drift"), nargs="?", default="verify")
+                                           "verify-template-guard-upgrade-drift", "verify-snapshot-parent-acl-drift"),
+                        nargs="?", default="verify")
     action = parser.parse_args().action
     lab.inspect_lab()
     if action == "verify-template-guard-bootstrap":
@@ -623,6 +690,9 @@ def main():
         return
     if action == "verify-template-guard-upgrade-drift":
         print(verify_template_guard_upgrade_drift())
+        return
+    if action == "verify-snapshot-parent-acl-drift":
+        print(verify_snapshot_parent_acl_drift())
         return
     if action == "status":
         print(json.dumps(schema_manifest(), ensure_ascii=True))

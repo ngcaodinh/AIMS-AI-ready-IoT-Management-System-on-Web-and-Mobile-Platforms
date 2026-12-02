@@ -31409,3 +31409,16 @@ BEGIN
         RAISE EXCEPTION 'Template publication guard has unexpected privileges';
     END IF;
 END $template_guard_function_acl$;
+
+DO $template_guard_parent_acl$
+BEGIN
+    -- Kiểm quyền hiệu lực vì ACL của PUBLIC cũng áp dụng cho owner dù role có NOINHERIT.
+    IF (SELECT array_agg(attname::text ORDER BY attname)
+        FROM pg_catalog.pg_attribute
+        WHERE attrelid = 'public.template_versions'::regclass AND attnum > 0 AND NOT attisdropped
+          AND pg_catalog.has_column_privilege('iot_template_guard_owner', attrelid, attnum, 'SELECT'))
+        IS DISTINCT FROM ARRAY['publication_cluster_id', 'publication_transaction_id',
+                               'template_version_id', 'workspace_id'] THEN
+        RAISE EXCEPTION 'Template publication guard has unexpected readable parent columns';
+    END IF;
+END $template_guard_parent_acl$;

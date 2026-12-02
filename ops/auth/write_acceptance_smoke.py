@@ -1098,6 +1098,12 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
         )
     except (KeyError, TypeError, ValueError):
         raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_FIXTURE") from None
+    try:
+        secondary_workspace_id = str(UUID(str(fixture["userWorkspaceId"])))
+        if secondary_workspace_id == workspace_id:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_USER_SCOPE_FIXTURE") from None
 
     baseline_name = "Synthetic 005 acceptance draft"
     fan_stream = {
@@ -1410,14 +1416,85 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
         published_revision, [(version_id, 1, publish_source_revision)],
         [version_id], "PUBLISH_RACE",
     )
+    before_publish_audit_ids = {row["eventId"] for row in before_race["auditSuccess"]}
+    new_publish_successes = [
+        row for row in after_race["auditSuccess"]
+        if row["eventId"] not in before_publish_audit_ids
+        and row["eventType"] == "TEMPLATE_PUBLISHED"
+    ]
+    if (len(new_publish_successes) != 1
+            or new_publish_successes[0]["resourceId"] != version_id):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_AUDIT")
+    first_version_rows = [
+        row for row in after_race["versions"] if row["versionId"] == version_id
+    ]
+    if (len(first_version_rows) != 1
+            or first_version_rows[0]["sourceRevision"] != publish_source_revision):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_VERSION_ROW")
+    first_version_row = first_version_rows[0]
     cases.append({
         "scenario": "PUBLISH_SAME_REVISION_RACE",
         "winnerStatus": 200,
         "winnerSourceRevision": publish_source_revision,
+        "publishSuccessAudits": len(new_publish_successes),
+        "loserSuccessAudits": 0,
         "loser": race_loser,
         "databaseBefore": projection_receipt(before_race),
         "databaseAfter": projection_receipt(after_race),
     })
+
+    device_serial = "INT0508-DEVICE-" + uuid4().hex[:16]
+    before_device_registration = read_device_database_projection(
+        database, database_name, workspace_id, secondary_workspace_id,
+        actor_id, version_id, device_serial,
+    )
+    expected_db_capabilities = [
+        {"streamKey": command["stream"], "commandType": command["type"],
+         "safeValue": command["safeValue"]}
+        for command in baseline_commands
+    ]
+    if (before_device_registration["devices"]
+            or before_device_registration["runtimes"]
+            or before_device_registration["actuators"]
+            or before_device_registration["auditEvents"]
+            or not _json_bytes_equal(before_device_registration["scopeCounts"], [
+                {"workspaceId": workspace_id, "deviceCount": 0},
+                {"workspaceId": secondary_workspace_id, "deviceCount": 0},
+            ])
+            or not _json_bytes_equal(
+                before_device_registration["capabilities"], expected_db_capabilities,
+            )):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_DEVICE_BASELINE")
+    expected_device_capabilities = [
+        {"type": command["type"], "stream": command["stream"],
+         "safeValue": command["safeValue"]}
+        for command in baseline_commands
+    ]
+    status, registered_device = _request(
+        http_json, opener, backend_url, "/api/v1/devices", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_REGISTER_DEVICE_PINNED_TO_V1",
+        {
+            "serial": device_serial,
+            "name": "Synthetic device acceptance race",
+            "model": "G1_TEST_MODEL",
+            "templateVersionId": version_id,
+            "ownerId": actor_id,
+        },
+    )
+    device_id = _validate_registered_device(
+        registered_device, workspace_id, actor_id, version_id, device_serial,
+        expected_device_capabilities, include_next_step=True,
+    )
+    if status != 201:
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_REGISTER_DEVICE_PINNED_TO_V1")
+    registered_device_projection = read_device_database_projection(
+        database, database_name, workspace_id, secondary_workspace_id,
+        actor_id, version_id, device_serial,
+    )
+    _assert_device_race_projection(
+        registered_device_projection, workspace_id, secondary_workspace_id,
+        actor_id, version_id, device_serial, device_id,
+    )
 
     before_stale_retry = read_database_projection(database, database_name, workspace_id, actor_id)
     status, response = _request(
@@ -1517,12 +1594,7 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
         {"scenario": "VERSION_WRONG_FAMILY_DENIED", **wrong_family_exact},
     ))
 
-    try:
-        user_workspace_id = str(UUID(str(fixture["userWorkspaceId"])))
-        if user_workspace_id == workspace_id:
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_USER_SCOPE_FIXTURE") from None
+    user_workspace_id = secondary_workspace_id
     before_user_denials = read_database_projection(database, database_name, workspace_id, actor_id)
     user_denial_receipts = []
     for path, method, request_revision, stage in (
@@ -1597,12 +1669,42 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
          (second_version_id, 2, second_source_revision)],
         [version_id, second_version_id], "PUBLISH_SECOND",
     )
+    later_first_version_rows = [
+        row for row in after_second_publish["versions"] if row["versionId"] == version_id
+    ]
+    if (len(later_first_version_rows) != 1
+            or later_first_version_rows[0]["sourceRevision"] != publish_source_revision
+            or later_first_version_rows[0]["contentDigest"] != first_version_row["contentDigest"]
+            or not _json_bytes_equal(later_first_version_rows[0], first_version_row)):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_FIRST_SNAPSHOT_CHANGED")
+    later_device_projection = read_device_database_projection(
+        database, database_name, workspace_id, secondary_workspace_id,
+        actor_id, version_id, device_serial,
+    )
+    assert_device_projection_unchanged(registered_device_projection, later_device_projection)
+    _assert_device_race_projection(
+        later_device_projection, workspace_id, secondary_workspace_id,
+        actor_id, version_id, device_serial, device_id,
+    )
     cases.append({
         "scenario": "PUBLISH_SECOND_RESPONSE",
         "status": status,
         "sourceRevision": second_source_revision,
         "databaseBefore": projection_receipt(before_second_publish),
         "databaseAfter": projection_receipt(after_second_publish),
+    })
+    cases.append({
+        "scenario": "DEVICE_PIN_AND_SNAPSHOT_STABLE_AFTER_LATER_PUBLISH",
+        "registeredStatus": 201,
+        "devicePinStable": True,
+        "snapshotUuidStable": True,
+        "snapshotSourceRevisionStable": True,
+        "snapshotDigestStable": True,
+        "snapshotSourceRevision": publish_source_revision,
+        "snapshotDigest": first_version_row["contentDigest"],
+        "deviceObserverBefore": device_projection_receipt(before_device_registration),
+        "deviceObserverRegistered": device_projection_receipt(registered_device_projection),
+        "deviceObserverAfterSecondPublish": device_projection_receipt(later_device_projection),
     })
 
     before_later_recovery = read_database_projection(database, database_name, workspace_id, actor_id)

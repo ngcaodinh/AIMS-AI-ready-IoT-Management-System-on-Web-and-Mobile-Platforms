@@ -18,7 +18,12 @@ from repository_probe_runtime import ProbeError, admitted_container, bind_loopba
 
 
 def _create_test_junction(link, target):
-    """Create a real Windows junction in a temp fixture without touching shared cache."""
+    """Tạo junction Windows trong temp test, không chạm shared cache.
+
+    Param: link — path junction chỉ thuộc fixture hiện tại.
+    Param: target — thư mục temp làm đích kiểm tra.
+    Output: True nếu junction được tạo, False nếu host không hỗ trợ.
+    """
     powershell = (Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
                   / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
     if not powershell.is_file():
@@ -174,7 +179,10 @@ class CargoCachePolicyTests(unittest.TestCase):
                     runner.shared_cargo_target_path(invalid, first_backend)
 
     def test_owned_binary_identity_tracks_checkout_and_a_b_a_source(self):
-        """Unique run directories isolate A/B/A outputs while the receipt binds source identity."""
+        """Thư mục run riêng giữ output A/B/A độc lập và receipt gắn với source identity.
+
+        Output: mỗi checkout/source nhận path executable riêng, kể cả khi source quay lại A.
+        """
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             first_root = base / 'worktree-a'
@@ -205,7 +213,10 @@ class CargoCachePolicyTests(unittest.TestCase):
             self.assertNotEqual(path_a_first, other_checkout_path)
 
     def test_owned_binary_path_stays_under_legacy_windows_limit(self):
-        """The reported run ID produces the 265-char nested layout; a direct run file stays short."""
+        """Path file trực tiếp giữ dưới giới hạn Windows với run ID dài đã báo cáo.
+
+        Output: binary run-owned tránh path lồng nhau dài 265 ký tự.
+        """
         run_directory = Path(
             r'C:\Users\LENOVO\AppData\Local\Temp\qa-temp1\iot-template-probe-f29ccb07-d790-4391-a291-93a18ef2cf6f'
         )
@@ -284,7 +295,10 @@ class CargoCachePolicyTests(unittest.TestCase):
                 runner.assert_no_reparse_components(link)
 
     def test_nested_reparse_point_is_rejected_without_following_or_deleting_target(self):
-        """A nested junction target remains intact when shared-cache preflight rejects it."""
+        """Junction lồng nhau bị từ chối mà không đi theo hoặc xóa target đích.
+
+        Output: file sentinel bên ngoài còn nguyên sau preflight cache.
+        """
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             root = base / 'cache'
@@ -318,7 +332,10 @@ class CargoCachePolicyTests(unittest.TestCase):
             )
 
     def test_shared_artifact_is_copied_to_private_run_binary(self):
-        """The executable copy stays exact and independently verified after shared output changes."""
+        """Bản sao executable giữ nguyên bytes sau khi output cache dùng chung đổi.
+
+        Output: hash và custody của file thuộc run độc lập với shared target.
+        """
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             target = base / 'shared-target'
@@ -360,7 +377,10 @@ class CargoCachePolicyTests(unittest.TestCase):
             self.assertNotEqual(first, runner.cargo_lock_sha256(backend))
 
     def test_run_cleanup_preserves_external_cache_files(self):
-        """Cleanup removes owned run files but preserves artifacts outside run custody."""
+        """Cleanup xóa file thuộc run nhưng giữ nguyên artifact ngoài custody.
+
+        Output: cache dùng chung và marker bên ngoài không bị runner xóa.
+        """
         with tempfile.TemporaryDirectory() as run_temp, tempfile.TemporaryDirectory() as cache_temp:
             directory = Path(run_temp).resolve()
             cache = Path(cache_temp).resolve()

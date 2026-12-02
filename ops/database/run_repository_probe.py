@@ -8,10 +8,10 @@ import os
 import re
 import secrets
 import shutil
-import stat
 import subprocess
+import sys
 import tempfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from uuid import uuid4
 
 from repository_probe_database import DATABASE, ROLE, ProbeDatabase
@@ -19,12 +19,18 @@ from repository_probe_runtime import IMAGE, Bridge, DatabaseContainer, Docker, P
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TARGET = 'x86_64-pc-windows-gnu'
+OPS_DIRECTORY = ROOT / 'ops'
+if str(OPS_DIRECTORY) not in sys.path:
+    sys.path.insert(0, str(OPS_DIRECTORY))
+import cargo_cache_policy
+
+
+TARGET = cargo_cache_policy.TARGET
 BUILD = ('build', '--locked', '--offline', '--features', 'repository-probe', '--bin', 'repository-probe')
-CARGO_SHARED_CACHE_ENV = 'AIMS_SHARED_CARGO_TARGET_DIR'
-CARGO_SHARED_CACHE_ROOT = PureWindowsPath('C:/ao-cargo-target')
-CARGO_SHARED_CACHE_PROJECT = 'aims-ai-ready-iot-backend'
-CARGO_SHARED_CACHE_LAYOUT = 'v2'
+CARGO_SHARED_CACHE_ENV = cargo_cache_policy.CACHE_ENV
+CARGO_SHARED_CACHE_ROOT = cargo_cache_policy.CACHE_ROOT
+CARGO_SHARED_CACHE_PROJECT = cargo_cache_policy.CACHE_PROJECT
+CARGO_SHARED_CACHE_LAYOUT = cargo_cache_policy.CACHE_LAYOUT
 TEMPLATE_CHECKS = (
     'PASS: normalized template create/read and two-pool publish CAS commit one complete version and audit',
     'PASS: direct template-version reads deny USER without an assigned device instead of granting tenant-wide schema access',
@@ -80,207 +86,113 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def cargo_checkout_identity(checkout_root=ROOT):
-    """Tạo ID riêng của worktree để phân biệt nguồn khi hai worktree dùng cùng bucket.
+_CARGO_CACHE_ERROR_CODES = {
+    'CHECKOUT_PATH': 'CARGO_CHECKOUT_PATH',
+    'COMPATIBILITY_INPUT': 'CARGO_COMPATIBILITY_INPUT',
+    'SOURCE_REPARSE': 'CARGO_SOURCE_REPARSE',
+    'SOURCE_INPUT': 'CARGO_SOURCE_INPUT',
+    'CACHE_PATH': 'SHARED_CARGO_CACHE_PATH',
+    'CACHE_REPARSE': 'SHARED_CARGO_CACHE_REPARSE',
+    'CACHE_SCAN': 'SHARED_CARGO_CACHE_SCAN',
+    'BINARY_IDENTITY': 'PROBE_BINARY_IDENTITY',
+    'BINARY_MISSING': 'PROBE_BUILD_FAILED',
+    'BINARY_CHANGED': 'PROBE_BINARY_CHANGED',
+    'SOURCE_CHANGED': 'PROBE_CARGO_SOURCE_CHANGED',
+}
 
-    Input
-    Param: checkout_root — thư mục repository chứa backend cần build.
-    Output: SHA-256 của đường dẫn checkout đã chuẩn hóa trên Windows.
+
+def _cargo_cache_call(function, *args, **kwargs):
+    """Gọi chính sách cache chung và đổi reason sang marker probe an toàn.
+
+    Param: function — thao tác cache đã được chọn trong module chính sách.
+    Param: args — đối số vị trí truyền cho thao tác đó.
+    Param: kwargs — đối số có tên truyền cho thao tác đó.
+    Output: kết quả thao tác nếu không phát hiện vi phạm.
+    Errors: ProbeError mang marker cố định do repository probe sở hữu.
     """
-    resolved = Path(checkout_root).resolve(strict=True)
-    if not resolved.is_dir():
-        raise ProbeError('CARGO_CHECKOUT_PATH')
-    normalized = os.path.normcase(str(resolved))
-    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
+    try:
+        return function(*args, **kwargs)
+    except cargo_cache_policy.CargoCachePolicyError as error:
+        raise ProbeError(_CARGO_CACHE_ERROR_CODES[error.reason]) from None
+
+
+def cargo_checkout_identity(checkout_root=ROOT):
+    """Nhận diện chính xác worktree chứa repository-probe.
+
+    Param: checkout_root — thư mục repository cần fingerprint.
+    Output: SHA-256 của đường dẫn tuyệt đối đã chuẩn hóa theo host.
+    """
+    return _cargo_cache_call(cargo_cache_policy.checkout_identity, checkout_root)
 
 
 def cargo_compatibility_identity(backend_root=ROOT / 'backend'):
-    """Tạo bucket ID ổn định theo project, manifest, lockfile, toolchain và target.
+    """Tính bucket dùng chung từ manifest, lockfile, toolchain và target đã ghim.
 
-    Input
-    Param: backend_root — thư mục backend có cấu hình Cargo được ghim.
-    Output: SHA-256 không phụ thuộc đường dẫn worktree để các run tuần tự dùng chung.
-    Errors: ProbeError nếu thiếu compatibility input bắt buộc.
+    Param: backend_root — workspace backend chứa cấu hình Cargo.
+    Output: SHA-256 tương thích, không phụ thuộc đường dẫn worktree.
     """
-    backend = Path(backend_root).resolve(strict=True)
-    inputs = [
-        backend / 'Cargo.toml', backend / 'Cargo.lock', backend / 'rust-toolchain.toml',
-        backend / '.cargo' / 'config.toml',
-    ]
-    inputs.extend(sorted((backend / 'crates').glob('*/Cargo.toml')))
-    if not inputs or any(not path.is_file() or path.is_symlink() for path in inputs):
-        raise ProbeError('CARGO_COMPATIBILITY_INPUT')
-    digest = hashlib.sha256()
-    digest.update(f'{CARGO_SHARED_CACHE_PROJECT}|{CARGO_SHARED_CACHE_LAYOUT}|{TARGET}\0'.encode('utf-8'))
-    for path in inputs:
-        relative = path.relative_to(backend).as_posix().encode('utf-8')
-        contents = path.read_bytes()
-        digest.update(len(relative).to_bytes(8, 'big'))
-        digest.update(relative)
-        digest.update(len(contents).to_bytes(8, 'big'))
-        digest.update(contents)
-    return digest.hexdigest()
+    return _cargo_cache_call(cargo_cache_policy.compatibility_identity, backend_root)
 
 
 def cargo_source_identity(backend_root=ROOT / 'backend'):
-    """Hash nguồn Cargo và contract compile-time, không đọc cache hoặc secret files.
+    """Hash source Cargo/contract hiện tại mà không đọc cache hoặc file bí mật.
 
-    Input
-    Param: backend_root — workspace chứa nguồn Rust và file compile-time được hỗ trợ.
-    Output: SHA-256 path tương đối/bytes của Cargo source và contract được include_str!.
+    Param: backend_root — workspace chứa Rust source và lockfile.
+    Output: SHA-256 của relative path và bytes source/contract được hỗ trợ.
     """
-    backend = Path(backend_root).resolve(strict=True)
-    project_root = backend.parent
-    extensions = {'.rs', '.sql', '.json', '.toml', '.lock'}
-    excluded = {'.git', 'target', '.env', '.secrets', 'secrets'}
-    inputs = []
-    for directory, subdirectories, filenames in os.walk(backend):
-        retained_directories = []
-        for name in subdirectories:
-            if (name.casefold() in excluded
-                    or name.casefold().startswith(('.env', '.secret'))):
-                continue
-            if (Path(directory) / name).is_symlink():
-                raise ProbeError('CARGO_SOURCE_REPARSE')
-            retained_directories.append(name)
-        subdirectories[:] = retained_directories
-        for name in filenames:
-            path = Path(directory) / name
-            if path.suffix.casefold() not in extensions:
-                continue
-            if path.is_symlink():
-                raise ProbeError('CARGO_SOURCE_REPARSE')
-            if name.casefold().startswith(('.env', '.secret')):
-                continue
-            inputs.append((f'{backend.name}/{path.relative_to(backend).as_posix()}', path))
-    contract = project_root / 'contracts' / 'openapi' / 'auth.v1.json'
-    if contract.is_symlink():
-        raise ProbeError('CARGO_SOURCE_REPARSE')
-    if contract.is_file():
-        inputs.append(('contracts/openapi/auth.v1.json', contract))
-    if not inputs:
-        raise ProbeError('CARGO_SOURCE_INPUT')
-    digest = hashlib.sha256()
-    digest.update(b'AIMS_CARGO_SOURCE_V1\0')
-    for name, path in sorted(inputs):
-        encoded = name.encode('utf-8')
-        contents = path.read_bytes()
-        digest.update(len(encoded).to_bytes(8, 'big'))
-        digest.update(encoded)
-        digest.update(len(contents).to_bytes(8, 'big'))
-        digest.update(contents)
-    return digest.hexdigest()
+    return _cargo_cache_call(cargo_cache_policy.source_identity, backend_root)
 
 
 def shared_cargo_target_path(configured_root, backend_root=ROOT / 'backend'):
-    """Chỉ nhận root đã duyệt và chọn bucket compatibility chung giữa các worktree.
+    """Chọn đúng bucket allowlist khi opt-in bật, hoặc None khi target per-run.
 
-    Input
-    Param: configured_root — giá trị opt-in từ môi trường parent.
-    Param: backend_root — workspace dùng xác định toolchain/dependency compatibility.
-    Output: target bucket chung hoặc None nếu opt-in chưa bật.
-    Errors: ProbeError nếu platform hoặc root không khớp allowlist.
+    Param: configured_root — giá trị opt-in thừa kế từ caller.
+    Param: backend_root — workspace dùng fingerprint compatibility.
+    Output: target bucket cố định hoặc None nếu cache dùng chung chưa bật.
     """
-    if configured_root is None:
-        return None
-    if (os.name != 'nt'
-            or PureWindowsPath(configured_root) != CARGO_SHARED_CACHE_ROOT):
-        raise ProbeError('SHARED_CARGO_CACHE_PATH')
-    bucket = f'{TARGET}-{cargo_compatibility_identity(backend_root)}'
-    return Path(str(CARGO_SHARED_CACHE_ROOT)) / CARGO_SHARED_CACHE_PROJECT / bucket
+    return _cargo_cache_call(
+        cargo_cache_policy.shared_target_path, configured_root, backend_root,
+    )
 
 
 def is_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
-    """Classify only the fixed compatibility bucket, independent of later environment changes."""
-    expected = shared_cargo_target_path(str(CARGO_SHARED_CACHE_ROOT), backend_root)
-    target = Path(target_dir)
-    cache_namespace = Path(str(CARGO_SHARED_CACHE_ROOT)) / CARGO_SHARED_CACHE_PROJECT
-    try:
-        target.relative_to(cache_namespace)
-    except ValueError:
-        return False
-    if expected is None or target != expected:
-        raise ProbeError('SHARED_CARGO_CACHE_PATH')
-    return True
+    """Phân loại đúng bucket compatibility, độc lập với env sau khởi tạo.
+
+    Param: target_dir — CARGO_TARGET_DIR do probe chọn.
+    Param: backend_root — workspace dùng xác minh bucket compatibility.
+    Output: True cho shared target hợp lệ, False cho target của run hiện tại.
+    """
+    return _cargo_cache_call(cargo_cache_policy.is_shared_target, target_dir, backend_root)
 
 
 def assert_no_reparse_components(path):
-    """Từ chối symlink/junction trên mọi thành phần tồn tại của target cache.
+    """Từ chối symlink/junction trên từng thành phần path trước khi Cargo truy cập.
 
-    Input
-    Param: path — đường dẫn tuyệt đối được kiểm tra trước khi Cargo đọc hoặc ghi.
-    Errors: ProbeError nếu path tương đối hoặc chứa thành phần reparse.
+    Param: path — đường dẫn tuyệt đối cần kiểm tra.
+    Errors: ProbeError với marker cố định khi path không an toàn.
     """
-    candidate = Path(path)
-    if not candidate.is_absolute():
-        raise ProbeError('SHARED_CARGO_CACHE_PATH')
-    current = Path(candidate.anchor)
-    # Cờ 0x400 là FILE_ATTRIBUTE_REPARSE_POINT trên Windows, gồm cả junction.
-    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
-    for component in candidate.parts[1:]:
-        current /= component
-        try:
-            metadata = current.lstat()
-        except FileNotFoundError:
-            continue
-        if current.is_symlink() or getattr(metadata, 'st_file_attributes', 0) & reparse_flag:
-            raise ProbeError('SHARED_CARGO_CACHE_REPARSE')
+    return _cargo_cache_call(cargo_cache_policy.assert_no_reparse_components, path)
 
 
 def assert_no_reparse_tree(root):
-    """Từ chối reparse trong thư mục con của cache trước khi Cargo đọc hoặc ghi."""
-    root = Path(root)
-    assert_no_reparse_components(root)
-    if not root.exists():
-        return
-    if not root.is_dir():
-        raise ProbeError('SHARED_CARGO_CACHE_PATH')
-    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
-    pending = [root]
-    while pending:
-        directory = pending.pop()
-        assert_no_reparse_components(directory)
-        try:
-            with os.scandir(directory) as entries:
-                children = list(entries)
-        except OSError:
-            raise ProbeError('SHARED_CARGO_CACHE_SCAN') from None
-        for entry in children:
-            try:
-                metadata = entry.stat(follow_symlinks=False)
-            except OSError:
-                raise ProbeError('SHARED_CARGO_CACHE_SCAN') from None
-            if (entry.is_symlink()
-                    or getattr(metadata, 'st_file_attributes', 0) & reparse_flag):
-                raise ProbeError('SHARED_CARGO_CACHE_REPARSE')
-            if stat.S_ISDIR(metadata.st_mode):
-                pending.append(Path(entry.path))
+    """Quét cache không đi theo junction và từ chối lỗi đọc thư mục.
+
+    Param: root — target bucket cần quét trước khi Cargo đọc hoặc ghi.
+    Errors: ProbeError với marker cố định khi phát hiện reparse hoặc lỗi scan.
+    """
+    return _cargo_cache_call(cargo_cache_policy.assert_no_reparse_tree, root)
 
 
 def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
-    """Tạo target bucket allowlist sau kiểm tra reparse trước và sau khi tạo.
+    """Tạo rồi quét đúng bucket allowlist; runner không xóa cache dùng chung.
 
-    Input
-    Param: target_dir — child path được suy ra từ root/project/toolchain/target đã ghim.
-    Param: backend_root — workspace dùng xác minh bucket compatibility hiện hành.
-    Output: thư mục target chia sẻ sẵn sàng cho Cargo.
-    Errors: ProbeError nếu path không nằm đúng namespace hoặc có reparse point.
-    Side effects: tạo cache nếu thiếu; runner không xóa nội dung cache này.
+    Param: target_dir — path bucket từ root/project/toolchain/target đã ghim.
+    Param: backend_root — workspace xác minh compatibility hiện hành.
+    Output: thư mục shared target đã qua kiểm tra reparse.
     """
-    target = Path(target_dir)
-    cache_root = Path(str(CARGO_SHARED_CACHE_ROOT))
-    expected = shared_cargo_target_path(str(CARGO_SHARED_CACHE_ROOT), backend_root)
-    bucket_pattern = re.escape(TARGET) + r'-[0-9a-f]{64}'
-    if (target != expected or target.parent.parent != cache_root
-            or target.parent.name != CARGO_SHARED_CACHE_PROJECT
-            or not re.fullmatch(bucket_pattern, target.name)):
-        raise ProbeError('SHARED_CARGO_CACHE_PATH')
-    assert_no_reparse_components(target)
-    target.mkdir(parents=True, exist_ok=True)
-    assert_no_reparse_tree(target)
-    if not target.is_dir():
-        raise ProbeError('SHARED_CARGO_CACHE_PATH')
-    return target
+    return _cargo_cache_call(
+        cargo_cache_policy.prepare_shared_target, target_dir, backend_root,
+    )
 
 
 def cargo_target_directory(run_directory, shared_target):
@@ -315,114 +227,94 @@ def cargo_build_environment(target_dir, run_directory, system_root, linker, carg
 
 
 def repository_probe_binary_path(target_dir):
-    """Dựng path đúng của repository-probe cho target Windows GNU đã pin.
+    """Dựng path chính xác của repository-probe.exe trong target GNU/debug.
 
-    Input
-    Param: target_dir — CARGO_TARGET_DIR được runner chọn.
-    Output: executable repository-probe.exe trong thư mục GNU/debug.
+    Param: target_dir — CARGO_TARGET_DIR do runner chọn.
+    Output: executable Cargo cần tạo cho target Windows GNU.
     """
-    return Path(target_dir) / TARGET / 'debug' / 'repository-probe.exe'
+    return cargo_cache_policy.binary_path(target_dir, TARGET, 'repository-probe.exe')
 
 
 def owned_repository_probe_binary_path(owner_directory, checkout_identity, source_identity):
-    """Tạo executable riêng trong thư mục độc quyền của run hiện tại."""
-    if (not re.fullmatch(r'[0-9a-f]{64}', checkout_identity)
-            or not re.fullmatch(r'[0-9a-f]{64}', source_identity)):
-        raise ProbeError('PROBE_BINARY_IDENTITY')
-    return Path(owner_directory) / 'repository-probe.exe'
+    """Tạo executable riêng trong thư mục run sau khi kiểm tra source identity.
+
+    Param: owner_directory — thư mục riêng do probe sở hữu.
+    Param: checkout_identity — SHA-256 nhận diện worktree đã build.
+    Param: source_identity — SHA-256 source đã ghi vào receipt.
+    Output: path repository-probe.exe chỉ thuộc run hiện tại.
+    """
+    return _cargo_cache_call(
+        cargo_cache_policy.owned_binary_path,
+        owner_directory, checkout_identity, source_identity, 'repository-probe.exe',
+    )
 
 
 def repository_probe_file_sha256(binary):
-    binary = Path(binary)
-    assert_no_reparse_components(binary)
-    if not binary.is_file():
-        raise ProbeError('PROBE_BUILD_FAILED')
-    with binary.open('rb') as built:
-        return hashlib.file_digest(built, 'sha256').hexdigest()
+    """Hash executable sau khi loại trừ path qua symlink hoặc reparse point.
+
+    Param: binary — executable path chính xác cần đọc.
+    Output: SHA-256 của bytes executable.
+    Errors: ProbeError khi file thiếu hoặc đường dẫn không an toàn.
+    """
+    return _cargo_cache_call(cargo_cache_policy.binary_sha256, binary)
 
 
 def copy_repository_probe_binary(source, destination):
-    """Tạo bản sao riêng cho run, xác minh source ổn định và bytes đã chép."""
-    source, destination = Path(source), Path(destination)
-    source_digest = repository_probe_file_sha256(source)
-    assert_no_reparse_components(destination.parent)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    assert_no_reparse_components(destination.parent)
-    created = False
-    try:
-        descriptor = os.open(
-            destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0),
-            0o600,
-        )
-        created = True
-        with os.fdopen(descriptor, 'wb') as copied, source.open('rb') as source_file:
-            shutil.copyfileobj(source_file, copied)
-            copied.flush()
-            os.fsync(copied.fileno())
-        destination_digest = repository_probe_file_sha256(destination)
-        if (repository_probe_file_sha256(source) != source_digest
-                or destination_digest != source_digest):
-            raise ProbeError('PROBE_BINARY_CHANGED')
-        return destination_digest
-    except BaseException:
-        if created:
-            try:
-                destination.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
+    """Copy artifact Cargo sang file độc quyền của run và đối chiếu hai hash.
+
+    Param: source — repository-probe.exe chính xác vừa build.
+    Param: destination — path mới trong thư mục sở hữu của run.
+    Output: SHA-256 của bản sao đã xác minh.
+    """
+    return _cargo_cache_call(cargo_cache_policy.copy_verified_binary, source, destination)
 
 
 def repository_probe_binary_sha256(target_dir):
-    """Hash executable đúng sau khi kiểm tra path không qua symlink/reparse.
+    """Hash executable repository-probe đúng trong thư mục GNU/debug.
 
-    Input
-    Param: target_dir — CARGO_TARGET_DIR chứa artifact do build checkout hiện tại.
+    Param: target_dir — CARGO_TARGET_DIR của build hiện tại.
     Output: SHA-256 của repository-probe.exe.
-    Errors: ProbeError nếu artifact thiếu hoặc path có reparse point.
     """
     return repository_probe_file_sha256(repository_probe_binary_path(target_dir))
 
 
 def validate_repository_probe_binary(binary, target_dir, expected_digest, expected_path=None):
-    """Kiểm tra path/hash được build vẫn giữ nguyên ngay trước khi spawn probe.
+    """Đối chiếu lại path/hash binary ngay trước khi spawn repository-probe.
 
-    Input
-    Param: binary — executable do build_binary trả về.
-    Param: target_dir — CARGO_TARGET_DIR của run hoặc compatibility bucket.
-    Param: expected_digest — SHA-256 được lưu trong receipt sau build.
-    Errors: ProbeError nếu path hoặc nội dung khác artifact GNU đã xác nhận.
+    Param: binary — path Cargo hoặc bản copy run-owned từ build hiện tại.
+    Param: target_dir — CARGO_TARGET_DIR được chọn cho checkout.
+    Param: expected_digest — hash receipt ghi sau build/copy.
+    Param: expected_path — path exact tùy chọn của executable run-owned.
+    Errors: ProbeError nếu path hoặc bytes executable khác build đã xác minh.
     """
     expected = Path(expected_path) if expected_path is not None else repository_probe_binary_path(target_dir)
-    if Path(binary) != expected or repository_probe_file_sha256(expected) != expected_digest:
-        raise ProbeError('PROBE_BINARY_CHANGED')
+    return _cargo_cache_call(
+        cargo_cache_policy.validate_binary, binary, expected, expected_digest,
+    )
 
 
 def cargo_lock_sha256(backend_root=ROOT / 'backend'):
-    """Fingerprint Cargo.lock của backend để receipt chứng minh source lock đã dùng.
+    """Hash Cargo.lock hiện tại để receipt ràng buộc binary với dependency graph.
 
-    Input
-    Param: backend_root — backend checkout chứa Cargo.lock.
-    Output: SHA-256 của Cargo.lock hiện tại.
+    Param: backend_root — checkout backend chứa lockfile.
+    Output: SHA-256 của bytes Cargo.lock.
     """
-    with (Path(backend_root) / 'Cargo.lock').open('rb') as lockfile:
-        return hashlib.file_digest(lockfile, 'sha256').hexdigest()
+    return cargo_cache_policy.cargo_lock_sha256(backend_root)
 
 
 def validate_cargo_source_identity(expected_lock_digest, expected_source_digest,
                                    backend_root=ROOT / 'backend'):
-    """Từ chối spawn probe nếu lockfile hoặc source khác workspace đã build.
+    """Từ chối spawn nếu lockfile hoặc source khác workspace đã build.
 
-    Input
-    Param: expected_lock_digest — SHA-256 Cargo.lock đã ghi trong receipt.
-    Param: expected_source_digest — source identity của workspace sau Cargo build.
-    Param: backend_root — workspace cần xác minh ngay trước khi spawn.
-    Errors: ProbeError nếu lockfile/source hiện tại không khớp receipt.
+    Param: expected_lock_digest — hash lockfile ghi trong receipt sau build.
+    Param: expected_source_digest — hash source ghi trong receipt sau build.
+    Param: backend_root — checkout cần xác minh trước khi chạy binary.
+    Errors: ProbeError khi lockfile hoặc source hiện tại đã đổi.
     """
-    if (cargo_lock_sha256(backend_root) != expected_lock_digest
-            or cargo_source_identity(backend_root) != expected_source_digest):
-        raise ProbeError('PROBE_CARGO_SOURCE_CHANGED')
+    return _cargo_cache_call(
+        cargo_cache_policy.validate_source_identity,
+        expected_lock_digest, expected_source_digest, backend_root,
+    )
 
 
 # Config tổng hợp đúng wire contract, password/key chỉ tồn tại trong bộ nhớ và private stdin.

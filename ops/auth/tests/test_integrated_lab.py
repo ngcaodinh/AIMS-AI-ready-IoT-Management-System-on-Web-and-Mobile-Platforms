@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import io
 import os
 import subprocess
 import sys
@@ -20,7 +21,12 @@ import run_local as launcher
 
 
 def _create_test_junction(link, target):
-    """Create a real Windows junction in a temp fixture without touching shared cache."""
+    """Tạo junction Windows trong temp test, không chạm vào shared cache.
+
+    Param: link — path junction chỉ thuộc fixture hiện tại.
+    Param: target — thư mục temp làm đích kiểm tra.
+    Output: True nếu junction được tạo, False nếu host không hỗ trợ.
+    """
     powershell = (Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
                   / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
     if not powershell.is_file():
@@ -44,7 +50,10 @@ class IntegratedAclTests(unittest.TestCase):
     """Giữ role opt-in theo cột và buộc catalog readback khớp allowlist."""
 
     def test_publish_acl_adds_only_approved_snapshot_and_child_columns(self):
-        """Snapshot creation gets exact INSERT columns; custody and mutation rights stay absent."""
+        """Chỉ cấp INSERT cần thiết cho snapshot/children, không cấp custody hay mutation.
+
+        Output: xác nhận SQL GRANT giữ nguyên allowlist publish đã duyệt.
+        """
         statements = integrated.integrated_grants_sql().splitlines()
         expected = (
             'GRANT SELECT (workspace_id, template_version_id, template_id, version_number, name, model, '
@@ -163,7 +172,10 @@ class IntegratedAclTests(unittest.TestCase):
         self.assertIn('public.consume_websocket_ticket(bytea)', boundary_query)
 
     def test_readback_rejects_source_revision_update_and_publication_custody_reads(self):
-        """Effective readback requires source_revision SELECT/INSERT only and hides custody columns."""
+        """Readback chỉ cho source_revision SELECT/INSERT và giấu cột custody publish.
+
+        Output: từng quyền UPDATE/SELECT/INSERT không duyệt đều bị từ chối.
+        """
         rows = []
         for table, grants in integrated.COLUMN_PRIVILEGES.items():
             columns = set().union(*(set(values) for values in grants.values()))
@@ -210,7 +222,10 @@ class IntegratedAclTests(unittest.TestCase):
                 integrated.verify_effective_acl(database)
 
     def test_readback_rejects_update_and_delete_on_immutable_publish_tables(self):
-        """Effective catalog rights forbid mutation on snapshots and all three child families."""
+        """Catalog từ chối UPDATE/DELETE trên snapshot và cả ba nhóm bảng con bất biến.
+
+        Output: quyền thêm trái allowlist bị verify_effective_acl từ chối.
+        """
         rows = []
         for table, grants in integrated.COLUMN_PRIVILEGES.items():
             columns = set().union(*(set(values) for values in grants.values()))
@@ -483,7 +498,10 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
                     integrated.shared_cargo_target_path(invalid, first_backend)
 
     def test_owned_binary_identity_tracks_checkout_and_a_b_a_source(self):
-        """Unique run directories isolate A/B/A outputs while metadata binds source identity."""
+        """Thư mục run riêng giữ output A/B/A độc lập và metadata gắn với source identity.
+
+        Output: mỗi checkout/source có path executable riêng, kể cả khi source quay lại A.
+        """
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             first_root = base / 'worktree-a'
@@ -563,7 +581,10 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
                 integrated.assert_no_reparse_components(link)
 
     def test_nested_reparse_point_is_rejected_without_following_or_deleting_target(self):
-        """A nested junction target stays untouched when a shared bucket scan fails closed."""
+        """Từ chối junction lồng nhau mà không đi theo hoặc xóa target bên ngoài.
+
+        Output: file sentinel ngoài cache còn nguyên sau khi scan fail-closed.
+        """
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             root = base / 'cache'
@@ -600,7 +621,10 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
         self.assertIn('--target', integrated.INTEGRATED_CARGO_BUILD)
 
     def test_shared_artifact_is_copied_to_private_run_binary(self):
-        """The launch copy is separately hashed and no longer follows shared target changes."""
+        """Bản chạy riêng được hash độc lập với artifact trong target dùng chung.
+
+        Output: thay đổi cache không thay đổi bytes executable thuộc run.
+        """
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             target = base / 'shared-target'
@@ -621,7 +645,10 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
                 integrated.validate_auth_lab_binary(destination, target, digest, destination)
 
     def test_owned_binary_cleanup_is_exact_and_retains_uncertain_child_output(self):
-        """Cleanup removes only the run-owned copy and retains it while a child may still use it."""
+        """Cleanup chỉ xóa bản sao riêng khi child chắc chắn đã dừng.
+
+        Output: shared sentinel luôn còn và binary được giữ khi liveness chưa rõ.
+        """
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             outside = base / 'shared-sentinel.txt'
@@ -631,6 +658,10 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b'run-owned executable')
             custody = {'_ownedBinaryPath': str(binary), 'binaryMayBeRunning': True}
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertTrue(binary.is_file())
+            self.assertTrue(owner.is_dir())
+            custody.pop('binaryMayBeRunning')
             integrated.cleanup_owned_auth_binary(owner, custody)
             self.assertTrue(binary.is_file())
             self.assertTrue(owner.is_dir())
@@ -662,6 +693,76 @@ class IntegratedBuildEnvironmentTests(unittest.TestCase):
             first = integrated.cargo_lock_sha256(backend)
             lockfile.write_bytes(b'locked-source-b')
             self.assertNotEqual(first, integrated.cargo_lock_sha256(backend))
+
+
+class IntegratedStartupBinaryCustodyTests(unittest.TestCase):
+    """Kiểm tra chỉ xóa auth-lab khi Popen chưa tạo child hoặc child đã được reap."""
+
+    @staticmethod
+    def _owned_fixture(directory):
+        """Tạo binary giả và receipt custody bên trong một thư mục temp riêng.
+
+        Param: directory — thư mục temp chỉ dành cho test hiện tại.
+        Output: tuple owner path, executable path và trạng thái custody ban đầu.
+        """
+        owner = directory / 'auth-owner'
+        binary = owner / 'auth-lab.exe'
+        owner.mkdir()
+        binary.write_bytes(b'private Auth test executable')
+        return owner, binary, {
+            '_ownedBinaryPath': str(binary),
+            'binaryMayBeRunning': False,
+        }
+
+    def test_popen_failure_proves_no_child_and_allows_owned_binary_cleanup(self):
+        """Popen lỗi chứng minh chưa có child và cho phép dọn binary của run.
+
+        Output: executable và thư mục owner được xóa sau lỗi spawn.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            owner, binary, custody = self._owned_fixture(Path(temporary))
+            with patch.object(launcher.subprocess, 'Popen', side_effect=OSError('spawn failed')):
+                with self.assertRaisesRegex(OSError, 'spawn failed'):
+                    launcher.start_lab({}, binary_path=binary, binary_custody=custody)
+            self.assertFalse(custody['binaryMayBeRunning'])
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertFalse(owner.exists())
+
+    def test_readiness_failure_reaps_child_before_owned_binary_cleanup(self):
+        """Readiness lỗi chỉ xóa custody sau khi stop_lab xác nhận child đã thoát.
+
+        Output: executable được dọn sau khi child terminal được xác nhận.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            owner, binary, custody = self._owned_fixture(Path(temporary))
+            process = SimpleNamespace(stdin=io.StringIO(), poll=lambda: 0)
+            with patch.object(launcher.subprocess, 'Popen', return_value=process), \
+                    patch.object(launcher, 'read_ready'), \
+                    patch.object(launcher.time, 'monotonic', side_effect=(0, 46)):
+                with self.assertRaisesRegex(RuntimeError, 'failed to initialize'):
+                    launcher.start_lab({}, binary_path=binary, binary_custody=custody)
+            self.assertFalse(custody['binaryMayBeRunning'])
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertFalse(owner.exists())
+
+    def test_unverified_child_shutdown_retains_owned_binary(self):
+        """Không xác minh được reap thì giữ custody và không xóa executable.
+
+        Output: binary riêng và thư mục owner vẫn còn để tránh xóa file đang dùng.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            owner, binary, custody = self._owned_fixture(Path(temporary))
+            process = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+            with patch.object(launcher.subprocess, 'Popen', return_value=process), \
+                    patch.object(launcher, 'read_ready'), \
+                    patch.object(launcher.time, 'monotonic', side_effect=(0, 46)), \
+                    patch.object(launcher, 'stop_lab', side_effect=RuntimeError('reap uncertain')):
+                with self.assertRaisesRegex(RuntimeError, 'reap uncertain'):
+                    launcher.start_lab({}, binary_path=binary, binary_custody=custody)
+            self.assertTrue(custody['binaryMayBeRunning'])
+            integrated.cleanup_owned_auth_binary(owner, custody)
+            self.assertTrue(binary.is_file())
+            self.assertTrue(owner.is_dir())
 
 
 class DisposableDatabaseCancellationTests(unittest.TestCase):

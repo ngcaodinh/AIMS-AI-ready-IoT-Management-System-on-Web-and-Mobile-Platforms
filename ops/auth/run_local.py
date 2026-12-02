@@ -338,7 +338,8 @@ def parse_integrated_denial_attestation(line, role_attestation):
 
 
 def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None,
-              binary_path=None, role_attestation=None, denial_attestation=None):
+              binary_path=None, role_attestation=None, denial_attestation=None,
+              binary_custody=None):
     """Mở một child và chỉ bàn giao quyền sở hữu khi nhận đúng READY, dọn child khi startup lỗi.
 
     Input
@@ -348,6 +349,7 @@ def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None
     Param: output_captures — list nội bộ nhận cặp handle/capture để scan sau khi child terminal.
     Param: binary_path — binary build riêng; mặc định giữ nguyên target hiện hành của IAM lab.
     Param: role_attestation — dict nhận identity đã validate từ PgPool marker của integrated lab.
+    Param: binary_custody — dict nhận trạng thái child; chỉ xóa binary khi child đã reaped.
     Output: handle child sẵn sàng, caller bắt buộc stop trước DB cleanup.
     Errors: lỗi startup/timeout chỉ mang thông báo cố định, không stderr/config nhạy cảm.
     """
@@ -355,6 +357,8 @@ def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None
     binary = Path(binary_path) if binary_path is not None else ROOT / 'backend/target/x86_64-pc-windows-gnu/debug/auth-lab.exe'
     arguments = [str(binary), '--pool-budget'] if pool_budget else [str(binary)]
     process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', env={'SystemRoot': r'C:\Windows'}, creationflags=subprocess.CREATE_NO_WINDOW)
+    if binary_custody is not None:
+        binary_custody['binaryMayBeRunning'] = True
     reader = None
     capture = None
     try:
@@ -395,6 +399,8 @@ def start_lab(config, pool_budget=False, capture_sink=None, output_captures=None
     except BaseException:
         # Kể cả Ctrl+C trước return, caller chưa có handle nên helper phải thu hồi child này.
         stop_lab(process)
+        if binary_custody is not None:
+            binary_custody['binaryMayBeRunning'] = False
         if capture is not None:
             try:
                 capture.finish(process, ())

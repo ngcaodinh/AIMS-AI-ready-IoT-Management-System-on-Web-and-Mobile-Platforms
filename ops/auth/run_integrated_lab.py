@@ -34,6 +34,8 @@ CONTAINER_PREFIX = 'iot-integrated-lab-'
 FIXTURE_CONTENT_DIGEST = 'a71f5eb9a300535bdea7b8261896ae285f9117dc69e6725707ff5d8398dbc591'
 CARGO_SHARED_CACHE_ENV = 'AIMS_SHARED_CARGO_TARGET_DIR'
 CARGO_SHARED_CACHE_ROOT = PureWindowsPath('C:/ao-cargo-target')
+CARGO_SHARED_CACHE_PROJECT = 'aims-ai-ready-iot-backend'
+CARGO_SHARED_CACHE_LAYOUT = 'v2'
 CARGO_TARGET = 'x86_64-pc-windows-gnu'
 INTEGRATED_CARGO_BUILD = (
     'build', '--bin', 'auth-lab', '--features', 'http-server,integrated-lab',
@@ -582,7 +584,7 @@ def _revoke_integrated_role(run_id):
 
 
 def cargo_checkout_identity(checkout_root=ROOT):
-    """Tạo danh tính ổn định theo đường dẫn checkout để tách cache giữa các worktree.
+    """Tạo ID riêng của worktree để phân biệt nguồn khi hai worktree dùng cùng bucket.
 
     Input
     Param: checkout_root — thư mục repository cần nhận diện.
@@ -595,21 +597,100 @@ def cargo_checkout_identity(checkout_root=ROOT):
     return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
 
 
-def shared_cargo_target_path(configured_root, checkout_root=ROOT):
-    """Chỉ nhận cache Windows đã duyệt và tạo target con riêng cho checkout hiện tại.
+def cargo_compatibility_identity(backend_root=ROOT / 'backend'):
+    """Tạo bucket ID ổn định theo project, manifest, lockfile, toolchain và target.
+
+    Input
+    Param: backend_root — thư mục backend có cấu hình Cargo được ghim.
+    Output: SHA-256 không phụ thuộc đường dẫn worktree để các run tuần tự dùng chung.
+    Errors: RuntimeError nếu thiếu compatibility input bắt buộc.
+    """
+    backend = Path(backend_root).resolve(strict=True)
+    inputs = [
+        backend / 'Cargo.toml', backend / 'Cargo.lock', backend / 'rust-toolchain.toml',
+        backend / '.cargo' / 'config.toml',
+    ]
+    inputs.extend(sorted((backend / 'crates').glob('*/Cargo.toml')))
+    if not inputs or any(not path.is_file() or path.is_symlink() for path in inputs):
+        raise RuntimeError('INTEGRATED_LAB_CARGO_COMPATIBILITY')
+    digest = hashlib.sha256()
+    digest.update(f'{CARGO_SHARED_CACHE_PROJECT}|{CARGO_SHARED_CACHE_LAYOUT}|{CARGO_TARGET}\0'.encode('utf-8'))
+    for path in inputs:
+        relative = path.relative_to(backend).as_posix().encode('utf-8')
+        contents = path.read_bytes()
+        digest.update(len(relative).to_bytes(8, 'big'))
+        digest.update(relative)
+        digest.update(len(contents).to_bytes(8, 'big'))
+        digest.update(contents)
+    return digest.hexdigest()
+
+
+def cargo_source_identity(backend_root=ROOT / 'backend'):
+    """Hash nguồn Cargo và contract compile-time, không đọc cache hoặc secret files.
+
+    Input
+    Param: backend_root — workspace chứa nguồn Rust và file compile-time được hỗ trợ.
+    Output: SHA-256 path tương đối/bytes của Cargo source và contract được include_str!.
+    """
+    backend = Path(backend_root).resolve(strict=True)
+    project_root = backend.parent
+    extensions = {'.rs', '.sql', '.json', '.toml', '.lock'}
+    excluded = {'.git', 'target', '.env', '.secrets', 'secrets'}
+    inputs = []
+    for directory, subdirectories, filenames in os.walk(backend):
+        retained_directories = []
+        for name in subdirectories:
+            if (name.casefold() in excluded
+                    or name.casefold().startswith(('.env', '.secret'))):
+                continue
+            if (Path(directory) / name).is_symlink():
+                raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE_REPARSE')
+            retained_directories.append(name)
+        subdirectories[:] = retained_directories
+        for name in filenames:
+            path = Path(directory) / name
+            if path.suffix.casefold() not in extensions:
+                continue
+            if path.is_symlink():
+                raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE_REPARSE')
+            if name.casefold().startswith(('.env', '.secret')):
+                continue
+            inputs.append((f'{backend.name}/{path.relative_to(backend).as_posix()}', path))
+    contract = project_root / 'contracts' / 'openapi' / 'auth.v1.json'
+    if contract.is_symlink():
+        raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE_REPARSE')
+    if contract.is_file():
+        inputs.append(('contracts/openapi/auth.v1.json', contract))
+    if not inputs:
+        raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE')
+    digest = hashlib.sha256()
+    digest.update(b'AIMS_CARGO_SOURCE_V1\0')
+    for name, path in sorted(inputs):
+        encoded = name.encode('utf-8')
+        contents = path.read_bytes()
+        digest.update(len(encoded).to_bytes(8, 'big'))
+        digest.update(encoded)
+        digest.update(len(contents).to_bytes(8, 'big'))
+        digest.update(contents)
+    return digest.hexdigest()
+
+
+def shared_cargo_target_path(configured_root, backend_root=ROOT / 'backend'):
+    """Chỉ nhận root đã duyệt và chọn bucket compatibility chung giữa các worktree.
 
     Input
     Param: configured_root — giá trị opt-in lấy từ biến môi trường của launcher.
-    Param: checkout_root — repository dùng làm danh tính độc lập của Cargo.
-    Output: đường dẫn target riêng của checkout hoặc None khi opt-in vắng mặt.
-    Errors: RuntimeError nếu máy không phải Windows hoặc đường dẫn không đúng allowlist.
+    Param: backend_root — workspace dùng để xác định toolchain/dependency compatibility.
+    Output: target bucket chung hoặc None khi opt-in vắng mặt.
+    Errors: RuntimeError nếu platform hoặc root không đúng allowlist.
     """
     if configured_root is None:
         return None
     if (os.name != 'nt'
             or PureWindowsPath(configured_root) != CARGO_SHARED_CACHE_ROOT):
         raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
-    return Path(str(CARGO_SHARED_CACHE_ROOT)) / cargo_checkout_identity(checkout_root)
+    bucket = f'{CARGO_TARGET}-{cargo_compatibility_identity(backend_root)}'
+    return Path(str(CARGO_SHARED_CACHE_ROOT)) / CARGO_SHARED_CACHE_PROJECT / bucket
 
 
 def assert_no_reparse_components(path):
@@ -635,18 +716,23 @@ def assert_no_reparse_components(path):
             raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_REPARSE')
 
 
-def prepare_shared_cargo_target(target_dir):
-    """Tạo duy nhất thư mục checkout nằm dưới cache allowlist sau khi kiểm tra reparse.
+def prepare_shared_cargo_target(target_dir, backend_root=ROOT / 'backend'):
+    """Tạo target bucket đã allowlist sau khi kiểm tra reparse trên từng thành phần.
 
     Input
-    Param: target_dir — target đã suy ra từ root cố định và SHA-256 checkout.
+    Param: target_dir — target đã suy ra từ root/project/toolchain/target đã ghim.
+    Param: backend_root — workspace dùng để xác minh bucket compatibility hiện hành.
     Output: thư mục target chia sẻ đã được kiểm tra trước và sau khi tạo.
     Errors: RuntimeError nếu target không thuộc namespace đã duyệt hoặc là reparse point.
     Side effects: tạo thư mục cache nếu thiếu; không xóa hay dọn nội dung cache.
     """
     target = Path(target_dir)
     cache_root = Path(str(CARGO_SHARED_CACHE_ROOT))
-    if target.parent != cache_root or not re.fullmatch(r'[0-9a-f]{64}', target.name):
+    expected = shared_cargo_target_path(str(CARGO_SHARED_CACHE_ROOT), backend_root)
+    bucket_pattern = re.escape(CARGO_TARGET) + r'-[0-9a-f]{64}'
+    if (target != expected or target.parent.parent != cache_root
+            or target.parent.name != CARGO_SHARED_CACHE_PROJECT
+            or not re.fullmatch(bucket_pattern, target.name)):
         raise RuntimeError('INTEGRATED_LAB_CARGO_CACHE_PATH')
     assert_no_reparse_components(target)
     target.mkdir(parents=True, exist_ok=True)
@@ -665,6 +751,21 @@ def cargo_lock_sha256(backend_root=ROOT / 'backend'):
     """
     with (Path(backend_root) / 'Cargo.lock').open('rb') as lockfile:
         return hashlib.file_digest(lockfile, 'sha256').hexdigest()
+
+
+def validate_cargo_source_identity(expected_lock_digest, expected_source_digest,
+                                   backend_root=ROOT / 'backend'):
+    """Từ chối dùng binary nếu Cargo.lock hoặc source workspace đổi sau build.
+
+    Input
+    Param: expected_lock_digest — SHA-256 lockfile đã ghi nhận khi build.
+    Param: expected_source_digest — source identity đã ghi nhận khi build.
+    Param: backend_root — workspace cần xác minh trước khi chạy executable.
+    Errors: RuntimeError nếu source hiện tại không còn khớp build đã kiểm chứng.
+    """
+    if (cargo_lock_sha256(backend_root) != expected_lock_digest
+            or cargo_source_identity(backend_root) != expected_source_digest):
+        raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE_CHANGED')
 
 
 def auth_lab_binary_path(target_dir):
@@ -710,7 +811,7 @@ def validate_auth_lab_binary(binary, target_dir, expected_digest):
 def integrated_build_environment(target_dir):
     """Dựng env Cargo có allowlist, không chuyển tiếp biến môi trường ambient.
 
-    Param: target_dir — cache Cargo riêng của session, nằm ngoài checkout.
+    Param: target_dir — target per-run hoặc bucket compatibility đã allowlist.
     Output: chỉ các path/config cần cho Rustup, Cargo, linker Windows và temp directory.
     """
     cargo_home = Path(os.environ.get('CARGO_HOME') or (Path.home() / '.cargo')).resolve()
@@ -825,7 +926,7 @@ def build_integrated_binary(target_dir):
     """Build auth-lab offline rồi trả path/hash khớp source lock và checkout hiện tại.
 
     Input
-    Param: target_dir — Cargo target của phiên hoặc cache riêng checkout đã duyệt.
+    Param: target_dir — Cargo target per-run hoặc bucket compatibility đã duyệt.
     Output: đường dẫn binary GNU và metadata build đã lọc, gồm hash executable/lockfile.
     Errors: lỗi cố định nếu compiler, linker, source lock hoặc binary không đạt.
     Side effects: ghi build output chỉ vào CARGO_TARGET_DIR đã chọn.
@@ -836,6 +937,8 @@ def build_integrated_binary(target_dir):
     if not cargo.is_file():
         raise RuntimeError('INTEGRATED_LAB_CARGO_TOOLCHAIN')
     lock_digest = cargo_lock_sha256()
+    source_identity = cargo_source_identity()
+    bucket_identity = cargo_compatibility_identity()
     result = subprocess.run(
         [str(cargo), *INTEGRATED_CARGO_BUILD],
         cwd=ROOT / 'backend', env=environment,
@@ -844,13 +947,14 @@ def build_integrated_binary(target_dir):
     )
     if result.returncode:
         raise RuntimeError('INTEGRATED_LAB_BACKEND_BUILD')
-    if cargo_lock_sha256() != lock_digest:
-        raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE_CHANGED')
+    validate_cargo_source_identity(lock_digest, source_identity)
     target = Path(environment['CARGO_TARGET_DIR'])
     binary = auth_lab_binary_path(target)
     binary_digest = auth_lab_binary_sha256(target)
     identity = {
-        'checkoutId': cargo_checkout_identity(ROOT),
+        'cargoCheckoutId': cargo_checkout_identity(ROOT),
+        'cargoCacheBucketId': bucket_identity,
+        'cargoSourceSha256': source_identity,
         'cargoLockSha256': lock_digest,
         'cargoTarget': CARGO_TARGET,
         'binaryPath': binary.relative_to(target).as_posix(),
@@ -860,15 +964,17 @@ def build_integrated_binary(target_dir):
 
 
 def integrated_build_target():
-    """Chọn target mặc định cũ hoặc target chia sẻ đã cô lập theo checkout.
+    """Chọn target mặc định cũ hoặc bucket compatibility chung giữa các worktree.
 
     Output: Cargo target ngoài source tree; target chia sẻ không thuộc cleanup của run.
     Side effects: chỉ tạo thư mục cache khi opt-in hợp lệ được bật.
     """
-    shared_target = shared_cargo_target_path(os.environ.get(CARGO_SHARED_CACHE_ENV), ROOT)
+    shared_target = shared_cargo_target_path(
+        os.environ.get(CARGO_SHARED_CACHE_ENV), ROOT / 'backend',
+    )
     if shared_target is not None:
         # Cache bền vững nằm ngoài custody của database run và không bao giờ bị xóa tại đây.
-        return prepare_shared_cargo_target(shared_target)
+        return prepare_shared_cargo_target(shared_target, ROOT / 'backend')
     session_id = os.environ.get('AO_SESSION_ID', 'local')
     if not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', session_id):
         session_id = 'local'
@@ -2166,8 +2272,9 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     'denialSmoke': denial_smoke,
                 }
                 print('INTEGRATED_LAB_STAGE_BACKEND_START', flush=True)
-                if cargo_lock_sha256() != build_identity['cargoLockSha256']:
-                    raise RuntimeError('INTEGRATED_LAB_CARGO_SOURCE_CHANGED')
+                validate_cargo_source_identity(
+                    build_identity['cargoLockSha256'], build_identity['cargoSourceSha256'],
+                )
                 validate_auth_lab_binary(binary, target_dir, build_identity['binarySha256'])
                 role_attestation = {}
                 denial_acl_attestation = {} if denial_smoke else None

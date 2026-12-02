@@ -79,18 +79,106 @@ class RepositoryProbeTests(unittest.TestCase):
 class CargoCachePolicyTests(unittest.TestCase):
     """Kiểm tra chính sách target Cargo bằng path và file tạm, không gọi tool ngoài."""
 
-    def test_shared_cache_is_fixed_checkout_scoped_and_opt_in(self):
-        """Chỉ chấp nhận root allowlist và tạo namespace khác cho checkout khác."""
-        first = runner.shared_cargo_target_path('C:/ao-cargo-target', runner.ROOT)
-        self.assertEqual(first.parent, Path(r'C:\ao-cargo-target'))
-        self.assertEqual(first.name, runner.cargo_checkout_identity(runner.ROOT))
-        self.assertIsNone(runner.shared_cargo_target_path(None, runner.ROOT))
-        self.assertNotEqual(first, runner.shared_cargo_target_path('C:/ao-cargo-target', Path(tempfile.gettempdir())))
-        self.assertEqual(runner.cargo_target_directory(Path('run'), None), Path('run') / 'target')
-        self.assertEqual(runner.cargo_target_directory(Path('run'), first), first)
-        for invalid in ('C:/other-cache', 'C:/ao-cargo-target/../ao-cargo-target', r'\\server\share\cache', ''):
-            with self.subTest(invalid=invalid), self.assertRaises(ProbeError):
-                runner.shared_cargo_target_path(invalid, runner.ROOT)
+    @staticmethod
+    def _write_backend(worktree, rust_source):
+        """Tạo workspace Cargo hai-root thuần trong temp để kiểm tra bucket ổn định."""
+        backend = worktree / 'backend'
+        files = {
+            'Cargo.toml': b'[workspace]\nmembers = ["crates/domain"]\n',
+            'Cargo.lock': b'version = 4\n',
+            'rust-toolchain.toml': b'[toolchain]\nchannel = "1.99.1"\n',
+            '.cargo/config.toml': b'[build]\ntarget = "x86_64-pc-windows-gnu"\n',
+            'crates/domain/Cargo.toml': b'[package]\nname = "domain"\nversion = "0.1.0"\n',
+            'crates/domain/src/lib.rs': rust_source.encode('utf-8'),
+        }
+        for relative, contents in files.items():
+            path = backend / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+        contract = worktree / 'contracts' / 'openapi' / 'auth.v1.json'
+        contract.parent.mkdir(parents=True, exist_ok=True)
+        contract.write_bytes(b'{"schema":1}\n')
+        return backend
+
+    def test_shared_cache_bucket_is_stable_across_compatible_worktrees(self):
+        """Worktrees compatibles partagent bucket; identité checkout/source reste distincte."""
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            first_root = base / 'worktree-a'
+            second_root = base / 'worktree-b'
+            first_backend = self._write_backend(first_root, 'pub fn source() -> u8 { 1 }\n')
+            second_backend = self._write_backend(second_root, 'pub fn source() -> u8 { 1 }\n')
+            first = runner.shared_cargo_target_path('C:/ao-cargo-target', first_backend)
+            second = runner.shared_cargo_target_path('C:\\ao-cargo-target', second_backend)
+            self.assertEqual(first, second)
+            self.assertEqual(first.parent, Path(r'C:\ao-cargo-target') / runner.CARGO_SHARED_CACHE_PROJECT)
+            self.assertEqual(
+                first.name,
+                f'{runner.TARGET}-{runner.cargo_compatibility_identity(first_backend)}',
+            )
+            self.assertNotEqual(
+                runner.cargo_checkout_identity(first_root),
+                runner.cargo_checkout_identity(second_root),
+            )
+            self.assertEqual(
+                runner.cargo_source_identity(first_backend),
+                runner.cargo_source_identity(second_backend),
+            )
+            (second_backend / 'crates/domain/src/lib.rs').write_text(
+                'pub fn source() -> u8 { 2 }\n', encoding='utf-8',
+            )
+            self.assertNotEqual(
+                runner.cargo_source_identity(first_backend),
+                runner.cargo_source_identity(second_backend),
+            )
+            self.assertEqual(
+                runner.cargo_compatibility_identity(first_backend),
+                runner.cargo_compatibility_identity(second_backend),
+            )
+            self.assertIsNone(runner.shared_cargo_target_path(None, first_backend))
+            self.assertEqual(runner.cargo_target_directory(Path('run'), None), Path('run') / 'target')
+            self.assertEqual(runner.cargo_target_directory(Path('run'), first), first)
+            invalid_target = base / 'arbitrary-target'
+            with self.assertRaisesRegex(ProbeError, 'SHARED_CARGO_CACHE_PATH'):
+                runner.prepare_shared_cargo_target(invalid_target, first_backend)
+            for invalid in ('C:/other-cache', 'C:/ao-cargo-target/../ao-cargo-target', r'\\server\share\cache', ''):
+                with self.subTest(invalid=invalid), self.assertRaises(ProbeError):
+                    runner.shared_cargo_target_path(invalid, first_backend)
+
+    def test_shared_cache_bucket_changes_when_compatibility_inputs_change(self):
+        """Lockfile/toolchain thay đổi thì target chuyển sang bucket compatibility mới."""
+        with tempfile.TemporaryDirectory() as temporary:
+            backend = self._write_backend(Path(temporary) / 'worktree', 'pub fn source() -> u8 { 1 }\n')
+            first = runner.cargo_compatibility_identity(backend)
+            (backend / 'Cargo.lock').write_bytes(b'version = 4\n# compatible graph changed\n')
+            after_lock_change = runner.cargo_compatibility_identity(backend)
+            self.assertNotEqual(first, after_lock_change)
+            (backend / 'rust-toolchain.toml').write_bytes(b'[toolchain]\nchannel = "2.0.0"\n')
+            self.assertNotEqual(after_lock_change, runner.cargo_compatibility_identity(backend))
+
+    def test_source_change_after_build_blocks_probe_spawn(self):
+        """Source identity phải khớp receipt đến sát thời điểm spawn binary."""
+        with tempfile.TemporaryDirectory() as temporary:
+            backend = self._write_backend(Path(temporary) / 'worktree', 'pub fn source() -> u8 { 1 }\n')
+            lock_digest = runner.cargo_lock_sha256(backend)
+            source_digest = runner.cargo_source_identity(backend)
+            runner.validate_cargo_source_identity(lock_digest, source_digest, backend)
+            source = backend / 'crates/domain/src/lib.rs'
+            source.write_text('pub fn source() -> u8 { 2 }\n', encoding='utf-8')
+            with self.assertRaisesRegex(ProbeError, 'PROBE_CARGO_SOURCE_CHANGED'):
+                runner.validate_cargo_source_identity(lock_digest, source_digest, backend)
+
+    def test_embedded_contract_change_after_build_blocks_probe_spawn(self):
+        """Contract ngoài backend được hash vì auth source nhúng file bằng include_str!."""
+        with tempfile.TemporaryDirectory() as temporary:
+            worktree = Path(temporary) / 'worktree'
+            backend = self._write_backend(worktree, 'pub fn source() -> u8 { 1 }\n')
+            lock_digest = runner.cargo_lock_sha256(backend)
+            source_digest = runner.cargo_source_identity(backend)
+            contract = worktree / 'contracts' / 'openapi' / 'auth.v1.json'
+            contract.write_bytes(b'{"schema":2}\n')
+            with self.assertRaisesRegex(ProbeError, 'PROBE_CARGO_SOURCE_CHANGED'):
+                runner.validate_cargo_source_identity(lock_digest, source_digest, backend)
 
     def test_build_environment_is_allowlisted_and_uses_one_job(self):
         """Child environment giữ đủ toolchain nhưng không nhận biến parent tự do."""

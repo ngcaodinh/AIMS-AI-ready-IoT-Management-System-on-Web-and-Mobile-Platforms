@@ -42,25 +42,57 @@ impl TemplatePublishStorageStage {
  * # Output
  * ApplicationError đã lọc theo quy tắc hiện hành để transaction rollback như cũ.
  *
- * Side effects: bản debug chỉ ghi nhãn stage cố định vào stderr; bản release không ghi.
+ * Side effects: bản debug chỉ ghi stage cố định; riêng capability insert có thể kèm SQLSTATE/class allowlist vào stderr; bản release không ghi.
  */
 fn map_template_publish_storage_error(
     stage: TemplatePublishStorageStage,
     error: sqlx::Error,
 ) -> ApplicationError {
+    #[cfg(debug_assertions)]
+    let capability_sqlstate = if matches!(stage, TemplatePublishStorageStage::CapabilityInsert) {
+        Some(safe_template_publish_sqlstate(&error))
+    } else {
+        None
+    };
     let mapped = storage_error(error);
     #[cfg(debug_assertions)]
     if matches!(
         &mapped,
         ApplicationError::Unavailable | ApplicationError::CommitUnknown
     ) {
-        eprintln!("TEMPLATE_PUBLISH_DIAGNOSTIC|{}", stage.label());
+        if let Some((sqlstate, class)) = capability_sqlstate {
+            eprintln!(
+                "TEMPLATE_PUBLISH_DIAGNOSTIC|{}|SQLSTATE={}|CLASS={}",
+                stage.label(), sqlstate, class,
+            );
+        } else {
+            eprintln!("TEMPLATE_PUBLISH_DIAGNOSTIC|{}", stage.label());
+        }
     }
 
     #[cfg(not(debug_assertions))]
     let _ = stage;
 
     mapped
+}
+
+#[cfg(debug_assertions)]
+fn safe_template_publish_sqlstate(error: &sqlx::Error) -> (&'static str, &'static str) {
+    let Some(code) = error.as_database_error().and_then(|database| database.code()) else {
+        return ("UNKNOWN", "UNKNOWN");
+    };
+    match code.as_ref() {
+        "23502" => ("23502", "23"),
+        "23503" => ("23503", "23"),
+        "23505" => ("23505", "23"),
+        "23514" => ("23514", "23"),
+        "40001" => ("40001", "40"),
+        "40P01" => ("40P01", "40"),
+        "25P02" => ("25P02", "25"),
+        "42501" => ("42501", "42"),
+        "P0001" => ("P0001", "P0"),
+        _ => ("UNKNOWN", "UNKNOWN"),
+    }
 }
 
 impl PgUnitOfWork {

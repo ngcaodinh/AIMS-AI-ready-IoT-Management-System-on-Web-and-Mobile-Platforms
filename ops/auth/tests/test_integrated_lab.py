@@ -16,6 +16,55 @@ import run_integrated_lab as integrated
 import run_local as launcher
 
 
+class IntegratedTemplatePublishDiagnosticTests(unittest.TestCase):
+    """Only expose fixed publish stages and explicitly recognized SQLSTATE classes."""
+
+    def test_accepts_legacy_stage_only_receipt(self):
+        self.assertEqual(
+            integrated._parse_template_publish_diagnostic(
+                'TEMPLATE_PUBLISH_DIAGNOSTIC|CAPABILITY_INSERT',
+            ),
+            'CAPABILITY_INSERT',
+        )
+
+    def test_accepts_allowlisted_capability_sqlstate_and_class(self):
+        receipt = 'CAPABILITY_INSERT|SQLSTATE=23514|CLASS=23'
+        self.assertEqual(
+            integrated._parse_template_publish_diagnostic(
+                'TEMPLATE_PUBLISH_DIAGNOSTIC|' + receipt,
+            ),
+            receipt,
+        )
+
+    def test_accepts_unknown_when_sqlstate_is_missing_or_unrecognized(self):
+        receipt = 'CAPABILITY_INSERT|SQLSTATE=UNKNOWN|CLASS=UNKNOWN'
+        self.assertEqual(
+            integrated._parse_template_publish_diagnostic(
+                'TEMPLATE_PUBLISH_DIAGNOSTIC|' + receipt,
+            ),
+            receipt,
+        )
+
+    def test_rejects_unlisted_codes_and_mismatched_classes(self):
+        for receipt in (
+            'CAPABILITY_INSERT|SQLSTATE=23514|CLASS=42',
+            'CAPABILITY_INSERT|SQLSTATE=23514|CLASS=23|DETAIL=hidden',
+            'CAPABILITY_INSERT|SQLSTATE=99999|CLASS=99',
+        ):
+            with self.subTest(receipt=receipt):
+                self.assertIsNone(integrated._parse_template_publish_diagnostic(
+                    'TEMPLATE_PUBLISH_DIAGNOSTIC|' + receipt,
+                ))
+
+    def test_sqlstate_is_rejected_for_other_stages_and_multiline_output(self):
+        self.assertIsNone(integrated._parse_template_publish_diagnostic(
+            'TEMPLATE_PUBLISH_DIAGNOSTIC|DEFINITION_INSERT|SQLSTATE=23514|CLASS=23',
+        ))
+        self.assertIsNone(integrated._parse_template_publish_diagnostic(
+            'TEMPLATE_PUBLISH_DIAGNOSTIC|CAPABILITY_INSERT\nraw error',
+        ))
+
+
 class IntegratedAclTests(unittest.TestCase):
     """Giữ role opt-in theo cột và buộc catalog readback khớp allowlist."""
 

@@ -34,6 +34,11 @@ TEMPLATE_PUBLISH_DIAGNOSTIC_STAGES = frozenset((
     'ENUM_INSERT', 'CAPABILITY_INSERT', 'ROOT_CAS', 'SNAPSHOT_READ',
     'SNAPSHOT_VERIFY', 'SNAPSHOT_COMPARE', 'AUDIT', 'COMMIT',
 ))
+TEMPLATE_PUBLISH_DIAGNOSTIC_SQLSTATE_CLASSES = {
+    '23502': '23', '23503': '23', '23505': '23', '23514': '23',
+    '40001': '40', '40P01': '40', '25P02': '25', '42501': '42',
+    'P0001': 'P0',
+}
 MAX_TEMPLATE_PUBLISH_DIAGNOSTIC_CHARS = 4096
 RUN_LABEL = 'com.iot.integrated-lab-run'
 CONTAINER_PREFIX = 'iot-integrated-lab-'
@@ -1220,11 +1225,11 @@ def _template_acceptance_failure_marker(error):
 
 
 def _parse_template_publish_diagnostic(stderr):
-    """Chỉ nhận một stage publish đã allowlist; không phản chiếu stderr thô hoặc SQLSTATE.
+    """Chỉ nhận stage và SQLSTATE/class allowlist; không phản chiếu stderr thô.
 
     Input
     Param: stderr — chuỗi giới hạn đọc từ pipe của child sau khi backend đã dừng.
-    Output: nhãn stage tĩnh hoặc None nếu output không khớp schema tóm tắt.
+    Output: marker stage tĩnh, có thể kèm SQLSTATE/class CAPABILITY_INSERT, hoặc None.
     """
     if type(stderr) is not str:
         return None
@@ -1233,8 +1238,21 @@ def _parse_template_publish_diagnostic(stderr):
     lines = stderr.splitlines()
     if len(lines) != 1 or not lines[0].startswith(TEMPLATE_PUBLISH_DIAGNOSTIC_PREFIX):
         return None
-    stage = lines[0][len(TEMPLATE_PUBLISH_DIAGNOSTIC_PREFIX):]
-    return stage if stage in TEMPLATE_PUBLISH_DIAGNOSTIC_STAGES else None
+    payload = lines[0][len(TEMPLATE_PUBLISH_DIAGNOSTIC_PREFIX):]
+    if payload in TEMPLATE_PUBLISH_DIAGNOSTIC_STAGES:
+        return payload
+    match = re.fullmatch(
+        r'CAPABILITY_INSERT\|SQLSTATE=([A-Z0-9]{5}|UNKNOWN)\|CLASS=([A-Z0-9]{2}|UNKNOWN)',
+        payload,
+    )
+    if match is None:
+        return None
+    sqlstate, sqlstate_class = match.groups()
+    if sqlstate == 'UNKNOWN':
+        return payload if sqlstate_class == 'UNKNOWN' else None
+    if TEMPLATE_PUBLISH_DIAGNOSTIC_SQLSTATE_CLASSES.get(sqlstate) != sqlstate_class:
+        return None
+    return payload
 
 
 def ensure_picker_ports_available(api_port):

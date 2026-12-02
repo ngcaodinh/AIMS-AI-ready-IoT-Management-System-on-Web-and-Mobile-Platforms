@@ -788,7 +788,9 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
         )?;
         let revision = observe_template_publish_result(
             TemplatePublishFailureStage::Admission,
-            before.next_revision(expected_revision, TemplateMutation::Publish),
+            before
+                .next_revision(expected_revision, TemplateMutation::Publish)
+                .map_err(ApplicationError::from),
         )?;
         observe_template_publish_result(
             TemplatePublishFailureStage::Admission,

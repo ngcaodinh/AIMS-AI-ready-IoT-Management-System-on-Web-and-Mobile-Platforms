@@ -112,18 +112,27 @@ COLUMN_PRIVILEGES = {
     },
     'template_versions': {
         'SELECT': _columns('workspace_id', 'template_version_id', 'template_id', 'version_number',
-                           'name', 'model', 'published_at', 'published_by_user_id', 'content_digest'),
+                           'name', 'model', 'published_at', 'published_by_user_id', 'content_digest',
+                           'source_revision'),
+        'INSERT': _columns('workspace_id', 'template_version_id', 'template_id', 'version_number',
+                           'name', 'model', 'published_at', 'published_by_user_id', 'content_digest',
+                           'source_revision'),
     },
     'datastream_definitions': {
         'SELECT': _columns('workspace_id', 'template_version_id', 'stream_key', 'display_name',
                            'data_type', 'direction', 'channel_kind', 'unit', 'min_value', 'max_value',
                            'string_max_length', 'default_value'),
+        'INSERT': _columns('workspace_id', 'template_version_id', 'stream_key', 'display_name',
+                           'data_type', 'direction', 'channel_kind', 'unit', 'min_value', 'max_value',
+                           'string_max_length', 'default_value'),
     },
     'datastream_enum_values': {
         'SELECT': _columns('workspace_id', 'template_version_id', 'stream_key', 'enum_value'),
+        'INSERT': _columns('workspace_id', 'template_version_id', 'stream_key', 'enum_value'),
     },
     'datastream_capabilities': {
         'SELECT': _columns('workspace_id', 'template_version_id', 'stream_key', 'command_type', 'safe_value'),
+        'INSERT': _columns('workspace_id', 'template_version_id', 'stream_key', 'command_type', 'safe_value'),
     },
     'devices': {
         'SELECT': _columns('workspace_id', 'device_id', 'owner_user_id', 'template_version_id',

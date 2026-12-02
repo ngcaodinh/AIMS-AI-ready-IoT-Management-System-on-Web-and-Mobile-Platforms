@@ -95,6 +95,51 @@
       ],
       "additionalProperties": false
     },
+    "DevicePresenceSnapshotV2Draft": {
+      "type": "object",
+      "description": "Draft authorized snapshot projection with clock evidence from the current admitted session. The WebSocket root continues to select the v1 transition envelope.",
+      "x-schema-version": 2,
+      "x-contract-status": "DRAFT_G1",
+      "properties": {
+        "workspaceId": {
+          "$ref": "#/$defs/DevicePresenceSnapshot/properties/workspaceId"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/DevicePresenceSnapshot/properties/deviceId"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/DevicePresenceSnapshot/properties/lifecycle"
+        },
+        "connectivity": {
+          "$ref": "#/$defs/DevicePresenceSnapshot/properties/connectivity"
+        },
+        "lastSeen": {
+          "$ref": "#/$defs/DevicePresenceSnapshot/properties/lastSeen"
+        },
+        "presenceVersion": {
+          "$ref": "#/$defs/DevicePresenceSnapshot/properties/presenceVersion"
+        },
+        "snapshotTime": {
+          "$ref": "#/$defs/DevicePresenceSnapshot/properties/snapshotTime"
+        },
+        "clockStatus": {
+          "description": "Opaque status from authenticated current evidence, or null when absent or superseded. The firmware and telemetry owners still need to approve the enum.",
+          "type": ["string", "null"],
+          "minLength": 1
+        }
+      },
+      "required": [
+        "workspaceId",
+        "deviceId",
+        "lifecycle",
+        "connectivity",
+        "lastSeen",
+        "presenceVersion",
+        "snapshotTime",
+        "clockStatus"
+      ],
+      "additionalProperties": false
+    },
     "WsDevicePresenceChangedData": {
       "type": "object",
       "properties": {

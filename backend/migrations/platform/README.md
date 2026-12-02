@@ -6,8 +6,8 @@
 
 | Artifact | Cách dùng |
 | --- | --- |
-| [../platform.sql](../platform.sql) | Một file psql đầy đủ20 migration, target guard, ledger/checksum và transaction từng version |
-| `0001_identity.sql`…`0020_auth_ios_client.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
+| [../platform.sql](../platform.sql) | Một file psql đầy đủ 25 migration, target guard, ledger/checksum và transaction từng version |
+| `0001_identity.sql`…`0026_template_publication_guard.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
 | [schema.sql](schema.sql) | Schema-only snapshot có mục đích tiếng Việt trước từng bảng và công dụng từng cột; không chứa row/credential hoặc ledger history; chỉ dựng DB trống thay cho numbered migration |
 | [manifest.json](manifest.json) |91 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ87 relation catalog và4 bảng enum/capability chuẩn hóa |
 
@@ -33,7 +33,33 @@ python -B -m unittest discover -s backend/tests/database -p 'test_*.py' -v
 
 `verify` chạy constraint/permission tests, năm race hai connection thật, checksum drift, migration fault rollback, dựng sạch và restore metadata/ACL/functions/views/comments trong transaction rollback trên **chính DB này**. Không tạo DB test/restore mới. Clean/restore tạm khóa schema, chỉ chạy trên DB trống khi chưa mở traffic. Sau kiểm, schema/ledger gốc và trạng thái không có dữ liệu ứng dụng được đối chiếu lại.
 
-Để áp file tổng hợp đã có, sao chép nguyên file UTF-8 vào container rồi dùng psql:
+### Owner riêng của seal template (DB-08)
+
+Trước khi áp 0026 hoặc restore snapshot, quản trị viên cluster đã được ủy quyền phải chuẩn bị
+`iot_template_guard_owner` trên đúng đích. Hai bootstrap lab nạp cùng
+[`template_guard_role.sql`](../lab/template_guard_role.sql) sau khi tạo database và
+`iot_migrator`. Với đích ngoài lab, quản trị viên được ủy quyền phải thiết lập cùng
+hợp đồng role trước khi runner thực thi. Owner là `NOLOGIN NOINHERIT NOSUPERUSER
+NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`, không thuộc role khác.
+Chỉ `iot_migrator` được cấp membership `SET TRUE, INHERIT FALSE, ADMIN FALSE`.
+
+Trên lab, bootstrap lấy cùng khóa transaction độc quyền `(17001, 1)` với runner
+trước khi kiểm tra role và giữ khóa đến hết xác thực. Bootstrap kết thúc transaction
+trước khi runner bắt đầu áp migration. Trên lab dùng một lần đã áp đến 0025 và
+chưa có guard owner, chạy `python ops/database/verify_platform.py verify-template-guard-bootstrap`
+để kiểm hai phiên quản trị đồng thời. Lệnh giữ lại owner vừa tạo để có thể áp 0026 tiếp.
+
+Migration giữ ACL ứng dụng và chỉ gắn guard riêng vào ba bảng child của template.
+Owner có `USAGE` trên `public` và `SELECT` trên bốn cột định danh/marker của
+`public.template_versions`. Quyền `CREATE` chỉ tồn tại trong transaction chuyển
+ownership. Verifier kiểm owner, ACL, binding và đường SET/EXECUTE trên DDL đã áp,
+dựng sạch và snapshot restore, đồng thời kiểm luồng INSERT dưới phiên runtime hạn chế.
+Trước khi ghi ledger, 0026 kiểm owner chỉ đọc được đúng bốn cột, kể cả quyền
+nhận qua `PUBLIC`. Trên lab dùng một lần đã áp tới 0025 và đã bootstrap owner,
+chạy `python ops/database/verify_platform.py verify-template-guard-upgrade-drift`
+để thử quyền SELECT ngoài allowlist qua `PUBLIC` và xác nhận schema, ledger rollback.
+
+Để áp file tổng hợp đã có, chuẩn bị owner trước, rồi sao chép nguyên file UTF-8 vào container và dùng psql:
 
 ```powershell
 docker cp backend/migrations/platform.sql iot-postgres17-database:/tmp/iot-platform.sql
@@ -41,6 +67,28 @@ docker exec iot-postgres17-database psql -X -w -v ON_ERROR_STOP=1 -h /tmp -U iot
 ```
 
 Nếu database có role inspection đã duyệt `iot_dbeaver_reader`, dùng `python -B ops/database/verify_platform.py apply` để áp migration và làm mới quyền đọc theo cột. Nếu đã dùng lệnh psql ở trên, chạy lại bước `apply` trên lab trống đủ điều kiện. Runner xác minh role và checksum rồi áp lại policy inspection để `SELECT * FROM public.template_versions` có quyền đọc `source_revision` từ migration 0025.
+
+Để restore `schema.sql` vào database trống đã chuẩn bị owner (và role inspection
+nếu dump chứa ACL đó), chạy psql với một transaction và dừng ngay khi có lỗi.
+Đoạn chuyển owner ở cuối snapshot phải nằm trong cùng transaction với phần tạo
+object và trigger. Trước commit, snapshot xác minh ACL EXECUTE chỉ thuộc owner
+và owner có SELECT hiệu lực trên đúng bốn cột của `template_versions`. Restore sẽ
+rollback nếu default ACL của migrator để lại EXECUTE cho role khác hoặc cấp
+SELECT trên toàn bảng cho PUBLIC.
+
+```powershell
+docker cp backend/migrations/platform/schema.sql iot-postgres17-database:/tmp/iot-platform-schema.sql
+docker exec iot-postgres17-database psql -X -w --single-transaction -v ON_ERROR_STOP=1 -h /tmp -U iot_migrator -d iot_platform_lab -f /tmp/iot-platform-schema.sql
+```
+
+Chế độ `verify` kiểm drift ACL của hàm. Trên lab dùng một lần, đã bootstrap và
+có catalog rỗng, chạy
+`python -B ops/database/verify_platform.py verify-snapshot-parent-acl-drift` để kiểm default PUBLIC SELECT trên PostgreSQL
+thật. Khởi tạo role inspection nếu snapshot chứa ACL của role đó.
+
+Lỗi preflight hoặc lỗi trong transaction phải giữ nguyên schema và ledger. Nếu đã
+commit, dùng migration sửa tiến đã được review. Chỉ dọn role sau khi xác minh role
+không còn dependency.
 
 Lệnh mở DB để quản lý:
 

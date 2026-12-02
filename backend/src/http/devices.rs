@@ -8,8 +8,8 @@ use super::{
 use axum::{
     Router,
     extract::{Query, Request, State, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode},
-    response::Response,
+    http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use chrono::{DateTime, Utc};
@@ -313,28 +313,37 @@ async fn recover(
  *
  * # Output
  * Device DTO FEAT-007 cùng template snapshot đúng pin và `snapshotAt`; không có telemetry riêng.
+ * Mọi response của route dùng `Cache-Control: private, no-store`, kể cả lỗi JSON.
  *
  * # Errors
  * Missing, foreign hoặc không được assign đều dùng `RESOURCE_NOT_FOUND`.
  */
-async fn detail(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-    request: Request,
-) -> Result<Response, HttpError> {
-    let scope = scope(&state, &headers, false).await?;
-    let raw_id = request.uri().path().rsplit('/').next().unwrap_or_default();
-    let id = decode_path_segment(raw_id)?;
-    let device_id = exact_uuid(&id, "/id", 400)?;
-    let detail = state
-        .devices
-        .detail(&scope.proof, scope.workspace_id, device_id)
-        .await
-        .map_err(api_error)?;
-    Ok(json_response(
-        StatusCode::OK,
-        DeviceDetailDto::from_record(&detail.device, &detail.template, detail.snapshot_at)?,
-    ))
+async fn detail(State(state): State<HttpState>, headers: HeaderMap, request: Request) -> Response {
+    let result: Result<Response, HttpError> = async {
+        let scope = scope(&state, &headers, false).await?;
+        let raw_id = request.uri().path().rsplit('/').next().unwrap_or_default();
+        let id = decode_path_segment(raw_id)?;
+        let device_id = exact_uuid(&id, "/id", 400)?;
+        let detail = state
+            .devices
+            .detail(&scope.proof, scope.workspace_id, device_id)
+            .await
+            .map_err(api_error)?;
+        Ok(json_response(
+            StatusCode::OK,
+            DeviceDetailDto::from_record(&detail.device, &detail.template, detail.snapshot_at)?,
+        ))
+    }
+    .await;
+    let mut response = match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    };
+    // Gắn policy tại route boundary sau serialization để lỗi auth, scope và validation không bị lưu cache.
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
 }
 
 fn decode_path_segment(value: &str) -> Result<String, HttpError> {

@@ -34,7 +34,7 @@
       "response": {
         "status": 200,
         "headers": {
-          "Cache-Control": "no-store"
+          "Cache-Control": "private, no-store"
         },
         "body": {
           "id": "00000000-0000-4000-8000-000000000006",
@@ -131,7 +131,7 @@
       "response": {
         "status": 200,
         "headers": {
-          "Cache-Control": "no-store"
+          "Cache-Control": "private, no-store"
         },
         "body": {
           "id": "00000000-0000-4000-8000-000000000006",
@@ -226,7 +226,7 @@
       "response": {
         "status": 404,
         "headers": {
-          "Cache-Control": "no-store"
+          "Cache-Control": "private, no-store"
         },
         "body": {
           "error": {
@@ -259,7 +259,7 @@
       "response": {
         "status": 404,
         "headers": {
-          "Cache-Control": "no-store"
+          "Cache-Control": "private, no-store"
         },
         "body": {
           "error": {
@@ -292,7 +292,7 @@
       "response": {
         "status": 404,
         "headers": {
-          "Cache-Control": "no-store"
+          "Cache-Control": "private, no-store"
         },
         "body": {
           "error": {
@@ -322,7 +322,7 @@
       "response": {
         "status": 400,
         "headers": {
-          "Cache-Control": "no-store"
+          "Cache-Control": "private, no-store"
         },
         "body": {
           "error": {
@@ -354,7 +354,7 @@
       "response": {
         "status": 400,
         "headers": {
-          "Cache-Control": "no-store"
+          "Cache-Control": "private, no-store"
         },
         "body": {
           "error": {

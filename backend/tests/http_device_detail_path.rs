@@ -37,6 +37,21 @@ struct TestInput {
     template_version_id: Uuid,
 }
 
+/**
+ * Gửi GET detail qua router lab và giữ cờ header chính xác cùng JSON để kiểm tra mọi nhánh response.
+ *
+ * # Input
+ * Param: router — router tích hợp đang dùng cùng database fixture.
+ * Param: path — đường dẫn detail, gồm cả UUID hợp lệ hoặc segment lỗi.
+ * Param: token — session tùy chọn để kiểm tra thứ tự xác thực.
+ * Param: workspace_id — selector workspace tùy chọn để kiểm tra admission.
+ *
+ * # Output
+ * Status, cờ `private, no-store`, cờ content type JSON và body đã parse.
+ *
+ * # Errors
+ * Request không thể chạy hoặc response không phải JSON làm bài kiểm thử thất bại.
+ */
 async fn call(
     router: &Router,
     path: &str,
@@ -55,10 +70,10 @@ async fn call(
         .oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap();
-    let no_store = response
+    let private_no_store = response
         .headers()
         .get("cache-control")
-        .is_some_and(|value| value == "no-store");
+        .is_some_and(|value| value == "private, no-store");
     let json_content_type = response
         .headers()
         .get("content-type")
@@ -67,13 +82,14 @@ async fn call(
     let status = response.status();
     let body = to_bytes(response.into_body(), 65_536).await.unwrap();
     let value = serde_json::from_slice(&body).expect("device detail JSON response");
-    (status, no_store, json_content_type, value)
+    (status, private_no_store, json_content_type, value)
 }
 
 /**
- * Real PostgreSQL HTTP regression for device path decoding and admission order.
+ * Kiểm tra bằng PostgreSQL thật thứ tự auth/scope, giải mã path và cache policy trên mọi JSON response.
  *
- * Requires the supported disposable integrated-lab DB bridge; the runner supplies one JSON line on stdin.
+ * # Side effects
+ * Đọc cấu hình fixture từ stdin và kết nối bridge PostgreSQL disposable do integrated-lab sở hữu.
  */
 #[tokio::test]
 #[ignore = "requires the run-owned disposable PostgreSQL bridge and fixture on stdin"]

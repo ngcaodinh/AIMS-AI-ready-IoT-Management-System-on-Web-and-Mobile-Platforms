@@ -124,8 +124,8 @@ class DeviceDetailContractTests(unittest.TestCase):
             if isinstance(operation, dict) and "operationId" in operation
         }
 
-    def test_fixture_responses_match_get_schema_and_no_store(self):
-        """M?i golden response kh?p status, schema, workspace header v? no-store."""
+    def test_fixture_responses_match_get_schema_and_private_no_store(self):
+        """Mỗi golden response khớp status, schema, workspace header và `private, no-store`."""
         self.assertEqual(self.fixture["contractVersion"], self.openapi["info"]["version"])
         self.assertEqual(set(self.operations), {"getDeviceDetail"})
         for case in self.scenarios.values():
@@ -142,8 +142,13 @@ class DeviceDetailContractTests(unittest.TestCase):
                 if "$ref" in schema:
                     schema_path, schema = resolve_reference(schema_path, schema["$ref"])
                 self.assertTrue(matches_schema(case["response"]["body"], schema, schema_path))
-                self.assertEqual(response["headers"]["Cache-Control"]["schema"]["const"], "no-store")
-                self.assertEqual(case["response"]["headers"]["Cache-Control"], "no-store")
+                self.assertEqual(
+                    response["headers"]["Cache-Control"]["schema"]["const"],
+                    "private, no-store",
+                )
+                self.assertEqual(
+                    case["response"]["headers"]["Cache-Control"], "private, no-store",
+                )
                 if case["response"]["status"] >= 400:
                     code = case["response"]["body"]["error"]["code"]
                     self.assertIn(code, operation["x-error-codes"][status])
@@ -232,8 +237,8 @@ class DeviceDetailContractTests(unittest.TestCase):
         self.assertEqual(signatures[0], signatures[1])
         self.assertEqual(signatures[1], signatures[2])
 
-    def test_error_responses_cover_runtime_codes_and_remain_no_store(self):
-        """Mọi lỗi runtime đã ánh xạ đều có response no-store và code nằm trong envelope."""
+    def test_error_responses_cover_runtime_codes_and_remain_private_no_store(self):
+        """Mọi lỗi runtime đã ánh xạ đều có `private, no-store` và code nằm trong envelope."""
         operation = self.operations["getDeviceDetail"][2]
         codes = set().union(*operation["x-error-codes"].values())
         envelope_codes = set(
@@ -248,7 +253,8 @@ class DeviceDetailContractTests(unittest.TestCase):
                     OPENAPI_PATH, operation["responses"][status]["$ref"],
                 )
                 self.assertEqual(
-                    response["headers"]["Cache-Control"]["schema"]["const"], "no-store",
+                    response["headers"]["Cache-Control"]["schema"]["const"],
+                    "private, no-store",
                 )
 
     def test_contract_excludes_unapproved_presence_telemetry_and_mutation(self):

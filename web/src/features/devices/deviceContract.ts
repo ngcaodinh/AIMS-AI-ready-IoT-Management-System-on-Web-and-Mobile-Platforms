@@ -814,7 +814,6 @@ export interface DevicePresenceSnapshotDto {
 }
 
 export interface ClockBearingDevicePresenceSnapshotDto extends DevicePresenceSnapshotDto {
-  schemaVersion: 2;
   // Trạng thái đồng hồ thiết bị là metadata opaque nullable từ snapshot có thẩm quyền; null nghĩa là UNKNOWN.
   clockStatus: string | null;
 }
@@ -832,6 +831,7 @@ export interface DevicePresenceClientState {
   connectivity: DeviceConnectivity;
   lastSeen: string | null;
   appliedVersion: number | null;
+  highestObservedRevision: number | null;
   snapshotTime: string | null;
   clockStatus: string | null;
   clockSnapshotInvalidated: boolean;
@@ -876,8 +876,6 @@ const STRICT_UTC_TIMESTAMP_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]
 // Token số nguyên dương chuẩn RFC 8259 không có số 0 dẫn đầu, dùng để phát hiện revision vượt safe integer trước khi JSON.parse làm tròn.
 const POSITIVE_INT_TOKEN_PATTERN = /^[1-9][0-9]*$/;
 const RFC8259_PRESENCE_NUMBER_PATTERN = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
-// Token trạng thái đồng hồ opaque giới hạn ASCII in được (1..64 ký tự) khi snapshot v2 không null.
-const OPAQUE_CLOCK_STATUS_PATTERN = /^[!-~ ]{1,64}$/;
 // Giới hạn độ sâu lồng JSON và cửa sổ dedupe `eventId` trên client để tránh tiêu thụ bộ nhớ không giới hạn.
 const MAX_PRESENCE_JSON_DEPTH = 16;
 const MAX_SEEN_PRESENCE_EVENT_IDS = 64;
@@ -894,7 +892,7 @@ const PRESENCE_SNAPSHOT_V1_KEYS = new Set<string>([
   'workspaceId', 'deviceId', 'lifecycle', 'connectivity', 'lastSeen', 'presenceVersion', 'snapshotTime',
 ]);
 const PRESENCE_SNAPSHOT_V2_KEYS = new Set<string>([
-  'schemaVersion', 'workspaceId', 'deviceId', 'lifecycle', 'connectivity', 'lastSeen', 'presenceVersion', 'snapshotTime', 'clockStatus',
+  'workspaceId', 'deviceId', 'lifecycle', 'connectivity', 'lastSeen', 'presenceVersion', 'snapshotTime', 'clockStatus',
 ]);
 
 /** Đánh dấu token số của `revision` hoặc `presenceVersion` không phải số nguyên dương an toàn trên wire. */
@@ -913,6 +911,58 @@ function isStrictUtcTimestamp(value: unknown): value is string {
   return typeof value === 'string'
     && STRICT_UTC_TIMESTAMP_PATTERN.test(value)
     && Number.isFinite(Date.parse(value));
+}
+
+/**
+ * Chuẩn hóa chuỗi UTC RFC3339 đã hợp lệ về đúng 9 chữ số phần thập phân (nanosecond) để so sánh chính xác hơn `Date.parse`.
+ * Input
+ * Param: timestamp — chuỗi thời gian đã đạt `isStrictUtcTimestamp`.
+ * Output: chuỗi cố định độ dài theo mẫu `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`.
+ */
+function normalizeStrictUtcTimestamp(timestamp: string): string {
+  const dotIndex = timestamp.indexOf('.');
+  if (dotIndex === -1) {
+    return `${timestamp.slice(0, -1)}.000000000Z`;
+  }
+  const prefix = timestamp.slice(0, dotIndex);
+  const fraction = timestamp.slice(dotIndex + 1, -1).padEnd(9, '0');
+  return `${prefix}.${fraction}Z`;
+}
+
+/**
+ * So sánh thứ tự thời gian giữa hai mốc UTC RFC3339 đã hợp lệ tới độ phân giải nanosecond.
+ * Input
+ * Param: left — mốc thời gian cần kiểm tra.
+ * Param: right — mốc thời gian tham chiếu đã lưu.
+ * Output: `-1` nếu `left < right`, `1` nếu `left > right`, `0` nếu bằng nhau.
+ */
+function compareStrictUtcTimestamps(left: string, right: string): number {
+  const normalizedLeft = normalizeStrictUtcTimestamp(left);
+  const normalizedRight = normalizeStrictUtcTimestamp(right);
+  if (normalizedLeft < normalizedRight) return -1;
+  if (normalizedLeft > normalizedRight) return 1;
+  return 0;
+}
+
+/**
+ * Giữ lại giá trị revision hợp lệ cao nhất từng quan sát trong cùng ngữ cảnh thiết bị.
+ * Input
+ * Param: current — revision cao nhất hiện có (hoặc `null` khi chưa có).
+ * Param: revision — revision dương vừa nhận từ frame hoặc snapshot hợp lệ.
+ * Output: giá trị lớn hơn giữa `current` và `revision`.
+ */
+function maxObservedRevision(current: number | null, revision: number): number {
+  return current === null ? revision : Math.max(current, revision);
+}
+
+/**
+ * Xác định payload snapshot trên wire thuộc biến thể v2 mang `clockStatus` theo `DevicePresenceSnapshotV2Draft`.
+ * Input
+ * Param: record — object JSON đã kiểm kiểu record.
+ * Output: `true` khi object khai báo trường `clockStatus` làm discriminator trên wire.
+ */
+function isClockBearingSnapshotRecord(record: Record<string, unknown>): boolean {
+  return Object.prototype.hasOwnProperty.call(record, 'clockStatus');
 }
 
 /**
@@ -1243,42 +1293,36 @@ export function parseDevicePresenceSnapshot(raw: unknown): DevicePresenceSnapsho
 }
 
 /**
- * Parse snapshot có mang `clockStatus` ở phiên bản schema tách riêng (`schemaVersion: 2`);
- * giữ `clockStatus` ở dạng nullable opaque không giả định enum chưa được duyệt.
+ * Parse snapshot có mang `clockStatus` theo đúng wire draft `DevicePresenceSnapshotV2Draft`;
+ * phân biệt với v1 bằng trường bắt buộc `clockStatus` (không có `schemaVersion` trên wire) và giữ `clockStatus`
+ * là chuỗi không rỗng hoặc `null` mà không giả định enum chưa được duyệt.
  * Input
- * Param: raw — payload snapshot phiên bản 2 mang `schemaVersion: 2` và `clockStatus`.
+ * Param: raw — payload snapshot bản nháp v2 mang `clockStatus`.
  * Output: `ClockBearingDevicePresenceSnapshotDto`.
- * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu thiếu `schemaVersion: 2` hoặc `clockStatus` sai kiểu/rỗng.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu thiếu/lạ trường hoặc `clockStatus` rỗng/sai kiểu.
  */
 export function parseClockBearingDevicePresenceSnapshot(raw: unknown): ClockBearingDevicePresenceSnapshotDto {
   if (!isJsonRecord(raw)) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
   assertAllowedKeys(raw, PRESENCE_SNAPSHOT_V2_KEYS);
-  if (raw.schemaVersion !== 2) {
+  if (!isClockBearingSnapshotRecord(raw)) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
   const base = parseCoreDevicePresenceSnapshot(raw);
   const { clockStatus } = raw;
-  if (clockStatus !== null) {
-    if (
-      typeof clockStatus !== 'string'
-      || !OPAQUE_CLOCK_STATUS_PATTERN.test(clockStatus)
-      || clockStatus.trim().length < 1
-    ) {
-      throw new WorkspaceApiError('PROTOCOL_ERROR');
-    }
+  if (clockStatus !== null && (typeof clockStatus !== 'string' || clockStatus.length < 1)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
   return {
     ...base,
-    schemaVersion: 2,
     clockStatus,
   };
 }
 
 /**
- * Giải mã snapshot presence từ chuỗi JSON thô; tự chọn parser v1 hoặc bản v2 có `clockStatus` dựa trên `schemaVersion`
- * và chặn `presenceVersion` vượt safe integer trước khi `JSON.parse` làm tròn.
+ * Giải mã snapshot presence từ chuỗi JSON thô; tự chọn parser v1 hoặc bản v2 có `clockStatus` dựa trên
+ * trường `clockStatus` theo `DevicePresenceSnapshotV2Draft` và chặn `presenceVersion` vượt safe integer trước khi `JSON.parse` làm tròn.
  * Input
  * Param: rawText — chuỗi JSON UTF-8 của snapshot presence có thẩm quyền.
  * Output: `DevicePresenceSnapshotDto` hoặc `ClockBearingDevicePresenceSnapshotDto`.
@@ -1291,7 +1335,7 @@ export function parseDevicePresenceSnapshotJsonText(
   if (!isJsonRecord(parsed)) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
-  return 'schemaVersion' in parsed
+  return isClockBearingSnapshotRecord(parsed)
     ? parseClockBearingDevicePresenceSnapshot(parsed)
     : parseDevicePresenceSnapshot(parsed);
 }
@@ -1329,6 +1373,7 @@ export function createDevicePresenceClientState(
     connectivity: 'UNKNOWN',
     lastSeen: null,
     appliedVersion: null,
+    highestObservedRevision: null,
     snapshotTime: null,
     clockStatus: null,
     clockSnapshotInvalidated: false,
@@ -1440,10 +1485,15 @@ export function applyDevicePresenceWsFrame(
     return { outcome: 'DUPLICATE_EVENT_ID_DROPPED', shouldRefetchSnapshot: false, state };
   }
   if (state.appliedVersion === null || state.requiresSnapshotRefetch) {
+    // Giữ revision hợp lệ cao nhất từng thấy trong lúc chờ refetch để snapshot cũ hơn không thể xóa cờ gap sớm.
     return {
       outcome: 'SNAPSHOT_REFETCH_PENDING_DROPPED',
       shouldRefetchSnapshot: true,
-      state: { ...state, requiresSnapshotRefetch: true },
+      state: {
+        ...state,
+        highestObservedRevision: maxObservedRevision(state.highestObservedRevision, frame.revision),
+        requiresSnapshotRefetch: true,
+      },
     };
   }
   if (frame.revision <= state.appliedVersion) {
@@ -1453,14 +1503,22 @@ export function applyDevicePresenceWsFrame(
     return {
       outcome: 'GAP_DETECTED_REFETCH_SNAPSHOT',
       shouldRefetchSnapshot: true,
-      state: { ...state, requiresSnapshotRefetch: true },
+      state: {
+        ...state,
+        highestObservedRevision: maxObservedRevision(state.highestObservedRevision, frame.revision),
+        requiresSnapshotRefetch: true,
+      },
     };
   }
   if (frame.data.from !== state.connectivity) {
     return {
       outcome: 'INCONSISTENT_PRIOR_STATE_REFETCH_SNAPSHOT',
       shouldRefetchSnapshot: true,
-      state: { ...state, requiresSnapshotRefetch: true },
+      state: {
+        ...state,
+        highestObservedRevision: maxObservedRevision(state.highestObservedRevision, frame.revision),
+        requiresSnapshotRefetch: true,
+      },
     };
   }
 
@@ -1473,6 +1531,7 @@ export function applyDevicePresenceWsFrame(
       connectivity: frame.data.to,
       lastSeen: frame.data.lastSeen,
       appliedVersion: frame.revision,
+      highestObservedRevision: maxObservedRevision(state.highestObservedRevision, frame.revision),
       // Transition hợp lệ giữ connectivity mới nhất và đánh dấu snapshot đồng hồ có thể cần tải lại nếu view hiển thị clockStatus.
       clockSnapshotInvalidated: state.clockStatus !== null,
       seenEventIds: nextSeen,
@@ -1484,8 +1543,8 @@ export function applyDevicePresenceWsFrame(
 }
 
 /**
- * Áp dụng snapshot presence có thẩm quyền (v1 hoặc v2 mang `clockStatus`) sau khi đối chiếu ngữ cảnh gốc của fetch
- * và bảo đảm `presenceVersion` không lùi về bản cũ hơn state đã áp dụng.
+ * Áp dụng snapshot presence có thẩm quyền (v1 hoặc v2 mang `clockStatus`) sau khi đối chiếu ngữ cảnh gốc của fetch,
+ * bảo đảm phủ đủ `presenceVersion` cao nhất đã thấy trong lúc phục hồi và không nhận `snapshotTime` cũ hơn ở cùng version.
  * Input
  * Param: state — trạng thái presence hiện tại của thiết bị.
  * Param: fetchContext — ngữ cảnh `(authGeneration, workspaceId, deviceId)` lúc khởi tạo request fetch snapshot.
@@ -1510,7 +1569,7 @@ export function applyDevicePresenceSnapshot(
   let snapshot: DevicePresenceSnapshotDto | ClockBearingDevicePresenceSnapshotDto;
   if (typeof rawSnapshotOrText === 'string') {
     snapshot = parseDevicePresenceSnapshotJsonText(rawSnapshotOrText);
-  } else if (isJsonRecord(rawSnapshotOrText) && 'schemaVersion' in rawSnapshotOrText) {
+  } else if (isJsonRecord(rawSnapshotOrText) && isClockBearingSnapshotRecord(rawSnapshotOrText)) {
     snapshot = parseClockBearingDevicePresenceSnapshot(rawSnapshotOrText);
   } else {
     snapshot = parseDevicePresenceSnapshot(rawSnapshotOrText);
@@ -1519,7 +1578,21 @@ export function applyDevicePresenceSnapshot(
   if (snapshot.workspaceId !== state.contextKey.workspaceId || snapshot.deviceId !== state.contextKey.deviceId) {
     return { outcome: 'FOREIGN_SNAPSHOT_REJECTED', state };
   }
-  if (state.appliedVersion !== null && snapshot.presenceVersion < state.appliedVersion) {
+  // Snapshot phải phủ cả `appliedVersion` lẫn `highestObservedRevision` từng thấy khi gap/recovery, tránh xóa cờ refetch sớm.
+  const minRequiredVersion = Math.max(state.appliedVersion ?? 0, state.highestObservedRevision ?? 0);
+  if (
+    (state.appliedVersion !== null || state.highestObservedRevision !== null)
+    && snapshot.presenceVersion < minRequiredVersion
+  ) {
+    return { outcome: 'STALE_SNAPSHOT_IGNORED', state };
+  }
+  // Khi bằng `presenceVersion` (ví dụ cập nhật chỉ đổi `clockStatus`), loại snapshot có `snapshotTime` cũ hơn để không ghi đè bằng chứng mới.
+  if (
+    state.appliedVersion !== null
+    && snapshot.presenceVersion === state.appliedVersion
+    && state.snapshotTime !== null
+    && compareStrictUtcTimestamps(snapshot.snapshotTime, state.snapshotTime) < 0
+  ) {
     return { outcome: 'STALE_SNAPSHOT_IGNORED', state };
   }
 
@@ -1531,6 +1604,7 @@ export function applyDevicePresenceSnapshot(
       connectivity: snapshot.connectivity,
       lastSeen: snapshot.lastSeen,
       appliedVersion: snapshot.presenceVersion,
+      highestObservedRevision: maxObservedRevision(state.highestObservedRevision, snapshot.presenceVersion),
       snapshotTime: snapshot.snapshotTime,
       clockStatus: 'clockStatus' in snapshot ? snapshot.clockStatus : null,
       clockSnapshotInvalidated: false,

@@ -142,8 +142,22 @@ test('WS v1 presence frame parser accepts golden fixtures and strictly rejects i
 );
 
 test('presence snapshot parsers separate strict v1 from versioned v2 clock-bearing snapshot and treat clockStatus as nullable opaque metadata',
-  /** Kiểm tra v1 snapshot từ chối `clockStatus`, bản v2 (`schemaVersion: 2`) giữ `clockStatus` nullable/opaque, null hiển thị UNKNOWN và phát hiện unsafe `presenceVersion`. */
+  /** Kiểm tra v1 snapshot từ chối `clockStatus`, bản v2 khớp fixture `clockSnapshotDraft` dùng `clockStatus` làm discriminator không có `schemaVersion`, null hiển thị UNKNOWN và phát hiện unsafe `presenceVersion`. */
   () => {
+    const fixtureRaw = readFileSync(
+      new URL('../../contracts/fixtures/messaging/device-presence-changed.v1.json', import.meta.url),
+      'utf8',
+    );
+    const fixture = JSON.parse(fixtureRaw);
+    const orderingScenario = fixture.scenarios.find((s) => s.id === 'CT-PRESENCE-001-ORDERING-STALE-AND-GAP');
+    assert.ok(orderingScenario);
+    const legacyFromFixture = orderingScenario.given.snapshotRefetchResponse;
+
+    const v1FromFixture = parseDevicePresenceSnapshot(legacyFromFixture);
+    assert.equal(v1FromFixture.presenceVersion, 3);
+    const v1FromText = parseDevicePresenceSnapshotJsonText(JSON.stringify(legacyFromFixture));
+    assert.equal('clockStatus' in v1FromText, false);
+
     const v1 = parseDevicePresenceSnapshot(makePresenceSnapshot({ lastSeen: null, connectivity: 'UNKNOWN' }));
     assert.equal(v1.connectivity, 'UNKNOWN');
     assert.equal(v1.lastSeen, null);
@@ -154,25 +168,69 @@ test('presence snapshot parsers separate strict v1 from versioned v2 clock-beari
       (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
     );
 
+    // Đối chiếu toàn bộ case `clockSnapshotDraft` trong shared fixture (dùng `clockStatus`, không chèn `schemaVersion`).
+    for (const draftCase of fixture.clockSnapshotDraft.cases) {
+      const candidate = { ...legacyFromFixture, clockStatus: draftCase.clockStatus };
+      assert.throws(
+        () => parseDevicePresenceSnapshot(candidate),
+        (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+        `v1 must reject ${draftCase.id}`,
+      );
+      if (draftCase.valid) {
+        const parsedObj = parseClockBearingDevicePresenceSnapshot(candidate);
+        const parsedText = parseDevicePresenceSnapshotJsonText(JSON.stringify(candidate));
+        assert.equal(parsedObj.clockStatus, draftCase.clockStatus);
+        assert.equal('clockStatus' in parsedText && parsedText.clockStatus, draftCase.clockStatus);
+      } else {
+        assert.throws(
+          () => parseClockBearingDevicePresenceSnapshot(candidate),
+          (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+          `v2 must reject ${draftCase.id}`,
+        );
+        assert.throws(
+          () => parseDevicePresenceSnapshotJsonText(JSON.stringify(candidate)),
+          (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+          `v2 text must reject ${draftCase.id}`,
+        );
+      }
+    }
+
+    // `DevicePresenceSnapshotV2Draft` đặt `additionalProperties: false` và không có `schemaVersion` trên wire.
+    assert.throws(
+      () => parseClockBearingDevicePresenceSnapshot({
+        schemaVersion: 2,
+        ...legacyFromFixture,
+        clockStatus: 'UNSYNCED',
+      }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+    assert.throws(
+      () => parseDevicePresenceSnapshotJsonText(JSON.stringify({
+        schemaVersion: 2,
+        ...legacyFromFixture,
+        clockStatus: 'UNSYNCED',
+      })),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+    assert.throws(
+      () => parseClockBearingDevicePresenceSnapshot(legacyFromFixture),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+
     const v2Null = parseClockBearingDevicePresenceSnapshot({
-      schemaVersion: 2,
       ...makePresenceSnapshot(),
       clockStatus: null,
     });
     assert.equal(v2Null.clockStatus, null);
     assert.equal(formatDeviceClockStatus(v2Null.clockStatus), 'UNKNOWN');
 
-    const v2Opaque = parseClockBearingDevicePresenceSnapshot({
-      schemaVersion: 2,
+    const longOpaqueStatus = `SYNCED_${'A'.repeat(70)}`;
+    const v2LongOpaque = parseClockBearingDevicePresenceSnapshot({
       ...makePresenceSnapshot(),
-      clockStatus: 'UNSYNCED',
+      clockStatus: longOpaqueStatus,
     });
-    assert.equal(v2Opaque.clockStatus, 'UNSYNCED');
-    assert.equal(formatDeviceClockStatus(v2Opaque.clockStatus), 'UNSYNCED');
-
-    // JSON text parser phân nhánh đúng v1/v2 và chặn `presenceVersion` vượt safe integer.
-    const parsedV2FromText = parseDevicePresenceSnapshotJsonText(JSON.stringify(v2Opaque));
-    assert.equal('clockStatus' in parsedV2FromText && parsedV2FromText.clockStatus, 'UNSYNCED');
+    assert.equal(v2LongOpaque.clockStatus, longOpaqueStatus);
+    assert.equal(formatDeviceClockStatus(v2LongOpaque.clockStatus), longOpaqueStatus);
 
     const unsafeSnapshotText = JSON.stringify(makePresenceSnapshot()).replace(
       '"presenceVersion":1',
@@ -209,7 +267,6 @@ test('client presence state keys by authGeneration/workspace/device, enforces co
 
     // Áp dụng snapshot v2 bản 1 với clockStatus='SYNCED' tại revision 1, connectivity='ONLINE'.
     const snapInit = applyDevicePresenceSnapshot(state, ctx1, {
-      schemaVersion: 2,
       ...makePresenceSnapshot({ connectivity: 'ONLINE', presenceVersion: 1 }),
       clockStatus: 'SYNCED',
     });
@@ -288,7 +345,6 @@ test('client presence state keys by authGeneration/workspace/device, enforces co
 
     // Nạp snapshot v2 có clockStatus='UNSYNCED' tại version 3 để xác nhận clockStatus không chặn ordering/liveness.
     const snapClock = applyDevicePresenceSnapshot(state, ctx1, {
-      schemaVersion: 2,
       ...makePresenceSnapshot({ connectivity: 'ONLINE', presenceVersion: 3 }),
       clockStatus: 'UNSYNCED',
     });
@@ -365,6 +421,145 @@ test('client presence state keys by authGeneration/workspace/device, enforces co
     assert.equal(olderSnap.outcome, 'STALE_SNAPSHOT_IGNORED');
     assert.equal(olderSnap.state.appliedVersion, 4);
     assert.equal(olderSnap.state.connectivity, 'OFFLINE');
+  },
+);
+
+test('presence recovery retains highest valid scoped revision observed while pending and rejects stale snapshots that would clear the gap',
+  /** Kiểm tra khi phát hiện gap ở revision 3 và frame 4 tới trong lúc chờ HTTP snapshot, state giữ revision 4, bỏ qua snapshot 3 để không xóa gap trước khi snapshot 4 tới. */
+  () => {
+    const fixtureRaw = readFileSync(
+      new URL('../../contracts/fixtures/messaging/device-presence-changed.v1.json', import.meta.url),
+      'utf8',
+    );
+    const fixture = JSON.parse(fixtureRaw);
+    const ordering = fixture.scenarios.find((s) => s.id === 'CT-PRESENCE-001-ORDERING-STALE-AND-GAP');
+    assert.ok(ordering);
+
+    const ctx = { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_A };
+    let state = createDevicePresenceClientState(ctx, { wsReady: true });
+    state = applyDevicePresenceSnapshot(
+      state,
+      ctx,
+      makePresenceSnapshot({ connectivity: 'ONLINE', presenceVersion: 1 }),
+    ).state;
+    assert.equal(state.appliedVersion, 1);
+
+    // Frame revision 3 gây gap -> requiresSnapshotRefetch=true, ghi nhận đã thấy revision 3.
+    const gap3 = applyDevicePresenceWsFrame(state, ordering.given.committedSequence[1]);
+    assert.equal(gap3.outcome, 'GAP_DETECTED_REFETCH_SNAPSHOT');
+    assert.equal(gap3.shouldRefetchSnapshot, true);
+    state = gap3.state;
+    assert.equal(state.requiresSnapshotRefetch, true);
+    assert.equal(state.highestObservedRevision, 3);
+
+    // Trong lúc chờ HTTP snapshot, frame revision 4 hợp lệ cùng scope tới -> giữ highestObservedRevision=4.
+    const pending4 = applyDevicePresenceWsFrame(state, makePresenceFrame({
+      eventId: '00000000-0000-4000-8000-000000000604',
+      revision: 4,
+      data: {
+        transitionId: '00000000-0000-4000-8000-000000000704',
+        from: 'ONLINE',
+        to: 'OFFLINE',
+      },
+    }));
+    assert.equal(pending4.outcome, 'SNAPSHOT_REFETCH_PENDING_DROPPED');
+    assert.equal(pending4.shouldRefetchSnapshot, true);
+    state = pending4.state;
+    assert.equal(state.highestObservedRevision, 4);
+
+    // Frame revision thấp hơn (2) hoặc frame ngoại lai/không hợp lệ không được hạ hoặc làm nhiễm highestObservedRevision.
+    const pending2 = applyDevicePresenceWsFrame(state, ordering.given.committedSequence[0]);
+    assert.equal(pending2.outcome, 'SNAPSHOT_REFETCH_PENDING_DROPPED');
+    assert.equal(pending2.state.highestObservedRevision, 4);
+
+    const foreign5 = applyDevicePresenceWsFrame(state, makePresenceFrame({
+      eventId: '00000000-0000-4000-8000-000000000605',
+      resourceId: DEVICE_B,
+      revision: 5,
+    }));
+    assert.equal(foreign5.outcome, 'FOREIGN_SCOPE_REJECTED');
+    assert.equal(foreign5.state.highestObservedRevision, 4);
+
+    // Snapshot revision 3 từ fixture (bắt được trước khi revision 4 tới) không đủ phủ revision 4 -> phải bị từ chối và giữ nguyên gap.
+    const staleSnap3 = applyDevicePresenceSnapshot(state, ctx, ordering.given.snapshotRefetchResponse);
+    assert.equal(staleSnap3.outcome, 'STALE_SNAPSHOT_IGNORED');
+    assert.equal(staleSnap3.state.appliedVersion, 1);
+    assert.equal(staleSnap3.state.requiresSnapshotRefetch, true);
+    assert.equal(staleSnap3.state.highestObservedRevision, 4);
+
+    // Snapshot revision 4 mới đủ phủ highestObservedRevision và xóa cờ chờ refetch.
+    const coveringSnap4 = applyDevicePresenceSnapshot(
+      state,
+      ctx,
+      {
+        ...makePresenceSnapshot({
+          connectivity: 'OFFLINE',
+          presenceVersion: 4,
+          snapshotTime: '2026-12-02T09:02:00Z',
+        }),
+        clockStatus: 'UNSYNCED',
+      },
+    );
+    assert.equal(coveringSnap4.outcome, 'SNAPSHOT_APPLIED');
+    assert.equal(coveringSnap4.state.appliedVersion, 4);
+    assert.equal(coveringSnap4.state.highestObservedRevision, 4);
+    assert.equal(coveringSnap4.state.requiresSnapshotRefetch, false);
+    assert.equal(coveringSnap4.state.connectivity, 'OFFLINE');
+    assert.equal(coveringSnap4.state.clockStatus, 'UNSYNCED');
+  },
+);
+
+test('presence snapshot rejects older snapshotTime at equal presenceVersion so stale clock evidence cannot overwrite newer projection',
+  /** Kiểm tra ở cùng `presenceVersion`, snapshot có `snapshotTime` cũ hơn (kể cả chênh dưới 1 ms) bị từ chối để không ghi đè `clockStatus: null` bằng `SYNCED` cũ. */
+  () => {
+    const ctx = { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_A };
+    let state = createDevicePresenceClientState(ctx, { wsReady: true });
+
+    // Nhận trước snapshot mới hơn ở revision 4 với clockStatus=null (bằng chứng cũ đã bị thay thế).
+    const newerSnap = applyDevicePresenceSnapshot(state, ctx, {
+      ...makePresenceSnapshot({
+        presenceVersion: 4,
+        snapshotTime: '2026-12-02T09:05:10.000000200Z',
+      }),
+      clockStatus: null,
+    });
+    assert.equal(newerSnap.outcome, 'SNAPSHOT_APPLIED');
+    state = newerSnap.state;
+    assert.equal(state.clockStatus, null);
+
+    // Snapshot đến muộn ở cùng revision 4 nhưng snapshotTime cũ hơn (kể cả mức nanosecond hoặc giây) -> bị bỏ qua.
+    const olderNanoSnap = applyDevicePresenceSnapshot(state, ctx, {
+      ...makePresenceSnapshot({
+        presenceVersion: 4,
+        snapshotTime: '2026-12-02T09:05:10.000000100Z',
+      }),
+      clockStatus: 'SYNCED',
+    });
+    assert.equal(olderNanoSnap.outcome, 'STALE_SNAPSHOT_IGNORED');
+    assert.equal(olderNanoSnap.state.clockStatus, null);
+    assert.equal(olderNanoSnap.state.snapshotTime, '2026-12-02T09:05:10.000000200Z');
+
+    const olderSecSnap = applyDevicePresenceSnapshot(state, ctx, {
+      ...makePresenceSnapshot({
+        presenceVersion: 4,
+        snapshotTime: '2026-12-02T09:05:05Z',
+      }),
+      clockStatus: 'SYNCED',
+    });
+    assert.equal(olderSecSnap.outcome, 'STALE_SNAPSHOT_IGNORED');
+    assert.equal(olderSecSnap.state.clockStatus, null);
+
+    // Snapshot mới hơn thực sự ở cùng revision 4 -> được áp dụng để cập nhật clockStatus.
+    const fresherClockSnap = applyDevicePresenceSnapshot(state, ctx, {
+      ...makePresenceSnapshot({
+        presenceVersion: 4,
+        snapshotTime: '2026-12-02T09:05:11Z',
+      }),
+      clockStatus: 'UNSYNCED',
+    });
+    assert.equal(fresherClockSnap.outcome, 'SNAPSHOT_APPLIED');
+    assert.equal(fresherClockSnap.state.clockStatus, 'UNSYNCED');
+    assert.equal(fresherClockSnap.state.snapshotTime, '2026-12-02T09:05:11Z');
   },
 );
 

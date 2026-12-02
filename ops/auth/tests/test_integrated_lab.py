@@ -89,6 +89,12 @@ class IntegratedAclTests(unittest.TestCase):
         for statement in expected:
             with self.subTest(statement=statement):
                 self.assertIn(statement, statements)
+        self.assertEqual(
+            [statement for statement in statements
+             if statement.startswith('GRANT EXECUTE ON FUNCTION')],
+            ['GRANT EXECUTE ON FUNCTION public.assert_stream_value('
+             'public.datastream_definitions,jsonb,boolean) TO iot_repository_probe;'],
+        )
         immutable_tables = (
             'template_versions', 'datastream_definitions',
             'datastream_enum_values', 'datastream_capabilities',
@@ -117,7 +123,12 @@ class IntegratedAclTests(unittest.TestCase):
         self.assertNotIn('secret_ciphertext', statement)
         self.assertNotIn('encryption_key_reference', statement)
         self.assertNotIn('verifier_digest', statement)
-        self.assertNotIn('GRANT EXECUTE', statement)
+        self.assertEqual(
+            [line for line in statement.splitlines()
+             if line.startswith('GRANT EXECUTE ON FUNCTION')],
+            ['GRANT EXECUTE ON FUNCTION public.assert_stream_value('
+             'public.datastream_definitions,jsonb,boolean) TO iot_repository_probe;'],
+        )
         self.assertNotIn('template_versions (', statement)
 
     def test_catalog_readback_rejects_any_unapproved_column_grant(self):
@@ -174,7 +185,7 @@ class IntegratedAclTests(unittest.TestCase):
                 SimpleNamespace(stdout='\n'.join(rows)),
                 SimpleNamespace(stdout='|'.join('t' if table in integrated.DRAFT_DELETE_TABLES else 'f'
                                                 for table in integrated.FEATURE_TABLES)),
-                SimpleNamespace(stdout='t|f|t|f|f|f|t|t|0|0|0|0|t|t'),
+                SimpleNamespace(stdout='t|f|t|f|f|f|t|t|0|0|0|0|t|t|t'),
             ]),
         )
         evidence = integrated.verify_effective_acl(database)
@@ -186,6 +197,10 @@ class IntegratedAclTests(unittest.TestCase):
         boundary_query = database.sql.call_args_list[2].args[0]
         self.assertIn('public.assert_workspace_capable_admin(uuid)', boundary_query)
         self.assertIn('public.consume_websocket_ticket(bytea)', boundary_query)
+        self.assertIn(
+            'public.assert_stream_value(public.datastream_definitions,jsonb,boolean)',
+            boundary_query,
+        )
 
     def test_readback_rejects_source_revision_update_and_publication_custody_reads(self):
         """Kiểm tra readback từ chối UPDATE provenance và quyền SELECT/INSERT lên cột custody."""

@@ -189,6 +189,11 @@ def integrated_grants_sql():
             )
     for table in sorted(DRAFT_DELETE_TABLES):
         statements.append(f'GRANT DELETE ON TABLE public.{table} TO {ROLE};')
+    # The invoker-context capability trigger calls this pure value validator.
+    statements.append(
+        f'GRANT EXECUTE ON FUNCTION public.assert_stream_value('
+        f'public.datastream_definitions,jsonb,boolean) TO {ROLE};'
+    )
     statements.append('COMMIT;')
     return '\n'.join(statements)
 
@@ -271,7 +276,8 @@ def verify_effective_acl(database):
         "AND acl.privilege_type='EXECUTE' "
         "AND p.oid NOT IN ("
         "to_regprocedure('public.assert_workspace_capable_admin(uuid)'),"
-        "to_regprocedure('public.consume_websocket_ticket(bytea)')))",
+        "to_regprocedure('public.consume_websocket_ticket(bytea)'),"
+        "to_regprocedure('public.assert_stream_value(public.datastream_definitions,jsonb,boolean)')))",
         f"(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         f"WHERE n.nspname='public' AND c.relname IN ({table_names}) AND c.relkind IN ('r','p') "
         f"AND (has_table_privilege('{ROLE}',c.oid,'TRUNCATE') "
@@ -284,9 +290,10 @@ def verify_effective_acl(database):
         f"OR has_sequence_privilege('{ROLE}',c.oid,'UPDATE')))",
         f"has_function_privilege('{ROLE}','public.assert_workspace_capable_admin(uuid)','EXECUTE')",
         f"has_function_privilege('{ROLE}','public.consume_websocket_ticket(bytea)','EXECUTE')",
+        f"has_function_privilege('{ROLE}','public.assert_stream_value(public.datastream_definitions,jsonb,boolean)','EXECUTE')",
     )) + ';'
     boundaries = database.sql(boundary_sql, role=database.ADMIN, database=DATABASE).stdout.strip()
-    if boundaries != 't|f|t|f|f|f|t|t|0|0|0|0|t|t':
+    if boundaries != 't|f|t|f|f|f|t|t|0|0|0|0|t|t|t':
         raise RuntimeError('INTEGRATED_LAB_ACL_BOUNDARY:actual=' + boundaries.replace('|', ','))
     return {
         'principal': ROLE,

@@ -19,6 +19,7 @@ DATABASE = "iot_platform_lab"
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS = ROOT / "backend/migrations/platform"
 TEST_ROOT = ROOT / "backend/tests/database/platform"
+TEMPLATE_GUARD_MIGRATION_NAME = "0026_template_publication_guard.sql"
 SOURCE_NAMES = (
     "0001_identity.sql", "0002_devices.sql", "0003_automation.sql", "0004_events.sql",
     "0005_mobile.sql", "0006_integrations.sql", "0007_guards.sql",
@@ -35,7 +36,7 @@ SOURCE_NAMES = (
     "0023_provisioning_poll_metadata.sql",
     "0024_template_stream_defaults.sql",
     "0025_template_source_revision.sql",
-    "0026_template_publication_guard.sql",
+    TEMPLATE_GUARD_MIGRATION_NAME,
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (
@@ -113,14 +114,26 @@ def migration_identity(path):
     return "platform-" + path.stem.replace("_", "-"), hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def run_migration(path, check=True):
+    """Chạy một migration để DDL và ledger cùng transaction.
+    Input
+    Param: path — nguồn canonical do sources chọn.
+    Param: check — yêu cầu raise khi runner lỗi; tắt để kiểm SQLSTATE trong fixture.
+    Output: CompletedProcess và checksum của nguồn canonical.
+    """
+    version, checksum = migration_identity(path)
+    script = lab.migration_script(path.read_text(encoding="utf-8"), checksum, version)
+    result = lab.sql("\\set VERBOSITY verbose\n" + script, database=DATABASE, check=check,
+                     variables=(("migration_version", version), ("migration_checksum", checksum)))
+    return result, checksum
+
+
 # Mỗi version atomic với ledger, khóa chung với auth runner nhưng target DB cố định.
 def apply():
     """Output: trạng thái/hash từng migration. Side effects: áp forward DDL chưa có; drift fail."""
     results = {}
     for path in sources():
-        version, checksum = migration_identity(path)
-        script = lab.migration_script(path.read_text(encoding="utf-8"), checksum, version)
-        result = lab.sql(script, database=DATABASE, variables=(("migration_version", version), ("migration_checksum", checksum)))
+        result, checksum = run_migration(path)
         results[path.name] = {"status": result.stdout.strip(), "sha256": checksum}
     return results
 
@@ -433,6 +446,17 @@ def verify_clean_schema(expected_fingerprint, inspection_policy=""):
     return "PASS:clean_ddl_same_database_rollback"
 
 
+def template_guard_function_acl_assertion():
+    """Trích assertion 0026 để snapshot kiểm cùng ACL EXECUTE sau khi chuyển owner.
+    Output: khối SQL chạy trong transaction restore. Errors: RuntimeError nếu thiếu khối nguồn.
+    """
+    migration = (MIGRATIONS / TEMPLATE_GUARD_MIGRATION_NAME).read_text(encoding="utf-8")
+    match = re.search(r"(?ms)^DO \$template_guard_function_acl\$\n.*?^END \$template_guard_function_acl\$;$", migration)
+    if not match:
+        raise RuntimeError("Template guard function ACL assertion missing from migration")
+    return match[0] + "\n"
+
+
 # Dump chỉ schema/ACL; không account/hash/ciphertext hoặc ledger rows thật đi vào artifact.
 def snapshot_sql():
     """Output: schema-only PostgreSQL17 dump. Side effects: chỉ đọc metadata qua pg_dump trong container."""
@@ -450,7 +474,9 @@ def snapshot_sql():
         "-- Kiểm marker của đúng workspace/version trước khi chấp nhận child trong cùng transaction.\n"
         "CREATE FUNCTION public.enforce_template_published_child_insert()",
     )
-    return snapshot + "\n/* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */\nGRANT USAGE ON SCHEMA public TO PUBLIC;\n" + TEMPLATE_GUARD_OWNER_HANDOFF
+    return (snapshot + "\n/* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */\n"
+            "GRANT USAGE ON SCHEMA public TO PUBLIC;\n" + TEMPLATE_GUARD_OWNER_HANDOFF
+            + template_guard_function_acl_assertion())
 
 
 # Restore metadata kiểm cùng DB trống trong transaction, rollback khôi phục ledger và schema gốc.
@@ -466,6 +492,66 @@ def verify_snapshot(snapshot, expected_fingerprint):
     if output != expected_fingerprint:
         raise RuntimeError(f"Snapshot restore fingerprint differs: {output} vs {expected_fingerprint}")
     return "PASS:snapshot_restore_same_database_rollback"
+
+
+# So cả nội dung ledger để rollback không thể thay một version bằng version khác.
+LEDGER_CONTENTS = """
+SELECT version, checksum, applied_at FROM migration_control.applied_migrations ORDER BY version;
+"""
+
+
+def verify_snapshot_default_acl_drift(snapshot):
+    """Kiểm snapshot tự từ chối default EXECUTE ACL ngoài owner.
+    Input
+    Param: snapshot — SQL schema-only đã sinh, giữ nguyên assertion cuối file.
+    Output: PASS khi lỗi P0001 và schema, ledger gốc vẫn nguyên vẹn.
+    """
+    # Dùng role đọc có sẵn để kiểm cả grant ngoài các lane mà verifier biết tên.
+    drift = "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO pg_read_all_data;\n"
+    baseline = sql(FINGERPRINT + LEDGER_CONTENTS).stdout
+    result = sql("\\set VERBOSITY verbose\n" + temporary_schema_prefix() + drift
+                 + snapshot + "\nROLLBACK;", check=False)
+    if (result.returncode != 3
+            or not re.search(r"ERROR:\s+P0001:\s+Template publication guard has unexpected privileges", result.stderr)
+            or sql(FINGERPRINT + LEDGER_CONTENTS).stdout != baseline):
+        raise RuntimeError("Snapshot default function ACL drift did not roll back schema and ledger")
+    return "PASS:snapshot_default_function_acl_drift_rolls_back"
+
+
+def verify_template_guard_upgrade_drift():
+    """Chạy runner 0026 trên lab dùng một lần ở 0025 với một cột SELECT kế thừa từ PUBLIC.
+    Output: PASS khi schema, ACL và ledger ở 0025 được giữ nguyên.
+    Errors: RuntimeError nếu lab sai baseline hoặc runner không từ chối drift.
+    """
+    sql("BEGIN;\n" + EMPTY_GUARD + "\nROLLBACK;")
+    # Cột name ở ngoài allowlist và chưa có quyền hiệu lực trước khi dựng fixture.
+    ready = sql("""
+SELECT EXISTS (SELECT FROM migration_control.applied_migrations
+               WHERE version = 'platform-0025-template-source-revision')
+   AND NOT EXISTS (SELECT FROM migration_control.applied_migrations
+                   WHERE version = 'platform-0026-template-publication-guard')
+   AND to_regprocedure('public.enforce_template_published_child_insert()') IS NULL
+   AND NOT has_column_privilege('iot_template_guard_owner', 'public.template_versions', 'name', 'SELECT');
+""").stdout.strip()
+    if ready != "t":
+        raise RuntimeError("Expected a disposable 0025 lab with an ungranted name column")
+
+    baseline = sql(FINGERPRINT + LEDGER_CONTENTS).stdout
+    # Grant được commit cho phiên runner khác thấy drift; luôn thu hồi sau khi kiểm.
+    sql("GRANT SELECT (name) ON public.template_versions TO PUBLIC;")
+    try:
+        drifted_baseline = sql(FINGERPRINT + LEDGER_CONTENTS).stdout
+        result, _ = run_migration(MIGRATIONS / TEMPLATE_GUARD_MIGRATION_NAME, check=False)
+        if (result.returncode != 3
+                or not re.search(r"ERROR:\s+P0001:\s+Template publication guard has unexpected readable parent columns",
+                                 result.stderr)
+                or sql(FINGERPRINT + LEDGER_CONTENTS).stdout != drifted_baseline):
+            raise RuntimeError("0026 did not roll back DDL and ledger for inherited parent column ACL drift")
+    finally:
+        sql("REVOKE SELECT (name) ON public.template_versions FROM PUBLIC;")
+    if sql(FINGERPRINT + LEDGER_CONTENTS).stdout != baseline:
+        raise RuntimeError("0025 schema or ledger differs after removing the PUBLIC ACL fixture")
+    return "PASS:template_guard_inherited_column_acl_drift_rolls_back"
 
 
 # Chứng minh runner fail drift và rollback toàn DDL+ledger khi SQL lỗi, không thay checksum thật.
@@ -528,11 +614,15 @@ def main():
     Errors: dừng ngay khi identity, dữ liệu, checksum, constraint hoặc restore không khớp.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("apply", "verify", "status", "verify-template-guard-bootstrap"), nargs="?", default="verify")
+    parser.add_argument("action", choices=("apply", "verify", "status", "verify-template-guard-bootstrap",
+                                           "verify-template-guard-upgrade-drift"), nargs="?", default="verify")
     action = parser.parse_args().action
     lab.inspect_lab()
     if action == "verify-template-guard-bootstrap":
         print(verify_template_guard_bootstrap())
+        return
+    if action == "verify-template-guard-upgrade-drift":
+        print(verify_template_guard_upgrade_drift())
         return
     if action == "status":
         print(json.dumps(schema_manifest(), ensure_ascii=True))
@@ -560,6 +650,7 @@ def main():
     checks.append(verify_clean_schema(fingerprint,inspection_policy))
     snapshot = source_documentation.annotate_tables(documentation.annotate_snapshot(snapshot_sql(), manifest), manifest)
     checks.append(verify_snapshot(snapshot, fingerprint))
+    checks.append(verify_snapshot_default_acl_drift(snapshot))
     # Kiểm chính file tổng hợp trên engine bằng re-run ledger, không chỉ nối text rồi giao.
     bundle_result = sql(bundle).stdout
     if bundle_result.count("ALREADY_APPLIED") != len(SOURCE_NAMES):

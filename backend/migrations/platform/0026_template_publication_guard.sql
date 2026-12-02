@@ -65,18 +65,32 @@ GRANT CREATE ON SCHEMA public TO iot_template_guard_owner;
 ALTER FUNCTION public.enforce_template_published_child_insert() OWNER TO iot_template_guard_owner;
 REVOKE CREATE ON SCHEMA public FROM iot_template_guard_owner;
 
-DO $$
+DO $template_guard_function_acl$
 BEGIN
     -- Default ACL tùy môi trường không được để lại EXECUTE cho role thứ ba.
     IF NOT EXISTS (
         SELECT FROM pg_catalog.pg_proc AS routine
         CROSS JOIN LATERAL pg_catalog.aclexplode(routine.proacl) AS acl
         WHERE routine.oid = 'public.enforce_template_published_child_insert()'::regprocedure
+          AND routine.proowner = 'iot_template_guard_owner'::regrole
         GROUP BY routine.proowner
         HAVING count(*) = 1 AND bool_and(acl.grantee = routine.proowner
             AND acl.grantor = routine.proowner AND acl.privilege_type = 'EXECUTE' AND NOT acl.is_grantable)
     ) OR pg_catalog.has_schema_privilege('iot_template_guard_owner', 'public', 'CREATE')
       OR pg_catalog.has_function_privilege('iot_runtime', 'public.enforce_template_published_child_insert()', 'EXECUTE') THEN
         RAISE EXCEPTION 'Template publication guard has unexpected privileges';
+    END IF;
+END $template_guard_function_acl$;
+
+DO $$
+BEGIN
+    -- Kiểm quyền hiệu lực vì ACL của PUBLIC cũng áp dụng cho owner dù role có NOINHERIT.
+    IF (SELECT array_agg(attname::text ORDER BY attname)
+        FROM pg_catalog.pg_attribute
+        WHERE attrelid = 'public.template_versions'::regclass AND attnum > 0 AND NOT attisdropped
+          AND pg_catalog.has_column_privilege('iot_template_guard_owner', attrelid, attnum, 'SELECT'))
+        IS DISTINCT FROM ARRAY['publication_cluster_id', 'publication_transaction_id',
+                               'template_version_id', 'workspace_id'] THEN
+        RAISE EXCEPTION 'Template publication guard has unexpected readable parent columns';
     END IF;
 END $$;

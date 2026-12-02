@@ -54,6 +54,10 @@ Owner có `USAGE` trên `public` và `SELECT` trên bốn cột định danh/mar
 `public.template_versions`. Quyền `CREATE` chỉ tồn tại trong transaction chuyển
 ownership. Verifier kiểm owner, ACL, binding và đường SET/EXECUTE trên DDL đã áp,
 dựng sạch và snapshot restore, đồng thời kiểm luồng INSERT dưới phiên runtime hạn chế.
+Trước khi ghi ledger, 0026 kiểm owner chỉ đọc được đúng bốn cột, kể cả quyền
+nhận qua `PUBLIC`. Trên lab dùng một lần đã áp tới 0025 và đã bootstrap owner,
+chạy `python ops/database/verify_platform.py verify-template-guard-upgrade-drift`
+để thử quyền SELECT ngoài allowlist qua `PUBLIC` và xác nhận schema, ledger rollback.
 
 Để áp file tổng hợp đã có, chuẩn bị owner trước, rồi sao chép nguyên file UTF-8 vào container và dùng psql:
 
@@ -67,7 +71,9 @@ Nếu database có role inspection đã duyệt `iot_dbeaver_reader`, dùng `pyt
 Để restore `schema.sql` vào database trống đã chuẩn bị owner (và role inspection
 nếu dump chứa ACL đó), chạy psql với một transaction và dừng ngay khi có lỗi.
 Đoạn chuyển owner ở cuối snapshot phải nằm trong cùng transaction với phần tạo
-object và trigger.
+object và trigger. Snapshot kiểm ACL EXECUTE chỉ thuộc owner ngay sau khi
+chuyển ownership. Nếu default ACL của migrator để lại EXECUTE cho role khác,
+restore sẽ rollback. Chế độ `verify` kiểm ca drift này trên PostgreSQL thật.
 
 ```powershell
 docker cp backend/migrations/platform/schema.sql iot-postgres17-database:/tmp/iot-platform-schema.sql

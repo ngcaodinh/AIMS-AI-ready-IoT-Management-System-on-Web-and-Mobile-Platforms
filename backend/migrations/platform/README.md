@@ -70,12 +70,14 @@ settlement; `RECOVERY_REQUIRED` vẫn giữ slot. Các partial unique index OTA 
 được giữ làm rào cuối, không cấp runtime quyền ghi counter, gọi trigger hoặc
 truncate.
 
-Database run `972086f1-19d6-4224-8c90-5ec784402261` đã kiểm clean/upgrade,
-rollback, race hai kết nối, ACL, index và catalogue khi quota còn mang version
-0026. DB-08 hiện dùng 0026 nên quota đã được xếp lại thành 0027; run trước không
-thay cho kiểm chứng thứ tự mới. `schema.sql`, `manifest.json`, `relations.md` và
-`platform.sql` cần được xác nhận từ một lượt disposable mới chạy đủ DB-08 0026 và
-quota 0027 trước khi xem snapshot là hiện hành.
+Disposable PostgreSQL 17.11 run `0ef9735f-d0ba-4193-961b-3547c9656578` đã kiểm
+clean/upgrade, rollback, race hai kết nối, ACL, active index và catalogue restore
+sau DB-08 0026 rồi quota 0027; cả 27 phase đều đạt và cleanup được xác nhận.
+`manifest.json` và `platform.sql` khớp byte với catalogue/bundle đã kiểm. Snapshot
+`schema.sql` chỉ khác dump mới ở cặp nonce `\restrict`/`\unrestrict` do pg_dump
+sinh cho từng lần capture; `relations.md` trong bundle có thêm một LF cuối so với
+canonical renderer. Sau chuẩn hóa hai chi tiết capture này, nội dung catalogue
+khớp; đây không phải drift schema.
 
 Bài upgrade phải áp prefix đến 0026, tạo fixture legacy rồi áp riêng 0027. Verifier
 dùng hai database logic trong cùng một container disposable, bootstrap các role

@@ -133,10 +133,10 @@ SELECT workspace_id,active_execution_count,active_ota_jobs,revision
 FROM workspace_runtime_quotas
 WHERE workspace_id=pg_temp.fixture_id(102);
 DO $handoff_rollback$
+DECLARE actual_state text; actual_constraint text;
 BEGIN
-    PERFORM pg_temp.rejects(
-        'ota_handoff_insert_failure_rolls_back_settlement',
-        $statement$WITH settled AS (
+    BEGIN
+        WITH settled AS (
             UPDATE ota_jobs
             SET state='ROLLED_BACK',settled_at=transaction_timestamp()
             WHERE workspace_id=pg_temp.fixture_id(102) AND ota_job_id=pg_temp.fixture_id(1504)
@@ -149,9 +149,13 @@ BEGIN
         SELECT workspace_id,pg_temp.fixture_id(1504),device_id,firmware_package_id,source_firmware_version_snapshot,
                decode(repeat('33',32),'hex'),decode(repeat('34',32),'hex'),'QUEUED','QUEUED',maintenance_epoch,
                transaction_timestamp(),transaction_timestamp()+interval '10 minutes'
-        FROM settled$statement$,
-        '23505','ota_jobs_pkey'
-    );
+        FROM settled;
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS actual_state=RETURNED_SQLSTATE,actual_constraint=CONSTRAINT_NAME;
+    END;
+    IF actual_state IS DISTINCT FROM '23505' OR actual_constraint IS DISTINCT FROM 'ota_jobs_pkey' THEN
+        RAISE EXCEPTION 'Same-statement OTA replacement did not fail on its duplicate primary key';
+    END IF;
 END
 $handoff_rollback$;
 DO $handoff_rollback_check$

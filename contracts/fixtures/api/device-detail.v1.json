@@ -333,6 +333,45 @@
           }
         }
       }
+    },
+    {
+      "id": "CT-DETAIL-MALFORMED-UTF8-400",
+      "operationId": "getDeviceDetail",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN"
+      },
+      "request": {
+        "path": {
+          "id": "%FF"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "/id",
+                  "code": "FORMAT"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000094"
+          }
+        }
+      }
     }
   ]
 }

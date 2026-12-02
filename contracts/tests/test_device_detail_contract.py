@@ -3,6 +3,7 @@
 import json
 import unittest
 from pathlib import Path
+from uuid import UUID
 
 
 CONTRACTS = Path(__file__).resolve().parents[1]
@@ -80,6 +81,11 @@ def matches_schema(value, schema, document_path):
             and all(matches_schema(item, schema.get("items", {}), document_path) for item in value)
         )
     if isinstance(value, str):
+        if schema.get("format") == "uuid":
+            try:
+                UUID(value)
+            except (ValueError, TypeError):
+                return False
         return schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", len(value))
     if type(value) in (int, float):
         return schema.get("minimum", value) <= value <= schema.get("maximum", value)
@@ -189,6 +195,28 @@ class DeviceDetailContractTests(unittest.TestCase):
         self.assertEqual(detail["capabilities"], snapshot["commands"])
         self.assertEqual(set(detail), set(BASE_DEVICE_FIELDS) | set(DETAIL_FIELDS))
         self.assertFalse(contains_forbidden_field(detail))
+
+    def test_protected_read_references_the_shared_auth_context_header(self):
+        operation = self.operations["getDeviceDetail"][2]
+        auth_context_ref = "./auth.v1.json#/components/parameters/AuthContext"
+        parameter_references = [parameter.get("$ref") for parameter in operation["parameters"]]
+
+        self.assertIn(auth_context_ref, parameter_references)
+        _, auth_context = resolve_reference(OPENAPI_PATH, auth_context_ref)
+        self.assertEqual(auth_context["name"], "X-Auth-Context-Id")
+        self.assertEqual(auth_context["in"], "header")
+        self.assertFalse(auth_context["required"])
+
+    def test_malformed_utf8_path_uses_safe_json_validation_envelope(self):
+        case = self.scenarios["CT-DETAIL-MALFORMED-UTF8-400"]
+        error = case["response"]["body"]["error"]
+
+        self.assertEqual(case["request"]["path"]["id"], "%FF")
+        self.assertFalse(case["expectedRequestValid"])
+        self.assertEqual(case["response"]["status"], 400)
+        self.assertEqual(error["code"], "VALIDATION_ERROR")
+        self.assertEqual(error["details"]["fieldErrors"], [{"path": "/id", "code": "FORMAT"}])
+        self.assertNotIn("%FF", json.dumps(error))
 
     def test_missing_foreign_and_nonowner_share_one_public_404(self):
         """UUID thi?u, foreign v? USER kh?ng s? h?u ??u tr? c?ng error public."""

@@ -7,7 +7,7 @@ use super::{
 };
 use axum::{
     Router,
-    extract::{Path, Query, Request, State, rejection::QueryRejection},
+    extract::{Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::Response,
     routing::get,
@@ -320,9 +320,11 @@ async fn recover(
 async fn detail(
     State(state): State<HttpState>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    request: Request,
 ) -> Result<Response, HttpError> {
     let scope = scope(&state, &headers, false).await?;
+    let raw_id = request.uri().path().rsplit('/').next().unwrap_or_default();
+    let id = decode_path_segment(raw_id)?;
     let device_id = exact_uuid(&id, "/id", 400)?;
     let detail = state
         .devices
@@ -333,4 +335,41 @@ async fn detail(
         StatusCode::OK,
         DeviceDetailDto::from_record(&detail.device, &detail.template, detail.snapshot_at)?,
     ))
+}
+
+fn decode_path_segment(value: &str) -> Result<String, HttpError> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = bytes
+                .get(index + 1)
+                .and_then(|byte| hex_digit(*byte))
+                .ok_or_else(invalid_device_id)?;
+            let low = bytes
+                .get(index + 2)
+                .and_then(|byte| hex_digit(*byte))
+                .ok_or_else(invalid_device_id)?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| invalid_device_id())
+}
+
+fn hex_digit(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn invalid_device_id() -> HttpError {
+    field_error(400, "VALIDATION_ERROR", "/id", "FORMAT")
 }

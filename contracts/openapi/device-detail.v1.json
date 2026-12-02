@@ -1,0 +1,511 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Nexa IoT device detail and metadata contract",
+    "version": "0.1.0",
+    "description": "Scoped FEAT-TN-010 core read contract. The response reuses the FEAT-TN-007 Device DTO and adds only the immutable template snapshot selected by templateVersionId and a server read time. Latest telemetry, presenceVersion, clockStatus, metadata mutation, and UI behavior remain outside this slice.",
+    "x-contract-status": "CORE_READ_G1"
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Device detail",
+      "description": "Workspace-scoped UUID read of a device and its immutable published template pin."
+    }
+  ],
+  "paths": {
+    "/api/v1/devices/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/DeviceId"
+        }
+      ],
+      "get": {
+        "operationId": "getDeviceDetail",
+        "tags": [
+          "Device detail"
+        ],
+        "summary": "Read an authorized device and its pinned template snapshot",
+        "description": "Resolve the current session and ACTIVE membership for X-Workspace-Id before looking up the device, then allow workspace ADMIN or the assigned owner. A missing device, foreign-workspace device, and same-workspace device not assigned to a USER share RESOURCE_NOT_FOUND. The response embeds only the immutable published template projection pinned by templateVersionId. This response is non-cacheable.",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "AppBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceContext"
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized device detail; no credential or broker secret is returned.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Marks protected data as private and forbids storing the response in any cache.",
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceDetailDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/ContextMismatch"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidPinnedTemplate"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "x-error-codes": {
+          "400": [
+            "WORKSPACE_REQUIRED",
+            "VALIDATION_ERROR"
+          ],
+          "401": [
+            "AUTH_INVALID",
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED"
+          ],
+          "403": [
+            "CSRF_INVALID",
+            "PASSWORD_CHANGE_REQUIRED",
+            "FORBIDDEN"
+          ],
+          "404": [
+            "RESOURCE_NOT_FOUND"
+          ],
+          "409": [
+            "AUTH_CONTEXT_MISMATCH"
+          ],
+          "422": [
+            "STREAM_INVALID",
+            "VALIDATION_ERROR"
+          ],
+          "503": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        },
+        "x-authorization": "ADMIN in the resolved workspace, or USER whose id equals the device ownerId."
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "DeviceId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Opaque global Device UUID; it is an identifier, not an authorization grant.",
+        "schema": {
+          "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+        }
+      },
+      "WorkspaceContext": {
+        "name": "X-Workspace-Id",
+        "in": "header",
+        "required": true,
+        "description": "Resolved workspace context. The server validates current membership and does not trust workspaceId from a body.",
+        "schema": {
+          "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Required workspace context or device UUID syntax is invalid.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Session is invalid, expired, or revoked.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The request origin, current session, or workspace policy rejects this request.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceErrorEnvelope"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Nonexistent, foreign-workspace, or non-owner device; no device identity is disclosed.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceErrorEnvelope"
+            }
+          }
+        }
+      },
+      "ContextMismatch": {
+        "description": "The supplied authentication context does not match the current session.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceErrorEnvelope"
+            }
+          }
+        }
+      },
+      "InvalidPinnedTemplate": {
+        "description": "The stored immutable template projection cannot be represented by the accepted v1 schema.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceErrorEnvelope"
+            }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "A required storage or serialization dependency is unavailable.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceErrorEnvelope"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "DeviceDTO": {
+        "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device"
+      },
+      "DeviceDetailDTO": {
+        "type": "object",
+        "description": "The exact FEAT-TN-007 Device base fields plus the immutable pinned template snapshot and server read time.",
+        "properties": {
+          "id": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/id"
+          },
+          "workspaceId": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/workspaceId"
+          },
+          "ownerId": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/ownerId"
+          },
+          "templateVersionId": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/templateVersionId"
+          },
+          "serial": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/serial"
+          },
+          "name": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/name"
+          },
+          "model": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/model"
+          },
+          "room": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/room"
+          },
+          "tags": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/tags"
+          },
+          "lifecycle": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/lifecycle"
+          },
+          "connectivity": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/connectivity"
+          },
+          "lastSeen": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/lastSeen"
+          },
+          "firmwareVersion": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/firmwareVersion"
+          },
+          "firmwareDigest": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/firmwareDigest"
+          },
+          "hardwareRevision": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/hardwareRevision"
+          },
+          "credentialStatus": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/credentialStatus"
+          },
+          "maintenance": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/maintenance"
+          },
+          "capabilities": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/capabilities"
+          },
+          "revision": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/revision"
+          },
+          "createdAt": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/createdAt"
+          },
+          "updatedAt": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/updatedAt"
+          },
+          "templateSnapshot": {
+            "$ref": "#/components/schemas/PinnedTemplateSnapshot"
+          },
+          "snapshotAt": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/UtcTimestamp",
+            "description": "Server read time for this Device detail projection; it does not refresh lastSeen or telemetry freshness."
+          }
+        },
+        "required": [
+          "id",
+          "workspaceId",
+          "ownerId",
+          "templateVersionId",
+          "serial",
+          "name",
+          "model",
+          "room",
+          "tags",
+          "lifecycle",
+          "connectivity",
+          "lastSeen",
+          "firmwareVersion",
+          "firmwareDigest",
+          "hardwareRevision",
+          "credentialStatus",
+          "maintenance",
+          "capabilities",
+          "revision",
+          "createdAt",
+          "updatedAt",
+          "templateSnapshot",
+          "snapshotAt"
+        ],
+        "additionalProperties": false
+      },
+      "PinnedTemplateSnapshot": {
+        "type": "object",
+        "description": "The immutable published projection pinned by Device.templateVersionId; it is not a live lookup of the template root.",
+        "properties": {
+          "id": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/templateVersionId"
+          },
+          "schemaVersion": {
+            "const": 1
+          },
+          "model": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device/properties/model"
+          },
+          "streams": {
+            "type": "array",
+            "items": {
+              "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/StreamOutput"
+            },
+            "minItems": 1,
+            "maxItems": 64
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Command"
+            },
+            "maxItems": 64
+          }
+        },
+        "required": [
+          "id",
+          "schemaVersion",
+          "model",
+          "streams",
+          "commands"
+        ],
+        "additionalProperties": false
+      },
+      "DeviceFieldError": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 0,
+            "description": "RFC 6901 JSON Pointer; the empty string points to the request object itself."
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "REQUIRED",
+              "FORMAT",
+              "DUPLICATE",
+              "INVALID_BOUNDS",
+              "INCOMPATIBLE",
+              "INVALID_VALUE"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "DeviceErrorEnvelope": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "WORKSPACE_REQUIRED",
+                  "VALIDATION_ERROR",
+                  "AUTH_INVALID",
+                  "SESSION_EXPIRED",
+                  "SESSION_REVOKED",
+                  "AUTH_CONTEXT_MISMATCH",
+                  "PASSWORD_CHANGE_REQUIRED",
+                  "CSRF_INVALID",
+                  "FORBIDDEN",
+                  "RESOURCE_NOT_FOUND",
+                  "STREAM_INVALID",
+                  "SERVICE_UNAVAILABLE"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Public Vietnamese message; it must not distinguish a missing device from a foreign or non-owner device."
+              },
+              "details": {
+                "type": "object",
+                "properties": {
+                  "fieldErrors": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/DeviceFieldError"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              "correlationId": {
+                "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "details",
+              "correlationId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "securitySchemes": {
+      "WebSession": {
+        "$ref": "./auth.v1.json#/components/securitySchemes/WebSession"
+      },
+      "AppBearer": {
+        "$ref": "./auth.v1.json#/components/securitySchemes/AppBearer"
+      }
+    }
+  }
+}

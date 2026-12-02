@@ -1118,14 +1118,29 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                     **projection,
                 }),
             ))
+        run_id = uuid4()
+        nonowner_id = uuid4()
+        admin_email = f"integrated-{run_id}-0@example.invalid"
+        nonowner_email = f"integrated-{run_id}-3@example.invalid"
         database = SimpleNamespace(
             CONTAINER="a" * 64,
             ADMIN="iot_lab_owner",
             docker=MagicMock(side_effect=db_results),
+            sql=MagicMock(side_effect=[
+                SimpleNamespace(
+                    returncode=0,
+                    stdout=f"{nonowner_id}|{nonowner_email}\n",
+                ),
+                SimpleNamespace(returncode=0, stdout=""),
+            ]),
         )
-        first_client, second_client = object(), object()
-        opener_factory = MagicMock(return_value=second_client)
-        login = MagicMock(side_effect=["synthetic-token-one", "synthetic-token-two"])
+        nonowner_client = SimpleNamespace()
+        first_client = SimpleNamespace()
+        second_client = object()
+        opener_factory = MagicMock(side_effect=[second_client, nonowner_client])
+        login = MagicMock(side_effect=[
+            "synthetic-token-one", "synthetic-token-two", "synthetic-token-nonowner",
+        ])
         http_barrier = threading.Barrier(2)
         request_lock = threading.Lock()
         race_count = [0]
@@ -1163,6 +1178,62 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "updatedAt": "2026-12-01T00:00:00Z",
             "nextStep": {"type": "SELECT_SETUP_METHOD", "methods": ["USB", "QR_BLE"]},
         }
+        detail_dto = {key: value for key, value in registered_dto.items() if key != "nextStep"}
+        detail_dto.update({
+            "templateSnapshot": {
+                "id": str(version_id),
+                "schemaVersion": 1,
+                "model": "G1_TEST_MODEL",
+                "streams": [{
+                    "key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
+                    "direction": "READ_WRITE", "default": True,
+                }],
+                "commands": [{
+                    "type": "SET_VALUE", "stream": "fan", "safeValue": False,
+                }],
+            },
+            "snapshotAt": "2026-12-01T00:00:01Z",
+        })
+
+        class DetailResponse:
+            """Trả JSON local cùng header để kiểm helper không bỏ qua Cache-Control."""
+            def __init__(self, status, value):
+                self.status = status
+                self.value = value
+                self.headers = {"Cache-Control": "private, no-store"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def getcode(self):
+                return self.status
+
+            def read(self, _limit):
+                return json.dumps(self.value).encode("utf-8")
+
+        def detail_open(request, timeout):
+            """Mô phỏng riêng transport helper; luồng provider thật chạy qua disposable lab."""
+            self.assertEqual(timeout, 15)
+            request_headers = {name.lower(): value for name, value in request.header_items()}
+            requested_id = request.full_url.rsplit("/", 1)[-1]
+            if (requested_id == str(device_id)
+                    and request_headers["x-workspace-id"] == str(workspace_id)
+                    and request_headers["authorization"] == "Bearer synthetic-token-one"):
+                return DetailResponse(200, detail_dto)
+            return DetailResponse(404, {
+                "error": {
+                    "code": "RESOURCE_NOT_FOUND",
+                    "message": "The requested resource was not found.",
+                    "details": {},
+                    "correlationId": str(uuid4()),
+                },
+            })
+
+        first_client.open = MagicMock(side_effect=detail_open)
+        nonowner_client.open = MagicMock(side_effect=detail_open)
 
         def http_json(client, request, stage):
             """Mô phỏng response scoped và buộc cả hai request race vào cùng barrier."""
@@ -1203,7 +1274,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                 "adminUserId": str(actor_id),
                 "templateVersionId": str(version_id),
                 "deviceAcceptanceSerial": serial,
-                "adminEmail": "synthetic@example.invalid",
+                "adminEmail": admin_email,
             },
             login,
             http_client,
@@ -1219,11 +1290,30 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
         self.assertTrue(receipt["race"]["oneDeviceRuntimeActuatorSetAudit"])
         self.assertTrue(receipt["race"]["secondaryScopeEmpty"])
         self.assertTrue(receipt["race"]["recoveryMatchesWinner"])
+        self.assertEqual(receipt["detail"]["status"], 200)
+        self.assertEqual(receipt["detail"]["cacheControl"], "private, no-store")
+        self.assertTrue(receipt["detail"]["pinMatchesDevice"])
+        self.assertTrue(receipt["detail"]["capabilitiesMatchPinnedCommands"])
+        self.assertEqual(receipt["detailDenials"]["missingStatus"], 404)
+        self.assertEqual(receipt["detailDenials"]["foreignStatus"], 404)
+        self.assertEqual(receipt["detailDenials"]["sameWorkspaceNonOwnerStatus"], 404)
+        self.assertTrue(receipt["detailDenials"]["sameResourceNotFound"])
         self.assertEqual(database.docker.call_count, 4)
-        self.assertEqual(login.call_count, 2)
+        self.assertEqual(database.sql.call_count, 2)
+        self.assertIn(
+            "AND NOT account.must_change_password",
+            database.sql.call_args_list[0].args[0],
+        )
+        self.assertEqual(login.call_count, 3)
         self.assertIsNot(login.call_args_list[0].args[0], login.call_args_list[1].args[0])
+        self.assertEqual(login.call_args_list[2].args[2], nonowner_email)
+        self.assertEqual(login.call_args_list[2].args[4], str(nonowner_id))
         self.assertEqual(race_count[0], 2)
         self.assertEqual(len(http_client.call_args_list), 4)
+        self.assertEqual(first_client.open.call_count, 3)
+        nonowner_client.open.assert_called_once()
+        self.assertIn("'USER',1", database.sql.call_args_list[1].args[0])
+        self.assertNotRegex(database.sql.call_args_list[1].args[0], r"(?i)\b(devices|device_runtime|actuators)\b")
         requests = [call.args[1] for call in http_client.call_args_list]
         invalid_request = next(
             request for request in requests

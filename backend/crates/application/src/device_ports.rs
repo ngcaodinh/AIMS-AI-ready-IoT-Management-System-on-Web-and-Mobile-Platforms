@@ -39,6 +39,24 @@ pub trait DeviceTransaction: Send {
         serial: &str,
     ) -> impl Future<Output = Result<Option<DeviceRecord>, ApplicationError>> + Send;
     /**
+     * Đọc projection đầy đủ của một device bằng UUID trong workspace đã authorize.
+     *
+     * # Input
+     * Param: `workspace_id` — tenant từ admission hiện hành, luôn giới hạn truy vấn.
+     * Param: `device_id` — selector UUID chưa được tin cậy.
+     *
+     * # Output
+     * Device metadata và pin công khai, hoặc `None`; không trả credential material.
+     *
+     * # Errors
+     * Storage được lọc theo lỗi application.
+     */
+    fn device_detail(
+        &mut self,
+        workspace_id: Uuid,
+        device_id: Uuid,
+    ) -> impl Future<Output = Result<Option<DeviceRecord>, ApplicationError>> + Send;
+    /**
      * Khóa User actor và owner theo UUID tăng dần trước Workspace, rồi load session hiện hành.
      * Input
      * Param: proof — session/context chưa được tin cậy.

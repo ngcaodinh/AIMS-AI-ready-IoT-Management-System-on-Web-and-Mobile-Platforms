@@ -272,16 +272,28 @@ export function extractWorkspaceIds(payload) {
 }
 
 /**
- * Tạo chốt giữ đúng một response thật từ backend (`route.fetch()`) mà không thay đổi status, header hay body.
+ * Tạo chốt giữ đúng một response thật từ backend (`route.fetch()`) mà không thay đổi status, header hay body,
+ * đồng thời đối soát receipt trên trình duyệt của chính request bị giữ và che mọi lỗi transport thô.
  * Input
  * Param: timeoutMilliseconds — thời gian tối đa giữ chốt tránh treo route handler nếu test thất bại sớm.
- * Output: bộ điều khiển gồm `handleRoute(route)`, `waitFetched()`, `release()` và `dispose()`.
+ * Param: receiptTimeoutMilliseconds — thời gian tối đa đợi trình duyệt hoàn tất nhận response sau khi mở chốt.
+ * Output: bộ điều khiển gồm `observeBrowserReceipt(page)`, `handleRoute(route)`, `waitFetched()`, `releaseAndAwaitReceipt()`, `release()` và `dispose()`.
  */
-export function createGenuineResponseGate(timeoutMilliseconds = 14_000) {
+export function createGenuineResponseGate(timeoutMilliseconds = 14_000, receiptTimeoutMilliseconds = 10_000) {
   let matchedCount = 0;
+  let firstRequest = null;
   let fetched = false;
   let released = false;
+  let autoReleased = false;
+  let disposedBeforeRelease = false;
+  let fulfilled = false;
   let fetchedStatus = null;
+  let receiptObserverAttached = false;
+  let browserResponseStatus = null;
+  let browserResponseReceivedAt = null;
+  let browserReceipt = null;
+  let detachBrowserListeners = null;
+
   let resolveFetched;
   let rejectFetched;
   const fetchedPromise = new Promise(
@@ -291,6 +303,9 @@ export function createGenuineResponseGate(timeoutMilliseconds = 14_000) {
       rejectFetched = reject;
     },
   );
+  // Gắn handler rỗng để tránh UnhandledPromiseRejection nếu test thoát ở `finally` trước khi await `waitFetched()`.
+  fetchedPromise.catch(/** Giữ an toàn tiến trình Node khi caller dừng trước bước chờ fetch. */ () => {});
+
   let resolveRelease;
   const releasePromise = new Promise(
     /** Lưu resolver mở cổng trả nguyên vẹn response thật về trình duyệt. */
@@ -298,20 +313,119 @@ export function createGenuineResponseGate(timeoutMilliseconds = 14_000) {
       resolveRelease = resolve;
     },
   );
+
+  let resolveFulfill;
+  let rejectFulfill;
+  const fulfillPromise = new Promise(
+    /** Lưu resolver/rejector xác nhận `route.fulfill()` thật sự hoàn tất mà không bị watchdog nhả sớm. */
+    (resolve, reject) => {
+      resolveFulfill = resolve;
+      rejectFulfill = reject;
+    },
+  );
+  // Gắn handler rỗng để tránh UnhandledPromiseRejection nếu caller thoát trước khi await fulfill.
+  fulfillPromise.catch(/** Giữ an toàn tiến trình Node khi caller dừng trước bước fulfill. */ () => {});
+
+  let resolveReceipt;
+  let rejectReceipt;
+  const receiptPromise = new Promise(
+    /** Lưu resolver/rejector gắn với `response` + `requestfinished` của đúng `firstRequest` trong Chrome. */
+    (resolve, reject) => {
+      resolveReceipt = resolve;
+      rejectReceipt = reject;
+    },
+  );
+  // Gắn handler rỗng để tránh UnhandledPromiseRejection nếu teardown xảy ra trước khi chờ receipt.
+  receiptPromise.catch(/** Giữ an toàn tiến trình Node khi teardown hủy receipt đang chờ. */ () => {});
+
   const timer = setTimeout(
-    /** Nhả chốt khi quá deadline để cleanup browser không bị kẹt trên route đang chờ. */
+    /** Nhả chốt khi quá deadline để cleanup browser không bị kẹt, nhưng đánh dấu `autoReleased` để test không thể PASS giả. */
     () => {
+      if (!released) {
+        autoReleased = true;
+        released = true;
+      }
       if (!fetched) rejectFetched(new Error('GENUINE_GATE_FETCH_TIMEOUT'));
+      rejectFulfill(new Error('GENUINE_GATE_WATCHDOG_RELEASED'));
       resolveRelease();
     },
     timeoutMilliseconds,
   );
 
   /**
-   * Chuyển tiếp request thật lên backend, giữ nguyên response thật và chỉ nhả về browser khi được mở chốt.
+   * Gắn listener `response`, `requestfinished` và `requestfailed` trên Page để đối soát receipt đúng `firstRequest`.
+   * Input
+   * Param: page — tab Chrome chạy kịch bản; cho phép mock EventEmitter trong unit test.
+   * Output: hàm gỡ listener để dọn sạch tài nguyên.
+   * Errors: ném mã cố định nếu gọi gắn observer quá một lần.
+   */
+  function observeBrowserReceipt(page) {
+    if (receiptObserverAttached) {
+      throw new Error('GENUINE_GATE_RECEIPT_OBSERVER_ALREADY_ATTACHED');
+    }
+    receiptObserverAttached = true;
+
+    /**
+     * Ghi nhận thời điểm và HTTP status khi trình duyệt bắt đầu nhận response của chính request bị giữ.
+     * Input
+     * Param: response — đối tượng Response của Playwright gắn liền với request gốc.
+     */
+    function onResponse(response) {
+      if (firstRequest !== null && response.request() === firstRequest) {
+        browserResponseStatus = response.status();
+        browserResponseReceivedAt = performance.now();
+      }
+    }
+
+    /**
+     * Hoàn tất lời hứa receipt chỉ khi chính `firstRequest` kết thúc tải trên trình duyệt.
+     * Input
+     * Param: request — đối tượng Request vừa hoàn tất trong Chrome.
+     */
+    function onRequestFinished(request) {
+      if (firstRequest !== null && request === firstRequest) {
+        const finishedAt = performance.now();
+        browserReceipt = {
+          status: browserResponseStatus,
+          receivedAt: browserResponseReceivedAt ?? finishedAt,
+          finishedAt,
+        };
+        resolveReceipt(browserReceipt);
+      }
+    }
+
+    /**
+     * Từ chối receipt bằng mã cố định nếu request bị hủy hoặc lỗi vận chuyển trên trình duyệt.
+     * Input
+     * Param: request — đối tượng Request gặp lỗi trên Chrome.
+     */
+    function onRequestFailed(request) {
+      if (firstRequest !== null && request === firstRequest) {
+        rejectReceipt(new Error('GENUINE_GATE_BROWSER_REQUEST_FAILED'));
+      }
+    }
+
+    page.on('response', onResponse);
+    page.on('requestfinished', onRequestFinished);
+    page.on('requestfailed', onRequestFailed);
+
+    /** Gỡ ba listener của chốt khỏi tab Chrome khi kết thúc test. */
+    function detach() {
+      page.off('response', onResponse);
+      page.off('requestfinished', onRequestFinished);
+      page.off('requestfailed', onRequestFailed);
+      detachBrowserListeners = null;
+    }
+
+    detachBrowserListeners = detach;
+    return detach;
+  }
+
+  /**
+   * Chuyển tiếp request thật lên backend, giữ nguyên response thật và chỉ nhả về browser khi được mở chốt tường minh.
    * Input
    * Param: route — đối tượng Route của Playwright đang khớp đúng URL cần trì hoãn.
-   * Side effects: gửi request thật qua `route.fetch()` rồi gọi `route.fulfill({ response })` nguyên bản.
+   * Side effects: gửi request thật qua `route.fetch()`, ẩn mọi lỗi thô và gọi `route.fulfill({ response })` nguyên bản.
    */
   async function handleRoute(route) {
     matchedCount += 1;
@@ -319,19 +433,59 @@ export function createGenuineResponseGate(timeoutMilliseconds = 14_000) {
       await route.continue();
       return;
     }
+    firstRequest = typeof route.request === 'function' ? route.request() : null;
+
+    let genuineResponse;
     try {
-      const genuineResponse = await route.fetch();
-      fetchedStatus = genuineResponse.status();
-      fetched = true;
-      resolveFetched(fetchedStatus);
-      await releasePromise;
-      await route.fulfill({ response: genuineResponse });
-    } catch (error) {
-      if (!fetched) rejectFetched(error);
+      genuineResponse = await route.fetch();
+    } catch {
+      // Tuyệt đối không chuyển tiếp Error thô từ `route.fetch()` vì có thể chứa cookie/header trong call log.
+      const fetchError = new Error('GENUINE_GATE_FETCH_FAILED');
+      if (!fetched) rejectFetched(fetchError);
+      rejectFulfill(fetchError);
       try {
         await route.abort();
       } catch {
         // Bỏ qua nếu page/context đã đóng trong quá trình teardown.
+      }
+      return;
+    }
+
+    fetchedStatus = genuineResponse.status();
+    fetched = true;
+    resolveFetched(fetchedStatus);
+    await releasePromise;
+
+    if (autoReleased) {
+      rejectFulfill(new Error('GENUINE_GATE_WATCHDOG_RELEASED'));
+      try {
+        await route.abort();
+      } catch {
+        // Bỏ qua nếu page/context đã đóng sau timeout watchdog.
+      }
+      return;
+    }
+    if (disposedBeforeRelease) {
+      rejectFulfill(new Error('GENUINE_GATE_DISPOSED'));
+      try {
+        await route.abort();
+      } catch {
+        // Bỏ qua nếu page/context đã đóng khi cleanup.
+      }
+      return;
+    }
+
+    try {
+      await route.fulfill({ response: genuineResponse });
+      fulfilled = true;
+      resolveFulfill(fetchedStatus);
+    } catch {
+      // Che nguyên nhân thô của `route.fulfill()` bằng mã cố định để không rò metadata request/response.
+      rejectFulfill(new Error('GENUINE_GATE_FULFILL_FAILED'));
+      try {
+        await route.abort();
+      } catch {
+        // Bỏ qua nếu page/context đã đóng sau lỗi fulfill.
       }
     }
   }
@@ -345,8 +499,8 @@ export function createGenuineResponseGate(timeoutMilliseconds = 14_000) {
   }
 
   /**
-   * Mở chốt để trả đúng response thật (không chỉnh sửa) về trình duyệt.
-   * Side effects: đánh dấu đã nhả và hủy timer dự phòng.
+   * Mở chốt tường minh để trả đúng response thật (không chỉnh sửa) về trình duyệt.
+   * Side effects: đánh dấu đã nhả và hủy timer watchdog nếu chưa kích hoạt tự động.
    */
   function release() {
     if (released) return;
@@ -356,17 +510,71 @@ export function createGenuineResponseGate(timeoutMilliseconds = 14_000) {
   }
 
   /**
-   * Dọn dẹp chốt trong khối `finally` để không treo route hoặc giữ timer sống.
-   * Side effects: nhả chốt nếu còn chờ và xóa timer.
+   * Mở chốt tường minh và đợi cả `route.fulfill()` lẫn receipt trình duyệt (`response` + `requestfinished`) của `firstRequest`.
+   * Output: `{ status, receivedAt, finishedAt }` từ sự kiện trình duyệt thật.
+   * Errors: ném mã cố định khi watchdog đã nhả, chưa gắn receipt observer, fulfill lỗi hoặc thiếu receipt.
+   */
+  async function releaseAndAwaitReceipt() {
+    if (autoReleased) {
+      throw new Error('GENUINE_GATE_WATCHDOG_RELEASED');
+    }
+    if (!fetched) {
+      throw new Error('GENUINE_GATE_NOT_FETCHED');
+    }
+    if (!receiptObserverAttached) {
+      throw new Error('GENUINE_GATE_RECEIPT_OBSERVER_MISSING');
+    }
+    release();
+    await fulfillPromise;
+
+    let receiptTimer;
+    try {
+      const receipt = await Promise.race([
+        receiptPromise,
+        new Promise(
+          /** Chốt thời hạn đợi trình duyệt nhận đủ response của request đã fulfill. */
+          (_, reject) => {
+            receiptTimer = setTimeout(
+              /** Báo lỗi cố định nếu trình duyệt không phát receipt trong ngân sách cho phép. */
+              () => reject(new Error('GENUINE_GATE_RECEIPT_TIMEOUT')),
+              receiptTimeoutMilliseconds,
+            );
+          },
+        ),
+      ]);
+      if (receipt.status !== fetchedStatus) {
+        throw new Error('GENUINE_GATE_RECEIPT_STATUS_MISMATCH');
+      }
+      return receipt;
+    } finally {
+      clearTimeout(receiptTimer);
+    }
+  }
+
+  /**
+   * Dọn dẹp chốt và gỡ listener trình duyệt trong khối `finally` để không treo route hoặc giữ timer sống.
+   * Side effects: hủy timer, gỡ listener và kết thúc mọi lời hứa còn treo nếu chốt chưa nhả.
    */
   function dispose() {
-    release();
+    clearTimeout(timer);
+    detachBrowserListeners?.();
+    if (!released) {
+      disposedBeforeRelease = true;
+      released = true;
+      resolveRelease();
+      const disposedError = new Error('GENUINE_GATE_DISPOSED');
+      if (!fetched) rejectFetched(disposedError);
+      rejectFulfill(disposedError);
+      rejectReceipt(disposedError);
+    }
   }
 
   return {
+    observeBrowserReceipt,
     handleRoute,
     waitFetched,
     release,
+    releaseAndAwaitReceipt,
     dispose,
     /**
      * Trả số lần route khớp để xác nhận chỉ giữ đúng một request mục tiêu.
@@ -374,10 +582,30 @@ export function createGenuineResponseGate(timeoutMilliseconds = 14_000) {
      */
     getMatchedCount() { return matchedCount; },
     /**
+     * Trả đối tượng Request đầu tiên đã bị chốt giữ để đối soát tương quan trên trình duyệt.
+     * Output: Request Playwright đầu tiên hoặc null nếu chưa khớp.
+     */
+    getInterceptedRequest() { return firstRequest; },
+    /**
      * Trả HTTP status thật đã thu từ server (hoặc null nếu chưa fetch xong).
      * Output: mã HTTP status thật hoặc null.
      */
     getFetchedStatus() { return fetchedStatus; },
+    /**
+     * Cho biết chốt đã bị watchdog tự động nhả trước khi test gọi `release()` hay chưa.
+     * Output: true nếu watchdog đã tự nhả.
+     */
+    wasAutoReleased() { return autoReleased; },
+    /**
+     * Cho biết `route.fulfill()` của request giữ lại đã hoàn tất thành công hay chưa.
+     * Output: true nếu đã fulfill thành công.
+     */
+    isFulfilled() { return fulfilled; },
+    /**
+     * Cho biết trình duyệt đã ghi nhận đủ `response` và `requestfinished` cho `firstRequest` hay chưa.
+     * Output: true nếu receipt trình duyệt đã hoàn tất.
+     */
+    hasBrowserReceipt() { return browserReceipt !== null; },
   };
 }
 

@@ -186,11 +186,52 @@ test(
 
       const workspaceAUrl = `/api/v1/workspaces/${workspaceAId}`;
       const workspaceBUrl = `/api/v1/workspaces/${workspaceBId}`;
+      let a1Request = null;
+      let a2Request = null;
+      let a2DispatchedAt = null;
+      let a1ResponseReceivedAt = null;
       let a1Settled = false;
+      let resolveA2Dispatched;
+      const a2DispatchedPromise = new Promise(
+        /** Lưu resolver để đợi đúng thời điểm Chrome phát request A2 ra mạng. */
+        (resolve) => {
+          resolveA2Dispatched = resolve;
+        },
+      );
+
+      /**
+       * Theo dõi đúng thứ tự phát request A1/A2 và thời điểm nhận response A1 theo tham chiếu Request của Playwright.
+       * Input
+       * Param: request — request GET vừa được Chrome tạo tới endpoint workspace A.
+       */
+      function onWorkspaceARequest(request) {
+        if (request.method() !== 'GET' || new URL(request.url()).pathname !== workspaceAUrl) return;
+        if (a1Request === null) {
+          a1Request = request;
+        } else if (a2Request === null) {
+          a2Request = request;
+          a2DispatchedAt = performance.now();
+          resolveA2Dispatched();
+        }
+      }
+
+      /**
+       * Ghi nhận thời điểm trình duyệt thực sự nhận response của đúng `a1Request`.
+       * Input
+       * Param: response — response HTTP từ trình duyệt để đối chiếu tham chiếu `a1Request`.
+       */
+      function onWorkspaceAResponse(response) {
+        if (a1Request !== null && response.request() === a1Request) {
+          a1ResponseReceivedAt = performance.now();
+        }
+      }
+
+      page.on('request', onWorkspaceARequest);
+      page.on('response', onWorkspaceAResponse);
+
       const a1ResponsePromise = page.waitForResponse(
-        /** Chờ response thật đầu tiên của workspace A (sẽ trễ ~7 giây). */
-        (response) => response.request().method() === 'GET'
-          && new URL(response.url()).pathname === workspaceAUrl,
+        /** Chờ response thật đầu tiên của chính `a1Request` (sẽ trễ ~7 giây). */
+        (response) => a1Request !== null && response.request() === a1Request,
       ).then(
         /** Đánh dấu thời điểm response A1 thật sự quay về trình duyệt. */
         (response) => {
@@ -201,7 +242,9 @@ test(
 
       await page.getByRole('button', { name: 'Chọn workspace Phòng vận hành A', exact: true }).click();
       await page.waitForTimeout(200);
+      expect(a1Request).not.toBeNull();
       expect(a1Settled).toBe(false);
+      expect(a1ResponseReceivedAt).toBeNull();
       await expect(page.locator('.auth-card[data-state="selected"]')).toHaveCount(0);
 
       // Focus resume gọi coordinator.invalidate() + coordinator.restore(), tăng generation và khôi phục picker.
@@ -229,16 +272,20 @@ test(
       await page.waitForTimeout(1_500);
 
       const a2ResponsePromise = page.waitForResponse(
-        /** Bắt response thật của lượt chọn A2 sau khi A1 đã về (trễ hơn A1 >= 1.5s dưới cùng rule CDP). */
-        (response) => response.request().method() === 'GET'
-          && new URL(response.url()).pathname === workspaceAUrl
-          && a1Settled,
+        /** Bắt response thật của chính `a2Request` sau khi A2 đã được phát ra mạng. */
+        (response) => a2Request !== null && response.request() === a2Request,
       );
       await page.getByRole('button', { name: 'Chọn workspace Phòng vận hành A', exact: true }).click();
+      await a2DispatchedPromise;
+      // Khẳng định A2 đã thực sự được phát đi TRƯỚC KHI A1 nhận response về trình duyệt.
+      expect(a1Settled).toBe(false);
+      expect(a1ResponseReceivedAt).toBeNull();
 
       // Khi A1 thật sự trả HTTP 200 trong lúc A2 đang chờ, UI tuyệt đối không được mở sớm từ A1.
       const a1Response = await a1ResponsePromise;
       expect(a1Response.status()).toBe(200);
+      expect(a1ResponseReceivedAt).not.toBeNull();
+      expect(a2DispatchedAt).toBeLessThan(a1ResponseReceivedAt);
       await page.waitForTimeout(150);
       await expect(page.locator('.auth-card[data-state="selected"]')).toHaveCount(0);
       await expect(page.locator('.auth-card[data-state="picker"]')).toBeVisible();
@@ -252,6 +299,9 @@ test(
       await expect(page.getByRole('status').filter({ hasText: 'Đã xác minh quyền quản trị viên của bạn.' })).toBeVisible();
       await expect(page.locator('.auth-notice.auth-error')).toHaveCount(0);
 
+      page.off('request', onWorkspaceARequest);
+      page.off('response', onWorkspaceAResponse);
+
       // Xóa rule CDP trước khi sang chặng 2.
       await cdpSession.send('Network.emulateNetworkConditionsByRule', {
         offline: false,
@@ -263,10 +313,13 @@ test(
       await expect(page.locator('.auth-card[data-state="picker"]')).toBeVisible();
 
       responseGate = createGenuineResponseGate();
+      responseGate.observeBrowserReceipt(page);
       await page.route(`**/api/v1/workspaces/${workspaceAId}`, responseGate.handleRoute);
 
       await page.getByRole('button', { name: 'Chọn workspace Phòng vận hành A', exact: true }).click();
       expect(await responseGate.waitFetched()).toBe(200);
+      expect(responseGate.hasBrowserReceipt()).toBe(false);
+      expect(responseGate.wasAutoReleased()).toBe(false);
 
       await triggerPickerFocusResume(page, context);
       await page.getByRole('button', { name: 'Chọn workspace Nhà kính B', exact: true }).click();
@@ -274,13 +327,32 @@ test(
 
       await page.getByRole('button', { name: 'Chuyển workspace', exact: true }).click();
       await expect(page.locator('.auth-card[data-state="picker"]')).toBeVisible();
+
+      const gatedA2ResponsePromise = page.waitForResponse(
+        /** Bắt response HTTP 200 của lượt chọn A2 (không bị chốt giữ vì chốt chỉ giữ lượt đầu). */
+        (response) => response.request().method() === 'GET'
+          && new URL(response.url()).pathname === workspaceAUrl
+          && response.request() !== responseGate.getInterceptedRequest(),
+      );
       await page.getByRole('button', { name: 'Chọn workspace Phòng vận hành A', exact: true }).click();
+      const gatedA2Response = await gatedA2ResponsePromise;
+      expect(gatedA2Response.status()).toBe(200);
       await expect(page.getByRole('heading', { name: 'Phòng vận hành A', exact: true })).toBeVisible();
       await expect(page.getByRole('status').filter({ hasText: 'Đã xác minh quyền quản trị viên của bạn.' })).toBeVisible();
+      const a2CompletedAt = performance.now();
 
-      // Nhả response HTTP 200 thật cũ của A1 sau khi A2 đã xong; UI phải giữ nguyên A2 không đổi/không lỗi.
-      responseGate.release();
-      await page.waitForTimeout(300);
+      // Khẳng định A1 vẫn đang bị giữ trên wire tới tận sau khi A2 hoàn tất rồi mới mở chốt và đợi browser receipt của chính A1.
+      expect(responseGate.wasAutoReleased()).toBe(false);
+      expect(responseGate.isFulfilled()).toBe(false);
+      expect(responseGate.hasBrowserReceipt()).toBe(false);
+
+      const gatedA1Delivery = await responseGate.releaseAndAwaitReceipt();
+      expect(gatedA1Delivery.status).toBe(200);
+      expect(gatedA1Delivery.receivedAt).toBeGreaterThanOrEqual(a2CompletedAt);
+      expect(responseGate.isFulfilled()).toBe(true);
+      expect(responseGate.hasBrowserReceipt()).toBe(true);
+
+      await page.waitForTimeout(200);
       await expect(page.locator('.auth-card[data-state="selected"]')).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Phòng vận hành A', exact: true })).toBeVisible();
       await expect(page.locator('.auth-notice.auth-error')).toHaveCount(0);
@@ -300,8 +372,8 @@ test(
   'logout and re-login block stale workspace A renders across delayed responses and tabs',
   /**
    * Chứng minh với API + PostgreSQL + Chrome thật rằng sau khi đăng xuất và đăng nhập tài khoản khác:
-   * (1) response HTTP 200 thật cũ từ phiên trước không render workspace A vào phiên mới,
-   * (2) request cũ bị trễ dẫn đến 401/404 từ server không làm văng phiên mới, và
+   * (1) response HTTP 200 thật cũ từ phiên trước bị giữ tới sau khi tài khoản mới sẵn sàng không render workspace A,
+   * (2) response thật bị trễ bằng CDP qua lúc logout/re-login (200 nếu xử lý trước logout hoặc 401/404 nếu sau) không render A hay làm văng phiên mới, và
    * (3) đăng xuất + đăng nhập ở tab thứ hai lập tức khóa tab thứ nhất khỏi workspace A cũ.
    * Input
    * Param: page — tab Chrome chính.
@@ -328,18 +400,31 @@ test(
       await page.goto('/login');
       const { workspaceAId } = await signInAndAwaitPicker(page, adminEmail, password);
 
-      // Phần 1: Giữ response HTTP 200 thật của Workspace A từ phiên 1, đăng xuất, đăng nhập tài khoản không workspace, rồi nhả 200 cũ.
+      // Phần 1: Giữ response HTTP 200 thật của Workspace A từ phiên 1, đăng xuất, đăng nhập tài khoản không workspace, rồi nhả và chờ browser receipt.
       responseGate = createGenuineResponseGate();
+      responseGate.observeBrowserReceipt(page);
       await page.route(`**/api/v1/workspaces/${workspaceAId}`, responseGate.handleRoute);
       await page.getByRole('button', { name: 'Chọn workspace Phòng vận hành A', exact: true }).click();
       expect(await responseGate.waitFetched()).toBe(200);
+      expect(responseGate.hasBrowserReceipt()).toBe(false);
+      expect(responseGate.wasAutoReleased()).toBe(false);
 
       await triggerPickerFocusResume(page, context);
       await signOutThroughUi(page);
 
       await signInAndAwaitPicker(page, emptyEmail, password, true);
-      responseGate.release();
-      await page.waitForTimeout(300);
+      const replacementReadyAt = performance.now();
+      expect(responseGate.wasAutoReleased()).toBe(false);
+      expect(responseGate.isFulfilled()).toBe(false);
+      expect(responseGate.hasBrowserReceipt()).toBe(false);
+
+      const stale200Delivery = await responseGate.releaseAndAwaitReceipt();
+      expect(stale200Delivery.status).toBe(200);
+      expect(stale200Delivery.receivedAt).toBeGreaterThanOrEqual(replacementReadyAt);
+      expect(responseGate.isFulfilled()).toBe(true);
+      expect(responseGate.hasBrowserReceipt()).toBe(true);
+
+      await page.waitForTimeout(200);
 
       await expect(page.locator('.auth-card[data-state="picker"]')).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Không có workspace khả dụng', exact: true })).toBeVisible();
@@ -370,20 +455,65 @@ test(
         ],
       });
 
+      const workspaceAUrl = `/api/v1/workspaces/${workspaceAId}`;
+      let delayedStaleRequest = null;
+      let delayedStaleReceivedAt = null;
+      let delayedStaleSettled = false;
+
+      /**
+       * Lưu tham chiếu request phiên cũ để đối soát thời điểm phản hồi sau khi tài khoản thay thế đã đăng nhập.
+       * Input
+       * Param: request — request GET tới workspace A trong phiên cũ.
+       */
+      function onDelayedStaleRequest(request) {
+        if (delayedStaleRequest === null && request.method() === 'GET' && new URL(request.url()).pathname === workspaceAUrl) {
+          delayedStaleRequest = request;
+        }
+      }
+
+      /**
+       * Ghi nhận mốc thời gian phản hồi thực sự về tới trình duyệt cho `delayedStaleRequest`.
+       * Input
+       * Param: response — response HTTP từ trình duyệt cho `delayedStaleRequest`.
+       */
+      function onDelayedStaleResponse(response) {
+        if (delayedStaleRequest !== null && response.request() === delayedStaleRequest) {
+          delayedStaleReceivedAt = performance.now();
+        }
+      }
+
+      page.on('request', onDelayedStaleRequest);
+      page.on('response', onDelayedStaleResponse);
+
       const delayedStaleResponsePromise = page.waitForResponse(
-        /** Chờ response thật (200 nếu server xử lý trước logout, hoặc 401/404 nếu sau logout) của request phiên cũ. */
-        (response) => response.request().method() === 'GET'
-          && new URL(response.url()).pathname === `/api/v1/workspaces/${workspaceAId}`,
+        /** Chờ response thật (200 nếu server xử lý trước logout, hoặc 401/404 nếu sau logout) của `delayedStaleRequest`. */
+        (response) => delayedStaleRequest !== null && response.request() === delayedStaleRequest,
+      ).then(
+        /** Đánh dấu `delayedStaleRequest` đã hoàn tất nhận response trên trình duyệt. */
+        (response) => {
+          delayedStaleSettled = true;
+          return response;
+        },
       );
       await page.getByRole('button', { name: 'Chọn workspace Phòng vận hành A', exact: true }).click();
       await page.waitForTimeout(200);
+      expect(delayedStaleRequest).not.toBeNull();
+      expect(delayedStaleSettled).toBe(false);
+
       await triggerPickerFocusResume(page, context);
       await signOutThroughUi(page);
       await signInAndAwaitPicker(page, emptyEmail, password, true);
 
+      const cdpReplacementReadyAt = performance.now();
+      expect(delayedStaleSettled).toBe(false);
+      expect(delayedStaleReceivedAt).toBeNull();
+
       const delayedStaleResponse = await delayedStaleResponsePromise;
       expect([200, 401, 404]).toContain(delayedStaleResponse.status());
-      await page.waitForTimeout(300);
+      expect(delayedStaleReceivedAt).toBeGreaterThanOrEqual(cdpReplacementReadyAt);
+      page.off('request', onDelayedStaleRequest);
+      page.off('response', onDelayedStaleResponse);
+      await page.waitForTimeout(200);
 
       await expect(page.locator('.auth-card[data-state="picker"]')).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Không có workspace khả dụng', exact: true })).toBeVisible();

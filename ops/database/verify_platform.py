@@ -12,6 +12,7 @@ import platform_concurrency
 import schema_documentation as documentation
 import sql_source_documentation as source_documentation
 import publication_checks
+from concurrency_checks import SqlSession
 
 
 DATABASE = "iot_platform_lab"
@@ -122,6 +123,61 @@ def apply():
         result = lab.sql(script, database=DATABASE, variables=(("migration_version", version), ("migration_checksum", checksum)))
         results[path.name] = {"status": result.stdout.strip(), "sha256": checksum}
     return results
+
+
+# Giữ role chưa commit để chứng minh bootstrap thứ hai chờ đúng khóa của runner.
+def verify_template_guard_bootstrap():
+    """Kiểm hai phiên cluster admin trên lab 0025 dùng một lần, chưa có guard owner.
+
+    Output: PASS khi cả hai bootstrap thành công và contender chờ khóa migration.
+    Side effects: tạo và giữ role đã duyệt cho lần áp 0026 tiếp theo.
+    Errors: RuntimeError khi baseline, khóa hoặc kết quả bootstrap không đúng.
+    """
+    role_sql = (lab.MIGRATION_ROOT / "lab/template_guard_role.sql").read_text(encoding="utf-8")
+    first = second = None
+    try:
+        first = SqlSession(lab.CONTAINER, lab.ADMIN, DATABASE, "READ COMMITTED")
+        # Chỉ chạy trên baseline 0025 chưa có role, để cả hai phiên đi qua đường bootstrap thật.
+        first.send("""SELECT to_regrole('iot_template_guard_owner') IS NULL
+            AND EXISTS (SELECT FROM migration_control.applied_migrations
+                        WHERE version = 'platform-0025-template-source-revision')
+            AND NOT EXISTS (SELECT FROM migration_control.applied_migrations
+                            WHERE version = 'platform-0026-template-publication-guard') AS baseline \\gset
+            \\echo GUARD_BASELINE :baseline""")
+        if first.wait_for("GUARD_BASELINE ") != "GUARD_BASELINE t":
+            raise RuntimeError("Expected a disposable 0025 lab without the guard owner")
+        second = SqlSession(lab.CONTAINER, lab.ADMIN, DATABASE, "READ COMMITTED")
+        first.send(role_sql + "\n\\echo GUARD_CREATED")
+        first.wait_for("GUARD_CREATED")
+        second.send(role_sql)
+        # Dùng chính phiên giữ khóa làm observer; PID lấy từ backend và đã chuyển sang int.
+        # Chờ tối đa 5 giây để còn dư thời gian trước lock_timeout 10 giây của SqlSession.
+        first.send(f"""DO $$
+        DECLARE deadline timestamptz := clock_timestamp() + interval '5 seconds';
+        BEGIN
+            WHILE NOT pg_backend_pid() = ANY(pg_blocking_pids({second.backend_pid})) LOOP
+                IF clock_timestamp() >= deadline THEN
+                    RAISE EXCEPTION 'Second guard bootstrap did not wait for the first';
+                END IF;
+                PERFORM pg_sleep(0.05);
+            END LOOP;
+        END $$;
+        SELECT coalesce((SELECT locktype = 'advisory' AND classid = 17001
+                                AND objid = 1 AND objsubid = 2 AND mode = 'ExclusiveLock'
+                         FROM pg_locks WHERE pid = {second.backend_pid} AND NOT granted), false)
+            AS waits_for_migration_lock \\gset
+        \\echo GUARD_WAIT :waits_for_migration_lock""")
+        waiter = first.wait_for("GUARD_WAIT ")
+        first_status, first_output = first.finish()
+        second_status, second_output = second.finish()
+        if waiter != "GUARD_WAIT t" or first_status or second_status:
+            raise RuntimeError(f"Concurrent guard bootstrap failed ({waiter}): {first_output}{second_output}")
+        return "PASS:concurrent_template_guard_bootstrap_from_0025"
+    finally:
+        if first is not None:
+            first.close()
+        if second is not None:
+            second.close()
 
 
 # Một file psql đầy đủ numbered migrations và ledger; rerun cùng checksum không tạo object lầnhai.
@@ -472,9 +528,12 @@ def main():
     Errors: dừng ngay khi identity, dữ liệu, checksum, constraint hoặc restore không khớp.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("apply", "verify", "status"), nargs="?", default="verify")
+    parser.add_argument("action", choices=("apply", "verify", "status", "verify-template-guard-bootstrap"), nargs="?", default="verify")
     action = parser.parse_args().action
     lab.inspect_lab()
+    if action == "verify-template-guard-bootstrap":
+        print(verify_template_guard_bootstrap())
+        return
     if action == "status":
         print(json.dumps(schema_manifest(), ensure_ascii=True))
         return

@@ -12,6 +12,10 @@ BEGIN
         RAISE EXCEPTION 'Template guard bootstrap requires the platform lab cluster administrator';
     END IF;
 
+    -- Dùng cùng khóa độc quyền của runner trong DB này trước khi đọc role.
+    -- Transaction bootstrap nhả khóa trước khi runner bắt đầu áp migration.
+    PERFORM pg_catalog.pg_advisory_xact_lock(17001, 1);
+
     SELECT oid INTO guard_owner FROM pg_catalog.pg_roles WHERE rolname = 'iot_template_guard_owner';
     IF guard_owner IS NULL THEN
         CREATE ROLE iot_template_guard_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB

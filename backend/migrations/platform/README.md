@@ -43,6 +43,12 @@ hợp đồng role trước khi runner thực thi. Owner là `NOLOGIN NOINHERIT 
 NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`, không thuộc role khác.
 Chỉ `iot_migrator` được cấp membership `SET TRUE, INHERIT FALSE, ADMIN FALSE`.
 
+Trên lab, bootstrap lấy cùng khóa transaction độc quyền `(17001, 1)` với runner
+trước khi kiểm tra role và giữ khóa đến hết xác thực. Bootstrap kết thúc transaction
+trước khi runner bắt đầu áp migration. Trên lab dùng một lần đã áp đến 0025 và
+chưa có guard owner, chạy `python ops/database/verify_platform.py verify-template-guard-bootstrap`
+để kiểm hai phiên quản trị đồng thời. Lệnh giữ lại owner vừa tạo để có thể áp 0026 tiếp.
+
 Migration giữ ACL ứng dụng và chỉ gắn guard riêng vào ba bảng child của template.
 Owner có `USAGE` trên `public` và `SELECT` trên bốn cột định danh/marker của
 `public.template_versions`. Quyền `CREATE` chỉ tồn tại trong transaction chuyển

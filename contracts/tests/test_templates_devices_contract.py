@@ -213,6 +213,57 @@ class TemplatesDevicesContractTests(unittest.TestCase):
         publish["version"]["sourceRevision"] = None
         self.assertFalse(matches_schema(publish, self.schema["TemplatePublished"], SCHEMA_PATH))
 
+    def test_template_library_access_and_exact_recovery_cases(self):
+        """Khóa quyền Admin, USER, phạm vi snapshot và các trang recovery rỗng theo contract."""
+        admin_cases = (
+            "CT-PUBLISH-006",
+            "CT-PUBLISH-LEGACY-PROVENANCE",
+            "CT-PUBLISH-RECOVERY",
+            "CT-PUBLISH-RECOVERY-EMPTY-LEGACY",
+            "CT-PUBLISH-RECOVERY-EMPTY-WRONG-FAMILY",
+            "CT-PUBLISH-FOREIGN-WORKSPACE-NOT-FOUND",
+            "CT-PUBLISH-WRONG-PARENT-NOT-FOUND",
+        )
+        for case_id in admin_cases:
+            with self.subTest(case=case_id):
+                self.assertIn("current-active-admin", self.cases[case_id]["assertions"])
+
+        for case_id in ("CT-PUBLISH-USER-LIST-FORBIDDEN", "CT-PUBLISH-USER-GET-FORBIDDEN"):
+            with self.subTest(case=case_id):
+                case = self.cases[case_id]
+                self.assertIn("current-active-user", case["assertions"])
+                self.assertEqual(case["response"]["status"], 403)
+                self.assertEqual(case["response"]["body"]["error"]["code"], "FORBIDDEN")
+        self.assertIn(
+            "direct-library-read-denied-even-when-device-owner",
+            self.cases["CT-PUBLISH-USER-GET-FORBIDDEN"]["assertions"],
+        )
+
+        for case_id, assertion in (
+            ("CT-PUBLISH-FOREIGN-WORKSPACE-NOT-FOUND", "foreign-workspace-indistinguishable-404"),
+            ("CT-PUBLISH-WRONG-PARENT-NOT-FOUND", "wrong-parent-indistinguishable-404"),
+        ):
+            with self.subTest(case=case_id):
+                case = self.cases[case_id]
+                self.assertIn(assertion, case["assertions"])
+                self.assertEqual(case["response"]["status"], 404)
+                self.assertEqual(case["response"]["body"]["error"]["code"], "RESOURCE_NOT_FOUND")
+
+        exact = self.cases["CT-PUBLISH-RECOVERY"]
+        self.assertIn("exact-source-revision-match", exact["assertions"])
+        self.assertEqual(exact["request"]["query"]["sourceRevision"], 3)
+        self.assertEqual(exact["response"]["body"]["items"][0]["sourceRevision"], 3)
+        for case_id, assertion in (
+            ("CT-PUBLISH-RECOVERY-EMPTY-LEGACY", "legacy-null-source-revision-excluded"),
+            ("CT-PUBLISH-RECOVERY-EMPTY-WRONG-FAMILY", "other-template-family-excluded"),
+        ):
+            with self.subTest(case=case_id):
+                case = self.cases[case_id]
+                self.assertIn(assertion, case["assertions"])
+                self.assertEqual(case["request"]["query"]["sourceRevision"], 3)
+                self.assertEqual(case["response"]["status"], 200)
+                self.assertEqual(case["response"]["body"], {"items": [], "nextCursor": None})
+
     def test_mqtt_acl_profile_uses_only_exact_device_topics(self):
         """Khóa sáu quyền topic theo UUID registry, QoS 1 và retain false trong fixture."""
         profile = self.fixture["mqttAclProfile"]

@@ -25,6 +25,13 @@ pub struct TemplateService<S, C> {
     digest: C,
 }
 
+/// Kết hợp receipt publish với snapshot immutable đã đọc trong cùng transaction.
+#[derive(Clone, Debug)]
+pub struct PublishedTemplateWithSnapshot {
+    pub publication: PublishedTemplate,
+    pub snapshot: TemplateVersionSnapshot,
+}
+
 impl From<TemplateTransitionFailure> for ApplicationError {
     /// Giữ stale/immutable/storage overflow riêng cho mapping412/409/503 ở transport tương lai.
     fn from(failure: TemplateTransitionFailure) -> Self {
@@ -185,13 +192,13 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
     }
 
     /**
-     * Liệt kê immutable versions trong family, không giả kết quả provenance chưa được lưu.
+     * Liệt kê immutable versions trong family, lọc chính xác theo provenance đã persist khi được yêu cầu.
      *
      * # Input
      * Param: proof — session/context hiện hành.
      * Param: workspace_id — tenant cần current Admin admission.
      * Param: template_id — family root đã được resolve scoped.
-     * Param: source_revision — provenance filter; chỉ hỗ trợ khi schema có nguồn đó.
+     * Param: source_revision — revision nguồn dương; equality tự loại snapshot legacy có NULL.
      * Param: after — UUID keyset cuối trang trước.
      * Param: page_size — giới hạn lấy thêm sentinel.
      *
@@ -199,7 +206,7 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
      * Trang immutable snapshots đúng family; legacy source revision giữ null.
      *
      * # Errors
-     * `Unavailable` cho provenance chưa hỗ trợ, authority, integrity hoặc storage.
+     * Authority, integrity hoặc storage; filter không tìm thấy trả trang rỗng.
      */
     pub async fn versions(
         &self,
@@ -212,13 +219,8 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
     ) -> Result<Vec<TemplateVersionSnapshot>, ApplicationError> {
         let (mut transaction, locked) = self.open(proof, workspace_id).await?;
         transaction.lock_template(workspace_id, template_id).await?;
-        // Schema hiện hành chưa có provenance, trả unavailable thay vì giả kết quả lookup rỗng.
-        if source_revision.is_some() {
-            Self::current(&mut transaction, &locked, proof).await?;
-            return Err(ApplicationError::Unavailable);
-        }
         let ids = transaction
-            .list_version_ids(workspace_id, template_id, after, page_size)
+            .list_version_ids(workspace_id, template_id, source_revision, after, page_size)
             .await?;
         let mut results = Vec::with_capacity(ids.len());
         for id in ids {
@@ -604,6 +606,93 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
         expected_revision: i64,
         correlation_id: Uuid,
     ) -> Result<PublishedTemplate, ApplicationError> {
+        let (publication, _) = self
+            .publish_inner(
+                proof,
+                workspace_id,
+                template_id,
+                expected_revision,
+                correlation_id,
+                false,
+                |_| Ok(()),
+            )
+            .await?;
+        Ok(publication)
+    }
+
+    /**
+     * Publish theo policy hiện hành và trả snapshot đã đọc/kiểm digest trước commit.
+     *
+     * # Input
+     * Param: proof — session/context cần được recheck trong unit of work.
+     * Param: workspace_id — tenant ACTIVE phải authorize current Admin.
+     * Param: template_id — root draft được khóa trước khi policy kiểm tra nội dung.
+     * Param: expected_revision — CAS từ If-Match; revision stale được xử lý trước lifecycle.
+     * Param: correlation_id — trace của mutation và required audit.
+     * Param: approve — policy composition kiểm tra model/capability trên draft đã khóa.
+     *
+     * # Output
+     * Receipt cùng immutable snapshot đã kiểm tra, chỉ trả sau commit xác nhận.
+     *
+     * # Errors
+     * Policy, authority, stale/immutable, integrity, audit, storage hoặc CommitUnknown; không retry publish tự động.
+     */
+    pub async fn publish_checked_with_snapshot(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        template_id: Uuid,
+        expected_revision: i64,
+        correlation_id: Uuid,
+        approve: impl FnOnce(&ValidatedTemplate) -> Result<(), ApplicationError> + Send,
+    ) -> Result<PublishedTemplateWithSnapshot, ApplicationError> {
+        let (publication, snapshot) = self
+            .publish_inner(
+                proof,
+                workspace_id,
+                template_id,
+                expected_revision,
+                correlation_id,
+                true,
+                approve,
+            )
+            .await?;
+        let snapshot = snapshot.ok_or(ApplicationError::Unavailable)?;
+        Ok(PublishedTemplateWithSnapshot {
+            publication,
+            snapshot,
+        })
+    }
+
+    /**
+     * Dùng chung CAS, policy, persist, audit và commit cho receipt hoặc response snapshot.
+     *
+     * # Input
+     * Param: proof — session/context cần được recheck trong unit of work.
+     * Param: workspace_id — tenant ACTIVE phải authorize current Admin.
+     * Param: template_id — root draft được khóa trước policy và publish.
+     * Param: expected_revision — revision CAS do server parse từ If-Match.
+     * Param: correlation_id — trace cho required audit.
+     * Param: include_snapshot — chỉ đọc và kiểm snapshot khi caller cần DTO immutable.
+     * Param: approve — policy composition chạy trên draft đã khóa sau CAS admission.
+     *
+     * # Output
+     * Receipt và snapshot tùy chọn; snapshot được đọc trong cùng transaction với publication.
+     *
+     * # Errors
+     * Authority, policy, stale/immutable, integrity, audit hoặc storage/CommitUnknown.
+     */
+
+    async fn publish_inner(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        template_id: Uuid,
+        expected_revision: i64,
+        correlation_id: Uuid,
+        include_snapshot: bool,
+        approve: impl FnOnce(&ValidatedTemplate) -> Result<(), ApplicationError> + Send,
+    ) -> Result<(PublishedTemplate, Option<TemplateVersionSnapshot>), ApplicationError> {
         if expected_revision <= 0 {
             return Err(ApplicationError::InvalidInput);
         }
@@ -611,6 +700,7 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
         let before = transaction.lock_template(workspace_id, template_id).await?;
         let (principal, now) = Self::current(&mut transaction, &locked, proof).await?;
         let revision = before.next_revision(expected_revision, TemplateMutation::Publish)?;
+        approve(&before.draft)?;
         let version_number = transaction
             .latest_version_number(workspace_id, template_id)
             .await?
@@ -625,6 +715,26 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
             published_at: now,
         };
         let result = transaction.publish_template(&before, &intent).await?;
+        let snapshot = if include_snapshot {
+            let snapshot = transaction
+                .load_published_version(workspace_id, intent.template_version_id)
+                .await?;
+            self.verify_version(&snapshot)?;
+            if snapshot.workspace_id != result.workspace_id
+                || snapshot.template_id != result.template_id
+                || snapshot.template_version_id != result.template_version_id
+                || snapshot.source_revision != Some(result.source_revision)
+                || snapshot.version_number != result.version_number
+                || snapshot.published_at != result.published_at
+                || snapshot.published_by_user_id != principal.user_id()
+                || snapshot.content_digest != result.content_digest
+            {
+                return Err(ApplicationError::Unavailable);
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
         Self::audit(
             &mut transaction,
             &principal,
@@ -640,6 +750,6 @@ impl<S: TemplateStore, C: TemplateDigest> TemplateService<S, C> {
         )
         .await?;
         transaction.commit_template().await?;
-        Ok(result)
+        Ok((result, snapshot))
     }
 }

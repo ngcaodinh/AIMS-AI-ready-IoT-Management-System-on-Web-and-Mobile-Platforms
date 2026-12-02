@@ -80,17 +80,18 @@ impl TemplateTransaction for PgUnitOfWork {
             .fetch_all(&mut *self.transaction).await.map_err(storage_error)
     }
 
-    /// Liệt kê UUID snapshot thuộc đúng family, với filter tùy chọn theo revision nguồn đã ghi.
+    /// Liệt kê UUID snapshot theo tenant/family, revision nguồn tùy chọn và keyset ổn định.
     async fn list_version_ids(
         &mut self,
         workspace_id: Uuid,
         template_id: Uuid,
+        source_revision: Option<i64>,
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<Uuid>, ApplicationError> {
-        // ID/keyset được bind để không lẫn serial/revision của template khác.
-        sqlx::query_scalar("SELECT template_version_id FROM template_versions WHERE workspace_id=$1 AND template_id=$2 AND ($3::uuid IS NULL OR template_version_id>$3) ORDER BY template_version_id LIMIT $4")
-            .bind(workspace_id).bind(template_id).bind(after).bind(limit)
+        // Exact equality bỏ NULL legacy tự nhiên; mọi selector và keyset vẫn được bind trong cùng family.
+        sqlx::query_scalar("SELECT template_version_id FROM template_versions WHERE workspace_id=$1 AND template_id=$2 AND ($3::bigint IS NULL OR source_revision=$3) AND ($4::uuid IS NULL OR template_version_id>$4) ORDER BY template_version_id LIMIT $5")
+            .bind(workspace_id).bind(template_id).bind(source_revision).bind(after).bind(limit)
             .fetch_all(&mut *self.transaction).await.map_err(storage_error)
     }
 

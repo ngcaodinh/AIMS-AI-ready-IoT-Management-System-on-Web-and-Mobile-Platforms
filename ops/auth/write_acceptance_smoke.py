@@ -3,10 +3,13 @@
 import hashlib
 import json
 import re
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from urllib.parse import urlencode
 import urllib.request
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 PROJECTION_FIELDS = (
@@ -108,6 +111,7 @@ SELECT jsonb_build_object(
             'templateId', v.template_id::text,
             'versionId', v.template_version_id::text,
             'version', v.version_number,
+            'sourceRevision', v.source_revision,
             'name', v.name,
             'model', v.model,
             'publishedByUserId', v.published_by_user_id::text,
@@ -857,19 +861,233 @@ def _is_stream_order_only_mismatch(value, expected_streams):
     return actual == expected and actual_streams != expected_streams
 
 
+def _validate_template_http_error(status, value, expected_status, expected_code, scenario):
+    """Match one real API error envelope and return only a safe receipt."""
+    stage = re.sub(r"[^A-Z0-9_]", "", scenario)
+    marker = f"WRITE_ACCEPTANCE_{stage}_HTTP"
+    try:
+        if status != expected_status or not isinstance(value, dict) or set(value) != {"error"}:
+            raise ValueError
+        error = value["error"]
+        if (not isinstance(error, dict)
+                or set(error) != {"code", "message", "details", "correlationId"}
+                or error["code"] != expected_code
+                or not isinstance(error["message"], str) or not error["message"]
+                or not isinstance(error["details"], dict)
+                or type(error["correlationId"]) is not str):
+            raise ValueError
+        UUID(error["correlationId"])
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError(marker) from None
+    return {"status": expected_status, "code": expected_code, "correlationIdValid": True}
+
+
+def _validate_version_dto(value, workspace_id, template_id, expected_name,
+                          expected_streams, expected_commands, source_revision,
+                          version_number, stage):
+    """Validate the complete immutable wire DTO, including persisted provenance."""
+    marker = "WRITE_ACCEPTANCE_TEMPLATE_" + re.sub(r"[^A-Z0-9_]", "", stage)
+    expected_fields = {
+        "id", "workspaceId", "templateId", "version", "schemaVersion", "status",
+        "name", "model", "streams", "commands", "sourceRevision", "publishedAt",
+    }
+    try:
+        if not isinstance(value, dict) or set(value) != expected_fields:
+            raise ValueError
+        if any(type(value[field]) is not str for field in ("id", "workspaceId", "templateId")):
+            raise ValueError
+        version_id = str(UUID(value["id"]))
+        if (value["id"] != version_id
+                or str(UUID(value["workspaceId"])) != str(UUID(str(workspace_id)))
+                or str(UUID(value["templateId"])) != str(UUID(str(template_id)))
+                or type(value["version"]) is not int or value["version"] != version_number
+                or type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1
+                or value["status"] != "PUBLISHED"
+                or value["name"] != expected_name or value["model"] != "G1_TEST_MODEL"
+                or not _json_bytes_equal(value["streams"], expected_streams)
+                or not _json_bytes_equal(value["commands"], expected_commands)
+                or value["sourceRevision"] != source_revision
+                or (source_revision is not None
+                    and (type(value["sourceRevision"]) is not int or source_revision < 1))
+                or not isinstance(value["publishedAt"], str) or not value["publishedAt"]):
+            raise ValueError
+        published_at = datetime.fromisoformat(value["publishedAt"].replace("Z", "+00:00"))
+        if published_at.tzinfo is None:
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        raise RuntimeError(marker) from None
+    return version_id
+
+
+def _validate_template_published(value, workspace_id, template_id, expected_revision,
+                                 expected_name, expected_streams, expected_commands,
+                                 source_revision, version_number, stage):
+    marker = "WRITE_ACCEPTANCE_TEMPLATE_" + re.sub(r"[^A-Z0-9_]", "", stage)
+    try:
+        if (not isinstance(value, dict) or set(value) != {"templateId", "revision", "version"}
+                or type(value["templateId"]) is not str
+                or str(UUID(value["templateId"])) != str(UUID(str(template_id)))
+                or type(value["revision"]) is not int or value["revision"] != expected_revision):
+            raise ValueError
+        version_id = _validate_version_dto(
+            value["version"], workspace_id, template_id, expected_name,
+            expected_streams, expected_commands, source_revision, version_number, stage,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise RuntimeError(marker) from None
+    return version_id
+
+
+def _validate_version_page(status, value, workspace_id, template_id, expected_name,
+                           expected_streams, expected_commands, expected_versions, stage):
+    marker = "WRITE_ACCEPTANCE_TEMPLATE_" + re.sub(r"[^A-Z0-9_]", "", stage)
+    try:
+        if (status != 200 or not isinstance(value, dict)
+                or set(value) != {"items", "nextCursor"}
+                or value["nextCursor"] is not None or not isinstance(value["items"], list)):
+            raise ValueError
+        expected_by_id = {
+            version_id: (number, source_revision)
+            for version_id, number, source_revision in expected_versions
+        }
+        observed = set()
+        for item in value["items"]:
+            try:
+                if not isinstance(item, dict) or type(item.get("id")) is not str:
+                    raise ValueError
+                version_id = str(UUID(item["id"]))
+                number, source_revision = expected_by_id[version_id]
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise ValueError from None
+            _validate_version_dto(
+                item, workspace_id, template_id, expected_name, expected_streams,
+                expected_commands, source_revision, number, stage,
+            )
+            observed.add(version_id)
+        if observed != set(expected_by_id) or len(value["items"]) != len(expected_by_id):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise RuntimeError(marker + "_PAGE") from None
+    return {"status": 200, "items": len(value["items"]), "nextCursor": False}
+
+
+def _assert_template_projection(projection, actor_id, template_id, name,
+                                root_status, root_revision, expected_versions,
+                                expected_audit_ids, stage):
+    """Check root, immutable snapshots, source_revision and publish audit from owner readback."""
+    marker = "WRITE_ACCEPTANCE_TEMPLATE_" + re.sub(r"[^A-Z0-9_]", "", stage)
+    try:
+        roots = [row for row in projection["templates"] if row["templateId"] == template_id]
+        versions = [row for row in projection["versions"] if row["templateId"] == template_id]
+        expected_by_id = {version_id: (number, source_revision)
+                          for version_id, number, source_revision in expected_versions}
+        if (len(roots) != 1 or roots[0]["name"] != name
+                or roots[0]["model"] != "G1_TEST_MODEL"
+                or roots[0]["status"] != root_status
+                or type(roots[0]["revision"]) is not int
+                or roots[0]["revision"] != root_revision
+                or len(versions) != len(expected_by_id)
+                or {row["versionId"] for row in versions} != set(expected_by_id)):
+            raise ValueError
+        for row in versions:
+            number, source_revision = expected_by_id[row["versionId"]]
+            if (type(row["version"]) is not int or row["version"] != number
+                    or row["sourceRevision"] != source_revision
+                    or (source_revision is not None
+                        and (type(row["sourceRevision"]) is not int or source_revision < 1))
+                    or row["publishedByUserId"] != actor_id
+                    or re.fullmatch(r"[0-9a-f]{64}", row["contentDigest"]) is None
+                    or not isinstance(row["publishedAt"], str) or not row["publishedAt"]):
+                raise ValueError
+        expected_audits = sorted(expected_audit_ids)
+        actual_audits = sorted(
+            row["resourceId"] for row in projection["auditSuccess"]
+            if row["eventType"] == "TEMPLATE_PUBLISHED"
+            and row["resourceType"] == "TEMPLATE_VERSION"
+            and row["resourceId"] in expected_by_id
+        )
+        if actual_audits != expected_audits:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError(marker + "_DB_READBACK") from None
+
+
+def _seed_legacy_template_snapshot(database, database_name, workspace_id,
+                                   template_id, source_version_id, actor_id):
+    """Copy one genuine historical snapshot in the disposable DB with provenance omitted."""
+    try:
+        workspace = str(UUID(str(workspace_id)))
+        template = str(UUID(str(template_id)))
+        source_version = str(UUID(str(source_version_id)))
+        actor = str(UUID(str(actor_id)))
+        version_id = str(uuid4())
+        if (database_name != "iot_platform_lab"
+                or re.fullmatch(r"[0-9a-f]{64}", database.CONTAINER) is None):
+            raise ValueError
+        statement = f"""BEGIN;
+INSERT INTO public.template_versions
+    (workspace_id,template_version_id,template_id,version_number,name,model,published_by_user_id,content_digest)
+SELECT workspace_id,'{version_id}',template_id,coalesce(max(version_number),0)+1,
+       name,model,'{actor}',content_digest
+FROM public.template_versions
+WHERE workspace_id='{workspace}' AND template_id='{template}'
+  AND template_version_id='{source_version}'
+GROUP BY workspace_id,template_id,name,model,content_digest;
+INSERT INTO public.datastream_definitions
+    (workspace_id,template_version_id,stream_key,display_name,data_type,direction,unit,min_value,max_value,
+     string_max_length,channel_kind,default_value)
+SELECT workspace_id,'{version_id}',stream_key,display_name,data_type,direction,unit,min_value,max_value,
+       string_max_length,channel_kind,default_value
+FROM public.datastream_definitions
+WHERE workspace_id='{workspace}' AND template_version_id='{source_version}';
+INSERT INTO public.datastream_enum_values
+    (workspace_id,template_version_id,stream_key,enum_value)
+SELECT workspace_id,'{version_id}',stream_key,enum_value
+FROM public.datastream_enum_values
+WHERE workspace_id='{workspace}' AND template_version_id='{source_version}';
+INSERT INTO public.datastream_capabilities
+    (workspace_id,template_version_id,stream_key,command_type,safe_value)
+SELECT workspace_id,'{version_id}',stream_key,command_type,safe_value
+FROM public.datastream_capabilities
+WHERE workspace_id='{workspace}' AND template_version_id='{source_version}';
+DO $$ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.template_versions
+        WHERE workspace_id='{workspace}' AND template_id='{template}'
+          AND template_version_id='{version_id}' AND source_revision IS NULL
+    ) OR (SELECT count(*) FROM public.datastream_definitions
+          WHERE workspace_id='{workspace}' AND template_version_id='{version_id}')
+       <> (SELECT count(*) FROM public.datastream_definitions
+           WHERE workspace_id='{workspace}' AND template_version_id='{source_version}')
+       OR (SELECT count(*) FROM public.datastream_enum_values
+           WHERE workspace_id='{workspace}' AND template_version_id='{version_id}')
+       <> (SELECT count(*) FROM public.datastream_enum_values
+           WHERE workspace_id='{workspace}' AND template_version_id='{source_version}')
+       OR (SELECT count(*) FROM public.datastream_capabilities
+           WHERE workspace_id='{workspace}' AND template_version_id='{version_id}')
+       <> (SELECT count(*) FROM public.datastream_capabilities
+           WHERE workspace_id='{workspace}' AND template_version_id='{source_version}') THEN
+        RAISE EXCEPTION 'legacy template snapshot seed mismatch';
+    END IF;
+END $$;
+COMMIT;"""
+        result = database.sql(
+            statement, role=database.ADMIN, database=database_name, check=False,
+        )
+        if result.returncode:
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError, OSError,
+            RuntimeError, subprocess.SubprocessError):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_LEGACY_SEED") from None
+    return version_id
+
+
 def run_template_acceptance_smoke(database, database_name, backend_url, opener, fixture_password,
                                  fixture, login, http_json):
-    """Chạy ba ca HTTP 422 với observer độc lập, audit CREATE đối chứng và receipt đã loại dữ liệu.
+    """Run real template API acceptance against the runner-owned disposable database.
 
-    Input
-    Param: database — container DB disposable có owner chỉ dùng cho psql read-only observer.
-    Param: database_name — tên DB integrated lab cố định; không nhắm DB canonical.
-    Param: backend_url, opener — API loopback do integrated runner sở hữu, không qua proxy.
-    Param: fixture_password, fixture — actor/workspace synthetic đã được seed bởi Auth Lab.
-    Param: login, http_json — login/session và decoder HTTP dùng chung của integrated runner.
-    Output: status/path/code, revision bất biến, counts và hash; không chứa token, ID hoặc body.
-    Errors: RuntimeError cố định nếu API contract, audit đối chứng, read-back hay projection atomicity lệch.
-    Side effects: tạo một draft hợp lệ để làm baseline trong DB disposable; container bị xóa ở caller.
+    Receipts contain fixed scenario labels, status/code, counts, and hashes only.
+    Owner SQL is limited to read-only projection and the genuine legacy snapshot seed.
     """
     try:
         workspace_id = str(UUID(str(fixture["workspaceId"])))
@@ -1045,10 +1263,500 @@ def run_template_acceptance_smoke(database, database_name, backend_url, opener, 
         "databaseBefore": projection_receipt(before_projection),
         "databaseAfter": projection_receipt(after_projection),
     })
+
+    published_name = "Synthetic 006 acceptance publish"
+    before_valid_patch = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, patched_draft = _request(
+        http_json, opener, backend_url, template_path, "PATCH", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_DRAFT_PATCH",
+        {"name": published_name}, current_revision,
+    )
+    _, publish_source_revision = _validate_draft(
+        patched_draft, workspace_id, published_name, baseline_streams,
+        baseline_commands, "PUBLISH_DRAFT_PATCH",
+    )
+    if status != 200 or publish_source_revision != current_revision + 1:
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_DRAFT_PATCH")
+    after_valid_patch = read_database_projection(database, database_name, workspace_id, actor_id)
+    _assert_template_projection(
+        after_valid_patch, actor_id, template_id, published_name, "DRAFT",
+        publish_source_revision, [], [], "PUBLISH_DRAFT_PATCH",
+    )
+    cases.append({
+        "scenario": "PUBLISH_DRAFT_PATCH",
+        "status": status,
+        "revision": publish_source_revision,
+        "databaseBefore": projection_receipt(before_valid_patch),
+        "databaseAfter": projection_receipt(after_valid_patch),
+    })
+
+    sibling_name = "Synthetic 006 wrong family"
+    sibling_body = {
+        "name": sibling_name,
+        "model": "G1_TEST_MODEL",
+        "streams": baseline_streams,
+        "commands": baseline_commands,
+    }
+    before_sibling = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, sibling_draft = _request(
+        http_json, opener, backend_url, "/api/v1/templates", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_CREATE", sibling_body,
+    )
+    sibling_template_id, sibling_revision = _validate_draft(
+        sibling_draft, workspace_id, sibling_name, baseline_streams,
+        baseline_commands, "SIBLING_CREATE",
+    )
+    if status != 201 or sibling_revision != 1 or sibling_template_id == template_id:
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_SIBLING_CREATE")
+    sibling_path = "/api/v1/templates/" + sibling_template_id
+    status, sibling_published = _request(
+        http_json, opener, backend_url, sibling_path + "/publish", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH", revision=sibling_revision,
+    )
+    sibling_version_id = _validate_template_published(
+        sibling_published, workspace_id, sibling_template_id, sibling_revision + 1,
+        sibling_name, baseline_streams, baseline_commands, sibling_revision, 1,
+        "SIBLING_PUBLISH",
+    )
+    if status != 200:
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH")
+    after_sibling = read_database_projection(database, database_name, workspace_id, actor_id)
+    _assert_template_projection(
+        after_sibling, actor_id, sibling_template_id, sibling_name, "PUBLISHED",
+        sibling_revision + 1, [(sibling_version_id, 1, sibling_revision)],
+        [sibling_version_id], "SIBLING_PUBLISH",
+    )
+    cases.append({
+        "scenario": "SIBLING_SOURCE_REVISION_FIXTURE",
+        "status": status,
+        "sourceRevision": sibling_revision,
+        "databaseBefore": projection_receipt(before_sibling),
+        "databaseAfter": projection_receipt(after_sibling),
+    })
+
+    before_missing_precondition = read_database_projection(
+        database, database_name, workspace_id, actor_id,
+    )
+    status, response = _request(
+        http_json, opener, backend_url, template_path + "/publish", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_NO_IF_MATCH",
+    )
+    missing_precondition = _validate_template_http_error(
+        status, response, 428, "PRECONDITION_REQUIRED", "PUBLISH_NO_IF_MATCH",
+    )
+    after_missing_precondition = read_database_projection(
+        database, database_name, workspace_id, actor_id,
+    )
+    assert_projection_unchanged(before_missing_precondition, after_missing_precondition)
+    cases.append({
+        "scenario": "PUBLISH_NO_IF_MATCH",
+        **missing_precondition,
+        "databaseUnchanged": True,
+        "databaseBefore": projection_receipt(before_missing_precondition),
+        "databaseAfter": projection_receipt(after_missing_precondition),
+    })
+
+    before_body_rejection = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, response = _request(
+        http_json, opener, backend_url, template_path + "/publish", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_BODY_REJECTED", {},
+        publish_source_revision,
+    )
+    body_rejection = _validate_template_http_error(
+        status, response, 422, "VALIDATION_ERROR", "PUBLISH_BODY_REJECTED",
+    )
+    after_body_rejection = read_database_projection(database, database_name, workspace_id, actor_id)
+    assert_projection_unchanged(before_body_rejection, after_body_rejection)
+    cases.append({
+        "scenario": "PUBLISH_BODY_REJECTED",
+        **body_rejection,
+        "databaseUnchanged": True,
+        "databaseBefore": projection_receipt(before_body_rejection),
+        "databaseAfter": projection_receipt(after_body_rejection),
+    })
+
+    before_race = read_database_projection(database, database_name, workspace_id, actor_id)
+    publish_barrier = threading.Barrier(2)
+
+    def publish_same_revision(stage):
+        publish_barrier.wait(timeout=10)
+        return _request(
+            http_json, opener, backend_url, template_path + "/publish", "POST", token,
+            workspace_id, stage, revision=publish_source_revision,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = [
+            executor.submit(publish_same_revision, "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_A"),
+            executor.submit(publish_same_revision, "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_B"),
+        ]
+        outcomes = [attempt.result() for attempt in attempts]
+    winners = [outcome for outcome in outcomes if outcome[0] == 200]
+    losers = [outcome for outcome in outcomes if outcome[0] == 412]
+    if len(winners) != 1 or len(losers) != 1:
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_OUTCOME")
+    published_revision = publish_source_revision + 1
+    version_id = _validate_template_published(
+        winners[0][1], workspace_id, template_id, published_revision,
+        published_name, baseline_streams, baseline_commands,
+        publish_source_revision, 1, "PUBLISH_RACE_WINNER",
+    )
+    race_loser = _validate_template_http_error(
+        losers[0][0], losers[0][1], 412, "VERSION_CONFLICT", "PUBLISH_RACE_LOSER",
+    )
+    after_race = read_database_projection(database, database_name, workspace_id, actor_id)
+    _assert_template_projection(
+        after_race, actor_id, template_id, published_name, "PUBLISHED",
+        published_revision, [(version_id, 1, publish_source_revision)],
+        [version_id], "PUBLISH_RACE",
+    )
+    cases.append({
+        "scenario": "PUBLISH_SAME_REVISION_RACE",
+        "winnerStatus": 200,
+        "winnerSourceRevision": publish_source_revision,
+        "loser": race_loser,
+        "databaseBefore": projection_receipt(before_race),
+        "databaseAfter": projection_receipt(after_race),
+    })
+
+    before_stale_retry = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, response = _request(
+        http_json, opener, backend_url, template_path + "/publish", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_STALE_RETRY",
+        revision=publish_source_revision,
+    )
+    stale_retry = _validate_template_http_error(
+        status, response, 412, "VERSION_CONFLICT", "PUBLISH_STALE_RETRY",
+    )
+    after_stale_retry = read_database_projection(database, database_name, workspace_id, actor_id)
+    assert_projection_unchanged(before_stale_retry, after_stale_retry)
+    cases.append({
+        "scenario": "PUBLISH_STALE_RETRY",
+        **stale_retry,
+        "databaseUnchanged": True,
+        "databaseBefore": projection_receipt(before_stale_retry),
+        "databaseAfter": projection_receipt(after_stale_retry),
+    })
+
+    before_immutable_retry = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, response = _request(
+        http_json, opener, backend_url, template_path + "/publish", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_IMMUTABLE_RETRY",
+        revision=published_revision,
+    )
+    immutable_retry = _validate_template_http_error(
+        status, response, 409, "IMMUTABLE_SCHEMA", "PUBLISH_IMMUTABLE_RETRY",
+    )
+    after_immutable_retry = read_database_projection(database, database_name, workspace_id, actor_id)
+    assert_projection_unchanged(before_immutable_retry, after_immutable_retry)
+    cases.append({
+        "scenario": "PUBLISH_IMMUTABLE_RETRY",
+        **immutable_retry,
+        "databaseUnchanged": True,
+        "databaseBefore": projection_receipt(before_immutable_retry),
+        "databaseAfter": projection_receipt(after_immutable_retry),
+    })
+
+    before_reader_checks = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, exact_version = _request(
+        http_json, opener, backend_url,
+        template_path + "/versions/" + version_id, "GET", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_VERSION_EXACT_READ",
+    )
+    exact_version_id = _validate_version_dto(
+        exact_version, workspace_id, template_id, published_name, baseline_streams,
+        baseline_commands, publish_source_revision, 1, "VERSION_EXACT_READ",
+    )
+    if status != 200 or exact_version_id != version_id:
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_VERSION_EXACT_READ")
+    status, exact_recovery = _request(
+        http_json, opener, backend_url,
+        template_path + "/versions?sourceRevision=" + str(publish_source_revision),
+        "GET", token, workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_EXACT",
+    )
+    exact_recovery_receipt = _validate_version_page(
+        status, exact_recovery, workspace_id, template_id, published_name,
+        baseline_streams, baseline_commands,
+        [(version_id, 1, publish_source_revision)], "RECOVERY_EXACT",
+    )
+    status, wrong_family_recovery = _request(
+        http_json, opener, backend_url,
+        template_path + "/versions?sourceRevision=" + str(sibling_revision),
+        "GET", token, workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_WRONG_FAMILY",
+    )
+    wrong_family_page = _validate_version_page(
+        status, wrong_family_recovery, workspace_id, template_id, published_name,
+        baseline_streams, baseline_commands, [], "RECOVERY_WRONG_FAMILY",
+    )
+    status, missing_recovery = _request(
+        http_json, opener, backend_url, template_path + "/versions?sourceRevision=99",
+        "GET", token, workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_MISSING",
+    )
+    missing_page = _validate_version_page(
+        status, missing_recovery, workspace_id, template_id, published_name,
+        baseline_streams, baseline_commands, [], "RECOVERY_MISSING",
+    )
+    status, response = _request(
+        http_json, opener, backend_url,
+        template_path + "/versions/" + sibling_version_id, "GET", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_VERSION_WRONG_FAMILY",
+    )
+    wrong_family_exact = _validate_template_http_error(
+        status, response, 404, "RESOURCE_NOT_FOUND", "VERSION_WRONG_FAMILY",
+    )
+    after_reader_checks = read_database_projection(database, database_name, workspace_id, actor_id)
+    assert_projection_unchanged(before_reader_checks, after_reader_checks)
+    cases.extend((
+        {"scenario": "VERSION_EXACT_READ", "status": 200,
+         "sourceRevision": publish_source_revision},
+        {"scenario": "RECOVERY_EXACT", **exact_recovery_receipt,
+         "sourceRevision": publish_source_revision},
+        {"scenario": "RECOVERY_WRONG_FAMILY_EMPTY", **wrong_family_page,
+         "sourceRevision": sibling_revision},
+        {"scenario": "RECOVERY_MISSING_EMPTY", **missing_page, "sourceRevision": 99},
+        {"scenario": "VERSION_WRONG_FAMILY_DENIED", **wrong_family_exact},
+    ))
+
+    try:
+        user_workspace_id = str(UUID(str(fixture["userWorkspaceId"])))
+        if user_workspace_id == workspace_id:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_USER_SCOPE_FIXTURE") from None
+    before_user_denials = read_database_projection(database, database_name, workspace_id, actor_id)
+    user_denial_receipts = []
+    for path, method, request_revision, stage in (
+            (template_path + "/versions", "GET", None,
+             "WRITE_ACCEPTANCE_TEMPLATE_USER_LIST_DENIED"),
+            (template_path + "/versions/" + version_id, "GET", None,
+             "WRITE_ACCEPTANCE_TEMPLATE_USER_EXACT_DENIED"),
+            (template_path + "/publish", "POST", published_revision,
+             "WRITE_ACCEPTANCE_TEMPLATE_USER_PUBLISH_DENIED")):
+        status, response = _request(
+            http_json, opener, backend_url, path, method, token,
+            user_workspace_id, stage, revision=request_revision,
+        )
+        scenario = stage.removeprefix("WRITE_ACCEPTANCE_TEMPLATE_")
+        user_denial_receipts.append(_validate_template_http_error(
+            status, response, 403, "FORBIDDEN", scenario,
+        ))
+    after_user_denials = read_database_projection(database, database_name, workspace_id, actor_id)
+    assert_projection_unchanged(before_user_denials, after_user_denials)
+    cases.append({
+        "scenario": "USER_LIBRARY_AND_PUBLISH_DENIED",
+        "requests": user_denial_receipts,
+        "databaseUnchanged": True,
+        "databaseBefore": projection_receipt(before_user_denials),
+        "databaseAfter": projection_receipt(after_user_denials),
+    })
+
+    before_clone = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, cloned_draft = _request(
+        http_json, opener, backend_url, template_path + "/draft", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_CLONE_PUBLISHED_VERSION",
+        {"sourceVersionId": version_id}, published_revision,
+    )
+    _, second_source_revision = _validate_draft(
+        cloned_draft, workspace_id, published_name, baseline_streams,
+        baseline_commands, "CLONE_PUBLISHED_VERSION",
+    )
+    if (status != 200 or second_source_revision != published_revision + 1
+            or cloned_draft.get("latestPublishedVersionId") != version_id):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_CLONE_PUBLISHED_VERSION")
+    after_clone = read_database_projection(database, database_name, workspace_id, actor_id)
+    _assert_template_projection(
+        after_clone, actor_id, template_id, published_name, "DRAFT",
+        second_source_revision, [(version_id, 1, publish_source_revision)],
+        [version_id], "CLONE_PUBLISHED_VERSION",
+    )
+    cases.append({
+        "scenario": "CLONE_PUBLISHED_VERSION",
+        "status": status,
+        "revision": second_source_revision,
+        "databaseBefore": projection_receipt(before_clone),
+        "databaseAfter": projection_receipt(after_clone),
+    })
+
+    before_second_publish = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, second_published = _request(
+        http_json, opener, backend_url, template_path + "/publish", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_SECOND", revision=second_source_revision,
+    )
+    second_version_id = _validate_template_published(
+        second_published, workspace_id, template_id, second_source_revision + 1,
+        published_name, baseline_streams, baseline_commands,
+        second_source_revision, 2, "PUBLISH_SECOND",
+    )
+    if status != 200:
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_SECOND")
+    after_second_publish = read_database_projection(database, database_name, workspace_id, actor_id)
+    _assert_template_projection(
+        after_second_publish, actor_id, template_id, published_name, "PUBLISHED",
+        second_source_revision + 1,
+        [(version_id, 1, publish_source_revision),
+         (second_version_id, 2, second_source_revision)],
+        [version_id, second_version_id], "PUBLISH_SECOND",
+    )
+    cases.append({
+        "scenario": "PUBLISH_SECOND_RESPONSE",
+        "status": status,
+        "sourceRevision": second_source_revision,
+        "databaseBefore": projection_receipt(before_second_publish),
+        "databaseAfter": projection_receipt(after_second_publish),
+    })
+
+    before_later_recovery = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, second_recovery = _request(
+        http_json, opener, backend_url,
+        template_path + "/versions?sourceRevision=" + str(second_source_revision),
+        "GET", token, workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_SECOND",
+    )
+    second_recovery_receipt = _validate_version_page(
+        status, second_recovery, workspace_id, template_id, published_name,
+        baseline_streams, baseline_commands,
+        [(second_version_id, 2, second_source_revision)], "RECOVERY_SECOND",
+    )
+    status, first_recovery = _request(
+        http_json, opener, backend_url,
+        template_path + "/versions?sourceRevision=" + str(publish_source_revision),
+        "GET", token, workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_FIRST_AFTER_LATER_PUBLISH",
+    )
+    first_recovery_receipt = _validate_version_page(
+        status, first_recovery, workspace_id, template_id, published_name,
+        baseline_streams, baseline_commands,
+        [(version_id, 1, publish_source_revision)], "RECOVERY_FIRST_AFTER_LATER_PUBLISH",
+    )
+    after_later_recovery = read_database_projection(database, database_name, workspace_id, actor_id)
+    assert_projection_unchanged(before_later_recovery, after_later_recovery)
+    cases.extend((
+        {"scenario": "RECOVERY_SECOND", **second_recovery_receipt,
+         "sourceRevision": second_source_revision},
+        {"scenario": "RECOVERY_FIRST_AFTER_LATER_PUBLISH", **first_recovery_receipt,
+         "sourceRevision": publish_source_revision},
+    ))
+
+    status, unfiltered_versions = _request(
+        http_json, opener, backend_url, template_path + "/versions?limit=1", "GET", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_VERSIONS_FIRST_PAGE",
+    )
+    try:
+        if (status != 200 or not isinstance(unfiltered_versions, dict)
+                or set(unfiltered_versions) != {"items", "nextCursor"}
+                or not isinstance(unfiltered_versions["items"], list)
+                or len(unfiltered_versions["items"]) != 1
+                or not isinstance(unfiltered_versions["nextCursor"], str)
+                or not unfiltered_versions["nextCursor"]):
+            raise ValueError
+        first_page_item = unfiltered_versions["items"][0]
+        page_version_id = str(UUID(first_page_item["id"]))
+        page_expected = {
+            version_id: (1, publish_source_revision),
+            second_version_id: (2, second_source_revision),
+        }[page_version_id]
+        _validate_version_dto(
+            first_page_item, workspace_id, template_id, published_name,
+            baseline_streams, baseline_commands, page_expected[1],
+            page_expected[0], "VERSIONS_FIRST_PAGE",
+        )
+        borrowed_cursor = unfiltered_versions["nextCursor"]
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_VERSIONS_FIRST_PAGE") from None
+    cursor_query = urlencode({
+        "sourceRevision": str(publish_source_revision),
+        "limit": "1",
+        "cursor": borrowed_cursor,
+    })
+    before_cursor_denial = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, response = _request(
+        http_json, opener, backend_url, template_path + "/versions?" + cursor_query,
+        "GET", token, workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_CURSOR_FILTER_MISMATCH",
+    )
+    cursor_denial = _validate_template_http_error(
+        status, response, 422, "CURSOR_INVALID", "CURSOR_FILTER_MISMATCH",
+    )
+    after_cursor_denial = read_database_projection(database, database_name, workspace_id, actor_id)
+    assert_projection_unchanged(before_cursor_denial, after_cursor_denial)
+    cases.append({
+        "scenario": "CURSOR_FILTER_MISMATCH_DENIED",
+        **cursor_denial,
+        "databaseUnchanged": True,
+        "databaseBefore": projection_receipt(before_cursor_denial),
+        "databaseAfter": projection_receipt(after_cursor_denial),
+    })
+
+    before_legacy_clone = read_database_projection(database, database_name, workspace_id, actor_id)
+    status, legacy_source_draft = _request(
+        http_json, opener, backend_url, template_path + "/draft", "POST", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_LEGACY_SOURCE_CLONE",
+        {"sourceVersionId": second_version_id}, second_source_revision + 1,
+    )
+    _, legacy_root_revision = _validate_draft(
+        legacy_source_draft, workspace_id, published_name, baseline_streams,
+        baseline_commands, "LEGACY_SOURCE_CLONE",
+    )
+    if (status != 200 or legacy_root_revision != second_source_revision + 2
+            or legacy_source_draft.get("latestPublishedVersionId") != second_version_id):
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_LEGACY_SOURCE_CLONE")
+    after_legacy_clone = read_database_projection(database, database_name, workspace_id, actor_id)
+    _assert_template_projection(
+        after_legacy_clone, actor_id, template_id, published_name, "DRAFT",
+        legacy_root_revision,
+        [(version_id, 1, publish_source_revision),
+         (second_version_id, 2, second_source_revision)],
+        [version_id, second_version_id], "LEGACY_SOURCE_CLONE",
+    )
+    legacy_version_id = _seed_legacy_template_snapshot(
+        database, database_name, workspace_id, template_id, second_version_id, actor_id,
+    )
+    after_legacy_seed = read_database_projection(database, database_name, workspace_id, actor_id)
+    _assert_template_projection(
+        after_legacy_seed, actor_id, template_id, published_name, "DRAFT",
+        legacy_root_revision,
+        [(version_id, 1, publish_source_revision),
+         (second_version_id, 2, second_source_revision), (legacy_version_id, 3, None)],
+        [version_id, second_version_id], "LEGACY_NULL_SEED",
+    )
+    cases.append({
+        "scenario": "LEGACY_NULL_SOURCE_REVISION_SEEDED",
+        "version": 3,
+        "sourceRevision": None,
+        "databaseBefore": projection_receipt(after_legacy_clone),
+        "databaseAfter": projection_receipt(after_legacy_seed),
+    })
+
+    status, legacy_version = _request(
+        http_json, opener, backend_url,
+        template_path + "/versions/" + legacy_version_id, "GET", token,
+        workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_LEGACY_EXACT_READ",
+    )
+    legacy_read_id = _validate_version_dto(
+        legacy_version, workspace_id, template_id, published_name,
+        baseline_streams, baseline_commands, None, 3, "LEGACY_EXACT_READ",
+    )
+    if status != 200 or legacy_read_id != legacy_version_id:
+        raise RuntimeError("WRITE_ACCEPTANCE_TEMPLATE_LEGACY_EXACT_READ")
+    status, legacy_filter = _request(
+        http_json, opener, backend_url,
+        template_path + "/versions?sourceRevision=" + str(legacy_root_revision),
+        "GET", token, workspace_id, "WRITE_ACCEPTANCE_TEMPLATE_LEGACY_FILTER_EMPTY",
+    )
+    legacy_empty_page = _validate_version_page(
+        status, legacy_filter, workspace_id, template_id, published_name,
+        baseline_streams, baseline_commands, [], "LEGACY_FILTER_EMPTY",
+    )
+    after_legacy_reads = read_database_projection(database, database_name, workspace_id, actor_id)
+    assert_projection_unchanged(after_legacy_seed, after_legacy_reads)
+    cases.extend((
+        {"scenario": "LEGACY_EXACT_READ_NULL_SOURCE_REVISION", "status": 200,
+         "sourceRevision": None},
+        {"scenario": "LEGACY_SOURCE_REVISION_FILTER_EMPTY", **legacy_empty_page,
+         "sourceRevision": legacy_root_revision},
+    ))
+
     return {
         "phase": "template",
         "cases": cases,
-        "finalDatabase": projection_receipt(after_projection),
+        "finalDatabase": projection_receipt(after_legacy_reads),
         "observer": "independent_owner_read_only_transaction",
     }
 

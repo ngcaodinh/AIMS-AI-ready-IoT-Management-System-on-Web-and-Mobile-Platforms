@@ -18,6 +18,16 @@
     },
     "esp32HardwareStatus": "DEFERRED / NOT RUN"
   },
+  "clockSnapshotDraft": {
+    "schemaVersion": 2,
+    "contractStatus": "DRAFT_G1",
+    "cases": [
+      { "id": "CURRENT-SESSION-UNSYNCED", "clockStatus": "UNSYNCED", "valid": true },
+      { "id": "ABSENT-OR-SUPERSEDED-EVIDENCE", "clockStatus": null, "valid": true },
+      { "id": "EMPTY-STATUS", "clockStatus": "", "valid": false },
+      { "id": "NUMERIC-STATUS", "clockStatus": 1, "valid": false }
+    ]
+  },
   "scenarios": [
     {
       "id": "CT-PRESENCE-001-ONLINE-TO-OFFLINE",

@@ -84,14 +84,53 @@ A synchronous 201 requires a broker adapter that can confirm all steps
 within the create request. Lifecycle and cleanup poll producers belong to
 FEAT-TN-039 and FEAT-TN-052.
 
-## FEAT-TN-008 MQTT ACL profile
+The [static USB fixture](fixtures/api/credential-provisioning.v1.json) is a
+G1 draft. Both USB POSTs require an empty body and a key scoped to the
+canonical target route. Current session and Admin scope precede resource,
+initiator, prior result, and claim state checks. Wrong workspace or
+initiator resolves to 404. Eligible metadata replay uses `STATUS` even
+after a successful claim. The DB deadline is intent time plus ten minutes,
+with 410 at equality for unclaimed escrow. A new claim key cannot recover an
+already consumed secret. An uncertain commit yields no bundle. Reconcile
+through metadata and use the approved revoke/reissue flow when needed. Only
+confirmed consume can return a no-store bundle. The examples verify wire
+shape and declared errors.
 
-The golden ACL fixture binds the client ID to the registry Device UUID.
+## FEAT-TN-008 MQTT ACL and generation identity
+
+The existing ACL example uses a bare registry Device UUID as its client ID.
+The candidate for new generations keeps `credentialId` as a UUID and uses
+its canonical text as the MQTT username. It stores a separate opaque,
+22-character ASCII alphanumeric `clientId` in the issuer binding. A
+same-generation reconnect keeps the client ID and gets a fresh connection
+identity, even in the same boot. Rotation changes all three identifiers and
+waits for confirmed revoke, disconnect, and cleanup before successor enable.
+Legacy client IDs remain compatible on the wire when the issuer and broker
+verify the exact binding. Unmapped non-UUID identifiers can keep their
+metadata history. They need a verified UUID mapping or controlled
+revoke/reissue before bundle issuance. The candidate aliases do not narrow
+the public v1 string schema.
+
 Under `iot/v1/devices/{deviceId}/`, the device publishes
 `telemetry`, `hello`, `heartbeat` and `results`. It subscribes to and
 receives `commands` and `receipts`. The six exact grants use QoS 1 and
 retain false. Broker verification covers both device directions, cross-UUID
 denial, TLS and session/generation provenance before ingress admission.
+
+## FEAT-TN-009 transition and clock snapshot
+
+The strict WS v1 `device.presence.changed` frame maps `resourceId` to
+device ID and `revision` to `presenceVersion`. A snapshot refresh is
+required on a gap or reconnect. Stale and duplicate events cannot lower the
+applied version. The v1 snapshot has no clock field. The
+[`DevicePresenceSnapshotV2Draft`](schemas/device/device-presence-event.v1.json)
+is a separate schema definition for authorized snapshots. It requires
+`clockStatus` as a nonempty opaque string or explicit null for absent or
+superseded current-session evidence. Clock-only changes leave presence
+revision and transition emission alone. The enum and initial persisted
+version semantics await owner approval. Presence uses server ingress time.
+An authenticated UNSYNCED device can be online while the server clock rule
+still blocks control.
 
 ## Standalone contract and schema scope
 

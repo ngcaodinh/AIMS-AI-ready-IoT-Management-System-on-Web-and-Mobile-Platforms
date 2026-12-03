@@ -18,28 +18,31 @@ import {
   cloneTemplateDraftApi,
 } from './templateApi.ts';
 import {
-  attachExactDefaultNumberToken,
-  attachExactSafeValueNumberToken,
-  canonicalDecimalIdentity,
-  getCommandSafeValueDescriptor,
-  getStreamDefaultDescriptor,
-  getStreamEnumDescriptors,
   hasLegacyNumericEnum,
-  type StreamInputDto,
-  type TemplateCommandDto,
   type TemplateDto as LiveTemplateDto,
-  type TemplatePatchInput,
   type TemplateVersionDto,
 } from './templateContract.ts';
 import {
+  buildLiveDraftPatchPayload,
+  editorFormToWirePayload,
+  extractStreamDefaults,
+  fetchVerifiedFreshTemplateRoot,
+  liveDtoToForm,
+  liveTemplateToEditorDto,
+  rebaseLocalDraftOntoServerRoot,
+  serializeCommandsState,
+  serializeDraftStateKey,
+  serializeStreamsState,
+  validateLiveDraftBeforeSubmit,
+  validateSafeValueForStreamDraft,
+  type DraftRebaseConflict,
+} from './templateDraftState.ts';
+import {
   createEmptyTemplateForm,
-  serializeFormForDirtyCheck,
   type FieldErrorItem,
-  type TemplateCommandDraft,
   type TemplateDraftForm,
   type TemplateDto as EditorTemplateDto,
   type TemplateSaveOutcome,
-  type TemplateStreamDraft,
 } from './templateMockApi.ts';
 import './templates.css';
 
@@ -141,339 +144,6 @@ const EMPTY_CREATE_RECOVERY_STATE: CreateRecoveryState = {
 };
 
 /**
- * Chuyển `TemplateDto` chuẩn G1 sang cấu trúc `EditorTemplateDto` của trình chỉnh sửa WB-03
- * mà giữ nguyên kiểu trường, `channelKind`, `direction`, `safeValue` và revision.
- * Input
- * Param: dto — template nhận từ API thật theo hợp đồng G1.
- * Output: bản ghi tương thích với form state của `TemplateEditor`.
- */
-function liveTemplateToEditorDto(dto: LiveTemplateDto): EditorTemplateDto {
-  return {
-    id: dto.id,
-    workspaceId: dto.workspaceId,
-    name: dto.name,
-    model: dto.model,
-    status: dto.status === 'ARCHIVED' ? 'PUBLISHED' : dto.status,
-    schemaVersion: 1,
-    revision: dto.revision,
-    publishedVersion: null,
-    createdAt: dto.createdAt,
-    updatedAt: dto.updatedAt,
-    streams: dto.streams.map(
-      /** Ánh xạ StreamOutput chuẩn G1 sang dạng hiển thị của editor WB-03. */
-      (stream) => ({
-        key: stream.key,
-        type: stream.type,
-        channelKind: stream.channelKind,
-        direction: stream.direction,
-        unit: stream.unit ?? null,
-        min: stream.min ?? null,
-        max: stream.max ?? null,
-        enumValues: getStreamEnumDescriptors(stream).map((desc) => desc.display),
-      }),
-    ),
-    commands: dto.commands.map(
-      /** Giữ nguyên capability `SET_VALUE` và `safeValue`. */
-      (cmd) => ({ ...cmd }),
-    ),
-  };
-}
-
-/**
- * Chuyển dữ liệu đang nhập trong `TemplateDraftForm` và bảng `streamDefaults` sang payload
- * `StreamInputDto[]` và `TemplateCommandDto[]` theo đúng hợp đồng G1 (`channelKind` và `direction` độc lập, `default`, `safeValue`),
- * bảo toàn cả `default: ""` / toàn khoảng trắng lẫn token số nguyên thủy của trường ghi được.
- * Input
- * Param: form — dữ liệu biểu mẫu người dùng đang sửa.
- * Param: streamDefaults — bảng trạng thái `{ present, text }` của giá trị mặc định theo `localId`.
- * Output: danh sách streams và commands sẵn sàng gửi POST/PATCH lên backend.
- */
-function editorFormToWirePayload(
-  form: TemplateDraftForm,
-  streamDefaults: Readonly<Record<string, StreamDefaultInputState>>,
-): {
-  name: string;
-  model: string;
-  streams: StreamInputDto[];
-  commands: TemplateCommandDto[];
-} {
-  const streams: StreamInputDto[] = form.streams.map(
-    /** Chuyển từng stream draft sang `StreamInputDto` chuẩn G1 kèm `default` nếu có. */
-    (stream) => {
-      const next: StreamInputDto = {
-        key: stream.key.trim(),
-        type: stream.type,
-        channelKind: stream.channelKind,
-        direction: stream.direction,
-      };
-      if (stream.type === 'NUMBER') {
-        const trimmedUnit = stream.unit.trim();
-        next.unit = trimmedUnit.length > 0 ? trimmedUnit : null;
-        if (stream.minText.trim() !== '') next.min = Number(stream.minText.trim());
-        if (stream.maxText.trim() !== '') next.max = Number(stream.maxText.trim());
-      }
-      if (stream.type === 'ENUM') {
-        next.enumValues = [...stream.enumValues];
-      }
-      const defaultState = streamDefaults[stream.localId] ?? { present: false, text: '' };
-      if (defaultState.present) {
-        if (stream.type === 'STRING') {
-          next.default = defaultState.text;
-        } else if (stream.type === 'ENUM') {
-          if (defaultState.text !== '') next.default = defaultState.text;
-        } else if (stream.type === 'NUMBER') {
-          const trimmedDefault = defaultState.text.trim();
-          if (trimmedDefault !== '') {
-            const parsed = Number(trimmedDefault);
-            if (canonicalDecimalIdentity(trimmedDefault) !== null && Number.isFinite(parsed)) {
-              next.default = Object.is(parsed, -0) ? 0 : parsed;
-              attachExactDefaultNumberToken(next, trimmedDefault);
-            } else {
-              next.default = trimmedDefault;
-            }
-          }
-        } else if (stream.type === 'BOOLEAN') {
-          const trimmedBool = defaultState.text.trim();
-          if (trimmedBool !== '') {
-            if (trimmedBool === 'true') next.default = true;
-            else if (trimmedBool === 'false') next.default = false;
-            else next.default = trimmedBool;
-          }
-        }
-      }
-      return next;
-    },
-  );
-  const streamTypeByKey = new Map(
-    streams.map(
-      /** Ghi nhận kiểu dữ liệu theo khóa kênh để tuần tự hóa `safeValue` đúng kiểu JSON. */
-      (stream) => [stream.key, stream.type] as const,
-    ),
-  );
-  const commands: TemplateCommandDto[] = form.commands.map(
-    /** Chuyển `safeValueText` thành kiểu scalar JSON khớp kênh đích và giữ nguyên token số chính xác. */
-    (cmd) => {
-      const targetKey = cmd.stream.trim();
-      const targetType = streamTypeByKey.get(targetKey);
-      let safeValue: number | boolean | string = cmd.safeValueText;
-      let exactNumToken: string | null = null;
-      if (targetType === 'NUMBER' && cmd.safeValueText.trim() !== '') {
-        const trimmedSafe = cmd.safeValueText.trim();
-        const parsed = Number(trimmedSafe);
-        if (canonicalDecimalIdentity(trimmedSafe) !== null && Number.isFinite(parsed)) {
-          safeValue = Object.is(parsed, -0) ? 0 : parsed;
-          exactNumToken = trimmedSafe;
-        }
-      } else if (targetType === 'BOOLEAN') {
-        if (cmd.safeValueText === 'true') safeValue = true;
-        else if (cmd.safeValueText === 'false') safeValue = false;
-      }
-      const nextCmd: TemplateCommandDto = {
-        type: 'SET_VALUE',
-        stream: targetKey,
-        safeValue,
-      };
-      if (exactNumToken !== null) {
-        attachExactSafeValueNumberToken(nextCmd, exactNumToken);
-      }
-      return nextCmd;
-    },
-  );
-  return {
-    name: form.name.normalize('NFC').trim(),
-    model: form.model.trim(),
-    streams,
-    commands,
-  };
-}
-
-/**
- * Chuyển `LiveTemplateDto` thành `TemplateDraftForm` để đưa vào `TemplateEditor`.
- * Input
- * Param: dto — bản ghi template G1 từ API thật.
- * Output: dữ liệu form khớp state của trình chỉnh sửa WB-03 (giữ nguyên chuỗi số decimal lớn từ token).
- */
-function liveDtoToForm(dto: LiveTemplateDto): TemplateDraftForm {
-  return {
-    id: dto.id,
-    name: dto.name,
-    model: dto.model,
-    status: dto.status === 'ARCHIVED' ? 'PUBLISHED' : dto.status,
-    schemaVersion: 1,
-    revision: dto.revision,
-    publishedVersion: null,
-    updatedAt: dto.updatedAt,
-    streams: dto.streams.map(
-      /** Giữ `localId` ổn định và lấy chuỗi hiển thị không làm tròn cho các thành viên enum. */
-      (stream, index) => ({
-        localId: `live-stream-${index}-${stream.key}`,
-        key: stream.key,
-        type: stream.type,
-        channelKind: stream.channelKind,
-        direction: stream.direction,
-        unit: stream.unit ?? '',
-        minText: stream.min === undefined ? '' : String(stream.min),
-        maxText: stream.max === undefined ? '' : String(stream.max),
-        enumValues: getStreamEnumDescriptors(stream).map((desc) => desc.display),
-      }),
-    ),
-    commands: dto.commands.map(
-      /** Chuyển capability `SET_VALUE` sang chuỗi điều khiển bảo toàn token số nguyên thủy. */
-      (cmd, index) => ({
-        localId: `live-cmd-${index}-${cmd.stream}`,
-        type: 'SET_VALUE',
-        stream: cmd.stream,
-        safeValueText: getCommandSafeValueDescriptor(cmd).display,
-      }),
-    ),
-  };
-}
-
-/**
- * Trích trạng thái `{ present, text }` của `default` theo `localId`,
- * phân biệt rõ trường vắng mặt (`present: false`) với chuỗi rỗng tường minh `""` (`present: true`).
- * Input
- * Param: dto — bản ghi template G1 từ API thật.
- * Output: bảng `StreamDefaultInputState` theo `localId`.
- */
-function extractStreamDefaults(dto: LiveTemplateDto): Record<string, StreamDefaultInputState> {
-  const next: Record<string, StreamDefaultInputState> = {};
-  dto.streams.forEach(
-    /** Ghi nhận cả trường hợp `default: ""` lẫn giá trị số lớn chính xác. */
-    (stream, index) => {
-      const desc = getStreamDefaultDescriptor(stream);
-      if (desc !== undefined) {
-        next[`live-stream-${index}-${stream.key}`] = {
-          present: true,
-          text: desc.display,
-        };
-      }
-    },
-  );
-  return next;
-}
-
-/**
- * Tuần tự hóa trạng thái các kênh và giá trị `default` thô (kể cả cờ `present`) để phát hiện thay đổi phần `streams` khi lưu PATCH.
- * Input
- * Param: streams — mảng datastream trên form.
- * Param: defaults — bảng trạng thái `{ present, text }` theo `localId`.
- * Output: chuỗi chuẩn phản ánh nguyên trạng các kênh hiện có.
- */
-function serializeStreamsState(
-  streams: readonly TemplateStreamDraft[],
-  defaults: Readonly<Record<string, StreamDefaultInputState>>,
-): string {
-  return JSON.stringify(
-    streams.map(
-      /** Gom toàn bộ thuộc tính cấu hình kênh kèm cờ tường minh và chuỗi `default` chưa bị trim. */
-      (stream) => {
-        const entry = defaults[stream.localId];
-        return {
-          key: stream.key,
-          type: stream.type,
-          channelKind: stream.channelKind,
-          direction: stream.direction,
-          unit: stream.unit,
-          minText: stream.minText,
-          maxText: stream.maxText,
-          enumValues: stream.enumValues,
-          defaultPresent: entry?.present ?? false,
-          defaultText: entry?.text ?? '',
-        };
-      },
-    ),
-  );
-}
-
-/**
- * Tuần tự hóa danh sách capability `SET_VALUE` để phát hiện thay đổi phần `commands` khi lưu PATCH.
- * Input
- * Param: commands — mảng lệnh an toàn trên form.
- * Output: chuỗi phản ánh cấu hình `commands[]`.
- */
-function serializeCommandsState(commands: readonly TemplateCommandDraft[]): string {
-  return JSON.stringify(
-    commands.map(
-      /** Giữ nguyên khóa kênh đích và giá trị `safeValueText` để so sánh thay đổi. */
-      (cmd) => ({
-        type: cmd.type,
-        stream: cmd.stream,
-        safeValueText: cmd.safeValueText,
-      }),
-    ),
-  );
-}
-
-/**
- * Tạo payload PATCH tối thiểu cho bản nháp đã tồn tại trên máy chủ:
- * chỉ gửi các phần (`name`, `model`, `streams`, `commands`) thực sự thay đổi so với `currentRoot`,
- * và luôn chỉ gửi `{ name }` đối với draft chứa ENUM số lịch sử.
- * Input
- * Param: currentRoot — bản ghi template gốc đã tải từ server.
- * Param: form — dữ liệu biểu mẫu đang sửa.
- * Param: streamDefaults — bảng trạng thái `{ present, text }` theo `localId`.
- * Output: `TemplatePatchInput` tối thiểu và an toàn dữ liệu.
- */
-function buildLiveDraftPatchPayload(
-  currentRoot: LiveTemplateDto,
-  form: TemplateDraftForm,
-  streamDefaults: Readonly<Record<string, StreamDefaultInputState>>,
-): TemplatePatchInput {
-  const full = editorFormToWirePayload(form, streamDefaults);
-  if (hasLegacyNumericEnum(currentRoot)) {
-    return { name: full.name };
-  }
-  const baselineForm = liveDtoToForm(currentRoot);
-  const baselineDefaults = extractStreamDefaults(currentRoot);
-
-  const patch: TemplatePatchInput = {};
-  if (full.name !== currentRoot.name.normalize('NFC').trim()) {
-    patch.name = full.name;
-  }
-  if (full.model !== currentRoot.model.trim()) {
-    patch.model = full.model;
-  }
-  if (
-    serializeStreamsState(form.streams, streamDefaults)
-    !== serializeStreamsState(baselineForm.streams, baselineDefaults)
-  ) {
-    patch.streams = full.streams;
-  }
-  if (serializeCommandsState(form.commands) !== serializeCommandsState(baselineForm.commands)) {
-    patch.commands = full.commands;
-  }
-  if (Object.keys(patch).length === 0) {
-    patch.name = full.name;
-  }
-  return patch;
-}
-
-/**
- * Tạo khóa tuần tự hóa gồm `TemplateDraftForm` và `streamDefaults` để phát hiện `isDirty` chính xác.
- * Input
- * Param: form — dữ liệu form chính.
- * Param: streamDefaults — bảng trạng thái `{ present, text }` theo `localId`.
- * Output: chuỗi đại diện trạng thái hiện tại của biểu mẫu live.
- */
-function serializeDraftStateKey(
-  form: TemplateDraftForm,
-  streamDefaults: Readonly<Record<string, StreamDefaultInputState>>,
-): string {
-  const defaultsList = form.streams.map(
-    /** Gắn cờ `present` và chuỗi `default` hiện hành theo đúng thứ tự kênh để bắt mọi thay đổi. */
-    (stream) => {
-      const entry = streamDefaults[stream.localId];
-      return [stream.localId, entry?.present ?? false, entry?.text ?? ''] as const;
-    },
-  );
-  return JSON.stringify({
-    formKey: serializeFormForDirtyCheck(form),
-    defaultsList,
-  });
-}
-
-/**
  * Ánh xạ lỗi field từ `ErrorEnvelope` sang mô tả an toàn trên UI theo JSON Pointer.
  * Input
  * Param: error — lỗi `WorkspaceApiError` trả về từ API thật.
@@ -482,11 +152,14 @@ function serializeDraftStateKey(
 function toFieldErrors(error: WorkspaceApiError): FieldErrorItem[] {
   return error.fieldErrors.map(
     /** Giữ nguyên JSON Pointer `path` và mã `code` đã kiểm duyệt, không in payload thô. */
-    (item) => ({
-      path: item.path,
-      code: item.code,
-      message: `Lỗi hợp lệ (${item.code}) tại ${item.path}`,
-    }),
+    (item) => {
+      const displayPath = item.path === '' ? '/' : item.path;
+      return {
+        path: item.path,
+        code: item.code,
+        message: `Lỗi hợp lệ (${item.code}) tại ${displayPath}`,
+      };
+    },
   );
 }
 
@@ -555,6 +228,7 @@ export function TemplatesWorkbench({
     () => serializeDraftStateKey(createEmptyTemplateForm(), {}),
   );
   const [saveOutcome, setSaveOutcome] = useState<TemplateSaveOutcome | null>(null);
+  const [rebaseConflicts, setRebaseConflicts] = useState<DraftRebaseConflict[]>([]);
   const [createRecovery, setCreateRecovery] = useState<CreateRecoveryState>(EMPTY_CREATE_RECOVERY_STATE);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorFocusNonce, setErrorFocusNonce] = useState<number>(0);
@@ -609,6 +283,7 @@ export function TemplatesWorkbench({
   const versionDetailOwnerRef = useRef<VersionDetailOwner | null>(null);
   const detailIntentSeqRef = useRef<number>(0);
   const rootActionAbortRef = useRef<AbortController | null>(null);
+  const conflictServerRootRef = useRef<LiveTemplateDto | null>(null);
   const ctx = useMemo(
     /** Gói cặp `workspaceId` và `session` hiện hành để truyền cho API client. */
     () => ({ workspaceId, session }),
@@ -922,6 +597,7 @@ export function TemplatesWorkbench({
     saveOwnerRef.current = null;
     rootActionAbortRef.current?.abort();
     rootActionAbortRef.current = null;
+    conflictServerRootRef.current = null;
     setIsSubmitting(false);
     resetCreateRecovery();
     resetVersionScope(null);
@@ -932,6 +608,7 @@ export function TemplatesWorkbench({
     setEditorForm(empty);
     setStreamDefaults({});
     setBaselineKey(serializeDraftStateKey(empty, {}));
+    setRebaseConflicts([]);
     setSaveOutcome(null);
     setPublishOutcome(null);
 
@@ -1133,9 +810,15 @@ export function TemplatesWorkbench({
     }
   }
 
-  /** Đưa bản ghi `LiveTemplateDto` vào state editor và làm mới scope phiên bản kèm snapshot mặc định. */
-  function applyLiveRootToEditor(dto: LiveTemplateDto): void {
+  /**
+   * Đồng bộ snapshot `LiveTemplateDto` đã xác nhận từ máy chủ vào toàn bộ state editor và tải lại danh sách phiên bản.
+   * Input
+   * Param: dto — bản ghi template mới nhất từ API.
+   * Param: nextSaveOutcome — thông báo lưu cần giữ lại trên banner hoặc `null` để xóa.
+   */
+  function commitLiveRootToEditor(dto: LiveTemplateDto, nextSaveOutcome: TemplateSaveOutcome | null): void {
     resetCreateRecovery();
+    conflictServerRootRef.current = null;
     const nextScope = resetVersionScope(dto.id);
     const nextForm = liveDtoToForm(dto);
     const nextDefaults = extractStreamDefaults(dto);
@@ -1143,9 +826,15 @@ export function TemplatesWorkbench({
     setEditorForm(nextForm);
     setStreamDefaults(nextDefaults);
     setBaselineKey(serializeDraftStateKey(nextForm, nextDefaults));
-    setSaveOutcome(null);
+    setRebaseConflicts([]);
+    setSaveOutcome(nextSaveOutcome);
     setView('editor');
     void loadVersionsForTemplate(nextScope, dto.id, dto.latestPublishedVersionId);
+  }
+
+  /** Đưa bản ghi `LiveTemplateDto` vào state editor và làm mới scope phiên bản kèm snapshot mặc định. */
+  function applyLiveRootToEditor(dto: LiveTemplateDto): void {
+    commitLiveRootToEditor(dto, null);
   }
 
   /** Mở trình soạn thảo bản nháp mới khi actor là ADMIN và không có lưu/mở root đang bay. */
@@ -1161,11 +850,13 @@ export function TemplatesWorkbench({
     retireMainListOwnerOnly();
     resetCreateRecovery();
     resetVersionScope(null);
+    conflictServerRootRef.current = null;
     const empty = createEmptyTemplateForm();
     setCurrentRoot(null);
     setEditorForm(empty);
     setStreamDefaults({});
     setBaselineKey(serializeDraftStateKey(empty, {}));
+    setRebaseConflicts([]);
     setSaveOutcome(null);
     setPublishOutcome(null);
     setView('editor');
@@ -1537,6 +1228,26 @@ export function TemplatesWorkbench({
       }
     }
 
+    if (!isLegacyNumericEnumDraft || rebaseConflicts.length > 0) {
+      // Chặn mọi thao tác gửi POST/PATCH khi còn xung đột hòa giải 412 hoặc capability trỏ kênh thiếu/lệch kiểu.
+      const integrityErrors = validateLiveDraftBeforeSubmit(editorForm, rebaseConflicts);
+      if (integrityErrors.length > 0) {
+        setSaveOutcome({
+          ok: false,
+          kind: 'validation',
+          status: 422,
+          code: rebaseConflicts.length > 0 ? 'REBASE_CONFLICT_UNRESOLVED' : 'STREAM_INVALID',
+          message:
+            rebaseConflicts.length > 0
+              ? 'Còn xung đột hòa giải 412 chưa xử lý. Hãy giải quyết hoặc gỡ capability xung đột trước khi lưu.'
+              : 'Liên kết capability SET_VALUE hoặc giá trị safeValue chưa hợp lệ. Bản nháp chưa được gửi lên máy chủ.',
+          fieldErrors: integrityErrors,
+        });
+        setErrorFocusNonce((prev) => prev + 1);
+        return;
+      }
+    }
+
     if (intent === 'explicit_create_after_unknown') {
       resetCreateRecovery();
     }
@@ -1579,6 +1290,7 @@ export function TemplatesWorkbench({
         : await createTemplateDraftApi(ctx, editorFormToWirePayload(editorForm, streamDefaults), controller.signal);
       if (!isCurrentSaveOwner()) return;
       resetCreateRecovery();
+      conflictServerRootRef.current = null;
       if (!currentRoot || currentRoot.id !== saved.id) {
         resetVersionScope(saved.id);
       }
@@ -1612,14 +1324,24 @@ export function TemplatesWorkbench({
         }
         if (error.status === 412 && editorForm.id) {
           try {
-            const latest = await getTemplateApi(ctx, editorForm.id, controller.signal);
+            const latest = await fetchVerifiedFreshTemplateRoot(
+              ctx,
+              editorForm.id,
+              owner.workspaceId,
+              currentRoot?.revision ?? 1,
+              controller.signal,
+            );
             if (!isCurrentSaveOwner()) return;
+            conflictServerRootRef.current = latest;
             setSaveOutcome({
               ok: false,
               kind: 'conflict_412',
               status: 412,
               code: 'VERSION_CONFLICT',
-              message: `Xung đột phiên bản (412 VERSION_CONFLICT): máy chủ đang ở revision #${latest.revision}.`,
+              message:
+                latest.status === 'DRAFT'
+                  ? `Xung đột phiên bản (412 VERSION_CONFLICT): máy chủ đang ở revision #${latest.revision}.`
+                  : `Xung đột phiên bản (412 VERSION_CONFLICT): template trên máy chủ đã chuyển sang trạng thái ${latest.status} (revision #${latest.revision}).`,
               serverTemplate: liveTemplateToEditorDto(latest),
             });
             return;
@@ -1631,6 +1353,28 @@ export function TemplatesWorkbench({
           }
         }
         if (error.status === 409 && error.code === 'IMMUTABLE_SCHEMA' && currentRoot) {
+          if (editorForm.id) {
+            try {
+              const latest = await getTemplateApi(ctx, editorForm.id, controller.signal);
+              if (!isCurrentSaveOwner()) return;
+              if (latest.status !== 'DRAFT') {
+                commitLiveRootToEditor(latest, {
+                  ok: false,
+                  kind: 'immutable_409',
+                  status: 409,
+                  code: 'IMMUTABLE_SCHEMA',
+                  message: `Phiên bản đã công bố (revision #${latest.revision}) là bất biến (409 IMMUTABLE_SCHEMA). Biểu mẫu đã chuyển sang chế độ chỉ đọc; hãy mở bản nháp mới nếu cần chỉnh sửa.`,
+                  serverTemplate: liveTemplateToEditorDto(latest),
+                });
+                return;
+              }
+            } catch (latestError) {
+              if (latestError instanceof DOMException && latestError.name === 'AbortError') return;
+              if (!isCurrentSaveOwner()) return;
+              if (forwardAuthBoundary(latestError)) return;
+              // Rơi xuống banner 409 kèm nút tải lại nếu không đọc được snapshot mới nhất.
+            }
+          }
           setSaveOutcome({
             ok: false,
             kind: 'immutable_409',
@@ -1774,29 +1518,68 @@ export function TemplatesWorkbench({
     }
   }
 
-  /** Nạp lại snapshot gốc từ máy chủ cho template hiện hành. */
+  /** Nạp tươi snapshot gốc từ máy chủ cho template hiện hành, kiểm tra quyền ADMIN, identity và không tụt revision. */
   async function handleReloadRoot(): Promise<void> {
-    if (!currentRoot || saveOwnerRef.current !== null || isSubmitting) return;
+    if (workspaceRole !== 'ADMIN' || !currentRoot || saveOwnerRef.current !== null || isSubmitting) return;
     const scope = versionScopeRef.current;
     const templateId = currentRoot.id;
     if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+    const cachedConflict = conflictServerRootRef.current;
+    const minKnownRevision = cachedConflict && cachedConflict.id === templateId
+      ? Math.max(currentRoot.revision, cachedConflict.revision)
+      : currentRoot.revision;
+
     rootActionAbortRef.current?.abort();
     const controller = new AbortController();
     rootActionAbortRef.current = controller;
     setIsSubmitting(true);
     try {
-      const fresh = await getTemplateApi(ctx, templateId, controller.signal);
+      const fresh = await fetchVerifiedFreshTemplateRoot(
+        ctx,
+        templateId,
+        scope.workspaceId,
+        minKnownRevision,
+        controller.signal,
+      );
       if (!isActiveVersionScope(scope) || scope.templateId !== templateId || controller.signal.aborted) return;
-      if (fresh.workspaceId !== scope.workspaceId || fresh.id !== templateId) {
-        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
-      }
       setPublishOutcome(null);
       applyLiveRootToEditor(fresh);
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
       if (!isActiveVersionScope(scope) || scope.templateId !== templateId || controller.signal.aborted) return;
       if (forwardAuthBoundary(error)) return;
-      setPublishOutcome({ kind: 'error', message: 'Không thể tải lại template từ máy chủ.' });
+      // Giữ nguyên bản nháp cục bộ (không ghi thay người dùng) nhưng surface đúng lỗi 403/404 ở banner trên cùng.
+      if (error instanceof WorkspaceApiError && error.status === 403) {
+        conflictServerRootRef.current = null;
+        setPublishOutcome(null);
+        setSaveOutcome({
+          ok: false,
+          kind: 'permission',
+          status: 403,
+          code: error.code,
+          message: `Bạn không có quyền truy cập template (${error.code}).`,
+        });
+        return;
+      }
+      if (error instanceof WorkspaceApiError && error.status === 404) {
+        conflictServerRootRef.current = null;
+        setPublishOutcome(null);
+        setSaveOutcome({
+          ok: false,
+          kind: 'not_found',
+          status: 404,
+          code: error.code,
+          message: `Không tìm thấy template (${error.code}).`,
+        });
+        return;
+      }
+      setPublishOutcome({
+        kind: 'error',
+        message:
+          error instanceof WorkspaceApiError && error.code === 'PROTOCOL_ERROR'
+            ? 'Phản hồi tải lại template không hợp lệ với workspace hoặc phiên bản hiện tại.'
+            : 'Không thể tải lại template từ máy chủ.',
+      });
     } finally {
       if (rootActionAbortRef.current === controller) {
         rootActionAbortRef.current = null;
@@ -1944,19 +1727,263 @@ export function TemplatesWorkbench({
     }
   }
 
-  /** Áp dụng hòa giải 412 khi sửa bản nháp. */
+  /** Áp dụng hòa giải 412 khi sửa bản nháp, giữ phần người dùng đã sửa và cập nhật phần chưa sửa theo revision mới nhất. */
   function handleApplyServerRevision(serverTemplate: EditorTemplateDto, keepLocalChanges: boolean): void {
     if (saveOwnerRef.current !== null || isSubmitting) return;
-    if (!keepLocalChanges) {
+    const conflictRoot = conflictServerRootRef.current;
+    const hasMatchingConflictRoot = Boolean(
+      conflictRoot
+      && conflictRoot.id === serverTemplate.id
+      && conflictRoot.revision === serverTemplate.revision,
+    );
+
+    if (!keepLocalChanges || serverTemplate.status !== 'DRAFT') {
+      // Luôn tải tươi từ máy chủ thay vì dùng snapshot 412 đã cache để phát hiện bản vừa bị publish hoặc mất quyền.
       void handleReloadRoot();
       return;
     }
+
+    if (hasMatchingConflictRoot && conflictRoot) {
+      const rebased = rebaseLocalDraftOntoServerRoot(
+        currentRoot,
+        conflictRoot,
+        editorForm,
+        streamDefaults,
+      );
+      conflictServerRootRef.current = null;
+      setCurrentRoot(conflictRoot);
+      setBaselineKey(rebased.baselineKey);
+      setEditorForm(rebased.form);
+      setStreamDefaults(rebased.streamDefaults);
+      setRebaseConflicts(rebased.conflicts);
+      setSaveOutcome(null);
+      return;
+    }
+
+    conflictServerRootRef.current = null;
     setEditorForm({
       ...editorForm,
       revision: serverTemplate.revision,
       updatedAt: serverTemplate.updatedAt,
     });
+    setRebaseConflicts([]);
     setSaveOutcome(null);
+  }
+
+  /**
+   * Đối chiếu lại danh sách xung đột hòa giải 412 sau khi người dùng sửa/gỡ/rebind stream hoặc command trên biểu mẫu,
+   * tự động xóa các xung đột đã có lựa chọn đích ghi được và `safeValue` hợp lệ.
+   * Input
+   * Param: conflicts — danh sách xung đột hiện tại.
+   * Param: nextForm — dữ liệu biểu mẫu sau thay đổi của người dùng.
+   * Output: các xung đột còn chưa được giải quyết.
+   */
+  function reconcilePendingRebaseConflicts(
+    conflicts: readonly DraftRebaseConflict[],
+    nextForm: TemplateDraftForm,
+  ): DraftRebaseConflict[] {
+    if (conflicts.length === 0) return [];
+    const streamByKey = new Map(
+      nextForm.streams
+        .filter((stream) => stream.key.trim() !== '')
+        .map((stream) => [stream.key.trim(), stream] as const),
+    );
+    const commandById = new Map(
+      nextForm.commands.map((cmd) => [cmd.localId, cmd] as const),
+    );
+    return conflicts.filter(
+      /** Giữ lại xung đột nếu dòng command/stream gắn kèm vẫn chưa đạt trạng thái hợp lệ sau chỉnh sửa. */
+      (conflict) => {
+        if (
+          conflict.kind === 'writable_stream_missing_command'
+          || conflict.kind === 'writable_stream_converted_readonly'
+        ) {
+          const restoredStream = streamByKey.get(conflict.streamKey);
+          if (!restoredStream || restoredStream.type === 'STRING' || restoredStream.direction === 'READ') {
+            return false;
+          }
+          const matchedCmd = nextForm.commands.find((cmd) => cmd.stream.trim() === conflict.streamKey);
+          return !(matchedCmd && validateSafeValueForStreamDraft(matchedCmd.safeValueText, restoredStream).valid);
+        }
+        if (!conflict.commandLocalId) return true;
+        const cmd = commandById.get(conflict.commandLocalId);
+        if (!cmd) return false;
+        const nextStreamKey = cmd.stream.trim();
+        const targetStream = nextStreamKey ? streamByKey.get(nextStreamKey) : undefined;
+        if (!targetStream) return true;
+        if (
+          (conflict.kind === 'stream_dropped' || conflict.kind === 'stream_not_writable')
+          && nextStreamKey !== conflict.streamKey
+          && targetStream.type !== 'STRING'
+          && targetStream.direction !== 'READ'
+        ) {
+          // Người dùng đã chủ động trỏ sang kênh đích mới hợp lệ; phần kiểm tra `safeValue` tiếp theo vẫn do form/validation đảm nhiệm.
+          return false;
+        }
+        return !validateSafeValueForStreamDraft(cmd.safeValueText, targetStream).valid;
+      },
+    );
+  }
+
+  /**
+   * Xử lý hành động giải quyết xung đột hòa giải 412 từ banner
+   * (`use_server`, `remove_command`, `restore_command`, `accept_stream_deletion`, `accept_server_readonly_stream` hoặc `acknowledge`).
+   * Input
+   * Param: conflictId — mã xung đột cần xử lý.
+   * Param: action — lựa chọn xử lý tường minh của người dùng.
+   */
+  function handleResolveRebaseConflict(
+    conflictId: string,
+    action:
+      | 'use_server'
+      | 'remove_command'
+      | 'restore_command'
+      | 'accept_stream_deletion'
+      | 'accept_server_readonly_stream'
+      | 'acknowledge',
+  ): void {
+    if (saveOwnerRef.current !== null || isSubmitting) return;
+    const targetConflict = rebaseConflicts.find((item) => item.id === conflictId);
+    if (!targetConflict) return;
+
+    let nextForm = editorForm;
+    if (
+      action === 'use_server'
+      && targetConflict.commandLocalId
+      && targetConflict.serverSafeValueText !== undefined
+    ) {
+      const serverSafeText = targetConflict.serverSafeValueText;
+      nextForm = {
+        ...editorForm,
+        commands: editorForm.commands.map(
+          /** Áp dụng đúng giá trị `safeValue` đã xác nhận từ máy chủ cho dòng đang xung đột. */
+          (cmd) => (cmd.localId === targetConflict.commandLocalId ? { ...cmd, safeValueText: serverSafeText } : cmd),
+        ),
+      };
+      setEditorForm(nextForm);
+    } else if (action === 'remove_command' && targetConflict.commandLocalId) {
+      nextForm = {
+        ...editorForm,
+        commands: editorForm.commands.filter(
+          /** Gỡ dòng capability bị mất kênh đích hoặc không thể ghi theo yêu cầu người dùng. */
+          (cmd) => cmd.localId !== targetConflict.commandLocalId,
+        ),
+      };
+      setEditorForm(nextForm);
+    } else if (
+      action === 'restore_command'
+      && (targetConflict.kind === 'writable_stream_missing_command' || targetConflict.kind === 'writable_stream_converted_readonly')
+    ) {
+      const restoredStream = editorForm.streams.find(
+        /** Tìm kênh ghi được vừa giữ lại khớp theo khóa đích của xung đột. */
+        (stream) => stream.key.trim() === targetConflict.streamKey,
+      );
+      const rawSafeText = targetConflict.conflictingSafeValueText ?? '';
+      const safeText =
+        restoredStream && validateSafeValueForStreamDraft(rawSafeText, restoredStream).valid
+          ? rawSafeText
+          : '';
+      const hasExistingCmd = editorForm.commands.some(
+        /** Tránh tạo trùng capability nếu biểu mẫu đã có lệnh trỏ tới cùng kênh. */
+        (cmd) => cmd.stream.trim() === targetConflict.streamKey,
+      );
+      if (!hasExistingCmd) {
+        nextForm = {
+          ...editorForm,
+          commands: [
+            ...editorForm.commands,
+            {
+              localId: `live-cmd-restored-${Date.now()}-${targetConflict.streamKey}`,
+              type: 'SET_VALUE',
+              stream: targetConflict.streamKey,
+              safeValueText: safeText,
+            },
+          ],
+        };
+        setEditorForm(nextForm);
+      }
+    } else if (action === 'accept_stream_deletion' && targetConflict.kind === 'writable_stream_missing_command') {
+      const removedStreamIds = new Set(
+        editorForm.streams
+          .filter(
+            /** Thu thập `localId` của kênh được chấp nhận xóa theo quyết định phía máy chủ. */
+            (stream) =>
+              stream.key.trim() === targetConflict.streamKey
+              || (targetConflict.streamLocalId ? stream.localId === targetConflict.streamLocalId : false),
+          )
+          .map((stream) => stream.localId),
+      );
+      nextForm = {
+        ...editorForm,
+        streams: editorForm.streams.filter(
+          /** Loại bỏ kênh đã chấp nhận xóa khỏi danh sách datastream hòa giải. */
+          (stream) => !removedStreamIds.has(stream.localId),
+        ),
+        commands: editorForm.commands.filter(
+          /** Bảo đảm không còn capability mồ côi gắn với kênh vừa chấp nhận xóa. */
+          (cmd) => cmd.stream.trim() !== targetConflict.streamKey,
+        ),
+      };
+      setEditorForm(nextForm);
+      setStreamDefaults((prev) => {
+        const next: Record<string, StreamDefaultInputState> = {};
+        for (const [id, entry] of Object.entries(prev)) {
+          if (!removedStreamIds.has(id)) next[id] = entry;
+        }
+        return next;
+      });
+    } else if (
+      action === 'accept_server_readonly_stream'
+      && targetConflict.kind === 'writable_stream_converted_readonly'
+      && targetConflict.serverStreamDraft
+    ) {
+      const authoritativeStream = targetConflict.serverStreamDraft;
+      const authoritativeDefault = targetConflict.serverDefaultState ?? { present: false, text: '' };
+      const replacedStreamIds = new Set<string>();
+      nextForm = {
+        ...editorForm,
+        streams: editorForm.streams.map(
+          /** Giữ `localId` trên form nhưng thay toàn bộ định nghĩa kênh sang bản chỉ đọc chuẩn từ máy chủ. */
+          (stream) => {
+            const isTarget =
+              stream.key.trim() === targetConflict.streamKey
+              || (targetConflict.streamLocalId ? stream.localId === targetConflict.streamLocalId : false);
+            if (!isTarget) return stream;
+            replacedStreamIds.add(stream.localId);
+            return { ...authoritativeStream, localId: stream.localId };
+          },
+        ),
+        commands: editorForm.commands.filter(
+          /** Loại bỏ capability không còn hợp lệ đối với kênh chỉ đọc trên máy chủ. */
+          (cmd) => cmd.stream.trim() !== targetConflict.streamKey,
+        ),
+      };
+      setEditorForm(nextForm);
+      setStreamDefaults((prev) => {
+        const next = { ...prev };
+        for (const localId of replacedStreamIds) {
+          if (authoritativeDefault.present) next[localId] = authoritativeDefault;
+          else delete next[localId];
+        }
+        return next;
+      });
+    }
+
+    const remainingConflicts = action === 'acknowledge'
+      ? rebaseConflicts.filter((item) => item.id !== conflictId)
+      : reconcilePendingRebaseConflicts(
+        rebaseConflicts.filter((item) => item.id !== conflictId),
+        nextForm,
+      );
+    setRebaseConflicts(remainingConflicts);
+    if (
+      remainingConflicts.length === 0
+      && saveOutcome
+      && !saveOutcome.ok
+      && saveOutcome.code === 'REBASE_CONFLICT_UNRESOLVED'
+    ) {
+      setSaveOutcome(null);
+    }
   }
 
   /**
@@ -1991,6 +2018,18 @@ export function TemplatesWorkbench({
       return;
     }
     setEditorForm(nextForm);
+    if (rebaseConflicts.length > 0) {
+      const nextConflicts = reconcilePendingRebaseConflicts(rebaseConflicts, nextForm);
+      setRebaseConflicts(nextConflicts);
+      if (
+        nextConflicts.length === 0
+        && saveOutcome
+        && !saveOutcome.ok
+        && saveOutcome.code === 'REBASE_CONFLICT_UNRESOLVED'
+      ) {
+        setSaveOutcome(null);
+      }
+    }
     const activeIds = new Set(nextForm.streams.map(
       /** Thu thập `localId` còn tồn tại trên form. */
       (item) => item.localId,
@@ -2116,7 +2155,7 @@ export function TemplatesWorkbench({
                     <div className="tpl-list-item-main">
                       <div className="tpl-list-item-title">
                         <h3>{item.name}</h3>
-                        <span className={`tpl-badge ${item.status === 'PUBLISHED' ? 'tpl-badge-published' : 'tpl-badge-draft'}`}>
+                        <span className={`tpl-badge ${item.status !== 'DRAFT' ? 'tpl-badge-published' : 'tpl-badge-draft'}`}>
                           {item.status}
                         </span>
                       </div>
@@ -2136,7 +2175,11 @@ export function TemplatesWorkbench({
                       disabled={visibleIsOpeningTemplate}
                       onClick={handleOpenTemplate}
                     >
-                      {item.status === 'PUBLISHED' ? 'Xem & Công bố / Tạo draft' : 'Mở bản nháp'}
+                      {item.status === 'PUBLISHED'
+                        ? 'Xem & Công bố / Tạo draft'
+                        : item.status === 'ARCHIVED'
+                          ? 'Xem chỉ đọc'
+                          : 'Mở bản nháp'}
                     </button>
                   </li>
                 ),
@@ -2199,6 +2242,7 @@ export function TemplatesWorkbench({
               isReplacingListRef.current = true;
               resetMainListDataset(true);
               setCurrentRoot(null);
+              setRebaseConflicts([]);
               setPublishOutcome(null);
               setView('list');
               setReloadNonce((n) => n + 1);
@@ -2207,7 +2251,10 @@ export function TemplatesWorkbench({
           onApplyServerRevision={handleApplyServerRevision}
           onSelectCandidate={handleSelectCandidate}
           onCreateNewAfterUnknown={handleCreateNewAfterUnknown}
+          onReloadFromServer={handleReloadRoot}
           candidatePagination={candidatePagination}
+          rebaseConflicts={rebaseConflicts}
+          onResolveRebaseConflict={handleResolveRebaseConflict}
           publishPanel={currentRoot ? (
             <TemplatePublishPanel
               template={currentRoot}

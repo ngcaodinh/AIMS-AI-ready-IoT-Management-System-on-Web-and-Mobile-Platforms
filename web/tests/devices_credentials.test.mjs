@@ -892,3 +892,52 @@ test('registerDeviceApi classifies interrupted 201 response body as NETWORK_ERRO
     );
   },
 );
+
+test('assessSerialRecoveryOutcome distinguishes MATCHES_INTENT vs CONFLICTS_WITH_INTENT across owner, model, and templateVersionId',
+  /** Hồi quy WB-04: xác nhận đối soát exact serial chỉ báo MATCHES_INTENT khi khớp cả templateVersionId, ownerId và model. */
+  () => {
+    const recovered = {
+      id: DEVICE_UUID,
+      workspaceId: CTX.workspaceId,
+      ownerId: OWNER_UUID,
+      templateVersionId: VERSION_UUID,
+      serial: 'sensor-lab-01',
+      name: 'Cảm biến Lab 01',
+      model: 'SYNTHETIC-ROOM',
+      room: null,
+      tags: [],
+      lifecycle: 'REGISTERED',
+      connectivity: 'UNKNOWN',
+      lastSeen: null,
+      firmwareVersion: null,
+      firmwareDigest: null,
+      hardwareRevision: null,
+      credentialStatus: 'ACTIVE',
+      maintenance: 'NONE',
+      capabilities: [],
+      revision: 1,
+      createdAt: '2026-11-26T00:00:00Z',
+      updatedAt: '2026-11-26T00:00:00Z',
+    };
+    const baseIntent = {
+      serial: 'sensor-lab-01',
+      name: 'Cảm biến Lab 01',
+      model: 'SYNTHETIC-ROOM',
+      templateVersionId: VERSION_UUID,
+      ownerId: OWNER_UUID,
+    };
+    assert.equal(assessSerialRecoveryOutcome(baseIntent, recovered), 'MATCHES_INTENT');
+    assert.equal(
+      assessSerialRecoveryOutcome({ ...baseIntent, ownerId: '00000000-0000-4000-8000-000000000099' }, recovered),
+      'CONFLICTS_WITH_INTENT',
+    );
+    assert.equal(
+      assessSerialRecoveryOutcome({ ...baseIntent, model: 'OTHER-MODEL' }, recovered),
+      'CONFLICTS_WITH_INTENT',
+    );
+    assert.equal(
+      assessSerialRecoveryOutcome({ ...baseIntent, templateVersionId: '00000000-0000-4000-8000-000000000088' }, recovered),
+      'CONFLICTS_WITH_INTENT',
+    );
+  },
+);

@@ -2,6 +2,8 @@ import type { SessionMetadata } from '../auth/api.ts';
 import { isContractUuid, isPositiveInt, workspaceRequest, WorkspaceApiError } from '../workspace/workspaceApi.ts';
 import {
   buildTemplateCreatePayload,
+  getCommandSafeValueDescriptor,
+  parseTemplateCommand,
   parseTemplateDto,
   parseTemplateJsonText,
   parseTemplatePageDto,
@@ -9,6 +11,8 @@ import {
   parseTemplateVersionDto,
   parseTemplateVersionPageDto,
   serializeTemplateRequestJson,
+  type StreamInputDto,
+  type TemplateCommandDto,
   type TemplateCreateInput,
   type TemplateDto,
   type TemplatePageDto,
@@ -105,6 +109,90 @@ export async function createTemplateDraftApi(
 }
 
 /**
+ * Kiểm tra mảng `commands` trong payload PATCH trước khi gửi mạng: bảo đảm cấu trúc hợp lệ,
+ * không trùng kênh đích, `safeValue` khác rỗng và nếu PATCH mang theo `streams` thì mọi lệnh đều trỏ đúng
+ * tới kênh ghi được cùng kiểu/miền giá trị hợp lệ (không phá hủy metadata token số exact trên object gốc).
+ * Input
+ * Param: commands — danh sách capability `SET_VALUE` dự kiến gửi trong body PATCH.
+ * Param: streams — danh sách kênh trong cùng payload PATCH nếu có.
+ * Errors: ném `WorkspaceApiError('STREAM_INVALID', 422)` khi phát hiện lệnh mồ côi, trùng hoặc lệch kiểu `safeValue`.
+ */
+function assertPatchCommandsIntegrity(
+  commands: readonly TemplateCommandDto[],
+  streams?: readonly StreamInputDto[],
+): void {
+  if (!Array.isArray(commands)) {
+    throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: '/commands', code: 'FORMAT' }]);
+  }
+  const streamByKey = streams
+    ? new Map(streams.map((stream) => [stream.key, stream] as const))
+    : null;
+  const seenTargets = new Set<string>();
+
+  commands.forEach(
+    /** Kiểm tra từng phần tử capability và đối chiếu với kênh đích nếu PATCH thay cả `streams`. */
+    (rawCommand, index) => {
+      const cmdPrefix = `/commands/${index}`;
+      let parsed: TemplateCommandDto;
+      try {
+        parsed = parseTemplateCommand(rawCommand);
+      } catch {
+        throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: cmdPrefix, code: 'FORMAT' }]);
+      }
+      if (parsed.safeValue === '') {
+        throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: `${cmdPrefix}/safeValue`, code: 'SAFE_VALUE_INVALID' }]);
+      }
+      if (seenTargets.has(parsed.stream)) {
+        throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: `${cmdPrefix}/stream`, code: 'COMMAND_DUPLICATE_STREAM' }]);
+      }
+      seenTargets.add(parsed.stream);
+
+      if (!streamByKey) return;
+      const targetStream = streamByKey.get(parsed.stream);
+      if (!targetStream) {
+        throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: `${cmdPrefix}/stream`, code: 'COMMAND_DANGLING_STREAM' }]);
+      }
+      if (targetStream.type === 'STRING' || targetStream.direction === 'READ') {
+        throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: `${cmdPrefix}/stream`, code: 'COMMAND_NOT_WRITABLE' }]);
+      }
+      const desc = getCommandSafeValueDescriptor(parsed);
+      if (targetStream.type === 'BOOLEAN') {
+        if (desc.kind !== 'boolean') {
+          throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: `${cmdPrefix}/safeValue`, code: 'SAFE_VALUE_INVALID' }]);
+        }
+        return;
+      }
+      if (targetStream.type === 'ENUM') {
+        if (desc.kind !== 'string' || !targetStream.enumValues?.includes(desc.value)) {
+          throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: `${cmdPrefix}/safeValue`, code: 'SAFE_VALUE_INVALID' }]);
+        }
+        return;
+      }
+      if (targetStream.type === 'NUMBER') {
+        if (desc.kind !== 'number' || desc.value === undefined) {
+          throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: `${cmdPrefix}/safeValue`, code: 'SAFE_VALUE_INVALID' }]);
+        }
+        if (
+          (targetStream.min !== undefined && desc.value < targetStream.min)
+          || (targetStream.max !== undefined && desc.value > targetStream.max)
+        ) {
+          throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: `${cmdPrefix}/safeValue`, code: 'SAFE_VALUE_OUT_OF_RANGE' }]);
+        }
+      }
+    },
+  );
+
+  if (streams) {
+    for (const stream of streams) {
+      if (stream.type !== 'STRING' && stream.direction !== 'READ' && !seenTargets.has(stream.key)) {
+        // Không gửi PATCH kèm streams ghi được nếu thiếu capability SET_VALUE tương ứng.
+        throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: '/commands', code: 'COMMAND_REQUIRED' }]);
+      }
+    }
+  }
+}
+
+/**
  * Cập nhật bản nháp template hiện hành theo `If-Match` CAS; mảng `streams`/`commands` thay thế toàn phần.
  * Input
  * Param: ctx — ngữ cảnh workspace và metadata phiên.
@@ -140,6 +228,10 @@ export async function patchTemplateDraftApi(
     );
   }
   if (patch.commands !== undefined) {
+    assertPatchCommandsIntegrity(
+      patch.commands,
+      normalizedBody.streams as readonly StreamInputDto[] | undefined,
+    );
     normalizedBody.commands = patch.commands;
   }
 

@@ -12,7 +12,7 @@ import {
   buildPreviewJsonPayload,
   createEmptyCommandDraft,
   createEmptyStreamDraft,
-  fieldPathToElementId,
+  fieldPathToElementId as previewFieldPathToElementId,
   MAX_COMMANDS_PER_TEMPLATE,
   MAX_STREAMS_PER_TEMPLATE,
   SYNTHETIC_MODEL_SUGGESTIONS,
@@ -27,11 +27,10 @@ import {
   type TemplateSaveOutcome,
   type TemplateStreamDraft,
 } from './templateMockApi';
+import { liveFieldPathToElementId } from './templateFieldPath';
+import type { DraftRebaseConflict, StreamDefaultInputState } from './templateDraftState';
 
-export interface StreamDefaultInputState {
-  present: boolean;
-  text: string;
-}
+export type { DraftRebaseConflict, StreamDefaultInputState };
 
 export interface UnknownCandidatePaginationState {
   hasMore: boolean;
@@ -61,12 +60,24 @@ interface TemplateEditorProps {
   onApplyServerRevision: (serverTemplate: TemplateDto, keepLocalChanges: boolean) => void;
   onSelectCandidate: (candidate: TemplateDto) => void;
   onCreateNewAfterUnknown: () => void;
+  onReloadFromServer?: () => void;
   mode?: 'preview' | 'live';
   isSchemaLocked?: boolean;
   publishPanel?: ReactNode;
   streamDefaults?: Readonly<Record<string, StreamDefaultInputState>>;
   onChangeStreamDefault?: (localId: string, next: StreamDefaultInputState) => void;
   candidatePagination?: UnknownCandidatePaginationState;
+  rebaseConflicts?: readonly DraftRebaseConflict[];
+  onResolveRebaseConflict?: (
+    conflictId: string,
+    action:
+      | 'use_server'
+      | 'remove_command'
+      | 'restore_command'
+      | 'accept_stream_deletion'
+      | 'accept_server_readonly_stream'
+      | 'acknowledge',
+  ) => void;
 }
 
 const MAX_ENUM_VALUES_PER_STREAM = 64;
@@ -206,7 +217,13 @@ function EditorHeaderCard({
           <div className="tpl-badge-row">
             <span className={`tpl-badge ${isPublished ? 'tpl-badge-published' : 'tpl-badge-draft'}`}>
               <EditorIcon name={isPublished ? 'lock' : 'layers'} />
-              <span>{isPublished ? `PUBLISHED · v${form.publishedVersion ?? 1}` : 'DRAFT'}</span>
+              <span>
+                {form.status === 'ARCHIVED'
+                  ? 'ARCHIVED'
+                  : isPublished
+                    ? `PUBLISHED · v${form.publishedVersion ?? 1}`
+                    : 'DRAFT'}
+              </span>
             </span>
             <span className="tpl-badge">
               {form.revision !== null ? `Revision #${form.revision}` : 'Chưa tạo trên server'}
@@ -245,15 +262,20 @@ function Conflict412Notice({
   message,
   serverTemplate,
   form,
+  mode = 'preview',
   isSubmitting,
   onApplyServerRevision,
 }: {
   message: string;
   serverTemplate: TemplateDto;
   form: TemplateDraftForm;
+  mode?: 'preview' | 'live';
   isSubmitting: boolean;
   onApplyServerRevision: (serverTemplate: TemplateDto, keepLocalChanges: boolean) => void;
 }) {
+  const isServerImmutable = mode === 'live' && serverTemplate.status !== 'DRAFT';
+  const isServerArchived = serverTemplate.status === 'ARCHIVED';
+
   /** Nạp nguyên bản máy chủ và bỏ các sửa đổi cục bộ. */
   function handleLoadServerVersion(): void {
     onApplyServerRevision(serverTemplate, false);
@@ -271,10 +293,14 @@ function Conflict412Notice({
         <p><strong>{message}</strong></p>
         <div className="tpl-conflict-compare">
           <div className="tpl-conflict-box">
-            <strong>Bản hiện hành trên máy chủ (mô phỏng)</strong>
+            <strong>{mode === 'live' ? 'Bản hiện hành trên máy chủ' : 'Bản hiện hành trên máy chủ (mô phỏng)'}</strong>
             <span>Tên: {serverTemplate.name}</span>
             <span>Model: <span className="tpl-mono">{serverTemplate.model}</span></span>
-            <span>Revision: #{serverTemplate.revision} · {serverTemplate.streams.length} kênh</span>
+            <span>
+              {mode === 'live'
+                ? `Trạng thái: ${serverTemplate.status} · Revision: #${serverTemplate.revision} · ${serverTemplate.streams.length} kênh`
+                : `Revision: #${serverTemplate.revision} · ${serverTemplate.streams.length} kênh`}
+            </span>
           </div>
           <div className="tpl-conflict-box">
             <strong>Bản nháp cục bộ của bạn (được giữ lại)</strong>
@@ -283,13 +309,29 @@ function Conflict412Notice({
             <span>Cơ sở revision: #{form.revision ?? '-'} · {form.streams.length} kênh</span>
           </div>
         </div>
+        {isServerImmutable ? (
+          <p className="tpl-hint">
+            {isServerArchived
+              ? 'Template trên máy chủ đã chuyển sang trạng thái ARCHIVED và bất biến; không thể tiếp tục áp dụng bản nháp lên revision này. Hãy tải bản hiện hành để xem chỉ đọc.'
+              : `Template trên máy chủ đã chuyển sang trạng thái ${serverTemplate.status} và bất biến; không thể tiếp tục áp dụng bản nháp lên revision này. Hãy tải bản hiện hành để xem chỉ đọc hoặc mở bản nháp mới.`}
+          </p>
+        ) : null}
         <div className="tpl-actions-row">
-          <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={handleLoadServerVersion}>
-            Tải bản máy chủ (bỏ thay đổi cục bộ)
+          <button
+            type="button"
+            className={isServerImmutable ? 'tpl-btn tpl-btn-primary' : 'tpl-btn'}
+            disabled={isSubmitting}
+            onClick={handleLoadServerVersion}
+          >
+            {isServerImmutable
+              ? (isServerArchived ? 'Tải bản đã lưu trữ (chỉ đọc)' : 'Tải bản đã công bố (chỉ đọc)')
+              : 'Tải bản máy chủ (bỏ thay đổi cục bộ)'}
           </button>
-          <button type="button" className="tpl-btn tpl-btn-primary" disabled={isSubmitting} onClick={handleKeepLocalAndReapply}>
-            Giữ bản cục bộ để áp dụng lại lên revision #{serverTemplate.revision}
-          </button>
+          {!isServerImmutable ? (
+            <button type="button" className="tpl-btn tpl-btn-primary" disabled={isSubmitting} onClick={handleKeepLocalAndReapply}>
+              Giữ bản cục bộ để áp dụng lại lên revision #{serverTemplate.revision}
+            </button>
+          ) : null}
         </div>
       </div>
     </div>
@@ -463,6 +505,7 @@ function SaveStateNotice({
   onRetryManualSave,
   onSimulatePublishedPatch,
   onCreateNewAfterUnknown,
+  onReloadFromServer,
 }: {
   saveOutcome: TemplateSaveOutcome | null;
   isPublished: boolean;
@@ -477,6 +520,7 @@ function SaveStateNotice({
   onRetryManualSave: () => void;
   onSimulatePublishedPatch: () => void;
   onCreateNewAfterUnknown: () => void;
+  onReloadFromServer?: () => void;
 }) {
   if (mode === 'live' && isSubmitting) {
     return (
@@ -516,6 +560,7 @@ function SaveStateNotice({
         message={saveOutcome.message}
         serverTemplate={saveOutcome.serverTemplate}
         form={form}
+        mode={mode}
         isSubmitting={isSubmitting}
         onApplyServerRevision={onApplyServerRevision}
       />
@@ -558,6 +603,13 @@ function SaveStateNotice({
         <EditorIcon name="lock" />
         <div className="tpl-notice-body">
           <p><strong>{saveOutcome.message}</strong></p>
+          {mode === 'live' && !isPublished && onReloadFromServer ? (
+            <div className="tpl-actions-row">
+              <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={onReloadFromServer}>
+                Tải lại bản hiện hành
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
     );
@@ -579,19 +631,24 @@ function SaveStateNotice({
   }
 
   if (isPublished) {
+    const isArchived = form.status === 'ARCHIVED';
     return (
       <div className="tpl-notice tpl-notice-warning" role="status">
         <EditorIcon name="lock" />
         <div className="tpl-notice-body">
           <p>
             <strong>
-              {mode === 'live'
-                ? 'Template hiện ở trạng thái PUBLISHED (chỉ đọc).'
-                : `Template đã công bố (PUBLISHED · v${form.publishedVersion ?? 1}) ở chế độ chỉ đọc.`}
+              {isArchived
+                ? 'Template hiện ở trạng thái ARCHIVED (chỉ đọc).'
+                : mode === 'live'
+                  ? 'Template hiện ở trạng thái PUBLISHED (chỉ đọc).'
+                  : `Template đã công bố (PUBLISHED · v${form.publishedVersion ?? 1}) ở chế độ chỉ đọc.`}
             </strong>{' '}
-            Schema đã pin là bất biến; để chỉnh sửa cần mở bản nháp mới từ một phiên bản đã công bố.
+            {isArchived
+              ? 'Template đã được lưu trữ là bất biến; không thể chỉnh sửa hoặc tiếp tục tạo bản nháp mới.'
+              : 'Schema đã pin là bất biến; để chỉnh sửa cần mở bản nháp mới từ một phiên bản đã công bố.'}
           </p>
-          {mode === 'preview' ? (
+          {mode === 'preview' && !isArchived ? (
             <div className="tpl-actions-row">
               <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={onSimulatePublishedPatch}>
                 Mô phỏng gửi PATCH để kiểm tra lỗi 409
@@ -618,25 +675,160 @@ function SaveStateNotice({
 }
 
 /**
+ * Hiển thị danh sách xung đột liên kết command/stream hoặc lệch kiểu `safeValue` phát sinh sau hòa giải 412,
+ * buộc người dùng xử lý rõ ràng (áp dụng giá trị máy chủ, gỡ capability, hoặc chỉnh trực tiếp trên form) trước khi gửi PATCH.
+ * Input
+ * Param: conflicts — danh sách xung đột hòa giải còn tồn đọng.
+ * Param: isSubmitting — khóa nút xử lý khi thao tác lưu đang chạy.
+ * Param: onResolve — callback áp dụng cách xử lý cho từng xung đột theo ID.
+ * Output: hộp cảnh báo `role="alert"` liệt kê xung đột hoặc `null` nếu không có xung đột.
+ */
+function RebaseConflictsNotice({
+  conflicts,
+  isSubmitting,
+  onResolve,
+}: {
+  conflicts: readonly DraftRebaseConflict[];
+  isSubmitting: boolean;
+  onResolve?: (
+    conflictId: string,
+    action:
+      | 'use_server'
+      | 'remove_command'
+      | 'restore_command'
+      | 'accept_stream_deletion'
+      | 'accept_server_readonly_stream'
+      | 'acknowledge',
+  ) => void;
+}) {
+  if (conflicts.length === 0) return null;
+
+  /** Kết xuất một mục xung đột kèm nút xử lý trực tiếp phù hợp với loại xung đột. */
+  function renderConflictItem(conflict: DraftRebaseConflict) {
+    const canApplyServer =
+      (conflict.kind === 'safe_value_type_mismatch' || conflict.kind === 'safe_value_domain_mismatch')
+      && conflict.commandLocalId !== null
+      && conflict.serverSafeValueText !== undefined;
+    const canRemoveCommand =
+      (conflict.kind === 'stream_dropped' || conflict.kind === 'stream_not_writable')
+      && conflict.commandLocalId !== null;
+    const isMissingCommand = conflict.kind === 'writable_stream_missing_command';
+    const isConvertedReadOnly = conflict.kind === 'writable_stream_converted_readonly';
+
+    /** Áp dụng giá trị `safeValue` hợp lệ từ máy chủ cho dòng capability đang xung đột. */
+    function handleUseServerClick(): void {
+      onResolve?.(conflict.id, 'use_server');
+    }
+
+    /** Gỡ dòng capability không còn kênh đích hợp lệ để hoàn tất hòa giải. */
+    function handleRemoveCommandClick(): void {
+      onResolve?.(conflict.id, 'remove_command');
+    }
+
+    /** Khôi phục capability SET_VALUE cho kênh ghi được vừa giữ lại theo chỉnh sửa cục bộ. */
+    function handleRestoreCommandClick(): void {
+      onResolve?.(conflict.id, 'restore_command');
+    }
+
+    /** Chấp nhận việc máy chủ đã xóa kênh ghi được và loại kênh khỏi bản nháp hòa giải. */
+    function handleAcceptStreamDeletionClick(): void {
+      onResolve?.(conflict.id, 'accept_stream_deletion');
+    }
+
+    /** Áp dụng định nghĩa kênh chỉ đọc (kèm `default`/metadata) từ máy chủ và bỏ capability của kênh đó. */
+    function handleAcceptServerReadOnlyClick(): void {
+      onResolve?.(conflict.id, 'accept_server_readonly_stream');
+    }
+
+    /** Xác nhận đã kiểm tra thông báo xung đột khi không còn dòng command gắn kèm. */
+    function handleAcknowledgeClick(): void {
+      onResolve?.(conflict.id, 'acknowledge');
+    }
+
+    return (
+      <li key={conflict.id} className="tpl-rebase-conflict-item">
+        <span>{conflict.message}</span>
+        {onResolve ? (
+          <div className="tpl-actions-row">
+            {canApplyServer ? (
+              <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={handleUseServerClick}>
+                Áp dụng giá trị máy chủ ({conflict.serverSafeValueText})
+              </button>
+            ) : null}
+            {canRemoveCommand ? (
+              <button type="button" className="tpl-btn tpl-btn-danger" disabled={isSubmitting} onClick={handleRemoveCommandClick}>
+                Gỡ capability {conflict.streamKey ? `"${conflict.streamKey}"` : 'này'}
+              </button>
+            ) : null}
+            {isMissingCommand ? (
+              <>
+                <button type="button" className="tpl-btn tpl-btn-primary" disabled={isSubmitting} onClick={handleRestoreCommandClick}>
+                  Khôi phục capability &ldquo;{conflict.streamKey}&rdquo;
+                </button>
+                <button type="button" className="tpl-btn tpl-btn-danger" disabled={isSubmitting} onClick={handleAcceptStreamDeletionClick}>
+                  Chấp nhận xóa kênh &ldquo;{conflict.streamKey}&rdquo;
+                </button>
+              </>
+            ) : null}
+            {isConvertedReadOnly ? (
+              <>
+                <button type="button" className="tpl-btn tpl-btn-primary" disabled={isSubmitting} onClick={handleRestoreCommandClick}>
+                  Khôi phục capability &ldquo;{conflict.streamKey}&rdquo;
+                </button>
+                <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={handleAcceptServerReadOnlyClick}>
+                  Áp dụng kênh chỉ đọc &ldquo;{conflict.streamKey}&rdquo; từ máy chủ
+                </button>
+              </>
+            ) : null}
+            {!canApplyServer && !canRemoveCommand && !isMissingCommand && !isConvertedReadOnly ? (
+              <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={handleAcknowledgeClick}>
+                Đã kiểm tra xung đột này
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </li>
+    );
+  }
+
+  return (
+    <div id="tpl-rebase-conflicts" className="tpl-notice tpl-notice-error" role="alert">
+      <EditorIcon name="help" />
+      <div className="tpl-notice-body">
+        <p>
+          <strong>Cần xử lý {conflicts.length} xung đột hòa giải 412 trước khi lưu:</strong>
+        </p>
+        <ul className="tpl-rebase-conflict-list">
+          {conflicts.map(renderConflictItem)}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+/**
  * Hiển thị hộp tóm tắt lỗi có thể nhận focus sau khi submit thất bại, liên kết trực tiếp tới từng control lỗi.
  * Input
  * Param: errors — danh sách lỗi trường kèm path JSON Pointer.
  * Param: summaryRef — tham chiếu DOM để tự đưa focus vào vùng tóm tắt khi lỗi phát sinh.
+ * Param: mode — chọn ánh xạ giữ nguyên preview hoặc ánh xạ JSON Pointer từ API thật trong live mode.
  * Output: hộp `role="alert"` liệt kê lỗi hoặc null nếu không có lỗi trường.
  */
 function FieldErrorSummary({
   errors,
   summaryRef,
+  mode,
 }: {
   errors: FieldErrorItem[];
   summaryRef: RefObject<HTMLDivElement | null>;
+  mode: 'preview' | 'live';
 }) {
   /** Di chuyển tiêu điểm bàn phím thẳng tới control tương ứng thay vì chỉ cuộn neo URL. */
   function handleFocusTarget(event: MouseEvent<HTMLAnchorElement>): void {
     event.preventDefault();
     const targetId = event.currentTarget.dataset.targetId;
     if (!targetId) return;
-    const element = document.getElementById(targetId);
+    const element = document.getElementById(targetId) ?? (mode === 'live' ? summaryRef.current : null);
     if (element) {
       element.focus();
       element.scrollIntoView({ block: 'center' });
@@ -645,11 +837,14 @@ function FieldErrorSummary({
 
   /** Liên kết từng mục lỗi theo path JSON Pointer tới đúng ô nhập liệu hoặc nút thêm tương ứng. */
   function renderErrorItem(item: FieldErrorItem, index: number) {
-    const targetId = fieldPathToElementId(item.path);
+    const targetId = mode === 'live'
+      ? liveFieldPathToElementId(item.path)
+      : previewFieldPathToElementId(item.path);
+    const displayPath = mode === 'live' && item.path === '' ? '/' : item.path;
     return (
       <li key={`${item.path}-${item.code}-${index}`}>
         <a href={`#${targetId}`} data-target-id={targetId} onClick={handleFocusTarget}>
-          <span className="tpl-mono">{item.path}</span>: {item.message}
+          <span className="tpl-mono">{displayPath}</span>: {item.message}
         </a>
       </li>
     );
@@ -1929,16 +2124,19 @@ export function TemplateEditor({
   onApplyServerRevision,
   onSelectCandidate,
   onCreateNewAfterUnknown,
+  onReloadFromServer,
   mode = 'preview',
   isSchemaLocked = false,
   publishPanel,
   streamDefaults,
   onChangeStreamDefault,
   candidatePagination,
+  rebaseConflicts = [],
+  onResolveRebaseConflict,
 }: TemplateEditorProps) {
   const errorSummaryRef = useRef<HTMLDivElement>(null);
   const localCounterRef = useRef(0);
-  const isPublished = form.status === 'PUBLISHED';
+  const isPublished = form.status !== 'DRAFT';
   // Khi ở luồng live và đang lưu lên máy chủ, khóa toàn bộ control sửa đổi để tránh ghi đè edits bởi ACK cũ.
   const isLiveSaveLocked = mode === 'live' && isSubmitting;
   const isCreateUnknownBlocked =
@@ -2088,9 +2286,16 @@ export function TemplateEditor({
         onRetryManualSave={onSubmit}
         onSimulatePublishedPatch={onSubmit}
         onCreateNewAfterUnknown={onCreateNewAfterUnknown}
+        onReloadFromServer={onReloadFromServer}
       />
 
-      <FieldErrorSummary errors={fieldErrors} summaryRef={errorSummaryRef} />
+      <RebaseConflictsNotice
+        conflicts={rebaseConflicts}
+        isSubmitting={isSubmitting}
+        onResolve={onResolveRebaseConflict}
+      />
+
+      <FieldErrorSummary errors={fieldErrors} summaryRef={errorSummaryRef} mode={mode} />
 
       {!isPublished && isSchemaLocked ? (
         <div id="tpl-legacy-enum-lock-notice" className="tpl-notice tpl-notice-warning" role="status">

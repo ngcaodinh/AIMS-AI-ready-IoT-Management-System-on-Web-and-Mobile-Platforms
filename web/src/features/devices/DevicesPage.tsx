@@ -44,13 +44,16 @@ export function DevicesPage({
   const [publishedVersions, setPublishedVersions] = useState<TemplateVersionDto[]>([]);
   const [activeMembers, setActiveMembers] = useState<WorkspaceActiveMemberDto[]>([]);
   const [isLoadingDeps, setIsLoadingDeps] = useState<boolean>(true);
+  const [depsReloadNonce, setDepsReloadNonce] = useState<number>(0);
+  const [depsLoadError, setDepsLoadError] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [outcome, setOutcome] = useState<RegistrationOutcome>(null);
   const [selectedDevice, setSelectedDevice] = useState<DeviceDto | null>(null);
   const [selectedSetupMethod, setSelectedSetupMethod] = useState<SetupMethod | null>(null);
   const [errorFocusNonce, setErrorFocusNonce] = useState<number>(0);
 
-  const generationRef = useRef<number>(0);
+  const scopeGenerationRef = useRef<number>(0);
+  const depsGenerationRef = useRef<number>(0);
   // Tách riêng controller tải phụ thuộc ban đầu với controller thao tác người dùng để tra cứu serial không hủy việc nạp dropdown.
   const depsAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
@@ -70,82 +73,127 @@ export function DevicesPage({
     return false;
   }
 
-  /** Hủy request cũ và xóa sạch mọi dữ liệu phụ thuộc khi chuyển sang workspace khác. */
+  /** Hủy toàn bộ request và xóa sạch dữ liệu thiết bị/phụ thuộc khi chuyển sang workspace, phiên hoặc vai trò khác. */
   useEffect(() => {
-    generationRef.current += 1;
+    scopeGenerationRef.current += 1;
+    depsGenerationRef.current += 1;
     depsAbortRef.current?.abort();
+    depsAbortRef.current = null;
     actionAbortRef.current?.abort();
-    const controller = new AbortController();
-    depsAbortRef.current = controller;
-    const generation = generationRef.current;
+    actionAbortRef.current = null;
 
     setPublishedVersions([]);
     setActiveMembers([]);
+    setDepsLoadError('');
+    setIsSubmitting(false);
     setOutcome(null);
     setSelectedDevice(null);
     setSelectedSetupMethod(null);
+    setIsLoadingDeps(workspaceRole === 'ADMIN');
 
+    /** Hủy toàn bộ request tải phụ thuộc và thao tác khi rời workspace hoặc unmount. */
+    return () => {
+      scopeGenerationRef.current += 1;
+      depsGenerationRef.current += 1;
+      depsAbortRef.current?.abort();
+      actionAbortRef.current?.abort();
+    };
+  }, [ctx, workspaceRole]);
+
+  /** Nạp danh sách phiên bản đã công bố và thành viên ACTIVE cho scope hiện hành; retry chỉ chạy lại effect này để giữ nguyên device và polling. */
+  useEffect(() => {
     if (workspaceRole !== 'ADMIN') {
       setIsLoadingDeps(false);
-      /** Hủy toàn bộ request tải phụ thuộc và thao tác khi rời workspace hoặc unmount. */
-      return () => {
-        controller.abort();
-        actionAbortRef.current?.abort();
-      };
+      return;
     }
 
+    depsGenerationRef.current += 1;
+    depsAbortRef.current?.abort();
+    const controller = new AbortController();
+    depsAbortRef.current = controller;
+    const scopeGeneration = scopeGenerationRef.current;
+    const depsGeneration = depsGenerationRef.current;
+
     setIsLoadingDeps(true);
-    /** Nạp danh sách phiên bản đã công bố và thành viên ACTIVE trong đúng workspace hiện tại. */
+    setDepsLoadError('');
+    /** Gọi song song API lấy phiên bản đã công bố và thành viên ACTIVE trong đúng workspace hiện tại. */
     async function loadDependencies(): Promise<void> {
       try {
         const [versions, members] = await Promise.all([
           listPublishedVersionsForRegistrationApi(ctx, controller.signal),
           listActiveOwnersForRegistrationApi(ctx, controller.signal),
         ]);
-        if (generation !== generationRef.current || controller.signal.aborted) return;
+        if (
+          scopeGeneration !== scopeGenerationRef.current
+          || depsGeneration !== depsGenerationRef.current
+          || controller.signal.aborted
+        ) {
+          return;
+        }
         setPublishedVersions(versions);
         setActiveMembers(members);
+        setDepsLoadError('');
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
-        if (generation !== generationRef.current) return;
+        if (
+          scopeGeneration !== scopeGenerationRef.current
+          || depsGeneration !== depsGenerationRef.current
+        ) {
+          return;
+        }
         if (forwardAuthBoundary(error)) return;
-        setOutcome({
-          kind: 'error',
-          message: `Chưa thể tải danh sách phiên bản/chủ sở hữu (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
-        });
+        setDepsLoadError(
+          `Chưa thể tải danh sách phiên bản/chủ sở hữu (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
+        );
       } finally {
-        if (generation === generationRef.current && !controller.signal.aborted) {
+        if (
+          scopeGeneration === scopeGenerationRef.current
+          && depsGeneration === depsGenerationRef.current
+          && !controller.signal.aborted
+        ) {
           setIsLoadingDeps(false);
         }
       }
     }
     void loadDependencies();
-    /** Hủy toàn bộ request tải phụ thuộc và thao tác khi đổi workspace hoặc unmount. */
+    /** Hủy request tải phụ thuộc hiện tại khi retry, đổi workspace hoặc unmount. */
     return () => {
       controller.abort();
-      actionAbortRef.current?.abort();
     };
-  }, [ctx, workspaceRole]);
+  }, [ctx, workspaceRole, depsReloadNonce]);
+
+  /** Tải lại danh sách phiên bản template đã công bố và chủ sở hữu ACTIVE khi lần nạp trước thất bại. */
+  function handleRetryLoadDeps(): void {
+    if (isLoadingDeps) return;
+    setDepsReloadNonce((n) => n + 1);
+  }
+
+  /** Mở chi tiết thiết bị đã tồn tại khi người dùng chủ động chọn kiểm tra sau xung đột đối soát serial. */
+  function handleInspectRecoveredDevice(device: DeviceDto): void {
+    setSelectedDevice(device);
+    setSelectedSetupMethod(null);
+  }
 
   /** Gửi đăng ký thiết bị mới (`POST /api/v1/devices`) và đối soát `GET /devices?serial=` khi mất ACK 201. */
   async function handleSubmitRegister(input: DeviceCreateInput): Promise<void> {
-    if (isSubmitting) return;
-    const generation = generationRef.current;
+    if (isSubmitting || (outcome?.kind === 'unknown_recovery' && outcome.status === 'PENDING')) return;
+    const generation = scopeGenerationRef.current;
     actionAbortRef.current?.abort();
     const controller = new AbortController();
     actionAbortRef.current = controller;
     setIsSubmitting(true);
     setOutcome(null);
+    setSelectedDevice(null);
     setSelectedSetupMethod(null);
 
     try {
       const created = await registerDeviceApi(ctx, input, controller.signal);
-      if (generation !== generationRef.current || controller.signal.aborted) return;
+      if (generation !== scopeGenerationRef.current || controller.signal.aborted) return;
       setSelectedDevice(created);
       setOutcome({ kind: 'created', device: created });
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (generation !== generationRef.current) return;
+      if (generation !== scopeGenerationRef.current) return;
       if (forwardAuthBoundary(error)) return;
       if (error instanceof WorkspaceApiError) {
         if (error.status === 409 && error.code === 'DEVICE_EXISTS') {
@@ -175,7 +223,7 @@ export function DevicesPage({
           // Mất phản hồi 201: đối soát bằng exact serial trong workspace hiện tại (WEB-DEVICE-004).
           try {
             const page = await recoverDeviceBySerialApi(ctx, input.serial, controller.signal);
-            if (generation !== generationRef.current || controller.signal.aborted) return;
+            if (generation !== scopeGenerationRef.current || controller.signal.aborted) return;
             const found = page.items[0] ?? null;
             const status = found ? assessSerialRecoveryOutcome(input, found) : 'NOT_FOUND_IN_SCOPE';
             if (found && status === 'MATCHES_INTENT') {
@@ -192,7 +240,7 @@ export function DevicesPage({
           } catch (recoveryError) {
             // Chặn cập nhật PENDING nếu thao tác đối soát bị hủy hoặc workspace đã đổi sang ngữ cảnh khác.
             if (recoveryError instanceof DOMException && recoveryError.name === 'AbortError') return;
-            if (generation !== generationRef.current || controller.signal.aborted) return;
+            if (generation !== scopeGenerationRef.current || controller.signal.aborted) return;
             if (forwardAuthBoundary(recoveryError)) return;
             setOutcome({
               kind: 'unknown_recovery',
@@ -207,28 +255,41 @@ export function DevicesPage({
         setOutcome({ kind: 'error', message: `Đăng ký thất bại (${error.code}).` });
       }
     } finally {
-      if (generation === generationRef.current && !controller.signal.aborted) {
+      if (generation === scopeGenerationRef.current && !controller.signal.aborted) {
         setIsSubmitting(false);
       }
     }
   }
 
-  /** Tra cứu trực tiếp thiết bị theo exact canonical `serial` để tiếp tục cài đặt USB/QR_BLE. */
+  /** Tra cứu exact canonical `serial`; giữ kết quả POST chưa xác định cho tới khi API xác nhận có hoặc không có bản ghi. */
   async function handleLookupBySerial(serialQuery: string): Promise<void> {
     if (isSubmitting) return;
-    const generation = generationRef.current;
+    const pendingRecovery = outcome?.kind === 'unknown_recovery' && outcome.status === 'PENDING'
+      ? outcome
+      : null;
+    const generation = scopeGenerationRef.current;
     actionAbortRef.current?.abort();
     const controller = new AbortController();
     actionAbortRef.current = controller;
     setIsSubmitting(true);
-    setOutcome(null);
+    if (!pendingRecovery) setOutcome(null);
     setSelectedSetupMethod(null);
 
     try {
       const page = await recoverDeviceBySerialApi(ctx, serialQuery, controller.signal);
-      if (generation !== generationRef.current || controller.signal.aborted) return;
+      if (generation !== scopeGenerationRef.current || controller.signal.aborted) return;
       const found = page.items[0] ?? null;
       if (!found) {
+        if (pendingRecovery) {
+          setSelectedDevice(null);
+          setOutcome({
+            ...pendingRecovery,
+            status: 'NOT_FOUND_IN_SCOPE',
+            recoveredDevice: null,
+            message: 'Tra cứu exact serial chưa thấy bản ghi trong workspace hiện tại; có thể kiểm tra lại thông tin trước khi gửi đăng ký mới.',
+          });
+          return;
+        }
         setSelectedDevice(null);
         setOutcome({
           kind: 'not_found_404',
@@ -236,18 +297,37 @@ export function DevicesPage({
         });
         return;
       }
+      if (pendingRecovery) {
+        const status = assessSerialRecoveryOutcome(pendingRecovery.intent, found);
+        setSelectedDevice(status === 'MATCHES_INTENT' ? found : null);
+        setOutcome({
+          ...pendingRecovery,
+          status,
+          recoveredDevice: found,
+          message: 'Tra cứu exact serial đã xác nhận bản ghi trong workspace hiện tại.',
+        });
+        return;
+      }
       setSelectedDevice(found);
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (generation !== generationRef.current) return;
+      if (generation !== scopeGenerationRef.current) return;
       if (!forwardAuthBoundary(error)) {
-        setOutcome({
-          kind: 'error',
-          message: `Không thể tra cứu serial (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
-        });
+        if (pendingRecovery) {
+          // Giữ trạng thái chưa xác định và chặn POST mới khi lookup chưa xác nhận được kết quả trong workspace.
+          setOutcome({
+            ...pendingRecovery,
+            message: 'Không thể xác nhận kết quả đăng ký qua tra cứu serial. Trạng thái vẫn chưa xác định; hãy tra cứu lại trước khi đăng ký tiếp.',
+          });
+        } else {
+          setOutcome({
+            kind: 'error',
+            message: `Không thể tra cứu serial (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
+          });
+        }
       }
     } finally {
-      if (generation === generationRef.current && !controller.signal.aborted) {
+      if (generation === scopeGenerationRef.current && !controller.signal.aborted) {
         setIsSubmitting(false);
       }
     }
@@ -267,14 +347,18 @@ export function DevicesPage({
   return (
     <div className="dev-workbench">
       <DeviceRegistrationPanel
+        key={`${workspaceId}:${session.contextId}`}
         publishedVersions={publishedVersions}
         activeMembers={activeMembers}
         isLoadingDeps={isLoadingDeps}
+        depsLoadError={depsLoadError}
         isSubmitting={isSubmitting}
         outcome={outcome}
         selectedDevice={selectedDevice}
         selectedSetupMethod={selectedSetupMethod}
         errorFocusNonce={errorFocusNonce}
+        onRetryLoadDeps={handleRetryLoadDeps}
+        onInspectRecoveredDevice={handleInspectRecoveredDevice}
         onSubmitRegister={handleSubmitRegister}
         onLookupBySerial={handleLookupBySerial}
         onSelectSetupMethod={setSelectedSetupMethod}

@@ -28,6 +28,17 @@ import {
   publishTemplateApi,
   recoverPublishBySourceRevisionApi,
 } from '../src/features/templates/templateApi.ts';
+import { liveFieldPathToElementId } from '../src/features/templates/templateFieldPath.ts';
+import {
+  buildLiveDraftPatchPayload,
+  extractStreamDefaults,
+  fetchVerifiedFreshTemplateRoot,
+  liveDtoToForm,
+  liveTemplateToEditorDto,
+  rebaseLocalDraftOntoServerRoot,
+  serializeDraftStateKey,
+  validateLiveDraftBeforeSubmit,
+} from '../src/features/templates/templateDraftState.ts';
 import { workspaceRequest, WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const WORKSPACE_ID = '00000000-0000-4000-8000-000000000001';
@@ -1034,5 +1045,1094 @@ test('createTemplateDraftApi classifies mid-stream 201 body read failure as NETW
     assert.equal(noContent.body, null);
     assert.equal(bodyReads204, 0);
     assert.equal(decoderCalls, 0);
+  },
+);
+
+test('liveFieldPathToElementId maps supported API JSON Pointers to live controls and falls back for unsupported fields',
+  /** Hồi quy WB-03 422 focus: giữ field path legacy/được hỗ trợ đúng với control thật và không trỏ nhầm cho field không thuộc contract. */
+  () => {
+    assert.equal(liveFieldPathToElementId('/name'), 'tpl-field-name');
+    assert.equal(liveFieldPathToElementId('/model'), 'tpl-field-model');
+    assert.equal(liveFieldPathToElementId('/streams/0/mode'), 'tpl-stream-0-direction');
+    assert.equal(liveFieldPathToElementId('/streams/0/direction'), 'tpl-stream-0-direction');
+    assert.equal(liveFieldPathToElementId('/streams/0/safeValue'), 'tpl-error-summary');
+    assert.equal(liveFieldPathToElementId('/streams/1'), 'tpl-stream-1-key');
+    assert.equal(liveFieldPathToElementId('/streams/0/enumValues/2'), 'tpl-stream-0-enumValues-2');
+    assert.equal(liveFieldPathToElementId('/commands/0/type'), 'tpl-error-summary');
+    assert.equal(liveFieldPathToElementId('/commands/1'), 'tpl-command-1-stream');
+    assert.equal(liveFieldPathToElementId('/commands/0/stream'), 'tpl-command-0-stream');
+    assert.equal(liveFieldPathToElementId('/commands/0/safeValue'), 'tpl-command-0-safeValue');
+    assert.equal(liveFieldPathToElementId(''), 'tpl-error-summary');
+    assert.equal(liveFieldPathToElementId('/'), 'tpl-error-summary');
+  },
+);
+
+test('PR18-001: rebaseLocalDraftOntoServerRoot preserves concurrent remote stream default on 412 rename reapply and omits unchanged streams from PATCH',
+  /** Hồi quy PR18-001: khi Tab A chỉ đổi tên N0 -> N1 còn Tab B sửa stream default true -> false lên R+1, hòa giải 412 giữ N1, nhận false từ server và PATCH reapply không ghi đè streams. */
+  async () => {
+    const prevRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'N0',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: -20, max: 100 },
+        { key: 'fan', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: true },
+      ],
+      commands: [{ type: 'SET_VALUE', stream: 'fan', safeValue: false }],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // Tab A chỉ đổi tên từ N0 -> N1, giữ nguyên streams/commands từ R=1.
+    const tabAForm = { ...liveDtoToForm(prevRoot), name: 'N1' };
+    const tabADefaults = extractStreamDefaults(prevRoot);
+
+    // Tab B đổi boolean default của stream fan từ true -> false và lưu lên R=2.
+    const serverR2 = parseTemplateDto({
+      ...prevRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:01:00Z',
+      streams: [
+        { key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: -20, max: 100 },
+        { key: 'fan', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+      ],
+    });
+
+    const rebased = rebaseLocalDraftOntoServerRoot(prevRoot, serverR2, tabAForm, tabADefaults);
+    assert.equal(rebased.form.name, 'N1');
+    assert.equal(rebased.form.revision, 2);
+    assert.deepEqual(rebased.streamDefaults['live-stream-1-fan'], { present: true, text: 'false' });
+    assert.notEqual(serializeDraftStateKey(rebased.form, rebased.streamDefaults), rebased.baselineKey);
+
+    const reapplyPatch = buildLiveDraftPatchPayload(serverR2, rebased.form, rebased.streamDefaults);
+    assert.deepEqual(reapplyPatch, { name: 'N1' });
+    assert.equal('streams' in reapplyPatch, false);
+
+    let capturedIfMatch = null;
+    let capturedBody = null;
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async (_url, init) => {
+      capturedIfMatch = init.headers['If-Match'] ?? init.headers['if-match'];
+      capturedBody = JSON.parse(init.body);
+      return jsonResponse({
+        ...serverR2,
+        name: 'N1',
+        revision: 3,
+        updatedAt: '2026-11-27T05:02:00Z',
+      }, 200);
+    };
+
+    const updated = await patchTemplateDraftApi(CTX, TEMPLATE_ID, rebased.form.revision, reapplyPatch);
+    assert.equal(capturedIfMatch, '"2"');
+    assert.deepEqual(capturedBody, { name: 'N1' });
+    assert.equal(updated.name, 'N1');
+    assert.equal(updated.revision, 3);
+    assert.equal(updated.streams[1].default, false);
+
+    // Chiều ngược lại và xung đột liên tiếp R2 -> R3: giữ phần local đã sửa, nhận phần remote chưa sửa.
+    const tabAStreamForm = liveDtoToForm(prevRoot);
+    const tabAStreamDefaults = {
+      ...extractStreamDefaults(prevRoot),
+      'live-stream-1-fan': { present: true, text: 'false' },
+    };
+    const serverRenamedR2 = parseTemplateDto({
+      ...prevRoot,
+      revision: 2,
+      name: 'N2',
+      updatedAt: '2026-11-27T05:01:30Z',
+    });
+    const rebasedStreamEdit = rebaseLocalDraftOntoServerRoot(prevRoot, serverRenamedR2, tabAStreamForm, tabAStreamDefaults);
+    assert.equal(rebasedStreamEdit.form.name, 'N2');
+    assert.deepEqual(rebasedStreamEdit.streamDefaults['live-stream-1-fan'], { present: true, text: 'false' });
+    const streamPatch = buildLiveDraftPatchPayload(serverRenamedR2, rebasedStreamEdit.form, rebasedStreamEdit.streamDefaults);
+    assert.equal('name' in streamPatch, false);
+    assert.equal(streamPatch.streams?.[1].default, false);
+
+    const serverCmdChangedR3 = parseTemplateDto({
+      ...serverR2,
+      revision: 3,
+      commands: [{ type: 'SET_VALUE', stream: 'fan', safeValue: true }],
+      updatedAt: '2026-11-27T05:02:30Z',
+    });
+    const rebasedSecond = rebaseLocalDraftOntoServerRoot(serverR2, serverCmdChangedR3, rebased.form, rebased.streamDefaults);
+    assert.equal(rebasedSecond.form.name, 'N1');
+    assert.equal(rebasedSecond.form.commands[0].safeValueText, 'true');
+    assert.deepEqual(buildLiveDraftPatchPayload(serverCmdChangedR3, rebasedSecond.form, rebasedSecond.streamDefaults), { name: 'N1' });
+
+    // PR18-001 canonical metadata: chỉnh sửa chỉ gồm khoảng trắng hoặc tương đương NFC trên name/model không tính dirty và không ghi đè rename/model concurrent.
+    const nfcRoot = parseTemplateDto({
+      ...prevRoot,
+      name: 'Café',
+      model: 'SYNTHETIC-ROOM',
+    });
+    const whitespaceOnlyForm = {
+      ...liveDtoToForm(nfcRoot),
+      name: '  Cafe\u0301  ',
+      model: '  SYNTHETIC-ROOM  ',
+    };
+    const whitespaceDefaults = extractStreamDefaults(nfcRoot);
+    assert.equal(
+      serializeDraftStateKey(whitespaceOnlyForm, whitespaceDefaults),
+      serializeDraftStateKey(liveDtoToForm(nfcRoot), whitespaceDefaults),
+    );
+
+    const concurrentRenameR2 = parseTemplateDto({
+      ...nfcRoot,
+      revision: 2,
+      name: 'N2 Concurrent',
+      model: 'SYNTHETIC-ROOM-V2',
+      updatedAt: '2026-11-27T05:01:45Z',
+    });
+    const localStreamPlusWhitespace = {
+      ...whitespaceOnlyForm,
+    };
+    const localStreamDefaults = {
+      ...whitespaceDefaults,
+      'live-stream-1-fan': { present: true, text: 'false' },
+    };
+    const rebasedWhitespace = rebaseLocalDraftOntoServerRoot(
+      nfcRoot,
+      concurrentRenameR2,
+      localStreamPlusWhitespace,
+      localStreamDefaults,
+    );
+    assert.equal(rebasedWhitespace.form.name, 'N2 Concurrent');
+    assert.equal(rebasedWhitespace.form.model, 'SYNTHETIC-ROOM-V2');
+    assert.deepEqual(rebasedWhitespace.streamDefaults['live-stream-1-fan'], { present: true, text: 'false' });
+    const whitespacePatch = buildLiveDraftPatchPayload(
+      concurrentRenameR2,
+      rebasedWhitespace.form,
+      rebasedWhitespace.streamDefaults,
+    );
+    assert.equal('name' in whitespacePatch, false);
+    assert.equal('model' in whitespacePatch, false);
+    assert.equal(whitespacePatch.streams?.[1].default, false);
+  },
+);
+
+test('PR18-003: fetchVerifiedFreshTemplateRoot fetches scoped fresh state after publish between 412 and discard and rejects stale/cross-scope/permission failures without mutating',
+  /** Hồi quy PR18-003: discard sau 412 phải GET tươi để thấy bản vừa bị publish, từ chối revision tụt/khác scope và giữ nguyên lỗi 403/404 mà không gửi PATCH/POST. */
+  async () => {
+    const requests = [];
+    globalThis.window = { setTimeout, clearTimeout };
+
+    // 1. Giữa 412 (R=2 DRAFT) và thao tác discard, writer khác đã publish lên R=3 PUBLISHED.
+    globalThis.fetch = async (url, init) => {
+      requests.push({ method: init.method, url, workspaceId: init.headers['X-Workspace-Id'] });
+      return jsonResponse({
+        id: TEMPLATE_ID,
+        workspaceId: WORKSPACE_ID,
+        status: 'PUBLISHED',
+        schemaVersion: 1,
+        revision: 3,
+        latestPublishedVersionId: VERSION_V1_ID,
+        name: 'Published Concurrent',
+        model: 'SYNTHETIC-ROOM',
+        streams: [{ key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: -20, max: 100 }],
+        commands: [],
+        createdAt: '2026-11-27T05:00:00Z',
+        updatedAt: '2026-11-27T05:03:00Z',
+      }, 200);
+    };
+
+    const freshPublished = await fetchVerifiedFreshTemplateRoot(CTX, TEMPLATE_ID, WORKSPACE_ID, 2);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, 'GET');
+    assert.equal(requests[0].url, `/api/v1/templates/${TEMPLATE_ID}`);
+    assert.equal(requests[0].workspaceId, WORKSPACE_ID);
+    assert.equal(freshPublished.status, 'PUBLISHED');
+    assert.equal(freshPublished.revision, 3);
+    assert.equal(freshPublished.latestPublishedVersionId, VERSION_V1_ID);
+    assert.equal(liveDtoToForm(freshPublished).status, 'PUBLISHED');
+
+    // 2. Từ chối phản hồi tụt revision (< minKnownRevision=2) hoặc sai workspace/template identity.
+    const invalidFreshPayloads = [
+      {
+        id: TEMPLATE_ID,
+        workspaceId: WORKSPACE_ID,
+        status: 'DRAFT',
+        schemaVersion: 1,
+        revision: 1,
+        latestPublishedVersionId: null,
+        name: 'Stale R1',
+        model: 'SYNTHETIC-ROOM',
+        streams: [],
+        commands: [],
+        createdAt: '2026-11-27T05:00:00Z',
+        updatedAt: '2026-11-27T05:00:00Z',
+      },
+      {
+        id: TEMPLATE_ID,
+        workspaceId: '00000000-0000-4000-8000-000000000099',
+        status: 'DRAFT',
+        schemaVersion: 1,
+        revision: 3,
+        latestPublishedVersionId: null,
+        name: 'Other Workspace',
+        model: 'SYNTHETIC-ROOM',
+        streams: [],
+        commands: [],
+        createdAt: '2026-11-27T05:00:00Z',
+        updatedAt: '2026-11-27T05:03:00Z',
+      },
+    ];
+    for (const badPayload of invalidFreshPayloads) {
+      globalThis.fetch = async (_url, init) => {
+        requests.push({ method: init.method, url: _url, workspaceId: init.headers['X-Workspace-Id'] });
+        return jsonResponse(badPayload, 200);
+      };
+      await assert.rejects(
+        () => fetchVerifiedFreshTemplateRoot(CTX, TEMPLATE_ID, WORKSPACE_ID, 2),
+        (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+      );
+    }
+
+    // 3. Bảo toàn phân loại lỗi 403/404 và không tự ghi/retry khi discard thất bại.
+    for (const [status, code] of [[403, 'FORBIDDEN'], [404, 'RESOURCE_NOT_FOUND']]) {
+      globalThis.fetch = async (_url, init) => {
+        requests.push({ method: init.method, url: _url, workspaceId: init.headers['X-Workspace-Id'] });
+        return jsonResponse({ error: { code, message: code, details: {} } }, status);
+      };
+      await assert.rejects(
+        () => fetchVerifiedFreshTemplateRoot(CTX, TEMPLATE_ID, WORKSPACE_ID, 2),
+        (err) => err instanceof WorkspaceApiError && err.status === status && err.code === code,
+      );
+    }
+    assert.equal(requests.every((r) => r.method === 'GET'), true);
+  },
+);
+
+test('PR18-004: rebaseLocalDraftOntoServerRoot merges commands and streams by row intent so local command B preserves remote ENUM->BOOLEAN safeValue on A',
+  /** Hồi quy PR18-004: khi local chỉ sửa command B còn remote đổi stream A từ ENUM safeValue "true" sang BOOLEAN safeValue false, rebase giữ command A=false từ server, giữ command B local, hỗ trợ thêm/xóa/thứ tự và không ép kiểu sai "true" -> true. */
+  async () => {
+    const prevRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Multi Stream Draft',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'a', type: 'ENUM', channelKind: 'STATE', direction: 'READ_WRITE', enumValues: ['true', 'false'], default: 'true' },
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: true },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: 'true' },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // Local chỉ sửa safeValue của command b (true -> false), không chạm stream nào và không chạm command a.
+    const localForm = liveDtoToForm(prevRoot);
+    localForm.commands = localForm.commands.map((cmd) => (
+      cmd.stream === 'b' ? { ...cmd, safeValueText: 'false' } : cmd
+    ));
+    const localDefaults = extractStreamDefaults(prevRoot);
+
+    // Remote đổi stream a từ ENUM ("true") sang BOOLEAN (false) và cập nhật command a -> false tại R=2.
+    const serverR2 = parseTemplateDto({
+      ...prevRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:01:00Z',
+      streams: [
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: true },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: false },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+    });
+
+    const rebased = rebaseLocalDraftOntoServerRoot(prevRoot, serverR2, localForm, localDefaults);
+    assert.equal(rebased.form.streams[0].type, 'BOOLEAN');
+    assert.deepEqual(rebased.streamDefaults['live-stream-0-a'], { present: true, text: 'false' });
+    assert.equal(rebased.form.commands.length, 2);
+    assert.equal(rebased.form.commands[0].stream, 'a');
+    assert.equal(rebased.form.commands[0].safeValueText, 'false');
+    assert.equal(rebased.form.commands[1].stream, 'b');
+    assert.equal(rebased.form.commands[1].safeValueText, 'false');
+
+    const patch = buildLiveDraftPatchPayload(serverR2, rebased.form, rebased.streamDefaults);
+    assert.equal('streams' in patch, false);
+    assert.deepEqual(patch.commands, [
+      { type: 'SET_VALUE', stream: 'a', safeValue: false },
+      { type: 'SET_VALUE', stream: 'b', safeValue: false },
+    ]);
+    assert.strictEqual(patch.commands?.[0].safeValue, false);
+    assert.strictEqual(patch.commands?.[1].safeValue, false);
+    assert.equal(serializeTemplateRequestJson(patch).includes('"safeValue":true'), false);
+
+    // Nhánh đối xứng trên streams + thêm/xóa/đảo thứ tự: local sửa default b + thêm kênh d/cmd d + xóa cmd b trên bản remote đảo [b, a] và thêm c.
+    const serverReorderedR2 = parseTemplateDto({
+      ...prevRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:02:00Z',
+      streams: [
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: true },
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+        { key: 'c', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: 0, max: 50 },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+        { type: 'SET_VALUE', stream: 'a', safeValue: false },
+      ],
+    });
+
+    const localEditedStreamsAndAdded = liveDtoToForm(prevRoot);
+    const bStream = localEditedStreamsAndAdded.streams.find((s) => s.key === 'b');
+    assert.ok(bStream);
+    const localAddedDefaults = {
+      ...extractStreamDefaults(prevRoot),
+      [bStream.localId]: { present: true, text: 'false' },
+      'stream-new-d': { present: true, text: '10' },
+    };
+    localEditedStreamsAndAdded.streams = [
+      ...localEditedStreamsAndAdded.streams,
+      {
+        localId: 'stream-new-d',
+        key: 'd',
+        type: 'NUMBER',
+        channelKind: 'STATE',
+        direction: 'READ_WRITE',
+        unit: '%',
+        minText: '0',
+        maxText: '100',
+        enumValues: [],
+      },
+    ];
+    localEditedStreamsAndAdded.commands = [
+      ...localEditedStreamsAndAdded.commands.filter((cmd) => cmd.stream !== 'b'),
+      {
+        localId: 'cmd-new-d',
+        type: 'SET_VALUE',
+        stream: 'd',
+        safeValueText: '0',
+      },
+    ];
+
+    const rebasedMixed = rebaseLocalDraftOntoServerRoot(
+      prevRoot,
+      serverReorderedR2,
+      localEditedStreamsAndAdded,
+      localAddedDefaults,
+    );
+    assert.deepEqual(rebasedMixed.form.streams.map((s) => s.key), ['b', 'a', 'c', 'd']);
+    const mergedAStream = rebasedMixed.form.streams.find((s) => s.key === 'a');
+    const mergedBStream = rebasedMixed.form.streams.find((s) => s.key === 'b');
+    assert.ok(mergedAStream && mergedBStream);
+    assert.equal(mergedAStream.type, 'BOOLEAN');
+    assert.deepEqual(rebasedMixed.streamDefaults[mergedAStream.localId], { present: true, text: 'false' });
+    assert.deepEqual(rebasedMixed.streamDefaults[mergedBStream.localId], { present: true, text: 'false' });
+    assert.deepEqual(rebasedMixed.streamDefaults['stream-new-d'], { present: true, text: '10' });
+    assert.deepEqual(
+      rebasedMixed.form.commands.map((c) => [c.stream, c.safeValueText]),
+      [['a', 'false'], ['d', '0']],
+    );
+
+    const mixedPatch = buildLiveDraftPatchPayload(serverReorderedR2, rebasedMixed.form, rebasedMixed.streamDefaults);
+    assert.deepEqual(mixedPatch.commands, [
+      { type: 'SET_VALUE', stream: 'a', safeValue: false },
+      { type: 'SET_VALUE', stream: 'd', safeValue: 0 },
+    ]);
+    assert.equal(mixedPatch.streams?.find((s) => s.key === 'a')?.default, false);
+    assert.equal(mixedPatch.streams?.find((s) => s.key === 'b')?.default, false);
+    assert.equal(mixedPatch.streams?.find((s) => s.key === 'c')?.unit, 'C');
+    assert.equal(mixedPatch.streams?.find((s) => s.key === 'd')?.default, 10);
+
+    // Chiều ngược lại của PR18-004: base A là BOOLEAN true; local đổi A sang ENUM ['true','false'] giữ safeValue "true" + sửa B; remote đổi boolean safeValue A true -> false.
+    const boolPrevRoot = parseTemplateDto({
+      ...prevRoot,
+      streams: [
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE' },
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE' },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: true },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+    });
+    const localBoolToEnumForm = liveDtoToForm(boolPrevRoot);
+    localBoolToEnumForm.streams = localBoolToEnumForm.streams.map((s) => (
+      s.key === 'a'
+        ? { ...s, type: 'ENUM', enumValues: ['true', 'false'] }
+        : s
+    ));
+    localBoolToEnumForm.commands = localBoolToEnumForm.commands.map((cmd) => (
+      cmd.stream === 'b' ? { ...cmd, safeValueText: 'false' } : cmd
+    ));
+    const remoteBoolChangedR2 = parseTemplateDto({
+      ...boolPrevRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:03:00Z',
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: false },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+    });
+
+    const rebasedReverse = rebaseLocalDraftOntoServerRoot(
+      boolPrevRoot,
+      remoteBoolChangedR2,
+      localBoolToEnumForm,
+      extractStreamDefaults(boolPrevRoot),
+    );
+    assert.equal(rebasedReverse.form.streams[0].type, 'ENUM');
+    assert.deepEqual(rebasedReverse.form.streams[0].enumValues, ['true', 'false']);
+    assert.deepEqual(
+      rebasedReverse.form.commands.map((c) => [c.stream, c.safeValueText]),
+      [['a', 'true'], ['b', 'false']],
+    );
+    const reversePatch = buildLiveDraftPatchPayload(
+      remoteBoolChangedR2,
+      rebasedReverse.form,
+      rebasedReverse.streamDefaults,
+    );
+    assert.equal(reversePatch.streams?.[0].type, 'ENUM');
+    assert.deepEqual(reversePatch.commands, [
+      { type: 'SET_VALUE', stream: 'a', safeValue: 'true' },
+      { type: 'SET_VALUE', stream: 'b', safeValue: false },
+    ]);
+    assert.strictEqual(reversePatch.commands?.[0].safeValue, 'true');
+    assert.strictEqual(reversePatch.commands?.[1].safeValue, false);
+  },
+);
+
+test('PR18-005: rebaseLocalDraftOntoServerRoot deduplicates local rename a->b against concurrent remote add b in both [a,b] and [b,a] orders',
+  /** Hồi quy PR18-005: khi local đổi tên a -> b còn remote giữ a và thêm b, merge giữ đúng một intent b bất kể server trả [a, b] hay [b, a] (cho cả stream lẫn command). */
+  () => {
+    const prevReadOnly = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Rename Collision Draft',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'a', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C' },
+      ],
+      commands: [],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    const localRenamed = liveDtoToForm(prevReadOnly);
+    localRenamed.streams = localRenamed.streams.map((s) => (
+      s.key === 'a' ? { ...s, key: 'b', unit: 'K' } : s
+    ));
+    const localDefaults = extractStreamDefaults(prevReadOnly);
+
+    for (const order of [['a', 'b'], ['b', 'a']]) {
+      const serverStreams = order.map((key) => ({
+        key,
+        type: 'NUMBER',
+        channelKind: 'TELEMETRY',
+        direction: 'READ',
+        unit: 'C',
+      }));
+      const serverR2 = parseTemplateDto({
+        ...prevReadOnly,
+        revision: 2,
+        updatedAt: '2026-11-27T05:01:00Z',
+        streams: serverStreams,
+      });
+
+      const rebased = rebaseLocalDraftOntoServerRoot(prevReadOnly, serverR2, localRenamed, localDefaults);
+      assert.deepEqual(rebased.form.streams.map((s) => s.key), ['b']);
+      assert.equal(rebased.form.streams[0].unit, 'K');
+
+      const patch = buildLiveDraftPatchPayload(serverR2, rebased.form, rebased.streamDefaults);
+      assert.deepEqual(patch.streams?.map((s) => [s.key, s.unit]), [['b', 'K']]);
+    }
+
+    // Kiểm tra tương tự cho stream ghi được + command đổi từ a -> b khi remote giữ a và thêm b ở cả hai thứ tự.
+    const prevWritable = parseTemplateDto({
+      ...prevReadOnly,
+      streams: [
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE' },
+      ],
+      commands: [{ type: 'SET_VALUE', stream: 'a', safeValue: false }],
+    });
+    const localWritableRenamed = liveDtoToForm(prevWritable);
+    localWritableRenamed.streams = localWritableRenamed.streams.map((s) => ({ ...s, key: 'b' }));
+    localWritableRenamed.commands = localWritableRenamed.commands.map((c) => ({
+      ...c,
+      stream: 'b',
+      safeValueText: 'true',
+    }));
+
+    for (const order of [['a', 'b'], ['b', 'a']]) {
+      const serverWritableR2 = parseTemplateDto({
+        ...prevWritable,
+        revision: 2,
+        streams: order.map((key) => ({
+          key,
+          type: 'BOOLEAN',
+          channelKind: 'STATE',
+          direction: 'READ_WRITE',
+        })),
+        commands: order.map((stream) => ({ type: 'SET_VALUE', stream, safeValue: false })),
+      });
+      const rebasedWritable = rebaseLocalDraftOntoServerRoot(
+        prevWritable,
+        serverWritableR2,
+        localWritableRenamed,
+        extractStreamDefaults(prevWritable),
+      );
+      assert.deepEqual(rebasedWritable.form.streams.map((s) => s.key), ['b']);
+      assert.deepEqual(
+        rebasedWritable.form.commands.map((c) => [c.stream, c.safeValueText]),
+        [['b', 'true']],
+      );
+      const writablePatch = buildLiveDraftPatchPayload(
+        serverWritableR2,
+        rebasedWritable.form,
+        rebasedWritable.streamDefaults,
+      );
+      assert.deepEqual(writablePatch.streams?.map((s) => s.key), ['b']);
+      assert.deepEqual(writablePatch.commands, [{ type: 'SET_VALUE', stream: 'b', safeValue: true }]);
+    }
+  },
+);
+
+test('PR18-004 (source-type and domain conflict): 412 reapply refuses silent coercion from ENUM string to BOOLEAN, blocks invalid save, and preserves deliberate typed resolution',
+  /** Hồi quy PR18-004: khi local sửa ENUM safeValue "true" còn remote đổi kênh sang BOOLEAN/false (hoặc thu hẹp enum/miền số), hòa giải xóa safeValue xung đột, phát sinh conflict tường minh, chặn PATCH sai kiểu cho tới khi người dùng chọn lại tường minh. */
+  async () => {
+    const prevRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Base Name',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'a', type: 'ENUM', channelKind: 'STATE', direction: 'READ_WRITE', enumValues: ['false', 'true'], default: 'false' },
+        { key: 'b', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: 0, max: 100, default: 10 },
+      ],
+      commands: [{ type: 'SET_VALUE', stream: 'a', safeValue: 'false' }],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // Local đổi name (thay đổi không liên quan) và đổi command a sang ENUM string "true".
+    const localForm = { ...liveDtoToForm(prevRoot), name: 'Local Name' };
+    localForm.commands = localForm.commands.map((cmd) => (
+      cmd.stream === 'a' ? { ...cmd, safeValueText: 'true' } : cmd
+    ));
+
+    // Remote đổi kênh a từ ENUM sang BOOLEAN với safeValue false tại R=2.
+    const serverR2 = parseTemplateDto({
+      ...prevRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:01:00Z',
+      streams: [
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+        prevRoot.streams[1],
+      ],
+      commands: [{ type: 'SET_VALUE', stream: 'a', safeValue: false }],
+    });
+
+    const rebased = rebaseLocalDraftOntoServerRoot(prevRoot, serverR2, localForm, extractStreamDefaults(prevRoot));
+    assert.equal(rebased.form.name, 'Local Name');
+    assert.equal(rebased.form.streams[0].type, 'BOOLEAN');
+    assert.equal(rebased.form.commands.length, 1);
+    assert.equal(rebased.form.commands[0].safeValueText, '');
+    assert.equal(rebased.conflicts.length, 1);
+    assert.equal(rebased.conflicts[0].kind, 'safe_value_type_mismatch');
+    assert.equal(rebased.conflicts[0].sourceStreamType, 'ENUM');
+    assert.equal(rebased.conflicts[0].conflictingSafeValueText, 'true');
+    assert.equal(rebased.conflicts[0].mergedStreamType, 'BOOLEAN');
+    assert.equal(rebased.conflicts[0].serverSafeValueText, 'false');
+
+    // Chặn tuyệt đối mọi PATCH ngầm khi xung đột chưa được xử lý.
+    const errorsBeforeResolve = validateLiveDraftBeforeSubmit(rebased.form, rebased.conflicts);
+    assert.equal(errorsBeforeResolve.length, 1);
+    assert.equal(errorsBeforeResolve[0].path, '/commands/0/safeValue');
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverR2, rebased.form, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+
+    let fetchCalls = 0;
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return jsonResponse(serverR2, 200);
+    };
+    await assert.rejects(
+      () => patchTemplateDraftApi(CTX, TEMPLATE_ID, rebased.form.revision, {
+        streams: [{ key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE' }],
+        commands: [{ type: 'SET_VALUE', stream: 'a', safeValue: '' }],
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+    assert.equal(fetchCalls, 0);
+
+    // Nhánh chọn lại tường minh giá trị BOOLEAN false từ máy chủ -> chỉ giữ thay đổi hợp lệ không liên quan (`name`).
+    const chooseServerForm = {
+      ...rebased.form,
+      commands: rebased.form.commands.map((c) => ({ ...c, safeValueText: 'false' })),
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(chooseServerForm), []);
+    assert.deepEqual(buildLiveDraftPatchPayload(serverR2, chooseServerForm, rebased.streamDefaults), {
+      name: 'Local Name',
+    });
+
+    // Nhánh chọn lại tường minh BOOLEAN true -> gửi boolean `true` thật thay vì ép ngầm từ chuỗi ENUM.
+    const chooseExplicitTrueForm = {
+      ...rebased.form,
+      commands: rebased.form.commands.map((c) => ({ ...c, safeValueText: 'true' })),
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(chooseExplicitTrueForm), []);
+    const explicitTruePatch = buildLiveDraftPatchPayload(serverR2, chooseExplicitTrueForm, rebased.streamDefaults);
+    assert.equal(explicitTruePatch.name, 'Local Name');
+    assert.strictEqual(explicitTruePatch.commands?.[0].safeValue, true);
+
+    // Bắt thêm xung đột miền khi server bỏ option ENUM đang chọn cục bộ hoặc thu hẹp [min, max].
+    const enumRemovedServerR2 = parseTemplateDto({
+      ...prevRoot,
+      revision: 2,
+      streams: [
+        { key: 'a', type: 'ENUM', channelKind: 'STATE', direction: 'READ_WRITE', enumValues: ['false', 'auto'] },
+        prevRoot.streams[1],
+      ],
+      commands: [{ type: 'SET_VALUE', stream: 'a', safeValue: 'auto' }],
+    });
+    const rebasedDomain = rebaseLocalDraftOntoServerRoot(
+      prevRoot,
+      enumRemovedServerR2,
+      localForm,
+      extractStreamDefaults(prevRoot),
+    );
+    assert.equal(rebasedDomain.form.commands[0].safeValueText, '');
+    assert.equal(rebasedDomain.conflicts[0].kind, 'safe_value_domain_mismatch');
+    assert.equal(rebasedDomain.conflicts[0].conflictingSafeValueText, 'true');
+    assert.equal(rebasedDomain.conflicts[0].serverSafeValueText, 'auto');
+  },
+);
+
+test('Command/stream coupling on 412 reapply exposes resolvable conflict without silent drop or dangling PATCH across deletion, inverse add, and read-only changes',
+  /** Hồi quy oracle orphan command: xóa/đổi sang chỉ đọc ở remote hoặc xóa ở local khi bên kia thêm/sửa command phải phơi dòng cần xử lý tường minh, không phục sinh kênh đã xóa, chặn gửi lệnh mồ côi, và cho phép gỡ hoặc gán sang kênh ghi được khác. */
+  async () => {
+    const base = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Base Coupled',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'temp', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: 0, max: 100 },
+        { key: 'fan', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+        { key: 'relay', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'fan', safeValue: false },
+      ],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // 1. Local sửa `name` + sửa command `fan` -> true; remote xóa hợp lệ stream `fan` + command `fan`.
+    const localEdited = { ...liveDtoToForm(base), name: 'Updated Locally' };
+    localEdited.commands = localEdited.commands.map((cmd) => (
+      cmd.stream === 'fan' ? { ...cmd, safeValueText: 'true' } : cmd
+    ));
+    const remoteRemovedFan = parseTemplateDto({
+      ...base,
+      revision: 2,
+      streams: [base.streams[0], base.streams[2]],
+      commands: [],
+    });
+
+    const rebasedDrop = rebaseLocalDraftOntoServerRoot(
+      base,
+      remoteRemovedFan,
+      localEdited,
+      extractStreamDefaults(base),
+    );
+    // Kênh `fan` không bị phục sinh; dòng command mồ côi được phơi ra để người dùng tự gỡ hoặc gán lại và bị chặn lưu.
+    assert.deepEqual(rebasedDrop.form.streams.map((s) => s.key), ['temp', 'relay']);
+    assert.equal(rebasedDrop.form.commands.length, 1);
+    assert.equal(rebasedDrop.form.commands[0].stream, 'fan');
+    assert.equal(rebasedDrop.conflicts.length, 1);
+    assert.equal(rebasedDrop.conflicts[0].kind, 'stream_dropped');
+    assert.equal(rebasedDrop.conflicts[0].commandLocalId, rebasedDrop.form.commands[0].localId);
+    assert.throws(
+      () => buildLiveDraftPatchPayload(remoteRemovedFan, rebasedDrop.form, rebasedDrop.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+
+    // Chặn gửi trực tiếp payload có command mồ côi hoặc command trên kênh READ ở ranh giới patchTemplateDraftApi.
+    let sentCalls = 0;
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async () => {
+      sentCalls += 1;
+      return jsonResponse(remoteRemovedFan, 200);
+    };
+    await assert.rejects(
+      () => patchTemplateDraftApi(CTX, TEMPLATE_ID, 2, {
+        streams: [{ key: 'temp', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ' }],
+        commands: [{ type: 'SET_VALUE', stream: 'fan', safeValue: true }],
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+    assert.equal(sentCalls, 0);
+
+    // Xử lý A (gỡ tường minh capability mồ côi): chỉ còn PATCH hợp lệ với thay đổi không liên quan `name`.
+    const removedCmdForm = {
+      ...rebasedDrop.form,
+      commands: [],
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(removedCmdForm), []);
+    assert.deepEqual(
+      buildLiveDraftPatchPayload(remoteRemovedFan, removedCmdForm, rebasedDrop.streamDefaults),
+      { name: 'Updated Locally' },
+    );
+
+    // Xử lý B (rebind sang kênh ghi được `relay` + chọn `safeValue`): giữ cả `name` lẫn command mới hợp lệ.
+    const reboundForm = {
+      ...rebasedDrop.form,
+      commands: [{ ...rebasedDrop.form.commands[0], stream: 'relay', safeValueText: 'true' }],
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(reboundForm), []);
+    assert.deepEqual(
+      buildLiveDraftPatchPayload(remoteRemovedFan, reboundForm, rebasedDrop.streamDefaults),
+      {
+        name: 'Updated Locally',
+        commands: [{ type: 'SET_VALUE', stream: 'relay', safeValue: true }],
+      },
+    );
+
+    // 2. Chiều nghịch: base chưa có command cho `fan`; local xóa stream `fan`, còn remote thêm command `fan`.
+    const baseNoCmd = parseTemplateDto({ ...base, commands: [] });
+    const localDeletedFan = liveDtoToForm(baseNoCmd);
+    localDeletedFan.streams = localDeletedFan.streams.filter((s) => s.key !== 'fan');
+    const remoteAddedCmdFan = parseTemplateDto({
+      ...baseNoCmd,
+      revision: 2,
+      commands: [{ type: 'SET_VALUE', stream: 'fan', safeValue: false }],
+    });
+    const rebasedInverse = rebaseLocalDraftOntoServerRoot(
+      baseNoCmd,
+      remoteAddedCmdFan,
+      localDeletedFan,
+      extractStreamDefaults(baseNoCmd),
+    );
+    assert.deepEqual(rebasedInverse.form.streams.map((s) => s.key), ['temp', 'relay']);
+    assert.equal(rebasedInverse.conflicts.length, 1);
+    assert.equal(rebasedInverse.conflicts[0].kind, 'stream_dropped');
+    assert.throws(
+      () => buildLiveDraftPatchPayload(remoteAddedCmdFan, rebasedInverse.form, rebasedInverse.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+
+    // 3. Remote chuyển `fan` sang READ trong khi local sửa command `fan` -> gắn xung đột `stream_not_writable` và chặn PATCH.
+    const remoteReadOnlyFan = parseTemplateDto({
+      ...base,
+      revision: 2,
+      streams: [
+        base.streams[0],
+        { ...base.streams[1], direction: 'READ' },
+        base.streams[2],
+      ],
+      commands: [],
+    });
+    const rebasedReadOnly = rebaseLocalDraftOntoServerRoot(
+      base,
+      remoteReadOnlyFan,
+      localEdited,
+      extractStreamDefaults(base),
+    );
+    assert.equal(rebasedReadOnly.conflicts.length, 1);
+    assert.equal(rebasedReadOnly.conflicts[0].kind, 'stream_not_writable');
+    assert.throws(
+      () => buildLiveDraftPatchPayload(remoteReadOnlyFan, rebasedReadOnly.form, rebasedReadOnly.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+  },
+);
+
+test('ARCHIVED template root preserves ARCHIVED status in editor/conflict projection without mislabeling as PUBLISHED',
+  /** Kiểm tra root trạng thái ARCHIVED giữ nguyên `status: 'ARCHIVED'` thay vì bị ép thành PUBLISHED khi mở hoặc hiển thị xung đột 412. */
+  () => {
+    const archivedRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'ARCHIVED',
+      schemaVersion: 1,
+      revision: 4,
+      latestPublishedVersionId: VERSION_V1_ID,
+      name: 'Archived Sensor',
+      model: 'SYNTHETIC-ROOM',
+      streams: [{ key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ' }],
+      commands: [],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:04:00Z',
+    });
+
+    assert.equal(liveTemplateToEditorDto(archivedRoot).status, 'ARCHIVED');
+    assert.equal(liveDtoToForm(archivedRoot).status, 'ARCHIVED');
+  },
+);
+
+test('Restored writable stream A with remotely deleted unchanged SET_VALUE surfaces explicit conflict, blocks 422 PATCH, and supports restore or accept deletion while keeping B',
+  /** Hồi quy PR18 inverse pairing: local sửa default của kênh ghi được A và safeValue của B trong khi remote xóa A cùng SET_VALUE của A; hòa giải không cho gửi PATCH thiếu capability A, giữ B hợp lệ và cho phép khôi phục capability A hoặc chấp nhận xóa A. */
+  async () => {
+    const baseRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Paired Writable Draft',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: true },
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: false },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // Đầu vào local hợp lệ: đổi default A (true -> false), đổi safeValue B (true -> false), giữ nguyên SET_VALUE của A.
+    const localForm = liveDtoToForm(baseRoot);
+    const localStreamA = localForm.streams.find((s) => s.key === 'a');
+    assert.ok(localStreamA);
+    const localDefaults = {
+      ...extractStreamDefaults(baseRoot),
+      [localStreamA.localId]: { present: true, text: 'false' },
+    };
+    localForm.commands = localForm.commands.map((cmd) => (
+      cmd.stream === 'b' ? { ...cmd, safeValueText: 'false' } : cmd
+    ));
+    assert.deepEqual(validateLiveDraftBeforeSubmit(localForm), []);
+
+    // Đầu vào remote hợp lệ tại R=2: xóa kênh A cùng capability của A, giữ nguyên B.
+    const serverDeletedAR2 = parseTemplateDto({
+      ...baseRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:01:00Z',
+      streams: [baseRoot.streams[1]],
+      commands: [baseRoot.commands[1]],
+    });
+
+    const rebased = rebaseLocalDraftOntoServerRoot(baseRoot, serverDeletedAR2, localForm, localDefaults);
+    assert.deepEqual(rebased.form.streams.map((s) => s.key), ['b', 'a']);
+    const restoredStreamA = rebased.form.streams.find((s) => s.key === 'a');
+    assert.ok(restoredStreamA);
+    assert.deepEqual(rebased.streamDefaults[restoredStreamA.localId], { present: true, text: 'false' });
+    assert.deepEqual(
+      rebased.form.commands.map((c) => [c.stream, c.safeValueText]),
+      [['b', 'false']],
+    );
+
+    assert.equal(rebased.conflicts.length, 1);
+    assert.equal(rebased.conflicts[0].kind, 'writable_stream_missing_command');
+    assert.equal(rebased.conflicts[0].streamKey, 'a');
+    assert.equal(rebased.conflicts[0].conflictingSafeValueText, 'false');
+
+    // Chặn gửi PATCH thiếu safeValue khi chưa chọn khôi phục capability A hay chấp nhận xóa A.
+    const errorsDefault = validateLiveDraftBeforeSubmit(rebased.form);
+    assert.equal(errorsDefault.length, 1);
+    assert.equal(errorsDefault[0].code, 'REBASE_CONFLICT_UNRESOLVED');
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverDeletedAR2, rebased.form, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverDeletedAR2, { ...rebased.form }, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+
+    let networkCalls = 0;
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async () => {
+      networkCalls += 1;
+      return jsonResponse(serverDeletedAR2, 200);
+    };
+    await assert.rejects(
+      () => patchTemplateDraftApi(CTX, TEMPLATE_ID, 2, {
+        streams: [
+          { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+          { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+        ],
+        commands: [{ type: 'SET_VALUE', stream: 'b', safeValue: false }],
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+    assert.equal(networkCalls, 0);
+
+    // Lựa chọn 1: khôi phục capability SET_VALUE cho A -> PATCH hợp lệ giữ cả A (default false + safeValue false) lẫn B (safeValue false).
+    const restoredForm = {
+      ...rebased.form,
+      commands: [
+        ...rebased.form.commands,
+        { localId: 'live-cmd-restored-a', type: 'SET_VALUE', stream: 'a', safeValueText: 'false' },
+      ],
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(restoredForm, []), []);
+    const restoredPatch = buildLiveDraftPatchPayload(serverDeletedAR2, restoredForm, rebased.streamDefaults);
+    assert.equal(restoredPatch.streams?.find((s) => s.key === 'a')?.default, false);
+    assert.deepEqual(restoredPatch.commands, [
+      { type: 'SET_VALUE', stream: 'b', safeValue: false },
+      { type: 'SET_VALUE', stream: 'a', safeValue: false },
+    ]);
+
+    // Lựa chọn 2: chấp nhận xóa kênh A -> bỏ A + default của A, chỉ gửi sửa B (safeValue false) và không gửi lại A.
+    const acceptedDefaults = { ...rebased.streamDefaults };
+    delete acceptedDefaults[restoredStreamA.localId];
+    const acceptedForm = {
+      ...rebased.form,
+      streams: rebased.form.streams.filter((s) => s.key !== 'a'),
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(acceptedForm, []), []);
+    const acceptedPatch = buildLiveDraftPatchPayload(serverDeletedAR2, acceptedForm, acceptedDefaults);
+    assert.equal('streams' in acceptedPatch, false);
+    assert.deepEqual(acceptedPatch.commands, [{ type: 'SET_VALUE', stream: 'b', safeValue: false }]);
+  },
+);
+
+test('PR18-FE-REBASE-001: remote READ A conversion + removed command keeps server READ A/default/metadata on server resolution while preserving unrelated local B',
+  /** Hồi quy PR18-FE-REBASE-001: khi local sửa default A (READ_WRITE) + safeValue B còn remote chuyển A sang READ (kèm default/metadata mới) và xóa SET_VALUE của A, hòa giải tách biệt khỏi xóa kênh, chặn PATCH trước khi chọn và áp dụng chuẩn READ A của máy chủ hoặc khôi phục capability A mà vẫn giữ B. */
+  async () => {
+    const baseRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Writable To Read Draft',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'a', type: 'NUMBER', channelKind: 'STATE', direction: 'READ_WRITE', unit: 'C', min: 0, max: 50, default: 10 },
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: 20 },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // Đầu vào local hợp lệ: đổi default của A (10 -> 25), đổi safeValue của B (true -> false), giữ nguyên SET_VALUE của A (20).
+    const localForm = liveDtoToForm(baseRoot);
+    const localStreamA = localForm.streams.find((s) => s.key === 'a');
+    assert.ok(localStreamA);
+    const localDefaults = {
+      ...extractStreamDefaults(baseRoot),
+      [localStreamA.localId]: { present: true, text: '25' },
+    };
+    localForm.commands = localForm.commands.map((cmd) => (
+      cmd.stream === 'b' ? { ...cmd, safeValueText: 'false' } : cmd
+    ));
+    assert.deepEqual(validateLiveDraftBeforeSubmit(localForm), []);
+
+    // Đầu vào remote hợp lệ tại R=2: giữ kênh A nhưng chuyển sang READ với metadata/default mới, bỏ SET_VALUE của A, giữ nguyên B.
+    const serverReadAR2 = parseTemplateDto({
+      ...baseRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:01:00Z',
+      streams: [
+        { key: 'a', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'F', min: 32, max: 122, default: 77 },
+        baseRoot.streams[1],
+      ],
+      commands: [baseRoot.commands[1]],
+    });
+
+    const rebased = rebaseLocalDraftOntoServerRoot(baseRoot, serverReadAR2, localForm, localDefaults);
+    assert.deepEqual(rebased.form.streams.map((s) => s.key), ['a', 'b']);
+    const mergedStreamA = rebased.form.streams.find((s) => s.key === 'a');
+    assert.ok(mergedStreamA);
+    assert.equal(mergedStreamA.direction, 'READ_WRITE');
+    assert.deepEqual(
+      rebased.form.commands.map((c) => [c.stream, c.safeValueText]),
+      [['b', 'false']],
+    );
+
+    assert.equal(rebased.conflicts.length, 1);
+    const conflict = rebased.conflicts[0];
+    assert.equal(conflict.kind, 'writable_stream_converted_readonly');
+    assert.equal(conflict.streamKey, 'a');
+    assert.equal(conflict.conflictingSafeValueText, '20');
+    assert.equal(conflict.message.includes('chuyển sang chỉ đọc'), true);
+    assert.equal(conflict.message.includes('xóa cùng kênh'), false);
+    assert.equal(conflict.serverStreamDraft?.direction, 'READ');
+    assert.equal(conflict.serverStreamDraft?.channelKind, 'TELEMETRY');
+    assert.equal(conflict.serverStreamDraft?.unit, 'F');
+    assert.equal(conflict.serverStreamDraft?.minText, '32');
+    assert.equal(conflict.serverStreamDraft?.maxText, '122');
+    assert.deepEqual(conflict.serverDefaultState, { present: true, text: '77' });
+
+    // Chặn tuyệt đối gửi PATCH trước khi người dùng chọn hướng giải quyết tường minh.
+    const errorsDefault = validateLiveDraftBeforeSubmit(rebased.form);
+    assert.equal(errorsDefault.length, 1);
+    assert.equal(errorsDefault[0].code, 'REBASE_CONFLICT_UNRESOLVED');
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverReadAR2, rebased.form, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverReadAR2, { ...rebased.form }, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+
+    // Lựa chọn phía máy chủ: giữ nguyên READ A (kèm default/metadata của server), bỏ command A và giữ chỉnh sửa B.
+    const serverResolvedForm = {
+      ...rebased.form,
+      streams: rebased.form.streams.map((s) => (
+        s.localId === mergedStreamA.localId && conflict.serverStreamDraft
+          ? { ...conflict.serverStreamDraft, localId: s.localId }
+          : s
+      )),
+    };
+    const serverResolvedDefaults = {
+      ...rebased.streamDefaults,
+      [mergedStreamA.localId]: conflict.serverDefaultState,
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(serverResolvedForm, []), []);
+    const readAPatch = buildLiveDraftPatchPayload(serverReadAR2, serverResolvedForm, serverResolvedDefaults);
+    assert.equal('streams' in readAPatch, false);
+    assert.deepEqual(readAPatch.commands, [{ type: 'SET_VALUE', stream: 'b', safeValue: false }]);
+
+    // Lựa chọn phía cục bộ: khôi phục capability SET_VALUE cho A và vẫn giữ B hợp lệ.
+    const restoredForm = {
+      ...rebased.form,
+      commands: [
+        ...rebased.form.commands,
+        { localId: 'live-cmd-restored-a', type: 'SET_VALUE', stream: 'a', safeValueText: '20' },
+      ],
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(restoredForm, []), []);
+    const restoredPatch = buildLiveDraftPatchPayload(serverReadAR2, restoredForm, rebased.streamDefaults);
+    const patchedA = restoredPatch.streams?.find((s) => s.key === 'a');
+    assert.equal(patchedA?.direction, 'READ_WRITE');
+    assert.equal(patchedA?.default, 25);
+    assert.deepEqual(restoredPatch.commands, [
+      { type: 'SET_VALUE', stream: 'b', safeValue: false },
+      { type: 'SET_VALUE', stream: 'a', safeValue: 20 },
+    ]);
   },
 );

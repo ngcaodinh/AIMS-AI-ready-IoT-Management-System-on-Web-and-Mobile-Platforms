@@ -4,12 +4,20 @@ import type { TemplateVersionDto } from '../templates/templateContract.ts';
 import {
   assessSerialRecoveryOutcome,
   validateCanonicalSerial,
+  type CredentialStatus,
   type DeviceCreateInput,
   type DeviceDto,
   type DeviceRegisteredDto,
   type SetupMethod,
   type WorkspaceActiveMemberDto,
 } from './deviceContract.ts';
+
+const CREDENTIAL_STATUS_LABELS: Record<CredentialStatus, string> = {
+  PROVISIONING: 'Chưa cấp credential',
+  ACTIVE: 'Đã kích hoạt credential',
+  REVOCATION_PENDING: 'Đang chờ thu hồi credential',
+  REVOKED: 'Đã thu hồi credential',
+};
 
 export type RegistrationOutcome =
   | { kind: 'created'; device: DeviceRegisteredDto }
@@ -30,11 +38,14 @@ interface DeviceRegistrationPanelProps {
   publishedVersions: TemplateVersionDto[];
   activeMembers: WorkspaceActiveMemberDto[];
   isLoadingDeps: boolean;
+  depsLoadError: string;
   isSubmitting: boolean;
   outcome: RegistrationOutcome;
   selectedDevice: DeviceDto | null;
   selectedSetupMethod: SetupMethod | null;
   errorFocusNonce: number;
+  onRetryLoadDeps: () => void;
+  onInspectRecoveredDevice: (device: DeviceDto) => void;
   onSubmitRegister: (input: DeviceCreateInput) => void;
   onLookupBySerial: (serial: string) => void;
   onSelectSetupMethod: (method: SetupMethod) => void;
@@ -66,11 +77,14 @@ export function DeviceRegistrationPanel({
   publishedVersions,
   activeMembers,
   isLoadingDeps,
+  depsLoadError,
   isSubmitting,
   outcome,
   selectedDevice,
   selectedSetupMethod,
   errorFocusNonce,
+  onRetryLoadDeps,
+  onInspectRecoveredDevice,
   onSubmitRegister,
   onLookupBySerial,
   onSelectSetupMethod,
@@ -81,8 +95,10 @@ export function DeviceRegistrationPanel({
   const [model, setModel] = useState('');
   const [ownerId, setOwnerId] = useState('');
   const [lookupSerial, setLookupSerial] = useState('');
+  const [lookupError, setLookupError] = useState('');
   const [localErrors, setLocalErrors] = useState<ApiFieldError[]>([]);
   const errorSummaryRef = useRef<HTMLDivElement>(null);
+  const lookupInputRef = useRef<HTMLInputElement>(null);
 
   const serverValidationMessage = localErrors.length === 0 && outcome?.kind === 'validation_422'
     ? outcome.message
@@ -118,6 +134,7 @@ export function DeviceRegistrationPanel({
   /** Kiểm tra cơ bản phía UI và gửi `POST /api/v1/devices` với đúng `templateVersionId` UUID pin. */
   function handleFormSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
+    setLookupError('');
     const nextErrors: ApiFieldError[] = [];
     if (!validateCanonicalSerial(serial)) {
       nextErrors.push({ path: '/serial', code: 'FORMAT' });
@@ -148,15 +165,30 @@ export function DeviceRegistrationPanel({
     });
   }
 
-  /** Gửi tra cứu exact canonical serial qua `GET /api/v1/devices?serial=...`. */
+  /** Gửi tra cứu exact canonical serial qua `GET /api/v1/devices?serial=...`, cô lập lỗi định dạng tại ô tra cứu. */
   function handleLookupSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     if (!validateCanonicalSerial(lookupSerial)) {
-      setLocalErrors([{ path: '/serial', code: 'FORMAT' }]);
+      setLookupError('Serial tra cứu không hợp lệ: yêu cầu 1–64 ký tự ASCII [A-Za-z0-9._:-], bắt đầu bằng chữ/số, không khoảng trắng.');
+      lookupInputRef.current?.focus();
       return;
     }
-    setLocalErrors([]);
+    setLookupError('');
     onLookupBySerial(lookupSerial);
+  }
+
+  /** Tra cứu lại serial vừa gửi khi cả POST đăng ký lẫn lượt đối soát đầu tiên đều chưa có phản hồi xác nhận. */
+  function handleRetryPendingLookup(): void {
+    if (outcome?.kind !== 'unknown_recovery' || isSubmitting) return;
+    setLookupSerial(outcome.intent.serial);
+    setLookupError('');
+    onLookupBySerial(outcome.intent.serial);
+  }
+
+  /** Chủ động mở thông tin thiết bị hiện có khi đối soát serial phát hiện xung đột ý định (`CONFLICTS_WITH_INTENT`). */
+  function handleInspectConflictClick(): void {
+    if (outcome?.kind !== 'unknown_recovery' || !outcome.recoveredDevice) return;
+    onInspectRecoveredDevice(outcome.recoveredDevice);
   }
 
   /** Chuyển tiêu điểm bàn phím thẳng tới control bị lỗi từ hộp tóm tắt. */
@@ -176,6 +208,8 @@ export function DeviceRegistrationPanel({
   const recoveryComparison = outcome?.kind === 'unknown_recovery' && outcome.recoveredDevice
     ? assessSerialRecoveryOutcome(outcome.intent, outcome.recoveredDevice)
     : null;
+  const isRegistrationRecoveryPending = outcome?.kind === 'unknown_recovery'
+    && outcome.status === 'PENDING';
 
   return (
     <div className="dev-stack">
@@ -227,6 +261,22 @@ export function DeviceRegistrationPanel({
           </div>
         ) : null}
 
+        {depsLoadError ? (
+          <div className="dev-notice dev-notice-error" role="alert">
+            <p><strong>{depsLoadError}</strong></p>
+            <div className="dev-actions-row">
+              <button
+                type="button"
+                className="dev-btn"
+                disabled={isLoadingDeps || isSubmitting}
+                onClick={onRetryLoadDeps}
+              >
+                Tải lại danh sách phiên bản &amp; chủ sở hữu
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {outcome?.kind === 'not_found_404' || outcome?.kind === 'error' ? (
           <div className="dev-notice dev-notice-error" role="alert">
             <p><strong>{outcome.message}</strong></p>
@@ -236,15 +286,34 @@ export function DeviceRegistrationPanel({
         {outcome?.kind === 'unknown_recovery' ? (
           <div className="dev-notice dev-notice-warning" role="alert">
             <p><strong>{outcome.message}</strong></p>
-            {recoveryComparison === 'MATCHES_INTENT' && outcome.recoveredDevice ? (
+            {outcome.status === 'PENDING' ? (
+              <>
+                <p className="dev-hint">
+                  Trạng thái đăng ký của serial <span className="dev-mono">{outcome.intent.serial}</span> hiện chưa được xác nhận (PENDING). Không tự mặc định là chưa tồn tại; hãy tra cứu lại serial trước khi thử đăng ký mới.
+                </p>
+                <div className="dev-actions-row">
+                  <button type="button" className="dev-btn" disabled={isSubmitting} onClick={handleRetryPendingLookup}>
+                    Tra cứu lại serial này
+                  </button>
+                </div>
+              </>
+            ) : recoveryComparison === 'MATCHES_INTENT' && outcome.recoveredDevice ? (
               <p className="dev-hint">
                 Đã có registry khớp cấu hình cho serial <span className="dev-mono">{outcome.recoveredDevice.serial}</span>{' '}
                 (Device ID: <span className="dev-mono">{outcome.recoveredDevice.id}</span>). Bạn có thể chọn bước thiết lập bên dưới.
               </p>
             ) : recoveryComparison === 'CONFLICTS_WITH_INTENT' && outcome.recoveredDevice ? (
-              <p className="dev-hint">
-                Cảnh báo xung đột: serial <span className="dev-mono">{outcome.recoveredDevice.serial}</span> đã tồn tại trong workspace với owner/model/templateVersionId khác ý định vừa gửi. Không tự động ghi đè hoặc khởi tạo setup.
-              </p>
+              <>
+                <p className="dev-hint">
+                  Cảnh báo xung đột: serial <span className="dev-mono">{outcome.recoveredDevice.serial}</span> đã tồn tại trong workspace với owner/model/templateVersionId khác ý định vừa gửi
+                  {' '}(ID: <span className="dev-mono">{outcome.recoveredDevice.id}</span>, Model: <span className="dev-mono">{outcome.recoveredDevice.model}</span>, Lifecycle: {outcome.recoveredDevice.lifecycle}). Không tự động ghi đè hoặc khởi tạo setup.
+                </p>
+                <div className="dev-actions-row">
+                  <button type="button" className="dev-btn" disabled={isSubmitting} onClick={handleInspectConflictClick}>
+                    Mở thông tin thiết bị hiện có
+                  </button>
+                </div>
+              </>
             ) : (
               <p className="dev-hint">
                 Không tìm thấy serial này trong workspace hiện hành (hoặc serial đang thuộc workspace khác). Bạn có thể chủ động kiểm tra lại và gửi lại nếu cần.
@@ -382,7 +451,11 @@ export function DeviceRegistrationPanel({
           </div>
 
           <div className="dev-actions-row dev-field-full">
-            <button type="submit" className="dev-btn dev-btn-primary" disabled={isLoadingDeps || isSubmitting}>
+            <button
+              type="submit"
+              className="dev-btn dev-btn-primary"
+              disabled={isLoadingDeps || isSubmitting || isRegistrationRecoveryPending}
+            >
               {isSubmitting ? 'Đang đăng ký thiết bị…' : 'Đăng ký thiết bị'}
             </button>
           </div>
@@ -402,21 +475,32 @@ export function DeviceRegistrationPanel({
           <div className="dev-field">
             <label htmlFor="dev-lookup-serial">Serial cần tra cứu chính xác</label>
             <input
+              ref={lookupInputRef}
               id="dev-lookup-serial"
               name="lookupSerial"
               autoComplete="off"
               className="dev-input dev-mono"
               type="text"
               value={lookupSerial}
-              disabled={isSubmitting}
+              disabled={isSubmitting || isRegistrationRecoveryPending}
+              aria-invalid={Boolean(lookupError)}
+              aria-describedby={lookupError ? 'dev-lookup-serial-error' : undefined}
               placeholder="synthetic-room-001"
               onChange={
-                /** Giữ nguyên chuỗi serial cần tìm kiếm theo đúng chữ hoa/thường. */
-                (e) => setLookupSerial(e.target.value)
+                /** Giữ nguyên chuỗi serial cần tìm kiếm theo đúng chữ hoa/thường và xóa lỗi tra cứu cũ khi gõ lại. */
+                (e) => {
+                  setLookupSerial(e.target.value);
+                  if (lookupError) setLookupError('');
+                }
               }
             />
+            {lookupError ? (
+              <p id="dev-lookup-serial-error" className="dev-field-error" role="alert">
+                {lookupError}
+              </p>
+            ) : null}
           </div>
-          <button type="submit" className="dev-btn" disabled={isSubmitting}>
+          <button type="submit" className="dev-btn" disabled={isSubmitting || isRegistrationRecoveryPending}>
             Tra cứu theo serial
           </button>
         </form>
@@ -435,8 +519,8 @@ export function DeviceRegistrationPanel({
             <div className="dev-badge-row">
               <span className="dev-badge dev-badge-info">Lifecycle: {selectedDevice.lifecycle}</span>
               <span className="dev-badge dev-badge-neutral">Connectivity: {selectedDevice.connectivity}</span>
-              <span className="dev-badge dev-badge-warn">
-                Credential: {selectedDevice.credentialStatus} (Chưa cấp credential)
+              <span className={`dev-badge ${selectedDevice.credentialStatus === 'ACTIVE' ? 'dev-badge-info' : 'dev-badge-warn'}`}>
+                Credential: {selectedDevice.credentialStatus} ({CREDENTIAL_STATUS_LABELS[selectedDevice.credentialStatus]})
               </span>
             </div>
           </div>

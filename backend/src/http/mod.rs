@@ -3,6 +3,7 @@
 #[cfg(feature = "integrated-lab")]
 mod devices;
 mod input;
+mod invitations;
 mod members;
 #[cfg(feature = "integrated-lab")]
 mod provisioning;
@@ -442,6 +443,7 @@ pub fn auth_router(state: HttpState) -> Router {
     state.realtime.start_reconciliation(state.auth.clone());
     sessions::routes()
         .merge(members::routes())
+        .merge(invitations::routes())
         .merge(realtime::routes())
         .route("/api/v1/auth/login", post(login))
         .with_state(state)

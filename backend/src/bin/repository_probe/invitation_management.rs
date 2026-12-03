@@ -4,12 +4,17 @@ use super::{
     ApplicationError, AuthService, PgIdentityStore, PgPool, ProbeConfig, WorkspaceRole,
     preferences_probe::seed_session, request_key,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iot_platform_backend::{
     adapters::security::{CryptoService, PasswordService},
-    application::ports::IdentitySecurity,
-    domain::{identity::SessionProof, invitation_management::InvitationStatus},
+    application::{invitation_ports::InvitationMutationError, ports::IdentitySecurity},
+    domain::{
+        idempotency::IdempotencyKey, identity::SessionProof,
+        invitation_management::InvitationStatus,
+    },
     postgres::connection::connect_local_probe,
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 struct InvitationProbe<'a> {
@@ -91,14 +96,159 @@ pub(super) async fn verify(
     }
     verify_pages(&context).await?;
     checks.push("PASS: current Admin reads metadata-only invitation pages with stable keyset/status and bounded limits");
+    verify_workspace_invitation_create(&context).await?;
+    checks.push("PASS: 066 create stores decoded-byte digest, emits one capability and replays current metadata across two pools");
     verify_revoke(&context).await?;
     checks.push("PASS: two-pool revoke CAS has one winner, native revision2, one audit and current-revision no-op; revoked token cannot join");
     verify_accept_race(&context).await?;
-    checks.push("PASS: accept versus revoke has one terminal winner and used invitation remains conflict instead of rewritten truth");
+    checks.push("PASS: accept versus revoke has one winner; stale USED fails CAS and current USED fails transition");
     verify_scope_and_expiry(&context).await?;
-    checks.push("PASS: expired invitation metadata needs no cron and revoke denies expired, foreign Admin and full USER without crossing workspace scope");
+    checks.push("PASS: clock-expired metadata needs no cron, supports revoke, and stays scoped against foreign Admin and full USER");
+    verify_expired_slot_reissue(&context).await?;
+    checks.push("PASS: create materializes an expired predecessor and leaves exactly one pending invitation for the email");
     pool.close().await;
     second_pool.close().await;
+    Ok(())
+}
+
+/**
+ * Chạy create và retry 066 qua hai pool DB để kiểm receipt và token chỉ xuất hiện một lần.
+ * Input
+ * Param: context — workspace và current Admin thuộc run, hai service độc lập dùng cùng DB.
+ * Output: xác nhận digest, pending uniqueness, current metadata replay và receipt allowlist.
+ * # Errors
+ * Conflict hoặc lỗi storage; hàm chỉ đưa digest qua SQL và không in raw token.
+ */
+async fn verify_workspace_invitation_create(
+    context: &InvitationProbe<'_>,
+) -> Result<(), ApplicationError> {
+    let email = format!("invite-{}@example.invalid", context.config.run_id.simple());
+    let key = request_key();
+    // Cùng intent chạy qua hai pool thật và giữ đúng identity, không seed receipt giả.
+    let create = async |service: &AuthService, role, key: &IdempotencyKey| {
+        service
+            .create_workspace_invitation(
+                context.admin,
+                context.workspace_id,
+                &email,
+                role,
+                key,
+                context.config.run_id,
+            )
+            .await
+    };
+    let (first, other) = tokio::try_join!(
+        create(context.first, WorkspaceRole::User, &key),
+        create(context.second, WorkspaceRole::User, &key),
+    )?;
+    let first_metadata = first.invitation.metadata;
+    let other_metadata = other.invitation.metadata;
+    if first_metadata.invitation_id != other_metadata.invitation_id
+        || first_metadata.workspace_id != context.workspace_id
+        || first_metadata.email_normalized != email
+        || first_metadata.role != WorkspaceRole::User
+        || first_metadata.revision != 1
+        || first_metadata.expires_at - first_metadata.issued_at != chrono::Duration::hours(24)
+        || first_metadata.expires_at != other_metadata.expires_at
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    let token = match (first.token, other.token) {
+        (Some(token), None) | (None, Some(token)) => token,
+        _ => return Err(ApplicationError::Conflict),
+    };
+    let decoded = URL_SAFE_NO_PAD
+        .decode(token.expose())
+        .map_err(|_| ApplicationError::Conflict)?;
+    if decoded.len() != 32 || token.expose().len() != 43 {
+        return Err(ApplicationError::Conflict);
+    }
+    let digest = Sha256::digest(decoded);
+    let invitation_id = first_metadata.invitation_id;
+    let key_digest = context.crypto.token_digest(key.expose());
+    // DB kiểm digest và allowlist của receipt/audit, giữ raw capability bên ngoài truy vấn.
+    let safe: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM workspace_invitations
+            WHERE workspace_id=$1 AND invitation_id=$2 AND token_digest=$3
+        ) AND EXISTS(
+            SELECT 1 FROM workspace_idempotency_records
+            WHERE workspace_id=$1 AND key_digest=$4
+              AND route_key='INVITATION_CREATE_V1' AND response_status=201
+              AND sanitized_result=jsonb_build_object('workspaceId',$1::uuid::text,'invitationId',$2::uuid::text)
+        ) AND (
+            SELECT count(*)=1 AND bool_and(redacted_diff=jsonb_build_object(
+                'schema_version',1,'phase','MUTATION','result','COMMITTED','actor_type','USER','role','USER'
+            ))
+            FROM audit_events
+            WHERE workspace_id=$1 AND resource_id=$2::uuid::text AND event_type='INVITATION_CREATED'
+        )",
+    )
+    .bind(context.workspace_id)
+    .bind(invitation_id)
+    .bind(digest.as_slice())
+    .bind(key_digest.as_slice())
+    .fetch_one(context.pool)
+    .await
+    .map_err(|_| ApplicationError::Unavailable)?;
+    if !safe
+        || !matches!(
+            create(context.second, WorkspaceRole::Admin, &request_key()).await,
+            Err(InvitationMutationError::Application(
+                ApplicationError::InvitationExists
+            ))
+        )
+        || !matches!(
+            create(context.second, WorkspaceRole::Admin, &key).await,
+            Err(InvitationMutationError::IdempotencyConflict)
+        )
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    context
+        .first
+        .revoke_invitation(
+            context.admin,
+            context.workspace_id,
+            invitation_id,
+            1,
+            context.config.run_id,
+        )
+        .await?;
+    let replay = create(context.second, WorkspaceRole::User, &key).await?;
+    if replay.token.is_some()
+        || replay.invitation.status != InvitationStatus::Revoked
+        || replay.invitation.metadata.invitation_id != invitation_id
+        || replay.invitation.metadata.revision != 2
+        || replay.invitation.metadata.expires_at != first_metadata.expires_at
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    // Hai intent khác nhau cùng tranh đúng một pending slot sau khi lời mời cũ bị revoke.
+    let user_key = request_key();
+    let admin_key = request_key();
+    let (user, admin) = tokio::join!(
+        create(context.first, WorkspaceRole::User, &user_key),
+        create(context.second, WorkspaceRole::Admin, &admin_key),
+    );
+    let (replacement, role) = match (user, admin) {
+        (
+            Ok(issued),
+            Err(InvitationMutationError::Application(ApplicationError::InvitationExists)),
+        ) => (issued, WorkspaceRole::User),
+        (
+            Err(InvitationMutationError::Application(ApplicationError::InvitationExists)),
+            Ok(issued),
+        ) => (issued, WorkspaceRole::Admin),
+        _ => return Err(ApplicationError::Conflict),
+    };
+    if replacement.token.is_none()
+        || replacement.invitation.status != InvitationStatus::Pending
+        || replacement.invitation.metadata.role != role
+        || replacement.invitation.metadata.invitation_id == invitation_id
+    {
+        return Err(ApplicationError::Conflict);
+    }
     Ok(())
 }
 
@@ -111,13 +261,7 @@ pub(super) async fn verify(
 async fn verify_pages(context: &InvitationProbe<'_>) -> Result<(), ApplicationError> {
     let page = context
         .first
-        .list_invitations(
-            context.admin,
-            context.workspace_id,
-            Some(InvitationStatus::Pending),
-            None,
-            1,
-        )
+        .list_invitations(context.admin, context.workspace_id, None, None, 1)
         .await?;
     if page.entries.len() != 1
         || page.entries[0].status != InvitationStatus::Pending
@@ -265,7 +409,9 @@ async fn verify_accept_race(context: &InvitationProbe<'_>) -> Result<(), Applica
         )
     );
     let used_id = match (revoked, accepted) {
-        (Err(ApplicationError::Conflict), Ok(workspace)) if workspace == context.workspace_id => {
+        (Err(ApplicationError::StaleRevision), Ok(workspace))
+            if workspace == context.workspace_id =>
+        {
             issued.invitation_id
         }
         (Ok(()), Err(ApplicationError::InvitationUnavailable)) => {
@@ -282,7 +428,8 @@ async fn verify_accept_race(context: &InvitationProbe<'_>) -> Result<(), Applica
                 .await?;
             next.invitation_id
         }
-        _ => return Err(ApplicationError::Conflict),
+        (Ok(()), Err(error)) | (Err(error), _) => return Err(error),
+        (Ok(()), Ok(_)) => return Err(ApplicationError::Conflict),
     };
     let used = context
         .first
@@ -301,7 +448,20 @@ async fn verify_accept_race(context: &InvitationProbe<'_>) -> Result<(), Applica
                     context.config.run_id
                 )
                 .await,
-            Err(ApplicationError::Conflict)
+            Err(ApplicationError::StaleRevision)
+        )
+        || !matches!(
+            context
+                .first
+                .revoke_invitation(
+                    context.admin,
+                    context.workspace_id,
+                    used_id,
+                    2,
+                    context.config.run_id
+                )
+                .await,
+            Err(ApplicationError::InvalidTransition)
         )
     {
         return Err(ApplicationError::Conflict);
@@ -328,13 +488,19 @@ async fn verify_accept_race(context: &InvitationProbe<'_>) -> Result<(), Applica
 }
 
 /**
- * Dựng expired chưa materialize để kiểm deadline/filter, rồi chứng minh foreign/full USER bị deny.
+ * Dựng row đã quá deadline nhưng chưa có terminal timestamp để kiểm revoke và reissue trên DB.
  * Input
- * Param: context — fixture scope/Admin/crypto không lấy secret từ DB.
- * Output: expired native row giữ revision1 và `expired_at` NULL, metadata vẫn Expired và không thể revoke.
+ * Param: context — fixture scope/Admin/crypto thuộc lượt probe.
+ * Param: email — email tổng hợp riêng của ca kiểm.
+ * Output: ID lời mời revision1; chỉ digest capability được ghi vào DB.
+ * # Errors
+ * Thiếu quyền Admin hoặc lỗi storage đã lọc.
  */
-async fn verify_scope_and_expiry(context: &InvitationProbe<'_>) -> Result<(), ApplicationError> {
-    let digest = context.crypto.bucket_digest(&context.config.emails[10])?;
+async fn seed_clock_expired(
+    context: &InvitationProbe<'_>,
+    email: &str,
+) -> Result<Uuid, ApplicationError> {
+    let digest = context.crypto.bucket_digest(email)?;
     let (_, token_digest) = context.crypto.issue_token();
     let id = Uuid::new_v4();
     let admission = context
@@ -348,11 +514,24 @@ async fn verify_scope_and_expiry(context: &InvitationProbe<'_>) -> Result<(), Ap
         .map_err(|_| ApplicationError::Unavailable)?;
     // Native-valid fixture đã hết hạn, không sửa identity timestamp của invitation đã phát hành.
     sqlx::query("INSERT INTO membership_admission_fences(workspace_id,email_digest,admission_generation) VALUES($1,$2,1) ON CONFLICT DO NOTHING").bind(context.workspace_id).bind(digest.as_slice()).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;
-    sqlx::query("INSERT INTO workspace_invitations(workspace_id,invitation_id,email_normalized,email_digest,token_digest,role,issued_by_user_id,issuer_grant_generation,issuer_authorization_version,admission_generation,issued_at,expires_at) VALUES($1,$2,$3,$4,$5,'USER',$6,$7,$8,1,statement_timestamp()-interval '25 hours',statement_timestamp()-interval '1 hour')").bind(context.workspace_id).bind(id).bind(&context.config.emails[10]).bind(digest.as_slice()).bind(token_digest.as_slice()).bind(context.config.user_ids[5]).bind(admission.grant_generation).bind(admission.membership_authorization_version).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;
+    sqlx::query("INSERT INTO workspace_invitations(workspace_id,invitation_id,email_normalized,email_digest,token_digest,role,issued_by_user_id,issuer_grant_generation,issuer_authorization_version,admission_generation,issued_at,expires_at) VALUES($1,$2,$3,$4,$5,'USER',$6,$7,$8,1,statement_timestamp()-interval '25 hours',statement_timestamp()-interval '1 hour')").bind(context.workspace_id).bind(id).bind(email).bind(digest.as_slice()).bind(token_digest.as_slice()).bind(context.config.user_ids[5]).bind(admission.grant_generation).bind(admission.membership_authorization_version).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;
     transaction
         .commit()
         .await
         .map_err(|_| ApplicationError::Unavailable)?;
+    Ok(id)
+}
+
+/**
+ * Kiểm deadline và CAS khi chưa materialize, đồng thời giữ từ chối theo scope.
+ * Input
+ * Param: context — current Admin và các principal của lượt probe.
+ * Output: clock-only expiry giữ revision1 đến lúc một revoke commit, rồi REVOKED revision2.
+ * # Errors
+ * Conflict khi sai trạng thái/version hoặc quyền, hoặc lỗi storage.
+ */
+async fn verify_scope_and_expiry(context: &InvitationProbe<'_>) -> Result<(), ApplicationError> {
+    let id = seed_clock_expired(context, &context.config.emails[10]).await?;
     let read = context
         .first
         .get_invitation(context.admin, context.workspace_id, id)
@@ -360,19 +539,6 @@ async fn verify_scope_and_expiry(context: &InvitationProbe<'_>) -> Result<(), Ap
     if read.status != InvitationStatus::Expired
         || read.metadata.expired_at.is_some()
         || read.metadata.revision != 1
-        || !matches!(
-            context
-                .first
-                .revoke_invitation(
-                    context.admin,
-                    context.workspace_id,
-                    id,
-                    1,
-                    context.config.run_id
-                )
-                .await,
-            Err(ApplicationError::InvitationUnavailable)
-        )
     {
         return Err(ApplicationError::Conflict);
     }
@@ -395,6 +561,37 @@ async fn verify_scope_and_expiry(context: &InvitationProbe<'_>) -> Result<(), Ap
             .iter()
             .any(|entry| entry.status != InvitationStatus::Expired)
     {
+        return Err(ApplicationError::Conflict);
+    }
+    // Cả hai caller gửi revision1 của cùng row đã vượt deadline, chỉ một CAS được commit.
+    let (first, second) = tokio::join!(
+        context.first.revoke_invitation(
+            context.admin,
+            context.workspace_id,
+            id,
+            1,
+            context.config.run_id,
+        ),
+        context.second.revoke_invitation(
+            context.admin,
+            context.workspace_id,
+            id,
+            1,
+            context.config.run_id,
+        ),
+    );
+    if !matches!(
+        (first, second),
+        (Ok(()), Err(ApplicationError::StaleRevision))
+            | (Err(ApplicationError::StaleRevision), Ok(()))
+    ) {
+        return Err(ApplicationError::Conflict);
+    }
+    let revoked = context
+        .first
+        .get_invitation(context.admin, context.workspace_id, id)
+        .await?;
+    if revoked.status != InvitationStatus::Revoked || revoked.metadata.revision != 2 {
         return Err(ApplicationError::Conflict);
     }
     let foreign = seed_session(
@@ -429,6 +626,61 @@ async fn verify_scope_and_expiry(context: &InvitationProbe<'_>) -> Result<(), Ap
             .await,
         Err(ApplicationError::Forbidden)
     ) {
+        return Err(ApplicationError::Conflict);
+    }
+    Ok(())
+}
+
+/**
+ * Kiểm tạo lời mời mới giải phóng slot pending đã quá hạn mà giữ lịch sử của lời mời cũ.
+ * Input
+ * Param: context — hai pool cùng workspace và current Admin của lượt probe.
+ * Output: row cũ EXPIRED với một lần tăng revision; row mới là PENDING duy nhất cho email.
+ * # Errors
+ * Conflict khi mất lịch sử, lọt hai row pending hoặc kết quả create thiếu token lần đầu.
+ */
+async fn verify_expired_slot_reissue(
+    context: &InvitationProbe<'_>,
+) -> Result<(), ApplicationError> {
+    let email = format!(
+        "expired-slot-{}@example.invalid",
+        context.config.run_id.simple()
+    );
+    let previous_id = seed_clock_expired(context, &email).await?;
+    let replacement = context
+        .second
+        .create_workspace_invitation(
+            context.admin,
+            context.workspace_id,
+            &email,
+            WorkspaceRole::User,
+            &request_key(),
+            context.config.run_id,
+        )
+        .await?;
+    let previous = context
+        .first
+        .get_invitation(context.admin, context.workspace_id, previous_id)
+        .await?;
+    let pending = context
+        .first
+        .list_invitations(context.admin, context.workspace_id, None, None, 100)
+        .await?;
+    let mut matching = pending
+        .entries
+        .iter()
+        .filter(|entry| entry.metadata.email_normalized == email);
+    let replacement_id = replacement.invitation.metadata.invitation_id;
+    if previous.status != InvitationStatus::Expired
+        || previous.metadata.expired_at.is_none()
+        || previous.metadata.revoked_at.is_some()
+        || previous.metadata.revision != 2
+        || replacement.token.is_none()
+        || replacement.invitation.status != InvitationStatus::Pending
+        || replacement_id == previous_id
+        || matching.next().map(|entry| entry.metadata.invitation_id) != Some(replacement_id)
+        || matching.next().is_some()
+    {
         return Err(ApplicationError::Conflict);
     }
     Ok(())

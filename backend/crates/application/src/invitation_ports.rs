@@ -1,13 +1,78 @@
 //! Port lời mời giữ receipt, grant và audit trong một unit of work; không lộ `SQLx`.
 
-use crate::{error::ApplicationError, ports::WorkspaceTransaction};
+use crate::{
+    error::ApplicationError,
+    ports::{IdentitySecurity, WorkspaceTransaction},
+};
 use chrono::{DateTime, Utc};
 use iot_domain::{
-    identity::SessionProof,
+    identity::{AccessFailure, SecretString, SessionProof},
     invitation::{InvitationIssuer, InvitationSnapshot},
+    invitation_management::InvitationMetadata,
 };
 use std::future::Future;
 use uuid::Uuid;
+
+/// Tách xung đột intent và lỗi precondition khỏi lỗi session hoặc hạ tầng.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InvitationMutationError {
+    Application(ApplicationError),
+    AuthContextMismatch,
+    IdempotencyConflict,
+    MissingRevision,
+    InvalidRevision,
+}
+
+impl From<ApplicationError> for InvitationMutationError {
+    /// Giữ lỗi application đã lọc để adapter áp mapping của route.
+    fn from(error: ApplicationError) -> Self {
+        Self::Application(error)
+    }
+}
+
+impl From<AccessFailure> for InvitationMutationError {
+    /// Giữ cùng phân loại quyền của session và workspace với các use case hiện có.
+    fn from(error: AccessFailure) -> Self {
+        match error {
+            AccessFailure::ContextMismatch => Self::AuthContextMismatch,
+            error => Self::Application(error.into()),
+        }
+    }
+}
+
+impl From<InvitationMutationError> for ApplicationError {
+    /// Giữ kết quả cũ cho caller nội bộ không sử dụng HTTP precondition.
+    fn from(error: InvitationMutationError) -> Self {
+        match error {
+            InvitationMutationError::Application(error) => error,
+            InvitationMutationError::AuthContextMismatch
+            | InvitationMutationError::IdempotencyConflict => Self::Conflict,
+            InvitationMutationError::MissingRevision | InvitationMutationError::InvalidRevision => {
+                Self::InvalidInput
+            }
+        }
+    }
+}
+
+/// Kết quả phân tích header chưa được gửi cho caller trước khi kiểm quyền và visibility.
+pub enum InvitationRevision {
+    Missing,
+    Invalid,
+    Supplied(i64),
+}
+
+/// Profile crypto riêng của 066 để giữ nguyên các caller 003 và phiên.
+pub trait WorkspaceInvitationSecurity: IdentitySecurity {
+    /**
+     * Cấp capability 066 bằng base64url không padding và băm 32 byte trước khi mã hóa.
+     * Output: chuỗi che Debug cùng SHA-256 digest cho transaction create.
+     * # Errors
+     * Unavailable nếu CSPRNG không cấp được entropy.
+     */
+    fn issue_workspace_invitation_token(
+        &self,
+    ) -> Result<(SecretString, [u8; 32]), ApplicationError>;
+}
 
 /// Namespace do use case quyết định theo route, không nhận tên bảng/route từ client.
 #[derive(Clone, Copy)]
@@ -74,12 +139,12 @@ pub trait InvitationTransaction: WorkspaceTransaction {
         key_digest: [u8; 32],
         result: &InvitationReceipt,
     ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
-    /// Đọc metadata đúng workspace/id cho replay create sau current Admin admission.
+    /// Đọc projection metadata đúng workspace/id sau current Admin admission hoặc insert.
     fn invitation_metadata(
         &mut self,
         workspace_id: Uuid,
         invitation_id: Uuid,
-    ) -> impl Future<Output = Result<InvitationSnapshot, ApplicationError>> + Send;
+    ) -> impl Future<Output = Result<InvitationMetadata, ApplicationError>> + Send;
     /// Khóa email fence, đánh dấu pending đã hết hạn, từ chối membership chưa REMOVED.
     fn prepare_invitation(
         &mut self,

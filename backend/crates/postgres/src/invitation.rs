@@ -1,6 +1,6 @@
 //! SQL lời mời: hint không cấp quyền; User fences được lấy trước parent workspace.
 
-use crate::{PgUnitOfWork, storage_error};
+use crate::{PgUnitOfWork, invitation_management::decode_invitation_metadata, storage_error};
 use chrono::{DateTime, Utc};
 use iot_application::{
     error::ApplicationError,
@@ -12,6 +12,7 @@ use iot_application::{
 use iot_domain::{
     identity::SessionProof,
     invitation::{InvitationIssuer, InvitationSnapshot},
+    invitation_management::InvitationMetadata,
     workspace::WorkspaceRole,
 };
 use sqlx::{Row, postgres::PgRow};
@@ -144,27 +145,27 @@ impl InvitationTransaction for PgUnitOfWork {
     }
 
     /**
-     * Đọc metadata replay sau current Admin admission bằng composite scope.
+     * Đọc projection create/replay bằng composite scope, loại digest và issuer snapshot tại SQL.
      * Input
      * Param: `workspace_id` — tenant đã kiểm quyền trong transaction.
-     * Param: `invitation_id` — identity receipt đã hoàn thành, không là quyền truy cập.
-     * Output: snapshot không raw token hoặc unavailable/storage error.
+     * Param: `invitation_id` — identity vừa tạo hoặc thuộc receipt đã hoàn thành.
+     * Output: metadata không token/digest hoặc unavailable/storage error.
      */
     async fn invitation_metadata(
         &mut self,
         workspace_id: Uuid,
         invitation_id: Uuid,
-    ) -> Result<InvitationSnapshot, ApplicationError> {
+    ) -> Result<InvitationMetadata, ApplicationError> {
         let row = sqlx::query(
-            "SELECT * FROM workspace_invitations WHERE workspace_id=$1 AND invitation_id=$2",
+            "SELECT workspace_id,invitation_id,email_normalized,role,issued_at,expires_at,used_at,revoked_at,expired_at,revision FROM workspace_invitations WHERE workspace_id=$1 AND invitation_id=$2",
         )
         .bind(workspace_id)
         .bind(invitation_id)
         .fetch_optional(&mut *self.transaction)
         .await
         .map_err(storage_error)?
-        .ok_or(ApplicationError::InvitationUnavailable)?;
-        snapshot(&row)
+        .ok_or(ApplicationError::Unavailable)?;
+        decode_invitation_metadata(&row)
     }
 
     /**
@@ -226,7 +227,16 @@ impl InvitationTransaction for PgUnitOfWork {
     ) -> Result<(), ApplicationError> {
         // Raw token không vào adapter; mọi giá trị đều bind, role encode từ enum hữu hạn.
         sqlx::query("INSERT INTO workspace_invitations(workspace_id,invitation_id,token_digest,email_normalized,email_digest,role,issued_by_user_id,issuer_grant_generation,issuer_authorization_version,admission_generation,issued_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
-            .bind(invitation.workspace_id).bind(invitation.invitation_id).bind(token_digest.as_slice()).bind(&invitation.email_normalized).bind(email_digest.as_slice()).bind(if invitation.role==WorkspaceRole::Admin {"ADMIN"} else {"USER"}).bind(invitation.issuer_user_id).bind(invitation.issuer_grant_generation).bind(invitation.issuer_authorization_version).bind(invitation.admission_generation).bind(invitation.issued_at).bind(invitation.expires_at).execute(&mut *self.transaction).await.map_err(storage_error)?;
+            .bind(invitation.workspace_id).bind(invitation.invitation_id).bind(token_digest.as_slice()).bind(&invitation.email_normalized).bind(email_digest.as_slice()).bind(if invitation.role==WorkspaceRole::Admin {"ADMIN"} else {"USER"}).bind(invitation.issuer_user_id).bind(invitation.issuer_grant_generation).bind(invitation.issuer_authorization_version).bind(invitation.admission_generation).bind(invitation.issued_at).bind(invitation.expires_at).execute(&mut *self.transaction).await.map_err(|error| {
+                // Partial unique vẫn bảo vệ nếu có writer không đi qua email fence của service.
+                if error.as_database_error().and_then(|database| database.constraint())
+                    == Some("uq_workspace_invitations_pending")
+                {
+                    ApplicationError::InvitationExists
+                } else {
+                    storage_error(error)
+                }
+            })?;
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 """Kiểm broker TLS và appender v1 bằng PostgreSQL disposable và chứng thư tổng hợp."""
 
 import hashlib
+import argparse
 import json
 import os
 from pathlib import Path
@@ -48,7 +49,7 @@ def digest():
         + b''.join(b''.join(map(length,[key,name,'TELEMETRY','READ','NUMBER'])) + tail for key,name in streams)).hexdigest()
 
 # Tạo DB riêng, áp bundle canonical, seed registry và luôn dọn container sở hữu.
-def main():
+def main(iid_file, reject_append):
     secret_env = os.environ.copy()
     secret_env['POSTGRES_PASSWORD'] = secrets.token_hex(32)
     child = run(['docker','run','--detach','--name',container,'--pull','never',
@@ -101,20 +102,22 @@ COMMIT;
 """,'fixture seed')
         incarnation, consumer = [str(uuid.uuid4()) for _ in range(2)]
         alias = ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(22))
-        native_smoke(child, workspace, device, credential, boot, version, alias, incarnation, consumer)
+        native_smoke(child, workspace, device, credential, boot, version, alias, incarnation, consumer,
+                     iid_file, reject_append)
     finally:
         run(['docker','rm','-f',child],stage='exact owned cleanup')
         assert not run(['docker','ps','-aq','--filter',f'id={child}'],stage='cleanup assertion')
         print('Verified cleanup for owned PostgreSQL container')
 
 # Các tham số chỉ định DB sở hữu, binding synthetic và boot đã pin trước khi chạy MQTT thật.
-def native_smoke(pg, workspace, device, credential, boot, version, alias, incarnation, consumer):
+def native_smoke(pg, workspace, device, credential, boot, version, alias, incarnation, consumer,
+                 iid_file, reject_append):
     sys.path.insert(0, str(root / 'ops' / 'messaging'))
     from run_device_acl_tls import DeviceTlsAclLab, generate_certificates
     from device_acl import DEFAULT_ACCESS
 
     instance = uuid.uuid4().hex[:12]
-    image = Path(sys.argv[1]).read_text(encoding='ascii').strip()
+    image = iid_file.read_text(encoding='ascii').strip()
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
         raise RuntimeError('invalid fixture image digest')
     server = 'journal-pg'
@@ -226,10 +229,33 @@ INSERT INTO public.ingress_issuer_bindings VALUES ('{workspace}','{device}',1,'{
                 time.sleep(.1)
             assert actual=='OPEN,INGRESS,CLOSE',actual
             print('NATIVE_FIXTURE_MTLS_OPEN_HELLO_CLOSE_PUBACK_PASS')
+            if reject_append:
+                # Chỉ chặn row INGRESS mới để OPEN/CLOSE vẫn đi qua routine thật.
+                # NOT VALID giữ HELLO đã commit làm đối chứng, không nới phép ghi mới.
+                sql("""
+ALTER TABLE public.ingress_journal ADD CONSTRAINT fixture_reject_ingress
+CHECK (record->>'type' <> 'INGRESS') NOT VALID;
+UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds'
+WHERE broker_slot='fixture-slot';
+""", 'inject owned append constraint')
+                refused = lab.client_result('mosquitto_pub', credential, password, '-i', alias, '-t',
+                    f'iot/v1/devices/{device}/hello', '-m', json.dumps(hello), '-d')
+                assert refused.returncode != 0 and b'sending PUBLISH' in refused.stdout
+                assert b'received PUBACK' not in refused.stdout
+                for _ in range(12):
+                    actual = sql("SELECT string_agg(record->>'type',',' ORDER BY sequence) "
+                        "FROM public.ingress_journal WHERE broker_slot='fixture-slot';",
+                        'append failure effects')
+                    if actual == 'OPEN,INGRESS,CLOSE,OPEN,CLOSE':
+                        break
+                    time.sleep(.1)
+                assert actual == 'OPEN,INGRESS,CLOSE,OPEN,CLOSE', actual
+                print('NATIVE_APPEND_REJECTED_AFTER_OPEN_NO_PUBACK_PASS')
+                return
             sql("UPDATE public.ingress_slots SET lease_until=clock_timestamp()-interval '1 second' WHERE broker_slot='fixture-slot';",
                 'expire owned broker slot')
             denied = lab.client_result('mosquitto_pub', credential, password, '-i', alias, '-t',
-                f'iot/v1/devices/{device}/hello', '-m', json.dumps(hello), '-W', '3', '-d')
+                f'iot/v1/devices/{device}/hello', '-m', json.dumps(hello), '-d')
             assert denied.returncode != 0 and b'received PUBACK' not in denied.stdout
             assert sql("SELECT count(*) FROM public.ingress_journal WHERE broker_slot='fixture-slot';",
                        'expired-slot no write') == '3'
@@ -242,6 +268,8 @@ INSERT INTO public.ingress_issuer_bindings VALUES ('{workspace}','{device}',1,'{
                 run(dock+['network','disconnect',net,pg],stage='detach owned PG')
             run(dock+['network','rm',net],stage='owned internal network cleanup')
 if __name__=='__main__':
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
-        raise SystemExit('Pass the IID receipt of the locally built ingress_journal_fixture.Dockerfile')
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('iid_file', type=Path)
+    parser.add_argument('--reject-append', action='store_true')
+    args = parser.parse_args()
+    main(args.iid_file, args.reject_append)

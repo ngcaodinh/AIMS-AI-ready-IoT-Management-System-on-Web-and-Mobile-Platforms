@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <libpq-fe.h>
 #include <mosquitto/broker.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,9 +41,59 @@ static int token(const char *text, const char *shape)
     return text && *text && strlen(text) == strspn(text, shape);
 }
 
-/* Param: db, query, argc, args — chỉ trả 1 nếu routine trả sequence và COMMIT được xác nhận. */
-static int commit_call(PGconn *db, const char *query, int argc, const char *const *args)
+/* Output: DB monotonic budget dùng cho một lần đợi COMMIT; không đi vào receivedAt. */
+static int64_t monotonic_ms(void)
 {
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value)) return -1;
+    return (int64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000;
+}
+
+/* Param: db, events, deadline — chờ đúng socket libpq trong ngân sách tuyệt đối của callback. */
+static int wait_commit_socket(PGconn *db, short events, int64_t deadline)
+{
+    int64_t now = monotonic_ms();
+    struct pollfd socket = { .fd = PQsocket(db), .events = events, .revents = 0 };
+    return socket.fd >= 0 && now >= 0 && deadline > now
+        && poll(&socket, 1, (int)(deadline - now)) == 1
+        && (socket.revents & events) && !(socket.revents & (POLLERR | POLLNVAL));
+}
+
+/* Param: db, deadline — đọc một kết quả COMMIT mà không đợi vô hạn khi peer im lặng. */
+static int wait_commit_result(PGconn *db, int64_t deadline)
+{
+    while (PQisBusy(db))
+        if (!wait_commit_socket(db, POLLIN, deadline) || !PQconsumeInput(db)) return 0;
+    return 1;
+}
+
+/* Param: db — chỉ chấp nhận COMMIT nếu nhận đủ command tag và kết thúc response. */
+static int confirmed_commit(PGconn *db)
+{
+    int64_t started = monotonic_ms();
+    if (started < 0 || PQsetnonblocking(db, 1) || !PQsendQuery(db, "COMMIT")) return 0;
+    int64_t deadline = started + 1500;
+    int flush;
+    while ((flush = PQflush(db)) == 1)
+        if (!wait_commit_socket(db, POLLOUT, deadline)) return 0;
+    if (flush || !wait_commit_result(db, deadline)) return 0;
+    PGresult *result = PQgetResult(db);
+    int committed = result && PQresultStatus(result) == PGRES_COMMAND_OK
+        && strcmp(PQcmdStatus(result), "COMMIT") == 0;
+    PQclear(result);
+    if (!committed || !wait_commit_result(db, deadline)) return 0;
+    result = PQgetResult(db);
+    if (result) {
+        PQclear(result);
+        return 0;
+    }
+    return PQsetnonblocking(db, 0) == 0;
+}
+
+/* Param: channel, query, argc, args — chỉ routine và COMMIT đã xác nhận mới cho callback thành công. */
+static int commit_call(PGconn **channel, const char *query, int argc, const char *const *args)
+{
+    PGconn *db = *channel;
     if (!db || PQstatus(db) != CONNECTION_OK) return 0;
     PGresult *result = PQexec(db, "BEGIN; SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='1200ms';");
     int begun = result && PQresultStatus(result) == PGRES_COMMAND_OK;
@@ -52,11 +103,15 @@ static int commit_call(PGconn *db, const char *query, int argc, const char *cons
     int appended = result && PQresultStatus(result) == PGRES_TUPLES_OK
         && PQntuples(result) == 1 && PQnfields(result) == 1 && !PQgetisnull(result, 0, 0);
     PQclear(result);
-    result = PQexec(db, appended ? "COMMIT" : "ROLLBACK");
-    int committed = appended && result && PQresultStatus(result) == PGRES_COMMAND_OK
-        && strcmp(PQcmdStatus(result), "COMMIT") == 0;
-    PQclear(result);
-    return committed;
+    if (!appended) {
+        PQclear(PQexec(db, "ROLLBACK"));
+        return 0;
+    }
+    if (confirmed_commit(db)) return 1;
+    /* Kết quả chưa rõ không được dùng lại connection hoặc tự chạy attempt khác. */
+    PQfinish(db);
+    *channel = NULL;
+    return 0;
 }
 
 /* Param: f, kind — chỉ control login của slot được so lại binding issuer và ghi OPEN/CLOSE. */
@@ -67,7 +122,7 @@ static int lifecycle(struct fixture *f, const char *kind)
     snprintf(revision, sizeof(revision), "%" PRIu64, ++f->revision);
     const char *args[] = {f->slot,f->term,f->incarnation,attempt,kind,revision,
         f->workspace,f->device,f->principal,f->generation,f->alias,f->connection};
-    return commit_call(f->control,
+    return commit_call(&f->control,
         "SELECT public.append_ingress_lifecycle_v1($1,$2::bigint,$3::uuid,$4::uuid,$5,$6::bigint,"
         "pg_catalog.jsonb_build_object('workspaceId',$7::text,'deviceId',$8::text,"
         "'credentialId',$9::text,'principal',$9::text,'credentialGeneration',$10::text,"
@@ -149,7 +204,7 @@ static int callback(int event, void *data, void *userdata)
         (strcmp(tail + 37, "hello") && strcmp(tail + 37, "heartbeat") && strcmp(tail + 37, "telemetry")))
         return MOSQ_ERR_UNKNOWN;
     const char *args[] = {f->slot, f->term, f->incarnation, f->body};
-    if (!save_attempt(f, m) || !commit_call(f->producer,
+    if (!save_attempt(f, m) || !commit_call(&f->producer,
         "SELECT public.append_ingress_v1($1,$2::bigint,$3::uuid,pg_catalog.convert_to($4,'UTF8'))",
         4, args)) {
         /* Chặn retry trong process sau kết quả bất định; không phát PUBACK hay STORED. */
@@ -239,8 +294,8 @@ int mosquitto_plugin_cleanup(void *userdata, struct mosquitto_opt *options, int 
     if (!f) return MOSQ_ERR_SUCCESS;
     for (size_t i = 0; i < sizeof(events)/sizeof(events[0]); i++)
         mosquitto_callback_unregister(f->plugin, events[i], callback, NULL);
-    PQfinish(f->control);
-    PQfinish(f->producer);
+    if (f->control) PQfinish(f->control);
+    if (f->producer) PQfinish(f->producer);
     free(f);
     return MOSQ_ERR_SUCCESS;
 }

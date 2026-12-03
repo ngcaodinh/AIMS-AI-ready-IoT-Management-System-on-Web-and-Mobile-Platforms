@@ -173,6 +173,17 @@ async fn patch_member_request(
  * Thiếu trả428; header lặp, sai pattern hoặc tràn miền trả400 FORMAT.
  */
 pub(super) fn member_if_match(headers: &HeaderMap) -> Result<i64, HttpError> {
+    revision_if_match(headers, false)
+}
+
+/**
+ * Đọc một ETag revision chuẩn để mọi CAS dùng cùng quy tắc parser.
+ * Input
+ * Param: headers — header mạng có thể thiếu, trùng hoặc sai định dạng.
+ * Param: allow_zero — cho phép revision ảo trước lần ghi đầu của preference workspace.
+ * Output: revision trong miền bigint; thiếu trả 428, lỗi định dạng trả 400.
+ */
+pub(super) fn revision_if_match(headers: &HeaderMap, allow_zero: bool) -> Result<i64, HttpError> {
     let value = security::single_header(headers, "if-match")?
         .ok_or_else(|| HttpError::code(428, "PRECONDITION_REQUIRED"))?;
     let revision = value
@@ -180,14 +191,13 @@ pub(super) fn member_if_match(headers: &HeaderMap) -> Result<i64, HttpError> {
         .and_then(|value| value.strip_suffix('"'))
         .filter(|value| {
             !value.is_empty()
-                && !value.starts_with('0')
+                && (!value.starts_with('0') || (allow_zero && *value == "0"))
                 && value.bytes().all(|byte| byte.is_ascii_digit())
         })
         .ok_or_else(|| HttpError::validation(400, "/headers/If-Match", "FORMAT"))?;
     revision
         .parse::<i64>()
         .ok()
-        .filter(|revision| *revision > 0)
         .ok_or_else(|| HttpError::validation(400, "/headers/If-Match", "FORMAT"))
 }
 

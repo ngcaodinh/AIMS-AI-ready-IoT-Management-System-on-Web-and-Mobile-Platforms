@@ -15,11 +15,13 @@ mod member_creation;
 mod member_creation_receipts;
 mod membership;
 mod membership_effects;
+mod notifications;
 mod observability;
 mod outbox;
 mod password_reset;
 mod preferences;
 mod provisioning;
+mod push_installations;
 mod realtime;
 mod session;
 mod subjects;
@@ -29,6 +31,7 @@ mod template_publish;
 mod template_values;
 mod template_version;
 mod workspace;
+mod workspace_reads;
 
 use iot_application::{
     auth_diagnostics::{AuthDiagnostics, AuthTimingOutcome, AuthTimingSpan},

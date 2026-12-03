@@ -1,0 +1,124 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AIMS Preferences API",
+    "version": "1.0.0",
+    "description": "FEAT-TN-041/048. Web dùng cookie cùng origin, context hợp lệ và CSRF cho PATCH. App dùng bearer. Chỉ full session của chính chủ. Mọi response có Cache-Control: no-store."
+  },
+  "security": [{"WebSession": []}, {"AppBearer": []}],
+  "paths": {
+    "/api/v1/me/preferences": {
+      "patch": {
+        "operationId": "patchProfilePreferences",
+        "description": "Profile toàn cục. Không yêu cầu workspace. No-op vẫn tăng revision. GET /api/v1/me trả UTC/1 cho account còn thiếu preference và không gắn ETag theo revision này. Sau mất response, đọc lại /me trước khi chủ động lưu lại.",
+        "parameters": [
+          {"$ref": "./auth.v1.json#/components/parameters/AuthContext"},
+          {"$ref": "./auth.v1.json#/components/parameters/CsrfToken"},
+          {"name": "If-Match", "in": "header", "required": true, "schema": {"type":"string","pattern":"^\"[1-9][0-9]*\"$"}, "description": "Một revision dương kiểu bigint trong dấu ngoặc kép, lấy từ preferencesRevision."}
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ProfilePatch"}}}},
+        "responses": {
+          "200": {
+            "description": "Projection đã commit và ETag chỉ áp cho projection này.",
+            "headers": {"Cache-Control":{"$ref":"#/components/headers/NoStore"},"ETag":{"schema":{"type":"string","pattern":"^\"[1-9][0-9]*\"$"}}},
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/ProfilePreference"}}}
+          },
+          "400": {"$ref":"./auth.v1.json#/components/responses/ValidationError"},
+          "401": {"$ref":"./auth.v1.json#/components/responses/SessionInvalid"},
+          "403": {"$ref":"./auth.v1.json#/components/responses/AccessDenied"},
+          "409": {"$ref":"./auth.v1.json#/components/responses/AuthContextMismatch"},
+          "412": {"$ref":"#/components/responses/StalePreference"},
+          "413": {"$ref":"./auth.v1.json#/components/responses/ValidationError"},
+          "415": {"$ref":"./auth.v1.json#/components/responses/ValidationError"},
+          "422": {"$ref":"#/components/responses/InvalidPreference"},
+          "428": {"$ref":"#/components/responses/MissingRevision"},
+          "503": {"$ref":"#/components/responses/PreferenceUnavailable"}
+        }
+      }
+    },
+    "/api/v1/me/workspace-notification-preferences": {
+      "parameters": [
+        {"$ref":"./auth.v1.json#/components/parameters/AuthContext"},
+        {"name":"X-Workspace-Id","in":"header","required":true,"schema":{"type":"string","format":"uuid"},"description":"Selector cho workspace ACTIVE và membership ACTIVE của chính chủ."}
+      ],
+      "get": {
+        "operationId":"getWorkspacePushPreference",
+        "description":"Hàng vắng trả mặc định false/INFO/revision 0/effectiveAt null, không tạo hàng. Preference độc lập với quyền Android và trạng thái đọc inbox.",
+        "responses": {
+          "200":{"$ref":"#/components/responses/WorkspacePreference"},
+          "400":{"$ref":"#/components/responses/InvalidWorkspaceRequest"},
+          "401":{"$ref":"./auth.v1.json#/components/responses/SessionInvalid"},
+          "403":{"$ref":"./auth.v1.json#/components/responses/AccessDenied"},
+          "404":{"$ref":"./auth.v1.json#/components/responses/ResourceNotFound"},
+          "409":{"$ref":"./auth.v1.json#/components/responses/AuthContextMismatch"},
+          "503":{"$ref":"#/components/responses/PreferenceUnavailable"}
+        }
+      },
+      "patch": {
+        "operationId":"patchWorkspacePushPreference",
+        "description":"Chỉ đổi cài đặt nhận push của chính chủ trong workspace đã chọn. CAS 0 tạo revision 1. Ghi hợp lệ luôn tăng revision và ghi effectiveAt từ DB, kể cả no-op. Inbox, Event ACK và quyền OS độc lập.",
+        "parameters":[
+          {"$ref":"./auth.v1.json#/components/parameters/CsrfToken"},
+          {"name":"If-Match","in":"header","required":true,"schema":{"type":"string","pattern":"^\"(0|[1-9][0-9]*)\"$"},"description":"Một revision bigint không âm trong dấu ngoặc kép."}
+        ],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/WorkspacePatch"}}}},
+        "responses":{
+          "200":{"$ref":"#/components/responses/WorkspacePreference"},
+          "400":{"$ref":"#/components/responses/InvalidWorkspaceRequest"},
+          "401":{"$ref":"./auth.v1.json#/components/responses/SessionInvalid"},
+          "403":{"$ref":"./auth.v1.json#/components/responses/AccessDenied"},
+          "404":{"$ref":"./auth.v1.json#/components/responses/ResourceNotFound"},
+          "409":{"$ref":"./auth.v1.json#/components/responses/AuthContextMismatch"},
+          "412":{"$ref":"#/components/responses/StalePreference"},
+          "413":{"$ref":"./auth.v1.json#/components/responses/ValidationError"},
+          "415":{"$ref":"./auth.v1.json#/components/responses/ValidationError"},
+          "422":{"$ref":"#/components/responses/InvalidPreference"},
+          "428":{"$ref":"#/components/responses/MissingRevision"},
+          "503":{"$ref":"#/components/responses/PreferenceUnavailable"}
+        }
+      }
+    }
+  },
+  "components":{
+    "securitySchemes":{
+      "WebSession":{"$ref":"./auth.v1.json#/components/securitySchemes/WebSession"},
+      "AppBearer":{"$ref":"./auth.v1.json#/components/securitySchemes/AppBearer"}
+    },
+    "headers":{"NoStore":{"schema":{"type":"string","const":"no-store"}}},
+    "responses":{
+      "WorkspacePreference":{"description":"Projection preference chính chủ của workspace đã xác thực.","headers":{"Cache-Control":{"$ref":"#/components/headers/NoStore"}},"content":{"application/json":{"schema":{"$ref":"#/components/schemas/WorkspacePreference"}}}},
+      "InvalidWorkspaceRequest":{"description":"WORKSPACE_REQUIRED khi thiếu selector, VALIDATION_ERROR cho selector, precondition hoặc JSON sai định dạng.","headers":{"Cache-Control":{"$ref":"#/components/headers/NoStore"}},"content":{"application/json":{"schema":{"$ref":"#/components/schemas/PreferenceError"}}}},
+      "InvalidPreference":{"description":"VALIDATION_ERROR cho schema sai, TIMEZONE_INVALID cho tên múi giờ ngoài catalog hoặc không có trên engine.","headers":{"Cache-Control":{"$ref":"#/components/headers/NoStore"}},"content":{"application/json":{"schema":{"$ref":"#/components/schemas/PreferenceError"}}}},
+      "MissingRevision":{"description":"PRECONDITION_REQUIRED khi thiếu If-Match.","headers":{"Cache-Control":{"$ref":"#/components/headers/NoStore"}},"content":{"application/json":{"schema":{"$ref":"#/components/schemas/PreferenceError"}}}},
+      "StalePreference":{"description":"VERSION_CONFLICT; details chỉ có currentRevision của resource đã xác thực.","headers":{"Cache-Control":{"$ref":"#/components/headers/NoStore"}},"content":{"application/json":{"schema":{"$ref":"#/components/schemas/PreferenceConflict"}}}},
+      "PreferenceUnavailable":{"description":"AUDIT_UNAVAILABLE khi không ghi được audit bắt buộc, CAS rollback. SERVICE_UNAVAILABLE cho lỗi storage hoặc commit chưa rõ.","headers":{"Cache-Control":{"$ref":"#/components/headers/NoStore"}},"content":{"application/json":{"schema":{"$ref":"#/components/schemas/PreferenceError"}}}}
+    },
+    "schemas":{
+      "DisplayTimezone":{"type":"string","description":"Tên phân biệt hoa thường từ IANA 2025b zone1970.tab hoặc UTC, còn phải có trên engine. Asia/Saigon lưu thành Asia/Ho_Chi_Minh; Etc/UTC, Etc/GMT, Etc/GMT0, Etc/GMT+0, Etc/GMT-0, GMT, GMT0, GMT+0 và GMT-0 lưu thành UTC. Từ chối alias khác, offset và khoảng trắng. Catalog: backend/crates/domain/src/display-timezones-2025b.txt."},
+      "ProfilePatch":{"type":"object","additionalProperties":false,"required":["displayTimezone"],"properties":{"displayTimezone":{"$ref":"#/components/schemas/DisplayTimezone"}}},
+      "ProfilePreference":{"type":"object","additionalProperties":false,"required":["displayTimezone","preferencesRevision"],"properties":{"displayTimezone":{"type":"string"},"preferencesRevision":{"type":"integer","format":"int64","minimum":1}}},
+      "Severity":{"type":"string","enum":["INFO","WARNING","CRITICAL"]},
+      "WorkspacePatch":{"type":"object","additionalProperties":false,"minProperties":1,"properties":{"pushEnabled":{"type":"boolean"},"minSeverity":{"$ref":"#/components/schemas/Severity"}}},
+      "WorkspacePreference":{
+        "type":"object","additionalProperties":false,"required":["workspaceId","pushEnabled","minSeverity","revision","effectiveAt"],
+        "properties":{
+          "workspaceId":{"type":"string","format":"uuid"},
+          "pushEnabled":{"type":"boolean"},
+          "minSeverity":{"$ref":"#/components/schemas/Severity"},
+          "revision":{"type":"integer","format":"int64","minimum":0},
+          "effectiveAt":{"type":["string","null"],"format":"date-time"}
+        },
+        "if":{"properties":{"revision":{"const":0}}},
+        "then":{"properties":{"effectiveAt":{"type":"null"},"pushEnabled":{"const":false},"minSeverity":{"const":"INFO"}}},
+        "else":{"properties":{"effectiveAt":{"type":"string","pattern":"Z$"}}}
+      },
+      "PreferenceError":{"type":"object","required":["error"],"properties":{"error":{"type":"object","required":["code","message","details","correlationId"],"properties":{"code":{"type":"string"},"message":{"type":"string"},"details":{"type":"object"},"correlationId":{"type":"string","format":"uuid"}}}}},
+      "PreferenceConflict":{
+        "allOf":[
+          {"$ref":"#/components/schemas/PreferenceError"},
+          {"properties":{"error":{"properties":{"code":{"const":"VERSION_CONFLICT"},"details":{"type":"object","required":["currentRevision"],"additionalProperties":false,"properties":{"currentRevision":{"type":"integer","format":"int64","minimum":0}}}}}}}
+        ]
+      }
+    }
+  }
+}

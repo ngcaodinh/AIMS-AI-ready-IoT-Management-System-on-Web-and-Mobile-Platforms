@@ -267,6 +267,219 @@ async fn csrf_token(router: &Router, actor: &Actor) -> String {
         .to_owned()
 }
 
+/**
+ * Gọi route preference với Web context và ghi nhận header chỉ phục vụ kiểm thử CAS.
+ * Input: router, actor của fixture, CSRF hiện tại, scope/revision và JSON PATCH nếu ghi.
+ * Output: status, ETag và body đã parse; mọi response phải có no-store.
+ */
+async fn preference_request(
+    router: &Router,
+    actor: &Actor,
+    csrf: &str,
+    workspace: Option<Uuid>,
+    patch: Option<(Option<&str>, Value)>,
+) -> (StatusCode, Option<String>, Value) {
+    let path = if workspace.is_some() {
+        "/api/v1/me/workspace-notification-preferences"
+    } else if patch.is_some() {
+        "/api/v1/me/preferences"
+    } else {
+        "/api/v1/me"
+    };
+    let mut request = Request::builder()
+        .uri(path)
+        .header("cookie", format!("iot_session={}", actor.token.expose()))
+        .header("x-auth-context-id", actor.auth_context_id.to_string());
+    if let Some(workspace_id) = workspace {
+        request = request.header("x-workspace-id", workspace_id.to_string());
+    }
+    let body = if let Some((revision, body)) = patch {
+        request = request
+            .method("PATCH")
+            .header("origin", "https://workspace.example.invalid")
+            .header("x-csrf-token", csrf)
+            .header("content-type", "application/json");
+        if let Some(value) = revision {
+            request = request.header("if-match", value);
+        }
+        Body::from(body.to_string())
+    } else {
+        Body::empty()
+    };
+    let response = router
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let status = response.status();
+    let etag = response
+        .headers()
+        .get("etag")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+    (status, etag, serde_json::from_slice(&bytes).unwrap())
+}
+
+/**
+ * Chứng minh CAS/revision 0, không rò tenant, audit rollback và alias trên cùng HTTP fixture.
+ * Input: router và các actor synthetic; custodian chỉ thay ACL/hàng fixture để fault injection.
+ */
+async fn verify_preferences(
+    router: &Router,
+    custodian: &PgPool,
+    fixtures: &Fixtures,
+    workspace_b: Uuid,
+    csrf: &str,
+) {
+    let actor = &fixtures.actor_a;
+    let zone = json!({"displayTimezone":"Asia/Saigon"});
+    let workspace_a = fixtures.user_workspace_id;
+    let initial = preference_request(router, actor, csrf, None, None).await;
+    assert_eq!(initial.1, None);
+    assert_eq!(initial.2["preferencesRevision"], 1);
+    for (revision, body, expected) in [
+        (None, zone.clone(), StatusCode::PRECONDITION_REQUIRED),
+        (Some("1"), zone.clone(), StatusCode::BAD_REQUEST),
+        (
+            Some("\"1\""),
+            json!({"displayTimezone":"Etc/GMT+7"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Some("\"1\""),
+            json!({"displayTimezone":"UTC","userId":fixtures.actor_b.user_id}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let result = preference_request(router, actor, csrf, None, Some((revision, body))).await;
+        assert_eq!(result.0, expected);
+    }
+    let (first, second) = tokio::join!(
+        preference_request(
+            router,
+            actor,
+            csrf,
+            None,
+            Some((Some("\"1\""), zone.clone()))
+        ),
+        preference_request(router, actor, csrf, None, Some((Some("\"1\""), zone))),
+    );
+    let (winner, loser) = if first.0 == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(winner.1.as_deref(), Some("\"2\""));
+    assert_eq!(
+        winner.2,
+        json!({"displayTimezone":"Asia/Ho_Chi_Minh","preferencesRevision":2})
+    );
+    assert_eq!(loser.0, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(loser.2["error"]["details"], json!({"currentRevision":2}));
+
+    // Xóa chỉ hàng cài đặt synthetic để kiểm revision ảo/vắng; B vẫn giữ hàng hiện hành.
+    sqlx::query(
+        "DELETE FROM workspace_notification_preferences WHERE workspace_id=$1 AND user_id=$2",
+    )
+    .bind(workspace_a)
+    .bind(actor.user_id)
+    .execute(custodian)
+    .await
+    .unwrap();
+    let scoped_a = Some(workspace_a);
+    let scoped_b = Some(workspace_b);
+    let before_b = preference_request(router, actor, csrf, scoped_b, None)
+        .await
+        .2;
+    assert_eq!(
+        preference_request(router, actor, csrf, scoped_a, None)
+            .await
+            .2,
+        json!({"workspaceId":workspace_a,"revision":0,"pushEnabled":false,"minSeverity":"INFO","effectiveAt":null})
+    );
+    assert_eq!(
+        preference_request(router, &fixtures.actor_c, "", scoped_b, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let update = json!({"pushEnabled":true});
+    let (first, second) = tokio::join!(
+        preference_request(
+            router,
+            actor,
+            csrf,
+            scoped_a,
+            Some((Some("\"0\""), update.clone()))
+        ),
+        preference_request(
+            router,
+            actor,
+            csrf,
+            scoped_a,
+            Some((Some("\"0\""), update.clone()))
+        ),
+    );
+    let (winner, loser) = if first.0 == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(winner.2["revision"], 1);
+    assert!(winner.2["effectiveAt"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(loser.2["error"]["details"]["currentRevision"], 1);
+    let noop =
+        preference_request(router, actor, csrf, scoped_a, Some((Some("\"1\""), update))).await;
+    assert_eq!(noop.2["revision"], 2);
+    assert_eq!(
+        preference_request(router, actor, csrf, scoped_b, None)
+            .await
+            .2,
+        before_b
+    );
+
+    // Thu hồi một cột audit của role fixture rồi khôi phục trước khi assert các kết quả HTTP.
+    sqlx::query("REVOKE INSERT(audit_event_id) ON public.audit_events FROM iot_repository_probe")
+        .execute(custodian)
+        .await
+        .unwrap();
+    let failed = preference_request(
+        router,
+        actor,
+        csrf,
+        scoped_a,
+        Some((Some("\"2\""), json!({"minSeverity":"CRITICAL"}))),
+    )
+    .await;
+    let failed_profile = preference_request(
+        router,
+        actor,
+        csrf,
+        None,
+        Some((Some("\"2\""), json!({"displayTimezone":"UTC"}))),
+    )
+    .await;
+    sqlx::query("GRANT INSERT(audit_event_id) ON public.audit_events TO iot_repository_probe")
+        .execute(custodian)
+        .await
+        .unwrap();
+    for failure in [failed, failed_profile] {
+        assert_eq!(failure.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failure.2["error"]["code"], "AUDIT_UNAVAILABLE");
+    }
+    assert_eq!(
+        preference_request(router, actor, csrf, scoped_a, None)
+            .await
+            .2,
+        noop.2
+    );
+    assert_eq!(
+        preference_request(router, actor, csrf, None, None).await.2["preferencesRevision"],
+        2
+    );
+}
+
 /// Gọi POST thật không có X-Workspace-Id và parse envelope JSON provider.
 async fn create(
     router: &Router,
@@ -1036,4 +1249,369 @@ async fn provider_creates_workspace_atomically_at_creator_quota_boundary() {
         owned_counts(&observer, fixtures.actor_a.user_id).await,
         before_lost_read
     );
+}
+
+/// Chạy acceptance HTTP/DB của Batch 3 độc lập với quota/replay 065 trong PostgreSQL fixture sở hữu riêng.
+#[tokio::test]
+#[ignore = "requires a granted disposable profile and private role credentials on stdin"]
+async fn provider_batch3_preferences_compare_and_swap() {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input).unwrap();
+    let config: TestConfig = serde_json::from_str(&input).unwrap();
+    assert_eq!(config.custodian_username, "iot_migrator");
+    let runtime = connect_local_probe(
+        config.database_port,
+        "iot_repository_probe",
+        &config.runtime_password,
+    )
+    .await
+    .unwrap();
+    let custodian = connect_pool(
+        config.database_port,
+        &config.custodian_username,
+        &config.custodian_password,
+        1,
+    )
+    .await;
+    assert_pool_identity(&runtime, "iot_repository_probe").await;
+    assert_pool_identity(&custodian, &config.custodian_username).await;
+    let key = [41; 32];
+    let identity = IdentityService::new(
+        PgIdentityStore::new(runtime.clone()),
+        CryptoService::new(PasswordService::default(), key)
+            .await
+            .unwrap(),
+    );
+    let fixtures = seed(&custodian, &identity).await;
+    // Một workspace khác của cùng actor có hàng preference hiện hữu để so hiệu ứng trước/sau.
+    let workspace_b = sqlx::query_scalar("SELECT workspace_id FROM workspaces WHERE created_by_user_id=$1 AND status='ACTIVE' LIMIT 1")
+        .bind(fixtures.actor_a.user_id).fetch_one(&custodian).await.unwrap();
+    // Khóa test chỉ sinh trong RAM. Không cấu hình HTTP sender hoặc provider thật.
+    use rand::{RngCore, rngs::OsRng};
+    let mut keys = [[0; 32]; 3];
+    for key in &mut keys {
+        OsRng.fill_bytes(key);
+    }
+    let vault = iot_platform_backend::adapters::push_vault::PushVault::new(
+        &keys[0],
+        &keys[1],
+        &keys[2],
+        "batch3-fixture-v1".into(),
+        "owned-pg-fixture".into(),
+    )
+    .unwrap();
+    let state = HttpState::new(runtime, key, "https://workspace.example.invalid")
+        .await
+        .unwrap()
+        .with_push_vault(vault)
+        .with_verified_audit_projection();
+    let router = auth_router(state);
+    let csrf = csrf_token(&router, &fixtures.actor_a).await;
+    verify_preferences(&router, &custodian, &fixtures, workspace_b, &csrf).await;
+    verify_batch3_reads(&router, &custodian, &fixtures, workspace_b).await;
+    verify_installation(&router, &custodian, &fixtures.actor_b).await;
+}
+
+/// Kiểm registration first-create, replay, generation guard và DELETE với Android bearer thật của fixture.
+async fn verify_installation(router: &Router, owner: &PgPool, actor: &Actor) {
+    let client_id = Uuid::new_v4();
+    let synthetic = generate_token();
+    let body = json!({"installationId":client_id,"platform":"ANDROID","appVersion":"1.0.0",
+        "permissionStatus":"GRANTED","token":synthetic.expose(),"installationSequence":1});
+    let path = "/api/v1/me/push-installations";
+    let created = installation_request(router, actor, "POST", path, None, Some(&body)).await;
+    assert_eq!(created.0, StatusCode::CREATED);
+    let id = created.1["id"].as_str().unwrap();
+    assert_ne!(id, client_id.to_string());
+    let possession = created.1["installationProof"].as_str().unwrap();
+    assert_eq!(possession.len(), 43);
+    assert!(created.1.get("token").is_none());
+    assert_eq!(
+        installation_request(router, actor, "POST", path, None, Some(&body))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let replay =
+        installation_request(router, actor, "POST", path, Some(possession), Some(&body)).await;
+    assert_eq!(replay.0, StatusCode::OK);
+    assert!(replay.1.get("installationProof").is_none());
+    let id_path = format!("{path}/{id}");
+    let patch = json!({"installationSequence":2,"permissionStatus":"DENIED"});
+    let disabled = installation_request(
+        router,
+        actor,
+        "PATCH",
+        &id_path,
+        Some(possession),
+        Some(&patch),
+    )
+    .await;
+    assert_eq!(disabled.0, StatusCode::OK);
+    assert_eq!(disabled.1["permissionStatus"], "DENIED");
+    assert_eq!(disabled.1["enabled"], false);
+    assert_eq!(
+        installation_request(router, actor, "POST", path, Some(possession), Some(&body))
+            .await
+            .1["error"]["code"],
+        "PUSH_INSTALLATION_STALE_UPDATE"
+    );
+    let conflicting = json!({"installationSequence":2,"permissionStatus":"GRANTED"});
+    assert_eq!(
+        installation_request(
+            router,
+            actor,
+            "PATCH",
+            &id_path,
+            Some(possession),
+            Some(&conflicting)
+        )
+        .await
+        .1["error"]["code"],
+        "PUSH_INSTALLATION_SEQUENCE_CONFLICT"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            installation_request(router, actor, "DELETE", &id_path, None, None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let replay = installation_request(
+        router,
+        actor,
+        "PATCH",
+        &id_path,
+        Some(possession),
+        Some(&patch),
+    )
+    .await;
+    assert_eq!(replay.1["enabled"], false);
+    // Kiểm token đã được bảo vệ bằng key version fixture, không đọc hoặc in ciphertext/digest.
+    let sealed: bool = sqlx::query_scalar("SELECT token_ciphertext IS NOT NULL AND token_digest IS NOT NULL AND
+          encryption_key_reference='batch3-fixture-v1' AND registration_disabled AND binding_generation=2
+          FROM push_installations WHERE client_installation_id=$1")
+        .bind(client_id).fetch_one(owner).await.unwrap();
+    assert!(sealed);
+}
+
+/// Gọi API installation bằng bearer, giữ capability trong memory của fixture và đọc response đã lọc.
+async fn installation_request(
+    router: &Router,
+    actor: &Actor,
+    verb: &str,
+    path: &str,
+    proof: Option<&str>,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(verb)
+        .uri(path)
+        .header("authorization", format!("Bearer {}", actor.token.expose()));
+    if let Some(proof) = proof {
+        request = request.header("x-installation-proof", proof);
+    }
+    let body = if let Some(value) = body {
+        request = request.header("content-type", "application/json");
+        Body::from(value.to_string())
+    } else {
+        Body::empty()
+    };
+    let response = router
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    assert_eq!(parts.headers["cache-control"], "no-store");
+    let bytes = to_bytes(body, 65_536).await.unwrap();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (parts.status, value)
+}
+
+/**
+ * Gọi read model bằng cookie hiện hành, giữ header để kiểm coverage audit và cache boundary.
+ * Input: router/actor fixture cùng workspace và path; Output: status, header, JSON đã xác thực.
+ */
+async fn scoped_get(
+    router: &Router,
+    actor: &Actor,
+    workspace_id: Uuid,
+    path: &str,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header("cookie", format!("iot_session={}", actor.token.expose()))
+                .header("x-auth-context-id", actor.auth_context_id.to_string())
+                .header("x-workspace-id", workspace_id.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (head, body) = response.into_parts();
+    assert_eq!(head.headers["cache-control"], "no-store");
+    let value = serde_json::from_slice(&to_bytes(body, 65_536).await.unwrap()).unwrap();
+    (head.status, head.headers, value)
+}
+
+/// Kiểm provenance, scope, cursor/replay và redaction trên data thật trong owned PostgreSQL, không chạy producer.
+async fn verify_batch3_reads(
+    router: &Router,
+    owner: &PgPool,
+    fixtures: &Fixtures,
+    other_workspace: Uuid,
+) {
+    let workspace = fixtures.user_workspace_id;
+    let user = &fixtures.actor_a;
+    let admin = &fixtures.actor_c;
+    let rule_id = Uuid::new_v4();
+    let event_id = Uuid::new_v4();
+    let notification_id = Uuid::new_v4();
+    let delivery_id = Uuid::new_v4();
+    let installation_id = Uuid::new_v4();
+    // Seed hai Event hợp lệ của rule owner, hai mục inbox chính chủ và delivery có metadata duyệt.
+    sqlx::query("INSERT INTO rules(workspace_id,rule_id,owner_user_id,name) VALUES($1,$2,$3,'Fixture rule')")
+        .bind(workspace).bind(rule_id).bind(user.user_id).execute(owner).await.unwrap();
+    for (event, notification) in [
+        (event_id, notification_id),
+        (Uuid::new_v4(), Uuid::new_v4()),
+    ] {
+        sqlx::query("INSERT INTO events(workspace_id,event_id,source_kind,source_rule_id,episode_key,severity,
+              title,safe_message,created_at,wire_event_type,wire_payload_digest,wire_updated_at)
+              VALUES($1,$2,'RULE',$3,$4,'WARNING','Fixture title','Fixture message',clock_timestamp(),
+                     'RULE_NOTIFICATION',decode(repeat('ab',32),'hex'),clock_timestamp())")
+            .bind(workspace).bind(event).bind(rule_id).bind(format!("fixture:{event}")).execute(owner).await.unwrap();
+        sqlx::query("INSERT INTO notifications(workspace_id,notification_id,recipient_user_id,kind,event_id,target_type,created_at)
+              VALUES($1,$2,$3,'EVENT',$4,'EVENT',clock_timestamp())")
+            .bind(workspace).bind(notification).bind(user.user_id).bind(event).execute(owner).await.unwrap();
+    }
+    sqlx::query("INSERT INTO push_installations(installation_id,installation_proof_digest,platform,permission_state,
+          active_user_id,active_session_id,binding_generation)
+          SELECT $1,decode(repeat('ab',32),'hex'),'ANDROID','DENIED',user_id,session_id,1 FROM sessions WHERE user_id=$2")
+        .bind(installation_id).bind(user.user_id).execute(owner).await.unwrap();
+    sqlx::query("INSERT INTO push_deliveries(workspace_id,push_delivery_id,notification_id,installation_id,recipient_user_id,
+          binding_generation,created_at,expires_at,diagnostic_revision,diagnostic_updated_at)
+          SELECT workspace_id,$3,notification_id,$4,recipient_user_id,1,created_at,created_at+interval '1 hour',1,created_at
+          FROM notifications WHERE workspace_id=$1 AND notification_id=$2")
+        .bind(workspace).bind(notification_id).bind(delivery_id).bind(installation_id).execute(owner).await.unwrap();
+
+    let inbox = scoped_get(router, user, workspace, "/api/v1/notifications?limit=1").await;
+    assert_eq!(inbox.0, StatusCode::OK);
+    let cursor = inbox.2["nextCursor"].as_str().unwrap();
+    assert_eq!(inbox.2["items"].as_array().unwrap().len(), 1);
+    let next = scoped_get(
+        router,
+        user,
+        workspace,
+        &format!("/api/v1/notifications?limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(next.0, StatusCode::OK);
+    assert_ne!(
+        next.2["items"][0]["notificationId"],
+        inbox.2["items"][0]["notificationId"]
+    );
+    assert_eq!(
+        scoped_get(
+            router,
+            user,
+            other_workspace,
+            &format!("/api/v1/notifications?limit=1&cursor={cursor}")
+        )
+        .await
+        .2["error"]["code"],
+        "CURSOR_INVALID"
+    );
+    assert!(
+        scoped_get(router, admin, workspace, "/api/v1/notifications")
+            .await
+            .2["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let detail_path = format!("/api/v1/notifications/{notification_id}");
+    assert_eq!(
+        scoped_get(router, admin, workspace, &detail_path).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        scoped_get(router, user, workspace, &detail_path).await.2["readAt"],
+        Value::Null
+    );
+    assert_eq!(
+        scoped_get(router, user, workspace, "/api/v1/events")
+            .await
+            .2["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        scoped_get(router, admin, workspace, "/api/v1/events")
+            .await
+            .2["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let event_path = format!("/api/v1/events/{event_id}");
+    assert_eq!(
+        scoped_get(router, user, workspace, &event_path).await.2["state"],
+        "OPEN"
+    );
+    assert_eq!(
+        scoped_get(router, admin, workspace, &event_path).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    assert_eq!(
+        scoped_get(router, user, workspace, "/api/v1/push-deliveries")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let diagnostics = scoped_get(
+        router,
+        admin,
+        workspace,
+        "/api/v1/push-deliveries?status=PENDING",
+    )
+    .await;
+    assert_eq!(diagnostics.0, StatusCode::OK);
+    let delivery = &diagnostics.2["items"][0];
+    assert_eq!(delivery["deliveryId"], delivery_id.to_string());
+    assert_eq!(delivery["attempts"], json!([]));
+    for private in [
+        "recipientId",
+        "notificationId",
+        "installationId",
+        "token",
+        "sessionId",
+        "providerMessageId",
+    ] {
+        assert!(delivery.get(private).is_none());
+    }
+    assert_eq!(
+        scoped_get(router, user, workspace, "/api/v1/audit-logs")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let audit = scoped_get(router, admin, workspace, "/api/v1/audit-logs").await;
+    assert_eq!(audit.0, StatusCode::OK);
+    assert_eq!(audit.1["x-audit-coverage"], "verified-batch3-http-v1");
+    assert_eq!(audit.2["items"].as_array().unwrap().len(), 2);
+    assert!(audit.2["items"].as_array().unwrap().iter().all(|row| {
+        row["action"] == "WORKSPACE_PUSH_PREFERENCE_CHANGED" && row.get("redactedDiff").is_none()
+    }));
 }

@@ -22,15 +22,31 @@ BEGIN
    RAISE EXCEPTION 'Inspection reader can execute the private template guard';
  END IF;
 END $$;
-DO $$ DECLARE relation_row record; safe_columns text; BEGIN
+DO $$ DECLARE relation_row record; safe_columns text; protected_columns text; BEGIN
  FOR relation_row IN SELECT namespace.nspname AS schema_name,relation.relname AS relation_name
    FROM pg_class relation JOIN pg_namespace namespace ON namespace.oid=relation.relnamespace
    WHERE namespace.nspname IN ('public','migration_control') AND relation.relkind IN ('r','p','v')
    ORDER BY namespace.nspname,relation.relname LOOP
+  -- REVOKE theo bảng không gỡ grant cấp cột còn sót từ snapshot hoặc lần chạy trước.
+  SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) INTO protected_columns
+  FROM information_schema.columns
+  WHERE table_schema=relation_row.schema_name AND table_name=relation_row.relation_name
+    AND relation_row.schema_name='public'
+    AND (relation_row.relation_name='command_final_attempts'
+      OR (relation_row.relation_name='command_resolutions' AND column_name='resolution_reason'));
+  IF protected_columns IS NOT NULL THEN
+   EXECUTE format('REVOKE SELECT (%s) ON TABLE %I.%I FROM iot_dbeaver_reader',
+       protected_columns,relation_row.schema_name,relation_row.relation_name);
+  END IF;
   SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) INTO safe_columns
   FROM information_schema.columns
   WHERE table_schema=relation_row.schema_name AND table_name=relation_row.relation_name
-    AND column_name !~ '(password|verifier|token_digest|ticket_digest|proof_digest|ciphertext|raw_body|sanitized_result)';
+    AND column_name !~ '(password|verifier|token_digest|ticket_digest|proof_digest|ciphertext|raw_body|sanitized_result)'
+    AND NOT (relation_row.schema_name='public' AND relation_row.relation_name='command_resolutions'
+      AND column_name='resolution_reason');
+  IF relation_row.schema_name='public' AND relation_row.relation_name='command_final_attempts' THEN
+   CONTINUE;
+  END IF;
   IF safe_columns IS NOT NULL THEN
    EXECUTE format('GRANT SELECT (%s) ON TABLE %I.%I TO iot_dbeaver_reader',safe_columns,relation_row.schema_name,relation_row.relation_name);
   END IF;

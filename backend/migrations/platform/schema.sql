@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict uf61njyBb9ajIWnChuqRYl2ylNzvEjiepX8RWp88b5Wz4LpQgayzMXfQDDgwNZv
+\restrict CMNqxRcIlmAkYIVDnTVHjLpewtQSJa7a6G1v5I1wKdtcxgo8ArPMAnXTgxVz5n4
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -2537,6 +2537,20 @@ CREATE TABLE public.actuator_states (
     -- device_id, stream_key, command_id) DEFERRABLE INITIALLY DEFERRED
     unresolved_command_id uuid,
 
+    -- Thứ tự admission gần nhất trên cùng actuator, dùng chung cho mọi nguồn lệnh.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT 0: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    -- Ràng buộc hiện hành actuator_states_last_admission_order_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((last_admission_order >= 0))
+    last_admission_order bigint DEFAULT 0 NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT actuator_states_last_admission_order_check CHECK ((last_admission_order >= 0)),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT actuator_states_manual_epoch_check CHECK ((manual_epoch >= 0)),
 
@@ -2613,6 +2627,13 @@ COMMENT ON COLUMN public.actuator_states.reported_source IS 'Nguồn của repor
 --
 
 COMMENT ON COLUMN public.actuator_states.unresolved_command_id IS 'Command còn cần đối soát trên actuator; NULL khi không giữ guard này, không tự chứng minh physical output an toàn.';
+
+
+--
+-- Name: COLUMN actuator_states.last_admission_order; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.actuator_states.last_admission_order IS 'Thứ tự admission gần nhất trên cùng actuator, dùng chung cho mọi nguồn lệnh.';
 
 
 --
@@ -3765,6 +3786,347 @@ COMMENT ON COLUMN public.command_evidence.sanitized_payload IS 'Payload quan sá
 
 
 --
+-- Name: command_final_attempts; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.command_final_attempts
+ * Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và binding đã xác minh
+ * trước khi gửi mạng.
+ */
+-- Bảng command_final_attempts: Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và
+-- binding đã xác minh trước khi gửi mạng.
+CREATE TABLE public.command_final_attempts (
+    -- Workspace của Command và boot được nối bằng khóa ghép.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, command_id)
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_boot_id_cred_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES
+    -- device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    workspace_id uuid NOT NULL,
+
+    -- Command duy nhất có final claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, command_id)
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    command_id uuid NOT NULL,
+
+    -- Thiết bị đích của Command và boot.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_boot_id_cred_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES
+    -- device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    device_id uuid NOT NULL,
+
+    -- Actuator đích đã pin.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    stream_key text NOT NULL,
+
+    -- Thứ tự admission của Command trên actuator.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_admission_order_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((admission_order > 0))
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    admission_order bigint NOT NULL,
+
+    -- UUID duy nhất của final claim đã thắng.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_attempt_id_key: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ
+    -- vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (attempt_id)
+    attempt_id uuid NOT NULL,
+
+    -- UUID lease của worker final claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    lease_id uuid NOT NULL,
+
+    -- Slot broker đã kiểm tại claim.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_broker_slot_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
+    -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    broker_slot text NOT NULL,
+
+    -- Term của slot tại claim.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_broker_term_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((broker_term > 0))
+    broker_term bigint NOT NULL,
+
+    -- Incarnation của broker tại claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    broker_incarnation uuid NOT NULL,
+
+    -- Connection UUID đã xác thực tại claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    connection_id uuid NOT NULL,
+
+    -- Generation của OPEN tại claim.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_connection_generation_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((connection_generation > 0))
+    connection_generation bigint NOT NULL,
+
+    -- Revision binding đã kiểm tại claim.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_fence_revision_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((fence_revision > 0))
+    fence_revision bigint NOT NULL,
+
+    -- Credential ID do issuer xác nhận tại claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    credential_id uuid NOT NULL,
+
+    -- Generation credential của boot đã xác minh.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_boot_id_cred_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES
+    -- device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    credential_generation bigint NOT NULL,
+
+    -- Boot được phép cung cấp result cho attempt.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_boot_id_cred_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES
+    -- device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)
+    boot_id text NOT NULL,
+
+    -- Mốc PostgreSQL ghi final claim trước khi gửi mạng.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    claimed_at timestamp with time zone NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT command_final_attempts_admission_order_check CHECK ((admission_order > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT command_final_attempts_broker_term_check CHECK ((broker_term > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT command_final_attempts_connection_generation_check CHECK ((connection_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT command_final_attempts_fence_revision_check CHECK ((fence_revision > 0))
+);
+
+
+--
+-- Name: TABLE command_final_attempts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.command_final_attempts IS 'Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và binding đã xác minh trước khi gửi mạng.';
+
+
+--
+-- Name: COLUMN command_final_attempts.workspace_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.workspace_id IS 'Workspace của Command và boot được nối bằng khóa ghép.';
+
+
+--
+-- Name: COLUMN command_final_attempts.command_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.command_id IS 'Command duy nhất có final claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.device_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.device_id IS 'Thiết bị đích của Command và boot.';
+
+
+--
+-- Name: COLUMN command_final_attempts.stream_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.stream_key IS 'Actuator đích đã pin.';
+
+
+--
+-- Name: COLUMN command_final_attempts.admission_order; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.admission_order IS 'Thứ tự admission của Command trên actuator.';
+
+
+--
+-- Name: COLUMN command_final_attempts.attempt_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.attempt_id IS 'UUID duy nhất của final claim đã thắng.';
+
+
+--
+-- Name: COLUMN command_final_attempts.lease_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.lease_id IS 'UUID lease của worker final claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.broker_slot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.broker_slot IS 'Slot broker đã kiểm tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.broker_term; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.broker_term IS 'Term của slot tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.broker_incarnation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.broker_incarnation IS 'Incarnation của broker tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.connection_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.connection_id IS 'Connection UUID đã xác thực tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.connection_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.connection_generation IS 'Generation của OPEN tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.fence_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.fence_revision IS 'Revision binding đã kiểm tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.credential_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.credential_id IS 'Credential ID do issuer xác nhận tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.credential_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.credential_generation IS 'Generation credential của boot đã xác minh.';
+
+
+--
+-- Name: COLUMN command_final_attempts.boot_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.boot_id IS 'Boot được phép cung cấp result cho attempt.';
+
+
+--
+-- Name: COLUMN command_final_attempts.claimed_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.claimed_at IS 'Mốc PostgreSQL ghi final claim trước khi gửi mạng.';
+
+
+--
 -- Name: command_resolutions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3825,6 +4187,10 @@ CREATE TABLE public.command_resolutions (
     -- Thành viên thực hiện đối soát hoặc xác nhận thủ công; NULL khi chưa có người xử lý theo nhánh resolution.
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_command_resolution_manual_reason: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND
+    -- (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL))))
     -- Ràng buộc hiện hành command_resolutions_workspace_id_resolved_by_user_id_fkey: khóa ngoại giữ đúng bản ghi cha;
     -- tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định
     -- bỏ kiểm khi có thành phần NULL; CHECK shape riêng vẫn phải đạt.
@@ -3834,6 +4200,10 @@ CREATE TABLE public.command_resolutions (
     -- Mốc ghi nhận resolution ACK/late device proof; không viết lại terminal_at hoặc outcome của command gốc.
     -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_command_resolution_manual_reason: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND
+    -- (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL))))
     resolved_at timestamp with time zone,
 
     -- Quan sát do người dùng khai lúc ACK UNKNOWN; không được ghi đè reported value từ thiết bị hoặc coi là device
@@ -3858,6 +4228,19 @@ CREATE TABLE public.command_resolutions (
     -- vụ.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     reason_code text,
+
+    -- Lý do chuẩn hóa do người dùng nhập khi ACK UNKNOWN; tách khỏi reason_code và cần quyền đọc đã kiểm.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_command_resolution_manual_reason: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND
+    -- (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL))))
+    resolution_reason text,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_command_resolution_manual_reason CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL)))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT command_resolutions_resolution_status_check CHECK ((resolution_status = ANY (ARRAY['UNRESOLVED'::text, 'ACKNOWLEDGED_UNKNOWN'::text, 'DEVICE_CONFIRMED_LATE'::text])))
@@ -3925,6 +4308,13 @@ COMMENT ON COLUMN public.command_resolutions.device_evidence_id IS 'Bằng chứ
 --
 
 COMMENT ON COLUMN public.command_resolutions.reason_code IS 'Mã nguyên nhân ổn định để giải thích kết quả/transition; phải là nội dung an toàn, không chứa raw lỗi/secret.';
+
+
+--
+-- Name: COLUMN command_resolutions.resolution_reason; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_resolutions.resolution_reason IS 'Lý do chuẩn hóa do người dùng nhập khi ACK UNKNOWN; tách khỏi reason_code và cần quyền đọc đã kiểm.';
 
 
 --
@@ -4159,6 +4549,12 @@ CREATE TABLE public.commands (
     -- Ràng buộc hiện hành fk_commands_api_key: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan hệ
     -- trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, api_key_id) REFERENCES api_keys(workspace_id, api_key_id)
+    -- Ràng buộc hiện hành uq_command_admission_order: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, admission_order)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
     workspace_id uuid NOT NULL,
 
     -- Identity command ổn định qua retry/result/reconciliation; không tạo command mới chỉ vì mất response.
@@ -4177,6 +4573,9 @@ CREATE TABLE public.commands (
     -- Ràng buộc hiện hành commands_workspace_id_device_id_stream_key_command_id_key: không trùng tổ hợp giá trị được
     -- nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
     -- UNIQUE (workspace_id, device_id, stream_key, command_id)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
     command_id uuid NOT NULL,
 
     -- Identity thiết bị toàn cục để resolve MQTT và registry; kết hợp workspace_id bảo vệ mọi tham chiếu trong đúng
@@ -4194,6 +4593,12 @@ CREATE TABLE public.commands (
     -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, device_id, stream_key) REFERENCES actuator_states(workspace_id, device_id,
     -- stream_key)
+    -- Ràng buộc hiện hành uq_command_admission_order: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, admission_order)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
     device_id uuid NOT NULL,
 
     -- Khóa kỹ thuật ổn định của kênh trong template/version; không dùng nhãn hiển thị thay khóa schema.
@@ -4208,6 +4613,12 @@ CREATE TABLE public.commands (
     -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, device_id, stream_key) REFERENCES actuator_states(workspace_id, device_id,
     -- stream_key)
+    -- Ràng buộc hiện hành uq_command_admission_order: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, admission_order)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
     stream_key text NOT NULL,
 
     -- Nguồn command MANUAL/AUTOMATION/INTEGRATION, quyết định actor/user, action execution hoặc API key phải có.
@@ -4421,6 +4832,21 @@ CREATE TABLE public.commands (
     -- CHECK ((revision > 0))
     revision bigint DEFAULT 1 NOT NULL,
 
+    -- Thứ tự ghi lúc admission mới và giữ bất biến. NULL cho lệnh lịch sử chưa có lineage.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành commands_admission_order_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((admission_order > 0))
+    -- Ràng buộc hiện hành uq_command_admission_order: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, device_id, stream_key, admission_order)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
+    admission_order bigint,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_command_origin CHECK ((((origin_type = 'MANUAL'::text) AND (actor_user_id IS NOT NULL) AND (api_key_id IS NULL) AND (action_execution_id IS NULL)) OR ((origin_type = 'AUTOMATION'::text) AND (action_execution_id IS NOT NULL) AND (actor_user_id IS NULL) AND (api_key_id IS NULL)) OR ((origin_type = 'INTEGRATION'::text) AND (api_key_id IS NOT NULL) AND (actor_user_id IS NULL) AND (action_execution_id IS NULL)))),
 
@@ -4429,6 +4855,9 @@ CREATE TABLE public.commands (
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_command_value CHECK (((num_nonnulls(numeric_value, boolean_value, text_value) = 1) AND (((value_type = 'NUMBER'::text) AND (numeric_value IS NOT NULL)) OR ((value_type = 'BOOLEAN'::text) AND (boolean_value IS NOT NULL)) OR ((value_type = 'ENUM'::text) AND ((numeric_value IS NOT NULL) OR (text_value IS NOT NULL)))))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT commands_admission_order_check CHECK ((admission_order > 0)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT commands_check CHECK ((deadline_at = (admitted_at + '00:00:10'::interval))),
@@ -4601,6 +5030,13 @@ COMMENT ON COLUMN public.commands.manual_epoch_snapshot IS 'Manual epoch chụp 
 --
 
 COMMENT ON COLUMN public.commands.revision IS 'Phiên bản chỉnh sửa bản ghi dùng cho CAS/If-Match hoặc đối soát; bên ghi chịu trách nhiệm cập nhật theo đúng transaction contract.';
+
+
+--
+-- Name: COLUMN commands.admission_order; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.commands.admission_order IS 'Thứ tự ghi lúc admission mới và giữ bất biến. NULL cho lệnh lịch sử chưa có lineage.';
 
 
 --
@@ -9779,6 +10215,9 @@ CREATE TABLE public.ingress_issuer_bindings (
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES device_credentials(workspace_id,
     -- device_id, credential_generation)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
     workspace_id uuid NOT NULL,
 
     -- Thiết bị được issuer xác nhận thuộc đúng workspace và credential.
@@ -9792,6 +10231,9 @@ CREATE TABLE public.ingress_issuer_bindings (
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES device_credentials(workspace_id,
     -- device_id, credential_generation)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
     device_id uuid NOT NULL,
 
     -- Generation đã readback; tham chiếu khóa đăng ký credential hiện hành.
@@ -9806,6 +10248,9 @@ CREATE TABLE public.ingress_issuer_bindings (
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES device_credentials(workspace_id,
     -- device_id, credential_generation)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
     credential_generation bigint NOT NULL,
 
     -- ID credential v1 đối chiếu trong binding, không chứa mật khẩu.
@@ -9815,6 +10260,9 @@ CREATE TABLE public.ingress_issuer_bindings (
     -- Ràng buộc hiện hành ingress_issuer_bindings_credential_id_key: không trùng tổ hợp giá trị được nêu; các cột
     -- riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
     -- UNIQUE (credential_id)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
     credential_id uuid NOT NULL,
 
     -- Namespace broker đã readback credential, client ID và quyền hiệu lực.
@@ -9831,6 +10279,9 @@ CREATE TABLE public.ingress_issuer_bindings (
     -- Ràng buộc hiện hành ingress_issuer_bindings_broker_slot_principal_key: không trùng tổ hợp giá trị được nêu; các
     -- cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
     -- UNIQUE (broker_slot, principal)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
     broker_slot text NOT NULL,
 
     -- Principal đã xác thực do issuer đối chiếu với broker, gồm legacy được kiểm.
@@ -13983,6 +14434,9 @@ CREATE TABLE public.rule_draft_actions (
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, target_template_version_id, target_stream_key) REFERENCES
     -- datastream_definitions(workspace_id, template_version_id, stream_key)
+    -- Ràng buộc hiện hành uq_rule_draft_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE
     workspace_id uuid NOT NULL,
 
     -- Identity gốc rule trong workspace, dùng nhóm draft/version/runtime; không là identity một lần chạy.
@@ -13995,6 +14449,9 @@ CREATE TABLE public.rule_draft_actions (
     -- Ràng buộc hiện hành rule_draft_actions_workspace_id_rule_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
     -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_id) REFERENCES rule_drafts(workspace_id, rule_id)
+    -- Ràng buộc hiện hành uq_rule_draft_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE
     rule_id uuid NOT NULL,
 
     -- Chỉ số action bắt đầu 0 trong chuỗi tối đa 5 bước, dùng ghép definition/action execution/job.
@@ -14143,6 +14600,14 @@ CREATE TABLE public.rule_draft_actions (
     -- target_template_version_id, target_stream_key, target_value) = 0))))
     notification_config jsonb,
 
+    -- UUID từ định nghĩa draft v1, ổn định khi đổi thứ tự; NULL khi hàng lịch sử không có UUID.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành uq_rule_draft_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE
+    action_definition_id uuid,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_rule_draft_action_shape CHECK ((((action_type = 'WAIT'::text) AND (wait_seconds IS NOT NULL) AND ((wait_seconds >= 5) AND (wait_seconds <= 600)) AND (num_nonnulls(target_device_id, target_template_version_id, target_stream_key, target_value, notification_config) = 0)) OR ((action_type = 'SET_VALUE'::text) AND (wait_seconds IS NULL) AND (notification_config IS NULL) AND (num_nonnulls(target_device_id, target_template_version_id, target_stream_key, target_value) = 4) AND (jsonb_typeof(target_value) = ANY (ARRAY['boolean'::text, 'number'::text, 'string'::text]))) OR ((action_type = 'NOTIFY'::text) AND (notification_config IS NOT NULL) AND (jsonb_typeof(notification_config) = 'object'::text) AND (num_nonnulls(wait_seconds, target_device_id, target_template_version_id, target_stream_key, target_value) = 0)))),
 
@@ -14229,6 +14694,13 @@ COMMENT ON COLUMN public.rule_draft_actions.target_value IS 'Literal JSON của 
 --
 
 COMMENT ON COLUMN public.rule_draft_actions.notification_config IS 'Cấu hình NOTIFY theo schema, chỉ tồn tại ở nhánh NOTIFY; nội dung phải được validation/redact khi tạo Event.';
+
+
+--
+-- Name: COLUMN rule_draft_actions.action_definition_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_draft_actions.action_definition_id IS 'UUID từ định nghĩa draft v1, ổn định khi đổi thứ tự; NULL khi hàng lịch sử không có UUID.';
 
 
 --
@@ -15146,6 +15618,9 @@ CREATE TABLE public.rule_version_actions (
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, target_template_version_id, target_stream_key) REFERENCES
     -- datastream_definitions(workspace_id, template_version_id, stream_key)
+    -- Ràng buộc hiện hành uq_rule_version_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_version_id, action_definition_id)
     workspace_id uuid NOT NULL,
 
     -- Identity rule snapshot đã publish, dùng pin trigger/action/execution thay vì đọc draft hiện hành.
@@ -15158,6 +15633,9 @@ CREATE TABLE public.rule_version_actions (
     -- Ràng buộc hiện hành rule_version_actions_workspace_id_rule_version_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ
     -- hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_version_id) REFERENCES rule_versions(workspace_id, rule_version_id)
+    -- Ràng buộc hiện hành uq_rule_version_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_version_id, action_definition_id)
     rule_version_id uuid NOT NULL,
 
     -- Chỉ số action bắt đầu 0 trong chuỗi tối đa 5 bước, dùng ghép definition/action execution/job.
@@ -15306,6 +15784,14 @@ CREATE TABLE public.rule_version_actions (
     -- target_template_version_id, target_stream_key, target_value) = 0))))
     notification_config jsonb,
 
+    -- UUID định nghĩa đã pin theo version; tách biệt với action_execution_id và giữ NULL lịch sử.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành uq_rule_version_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, rule_version_id, action_definition_id)
+    action_definition_id uuid,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_rule_version_action_shape CHECK ((((action_type = 'WAIT'::text) AND (wait_seconds IS NOT NULL) AND ((wait_seconds >= 5) AND (wait_seconds <= 600)) AND (num_nonnulls(target_device_id, target_template_version_id, target_stream_key, target_value, notification_config) = 0)) OR ((action_type = 'SET_VALUE'::text) AND (wait_seconds IS NULL) AND (notification_config IS NULL) AND (num_nonnulls(target_device_id, target_template_version_id, target_stream_key, target_value) = 4) AND (jsonb_typeof(target_value) = ANY (ARRAY['boolean'::text, 'number'::text, 'string'::text]))) OR ((action_type = 'NOTIFY'::text) AND (notification_config IS NOT NULL) AND (jsonb_typeof(notification_config) = 'object'::text) AND (num_nonnulls(wait_seconds, target_device_id, target_template_version_id, target_stream_key, target_value) = 0)))),
 
@@ -15392,6 +15878,13 @@ COMMENT ON COLUMN public.rule_version_actions.target_value IS 'Literal JSON củ
 --
 
 COMMENT ON COLUMN public.rule_version_actions.notification_config IS 'Cấu hình NOTIFY theo schema, chỉ tồn tại ở nhánh NOTIFY; nội dung phải được validation/redact khi tạo Event.';
+
+
+--
+-- Name: COLUMN rule_version_actions.action_definition_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_version_actions.action_definition_id IS 'UUID định nghĩa đã pin theo version; tách biệt với action_execution_id và giữ NULL lịch sử.';
 
 
 --
@@ -15728,6 +16221,18 @@ CREATE TABLE public.rule_versions (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     publication_cluster_id bigint,
 
+    -- Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_versions_source_draft_revision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
+    -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((source_draft_revision > 0))
+    source_draft_revision bigint,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_versions_source_draft_revision CHECK ((source_draft_revision > 0)),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT rule_versions_condition_ast_check CHECK ((jsonb_typeof(condition_ast) = 'object'::text)),
 
@@ -15870,6 +16375,13 @@ COMMENT ON COLUMN public.rule_versions.publication_cluster_id IS 'Identity clust
 
 
 --
+-- Name: COLUMN rule_versions.source_draft_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_versions.source_draft_revision IS 'Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này.';
+
+
+--
 -- Name: rules; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -15889,6 +16401,10 @@ CREATE TABLE public.rules (
     -- trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_id, active_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
     -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
+    -- Ràng buộc hiện hành fk_rules_published_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan
+    -- hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
     -- Ràng buộc hiện hành rules_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp dụng cho
     -- cả tổ hợp.
     -- PRIMARY KEY (workspace_id, rule_id)
@@ -15904,6 +16420,10 @@ CREATE TABLE public.rules (
     -- Ràng buộc hiện hành fk_rules_active_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan hệ
     -- trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_id, active_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
+    -- Ràng buộc hiện hành fk_rules_published_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan
+    -- hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
     -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
     -- Ràng buộc hiện hành rules_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp dụng cho
     -- cả tổ hợp.
@@ -15985,6 +16505,16 @@ CREATE TABLE public.rules (
     -- DEFAULT transaction_timestamp(): thời điểm bắt đầu transaction, giữ nguyên trong transaction; không phải đồng hồ
     -- thay đổi theo từng statement.
     updated_at timestamp with time zone DEFAULT transaction_timestamp() NOT NULL,
+
+    -- Version publish gần nhất trong cùng rule và workspace; độc lập với version đang chạy.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành fk_rules_published_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan
+    -- hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành phần NULL;
+    -- CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
+    published_rule_version_id uuid,
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT rules_draft_revision_check CHECK ((draft_revision > 0)),
@@ -16072,6 +16602,13 @@ COMMENT ON COLUMN public.rules.created_at IS 'Thời điểm tạo bản ghi dư
 --
 
 COMMENT ON COLUMN public.rules.updated_at IS 'Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng.';
+
+
+--
+-- Name: COLUMN rules.published_rule_version_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rules.published_rule_version_id IS 'Version publish gần nhất trong cùng rule và workspace; độc lập với version đang chạy.';
 
 
 --
@@ -21486,6 +22023,22 @@ ALTER TABLE ONLY public.command_evidence
 
 
 --
+-- Name: command_final_attempts command_final_attempts_attempt_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_attempt_id_key UNIQUE (attempt_id);
+
+
+--
+-- Name: command_final_attempts command_final_attempts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_pkey PRIMARY KEY (workspace_id, command_id);
+
+
+--
 -- Name: command_resolutions command_resolutions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -22379,6 +22932,46 @@ ALTER TABLE ONLY public.template_versions
 
 ALTER TABLE ONLY public.templates
     ADD CONSTRAINT templates_pkey PRIMARY KEY (workspace_id, template_id);
+
+
+--
+-- Name: commands uq_command_admission_order; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.commands
+    ADD CONSTRAINT uq_command_admission_order UNIQUE (workspace_id, device_id, stream_key, admission_order);
+
+
+--
+-- Name: commands uq_command_attempt_scope; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.commands
+    ADD CONSTRAINT uq_command_attempt_scope UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order);
+
+
+--
+-- Name: ingress_issuer_bindings uq_ingress_issuer_attempt_scope; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_issuer_bindings
+    ADD CONSTRAINT uq_ingress_issuer_attempt_scope UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot);
+
+
+--
+-- Name: rule_draft_actions uq_rule_draft_action_definition; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_draft_actions
+    ADD CONSTRAINT uq_rule_draft_action_definition UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE;
+
+
+--
+-- Name: rule_version_actions uq_rule_version_action_definition; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_version_actions
+    ADD CONSTRAINT uq_rule_version_action_definition UNIQUE (workspace_id, rule_version_id, action_definition_id);
 
 
 --
@@ -25652,6 +26245,30 @@ ALTER TABLE ONLY public.command_evidence
 
 
 --
+-- Name: command_final_attempts command_final_attempts_broker_slot_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_broker_slot_fkey FOREIGN KEY (broker_slot) REFERENCES public.ingress_slots(broker_slot);
+
+
+--
+-- Name: command_final_attempts command_final_attempts_workspace_id_device_id_boot_id_cred_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_workspace_id_device_id_boot_id_cred_fkey FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES public.device_boot_sessions(workspace_id, device_id, boot_id, credential_generation);
+
+
+--
+-- Name: command_final_attempts command_final_attempts_workspace_id_device_id_stream_key_c_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_workspace_id_device_id_stream_key_c_fkey FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES public.commands(workspace_id, device_id, stream_key, command_id, admission_order);
+
+
+--
 -- Name: command_resolutions command_resolutions_workspace_id_command_id_device_evidenc_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -26060,6 +26677,14 @@ ALTER TABLE ONLY public.actuator_states
 
 
 --
+-- Name: command_final_attempts fk_command_attempt_issuer_scope; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT fk_command_attempt_issuer_scope FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES public.ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot);
+
+
+--
 -- Name: commands fk_commands_api_key; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -26113,6 +26738,14 @@ ALTER TABLE ONLY public.rate_limit_admissions
 
 ALTER TABLE ONLY public.rules
     ADD CONSTRAINT fk_rules_active_version FOREIGN KEY (workspace_id, rule_id, active_rule_version_id) REFERENCES public.rule_versions(workspace_id, rule_id, rule_version_id) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+-- Name: rules fk_rules_published_version; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rules
+    ADD CONSTRAINT fk_rules_published_version FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES public.rule_versions(workspace_id, rule_id, rule_version_id) DEFERRABLE INITIALLY DEFERRED;
 
 
 --
@@ -27554,6 +28187,13 @@ GRANT SELECT(unresolved_command_id) ON TABLE public.actuator_states TO iot_dbeav
 
 
 --
+-- Name: COLUMN actuator_states.last_admission_order; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_admission_order) ON TABLE public.actuator_states TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN api_key_devices.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -28253,6 +28893,13 @@ GRANT SELECT(manual_epoch_snapshot) ON TABLE public.commands TO iot_dbeaver_read
 --
 
 GRANT SELECT(revision) ON TABLE public.commands TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN commands.admission_order; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(admission_order) ON TABLE public.commands TO iot_dbeaver_reader;
 
 
 --
@@ -31421,6 +32068,13 @@ GRANT SELECT(notification_config) ON TABLE public.rule_draft_actions TO iot_dbea
 
 
 --
+-- Name: COLUMN rule_draft_actions.action_definition_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(action_definition_id) ON TABLE public.rule_draft_actions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN rule_draft_references.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -31778,6 +32432,13 @@ GRANT SELECT(notification_config) ON TABLE public.rule_version_actions TO iot_db
 
 
 --
+-- Name: COLUMN rule_version_actions.action_definition_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(action_definition_id) ON TABLE public.rule_version_actions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN rule_version_references.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -31932,6 +32593,13 @@ GRANT SELECT(publication_cluster_id) ON TABLE public.rule_versions TO iot_dbeave
 
 
 --
+-- Name: COLUMN rule_versions.source_draft_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(source_draft_revision) ON TABLE public.rule_versions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN rules.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -31999,6 +32667,13 @@ GRANT SELECT(created_at) ON TABLE public.rules TO iot_dbeaver_reader;
 --
 
 GRANT SELECT(updated_at) ON TABLE public.rules TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rules.published_rule_version_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(published_rule_version_id) ON TABLE public.rules TO iot_dbeaver_reader;
 
 
 --
@@ -33787,7 +34462,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict uf61njyBb9ajIWnChuqRYl2ylNzvEjiepX8RWp88b5Wz4LpQgayzMXfQDDgwNZv
+\unrestrict CMNqxRcIlmAkYIVDnTVHjLpewtQSJa7a6G1v5I1wKdtcxgo8ArPMAnXTgxVz5n4
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */

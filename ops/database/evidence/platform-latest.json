@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-03T15:25:33.637550+00:00",
+  "timestamp_utc": "2026-12-03T17:59:13.417158+00:00",
   "database": "iot_platform_lab",
   "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
   "migrations": {
@@ -134,9 +134,17 @@
     "0034_ingress_presence_activity.sql": {
       "status": "APPLIED",
       "sha256": "5324d53f410cd3d2493638d51b3e10e45055aa5d011f96b36cb1bd9327153cab"
+    },
+    "0035_rule_publication_metadata.sql": {
+      "status": "APPLIED",
+      "sha256": "839de609f8f5ed34c1beba26d93436a43c9f9b2c09e657f96a08a1ff0f9a5135"
+    },
+    "0036_command_final_attempt.sql": {
+      "status": "APPLIED",
+      "sha256": "0c2dd7dc7e1df7bc88ae94b54ad5f02df43654d7d8460fae9f62700e93c0ae5e"
     }
   },
-  "table_count": 96,
+  "table_count": 97,
   "catalog_table_count": 88,
   "catalog_input": {
     "path": "ops/database/schema-catalog-grains.json",
@@ -149,16 +157,16 @@
   "function_count": 52,
   "trigger_count": 274,
   "documentation_coverage": {
-    "table_count": 97,
+    "table_count": 98,
     "view_count": 5,
-    "table_column_count": 874,
+    "table_column_count": 898,
     "view_column_count": 69
   },
   "fingerprint": [
-    "e7c1e5bbdf72d34636f39505b6ac3215",
+    "34c0409273d6ae0ceca86440207bc065",
     "1ff91c37668eb344e5fc9429cd88cf95",
-    "f4a4184e7acd53839297bb838df0d088",
-    "0f702873acc3a14c28eb595709264adc"
+    "d8e9bf90617636cead92e44c7fe7ba4d",
+    "5e88f26c32cdd76aba5b7ec50d171252"
   ],
   "sql_checks": [
     "PASS:identity_two_workspaces",
@@ -335,6 +343,7 @@
     "PASS:runtime_cannot_create_table",
     "PASS:runtime_cannot_call_owner_worker",
     "PASS:template_guard_owner_acl_and_bindings",
+    "PASS:command_attempt_owner_and_protected_acl",
     "PASS:all_native_table_view_and_column_comments_match_dictionary",
     "PASS:race_last_admin_read_committed",
     "PASS:race_last_admin_repeatable_read",
@@ -355,8 +364,8 @@
     "PASS:aggregate_sql_rerun_verified",
     "PASS:canonical_schema_and_empty_data_preserved"
   ],
-  "sql_pass_count": 193,
-  "aggregate_sha256": "41b610d2ea8c527d5227192059ccb86e1cf191a7e78731a2e2797c88ad0f9071",
+  "sql_pass_count": 194,
+  "aggregate_sha256": "d7c1e3daa13fde63c618d1588d6149b29ba61192e146fcca8037fffffafcf889",
   "scope": "CANONICAL_DATABASE_DDL_VERIFIED",
   "additional_databases_created": 0,
   "remaining_gates": [

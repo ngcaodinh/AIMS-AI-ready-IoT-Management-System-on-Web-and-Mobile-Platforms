@@ -45,6 +45,8 @@ SOURCE_NAMES = (
     "0032_authenticated_ingress.sql",
     "0033_ingress_connection_lifecycle.sql",
     "0034_ingress_presence_activity.sql",
+    "0035_rule_publication_metadata.sql",
+    "0036_command_final_attempt.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (
@@ -324,6 +326,7 @@ def schema_manifest():
             "ingress_journal": "một bản ghi trong prefix của broker slot, term và incarnation",
             "ingress_device_authority": "một fence hiện hành của thiết bị trong workspace",
             "ingress_issuer_bindings": "một credential generation đã readback theo workspace và thiết bị",
+            "command_final_attempts": "một final claim theo workspace và Command",
         }.get(table["name"], "")).strip()
         nonnull = {column["name"] for column in table["columns"] if column["nullable"] == "NO"}
         keys = []
@@ -436,6 +439,31 @@ END $$;
 
 
 # Kiểm clean DDL cùng DB, không lưu reset vì transaction rollback cả schema/data/ACL.
+COMMAND_ATTEMPT_CATALOG_CHECK = """
+DO $command_attempt_acl$
+BEGIN
+    IF (SELECT relowner::regrole::text FROM pg_catalog.pg_class
+        WHERE oid='public.command_final_attempts'::regclass) IS DISTINCT FROM 'iot_migrator'
+       OR pg_catalog.pg_has_role('iot_runtime','iot_migrator','MEMBER')
+       OR pg_catalog.has_any_column_privilege('iot_runtime','public.command_final_attempts','SELECT,INSERT,UPDATE')
+       OR pg_catalog.has_table_privilege('iot_runtime','public.command_final_attempts',
+          'DELETE,TRUNCATE,REFERENCES,TRIGGER')
+       OR pg_catalog.has_column_privilege('iot_runtime','public.command_resolutions','resolution_reason','SELECT,INSERT,UPDATE')
+    THEN RAISE EXCEPTION 'Unexpected command attempt or resolution owner/ACL';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='iot_dbeaver_reader') THEN
+        IF pg_catalog.pg_has_role('iot_dbeaver_reader','iot_migrator','MEMBER')
+           OR pg_catalog.has_any_column_privilege('iot_dbeaver_reader','public.command_final_attempts','SELECT,INSERT,UPDATE')
+           OR pg_catalog.has_table_privilege('iot_dbeaver_reader','public.command_final_attempts',
+              'DELETE,TRUNCATE,REFERENCES,TRIGGER')
+           OR pg_catalog.has_column_privilege('iot_dbeaver_reader','public.command_resolutions','resolution_reason','SELECT')
+        THEN RAISE EXCEPTION 'Inspection role can access protected command lineage';
+        END IF;
+    END IF;
+END $command_attempt_acl$;
+"""
+
+
 def verify_clean_schema(expected_fingerprint, inspection_policy=""):
     """Input
     Param: expected_fingerprint — metadata engine đang có.
@@ -446,7 +474,7 @@ def verify_clean_schema(expected_fingerprint, inspection_policy=""):
     script += (ROOT / "backend/migrations/runner/ledger.sql").read_text(encoding="utf-8")
     for path in sources():
         script += path.read_text(encoding="utf-8") + "\n"
-    script += inspection_policy + template_guard_catalog_check()
+    script += inspection_policy + template_guard_catalog_check() + COMMAND_ATTEMPT_CATALOG_CHECK
     output = sql(script + FINGERPRINT + "\nROLLBACK;").stdout.strip()
     if output != expected_fingerprint:
         raise RuntimeError(f"Clean DDL fingerprint differs: {output} vs {expected_fingerprint}")
@@ -499,7 +527,8 @@ def verify_snapshot(snapshot, expected_fingerprint):
     """
     # Public do pg_database_owner sở hữu như initdb; no-owner không được làm khác ACL grantor.
     restore = snapshot.replace("CREATE SCHEMA public;", "CREATE SCHEMA public AUTHORIZATION pg_database_owner;")
-    output = sql(temporary_schema_prefix() + restore + template_guard_catalog_check() + FINGERPRINT + "\nROLLBACK;").stdout.strip()
+    output = sql(temporary_schema_prefix() + restore + template_guard_catalog_check()
+                 + COMMAND_ATTEMPT_CATALOG_CHECK + FINGERPRINT + "\nROLLBACK;").stdout.strip()
     if output != expected_fingerprint:
         raise RuntimeError(f"Snapshot restore fingerprint differs: {output} vs {expected_fingerprint}")
     return "PASS:snapshot_restore_same_database_rollback"
@@ -715,6 +744,7 @@ def main():
     inspection_policy=approved_inspection_policy()
     if inspection_policy:
         sql(inspection_policy)
+    sql(COMMAND_ATTEMPT_CATALOG_CHECK)
     bundle = bundle_sql()
     (ROOT / "backend/migrations/platform.sql").write_text(bundle, encoding="utf-8", newline="\n")
     if action == "apply":
@@ -726,6 +756,7 @@ def main():
     sql(template_guard_catalog_check())
     checks = verify_sql() + verify_runner() + verify_permissions()
     checks.append("PASS:template_guard_owner_acl_and_bindings")
+    checks.append("PASS:command_attempt_owner_and_protected_acl")
     checks.append("PASS:all_native_table_view_and_column_comments_match_dictionary")
     checks += platform_concurrency.verify(sql, (TEST_ROOT / "fixture.sql").read_text(encoding="utf-8"))
     checks += publication_checks.verify(sql)

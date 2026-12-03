@@ -6021,3 +6021,206 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 \endif
 COMMIT;
+
+\set migration_version platform-0035-rule-publication-metadata
+\set migration_checksum 839de609f8f5ed34c1beba26d93436a43c9f9b2c09e657f96a08a1ff0f9a5135
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Bổ sung metadata bản nháp và bản publish đã chốt trong FEAT-TN-022/023/030.
+ * Giữ revision, digest, action_position và active pointer hiện hành.
+ */
+ALTER TABLE public.rules
+    ADD COLUMN published_rule_version_id uuid,
+    ADD CONSTRAINT fk_rules_published_version
+        FOREIGN KEY (workspace_id, rule_id, published_rule_version_id)
+        REFERENCES public.rule_versions (workspace_id, rule_id, rule_version_id)
+        DEFERRABLE INITIALLY DEFERRED;
+
+/* rule_versions chỉ lưu snapshot publish bất biến với published_at bắt buộc.
+ * Version number unique trong rule; không nâng cấp hàng DRAFT có dữ liệu cũ bất nhất.
+ * Không lấy active pointer vì version đang chạy có thể cũ hơn version vừa publish.
+ */
+UPDATE public.rules AS rule
+SET published_rule_version_id = latest.rule_version_id
+FROM (
+    SELECT DISTINCT ON (workspace_id, rule_id) workspace_id, rule_id, rule_version_id
+    FROM public.rule_versions
+    ORDER BY workspace_id, rule_id, version_number DESC
+) AS latest
+WHERE (rule.workspace_id, rule.rule_id) = (latest.workspace_id, latest.rule_id)
+  AND rule.lifecycle_status <> 'DRAFT';
+
+/* Hàng cũ không có provenance này; để NULL thay vì suy từ draft hiện hành.
+ * INSERT của provider v1 phải mang revision và ID đã kiểm từ draft.
+ */
+ALTER TABLE public.rule_versions
+    ADD COLUMN source_draft_revision bigint,
+    ADD CONSTRAINT ck_rule_versions_source_draft_revision CHECK (source_draft_revision > 0);
+ALTER TABLE public.rule_draft_actions
+    ADD COLUMN action_definition_id uuid,
+    ADD CONSTRAINT uq_rule_draft_action_definition
+        UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE public.rule_version_actions
+    ADD COLUMN action_definition_id uuid,
+    ADD CONSTRAINT uq_rule_version_action_definition
+        UNIQUE (workspace_id, rule_version_id, action_definition_id);
+
+COMMENT ON COLUMN public.rules.published_rule_version_id IS
+    'Version publish gần nhất trong cùng rule và workspace; độc lập với version đang chạy.';
+COMMENT ON COLUMN public.rule_versions.source_draft_revision IS
+    'Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này.';
+COMMENT ON COLUMN public.rule_draft_actions.action_definition_id IS
+    'UUID từ định nghĩa draft v1, ổn định khi đổi thứ tự; NULL khi hàng lịch sử không có UUID.';
+COMMENT ON COLUMN public.rule_version_actions.action_definition_id IS
+    'UUID định nghĩa đã pin theo version; tách biệt với action_execution_id và giữ NULL lịch sử.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0036-command-final-attempt
+\set migration_checksum 0c2dd7dc7e1df7bc88ae94b54ad5f02df43654d7d8460fae9f62700e93c0ae5e
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Cột nullable giữ nguyên lịch sử chưa có lineage. Writer mới cấp thứ tự dưới khóa actuator. */
+ALTER TABLE public.actuator_states
+    ADD COLUMN last_admission_order bigint NOT NULL DEFAULT 0 CHECK (last_admission_order >= 0);
+ALTER TABLE public.commands
+    ADD COLUMN admission_order bigint CHECK (admission_order > 0),
+    ADD CONSTRAINT uq_command_admission_order UNIQUE (workspace_id, device_id, stream_key, admission_order),
+    ADD CONSTRAINT uq_command_attempt_scope UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order);
+
+/* Giữ tuple issuer của attempt xuyên rotate/revoke; không nối tới connection authority mutable. */
+ALTER TABLE public.ingress_issuer_bindings
+    ADD CONSTRAINT uq_ingress_issuer_attempt_scope
+    UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot);
+
+/* Một final claim cho mỗi Command; nối đúng target, admission order và boot đã xác thực. */
+CREATE TABLE public.command_final_attempts (
+    workspace_id uuid NOT NULL,
+    command_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    stream_key text NOT NULL,
+    admission_order bigint NOT NULL CHECK (admission_order > 0),
+    attempt_id uuid NOT NULL UNIQUE,
+    lease_id uuid NOT NULL,
+    broker_slot text NOT NULL REFERENCES public.ingress_slots (broker_slot),
+    broker_term bigint NOT NULL CHECK (broker_term > 0),
+    broker_incarnation uuid NOT NULL,
+    connection_id uuid NOT NULL,
+    connection_generation bigint NOT NULL CHECK (connection_generation > 0),
+    fence_revision bigint NOT NULL CHECK (fence_revision > 0),
+    credential_id uuid NOT NULL,
+    credential_generation bigint NOT NULL,
+    boot_id text NOT NULL,
+    claimed_at timestamptz NOT NULL,
+    PRIMARY KEY (workspace_id, command_id),
+    FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order)
+        REFERENCES public.commands (workspace_id, device_id, stream_key, command_id, admission_order),
+    FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation)
+        REFERENCES public.device_boot_sessions (workspace_id, device_id, boot_id, credential_generation),
+    CONSTRAINT fk_command_attempt_issuer_scope
+        FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+        REFERENCES public.ingress_issuer_bindings (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+);
+REVOKE ALL ON TABLE public.command_final_attempts FROM PUBLIC, iot_runtime;
+
+/* Lý do manual ACK nằm cùng resolution, tách khỏi reason_code máy đọc. */
+ALTER TABLE public.command_resolutions
+    ADD COLUMN resolution_reason text,
+    ADD CONSTRAINT ck_command_resolution_manual_reason CHECK (
+        resolution_reason IS NULL OR (
+            char_length(resolution_reason) >= 1 AND char_length(resolution_reason) <= 1000
+            AND resolved_by_user_id IS NOT NULL AND resolved_at IS NOT NULL
+        )
+    );
+
+COMMENT ON COLUMN public.actuator_states.last_admission_order IS 'Thứ tự admission gần nhất trên cùng actuator, dùng chung cho mọi nguồn lệnh.';
+COMMENT ON COLUMN public.commands.admission_order IS 'Thứ tự ghi lúc admission mới và giữ bất biến. NULL cho lệnh lịch sử chưa có lineage.';
+COMMENT ON TABLE public.command_final_attempts IS 'Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và binding đã xác minh trước khi gửi mạng.';
+COMMENT ON COLUMN public.command_final_attempts.workspace_id IS 'Workspace của Command và boot được nối bằng khóa ghép.';
+COMMENT ON COLUMN public.command_final_attempts.command_id IS 'Command duy nhất có final claim.';
+COMMENT ON COLUMN public.command_final_attempts.device_id IS 'Thiết bị đích của Command và boot.';
+COMMENT ON COLUMN public.command_final_attempts.stream_key IS 'Actuator đích đã pin.';
+COMMENT ON COLUMN public.command_final_attempts.admission_order IS 'Thứ tự admission của Command trên actuator.';
+COMMENT ON COLUMN public.command_final_attempts.attempt_id IS 'UUID duy nhất của final claim đã thắng.';
+COMMENT ON COLUMN public.command_final_attempts.lease_id IS 'UUID lease của worker final claim.';
+COMMENT ON COLUMN public.command_final_attempts.broker_slot IS 'Slot broker đã kiểm tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.broker_term IS 'Term của slot tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.broker_incarnation IS 'Incarnation của broker tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.connection_id IS 'Connection UUID đã xác thực tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.connection_generation IS 'Generation của OPEN tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.fence_revision IS 'Revision binding đã kiểm tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.credential_id IS 'Credential ID do issuer xác nhận tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.credential_generation IS 'Generation credential của boot đã xác minh.';
+COMMENT ON COLUMN public.command_final_attempts.boot_id IS 'Boot được phép cung cấp result cho attempt.';
+COMMENT ON COLUMN public.command_final_attempts.claimed_at IS 'Mốc PostgreSQL ghi final claim trước khi gửi mạng.';
+COMMENT ON COLUMN public.command_resolutions.resolution_reason IS 'Lý do chuẩn hóa do người dùng nhập khi ACK UNKNOWN; tách khỏi reason_code và cần quyền đọc đã kiểm.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;

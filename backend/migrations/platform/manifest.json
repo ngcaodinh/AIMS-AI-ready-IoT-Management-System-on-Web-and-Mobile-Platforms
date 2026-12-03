@@ -349,6 +349,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Command còn cần đối soát trên actuator; NULL khi không giữ guard này, không tự chứng minh physical output an toàn."
+        },
+        {
+          "name": "last_admission_order",
+          "type": "bigint",
+          "default": "0",
+          "nullable": "NO",
+          "description": "Thứ tự admission gần nhất trên cùng actuator, dùng chung cho mọi nguồn lệnh."
         }
       ],
       "indexes": [
@@ -370,6 +377,11 @@
         }
       ],
       "constraints": [
+        {
+          "name": "actuator_states_last_admission_order_check",
+          "type": "c",
+          "definition": "CHECK ((last_admission_order >= 0))"
+        },
         {
           "name": "actuator_states_manual_epoch_check",
           "type": "c",
@@ -1137,6 +1149,203 @@
       ]
     },
     {
+      "name": "command_final_attempts",
+      "columns": [
+        {
+          "name": "workspace_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Workspace của Command và boot được nối bằng khóa ghép."
+        },
+        {
+          "name": "command_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Command duy nhất có final claim."
+        },
+        {
+          "name": "device_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Thiết bị đích của Command và boot."
+        },
+        {
+          "name": "stream_key",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Actuator đích đã pin."
+        },
+        {
+          "name": "admission_order",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Thứ tự admission của Command trên actuator."
+        },
+        {
+          "name": "attempt_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "UUID duy nhất của final claim đã thắng."
+        },
+        {
+          "name": "lease_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "UUID lease của worker final claim."
+        },
+        {
+          "name": "broker_slot",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Slot broker đã kiểm tại claim."
+        },
+        {
+          "name": "broker_term",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Term của slot tại claim."
+        },
+        {
+          "name": "broker_incarnation",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Incarnation của broker tại claim."
+        },
+        {
+          "name": "connection_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Connection UUID đã xác thực tại claim."
+        },
+        {
+          "name": "connection_generation",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Generation của OPEN tại claim."
+        },
+        {
+          "name": "fence_revision",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Revision binding đã kiểm tại claim."
+        },
+        {
+          "name": "credential_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Credential ID do issuer xác nhận tại claim."
+        },
+        {
+          "name": "credential_generation",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Generation credential của boot đã xác minh."
+        },
+        {
+          "name": "boot_id",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Boot được phép cung cấp result cho attempt."
+        },
+        {
+          "name": "claimed_at",
+          "type": "timestamp with time zone",
+          "default": null,
+          "nullable": "NO",
+          "description": "Mốc PostgreSQL ghi final claim trước khi gửi mạng."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "command_final_attempts_attempt_id_key",
+          "definition": "CREATE UNIQUE INDEX command_final_attempts_attempt_id_key ON public.command_final_attempts USING btree (attempt_id)"
+        },
+        {
+          "name": "command_final_attempts_pkey",
+          "definition": "CREATE UNIQUE INDEX command_final_attempts_pkey ON public.command_final_attempts USING btree (workspace_id, command_id)"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "command_final_attempts_admission_order_check",
+          "type": "c",
+          "definition": "CHECK ((admission_order > 0))"
+        },
+        {
+          "name": "command_final_attempts_attempt_id_key",
+          "type": "u",
+          "definition": "UNIQUE (attempt_id)"
+        },
+        {
+          "name": "command_final_attempts_broker_slot_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)"
+        },
+        {
+          "name": "command_final_attempts_broker_term_check",
+          "type": "c",
+          "definition": "CHECK ((broker_term > 0))"
+        },
+        {
+          "name": "command_final_attempts_connection_generation_check",
+          "type": "c",
+          "definition": "CHECK ((connection_generation > 0))"
+        },
+        {
+          "name": "command_final_attempts_fence_revision_check",
+          "type": "c",
+          "definition": "CHECK ((fence_revision > 0))"
+        },
+        {
+          "name": "command_final_attempts_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (workspace_id, command_id)"
+        },
+        {
+          "name": "command_final_attempts_workspace_id_device_id_boot_id_cred_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)"
+        },
+        {
+          "name": "command_final_attempts_workspace_id_device_id_stream_key_c_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id, device_id, stream_key, command_id, admission_order)"
+        },
+        {
+          "name": "fk_command_attempt_issuer_scope",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)"
+        }
+      ],
+      "description": "Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và binding đã xác minh trước khi gửi mạng.",
+      "grain": "một final claim theo workspace và Command",
+      "candidate_keys_under_declared_constraints": [
+        [
+          "attempt_id"
+        ],
+        [
+          "workspace_id",
+          "command_id"
+        ]
+      ]
+    },
+    {
       "name": "command_resolutions",
       "columns": [
         {
@@ -1194,6 +1403,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Mã nguyên nhân ổn định để giải thích kết quả/transition; phải là nội dung an toàn, không chứa raw lỗi/secret."
+        },
+        {
+          "name": "resolution_reason",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Lý do chuẩn hóa do người dùng nhập khi ACK UNKNOWN; tách khỏi reason_code và cần quyền đọc đã kiểm."
         }
       ],
       "indexes": [
@@ -1211,6 +1427,11 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_command_resolution_manual_reason",
+          "type": "c",
+          "definition": "CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL))))"
+        },
         {
           "name": "command_resolutions_pkey",
           "type": "p",
@@ -1506,6 +1727,13 @@
           "default": "1",
           "nullable": "NO",
           "description": "Phiên bản chỉnh sửa bản ghi dùng cho CAS/If-Match hoặc đối soát; bên ghi chịu trách nhiệm cập nhật theo đúng transaction contract."
+        },
+        {
+          "name": "admission_order",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Thứ tự ghi lúc admission mới và giữ bất biến. NULL cho lệnh lịch sử chưa có lineage."
         }
       ],
       "indexes": [
@@ -1542,6 +1770,14 @@
           "definition": "CREATE INDEX ix_fk_commands_a37d0d05 ON public.commands USING btree (workspace_id, actor_user_id)"
         },
         {
+          "name": "uq_command_admission_order",
+          "definition": "CREATE UNIQUE INDEX uq_command_admission_order ON public.commands USING btree (workspace_id, device_id, stream_key, admission_order)"
+        },
+        {
+          "name": "uq_command_attempt_scope",
+          "definition": "CREATE UNIQUE INDEX uq_command_attempt_scope ON public.commands USING btree (workspace_id, device_id, stream_key, command_id, admission_order)"
+        },
+        {
           "name": "uq_commands_action",
           "definition": "CREATE UNIQUE INDEX uq_commands_action ON public.commands USING btree (workspace_id, action_execution_id) WHERE (action_execution_id IS NOT NULL)"
         },
@@ -1565,6 +1801,11 @@
           "name": "ck_command_value",
           "type": "c",
           "definition": "CHECK (((num_nonnulls(numeric_value, boolean_value, text_value) = 1) AND (((value_type = 'NUMBER'::text) AND (numeric_value IS NOT NULL)) OR ((value_type = 'BOOLEAN'::text) AND (boolean_value IS NOT NULL)) OR ((value_type = 'ENUM'::text) AND ((numeric_value IS NOT NULL) OR (text_value IS NOT NULL))))))"
+        },
+        {
+          "name": "commands_admission_order_check",
+          "type": "c",
+          "definition": "CHECK ((admission_order > 0))"
         },
         {
           "name": "commands_check",
@@ -1645,6 +1886,16 @@
           "name": "fk_commands_api_key",
           "type": "f",
           "definition": "FOREIGN KEY (workspace_id, api_key_id) REFERENCES api_keys(workspace_id, api_key_id)"
+        },
+        {
+          "name": "uq_command_admission_order",
+          "type": "u",
+          "definition": "UNIQUE (workspace_id, device_id, stream_key, admission_order)"
+        },
+        {
+          "name": "uq_command_attempt_scope",
+          "type": "u",
+          "definition": "UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)"
         }
       ],
       "description": "Ledger mỗi lần nhận yêu cầu điều khiển: nguồn lệnh, giá trị đích, deadline và kết quả vật lý. Tách admission/dispatch khỏi terminal outcome; UNKNOWN không được biến thành thành công chỉ vì có ACK thủ công.",
@@ -4954,6 +5205,10 @@
         {
           "name": "ingress_issuer_bindings_pkey",
           "definition": "CREATE UNIQUE INDEX ingress_issuer_bindings_pkey ON public.ingress_issuer_bindings USING btree (workspace_id, device_id, credential_generation)"
+        },
+        {
+          "name": "uq_ingress_issuer_attempt_scope",
+          "definition": "CREATE UNIQUE INDEX uq_ingress_issuer_attempt_scope ON public.ingress_issuer_bindings USING btree (workspace_id, device_id, credential_generation, credential_id, broker_slot)"
         }
       ],
       "constraints": [
@@ -4996,6 +5251,11 @@
           "name": "ingress_issuer_bindings_workspace_id_device_id_credential__fkey",
           "type": "f",
           "definition": "FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES device_credentials(workspace_id, device_id, credential_generation)"
+        },
+        {
+          "name": "uq_ingress_issuer_attempt_scope",
+          "type": "u",
+          "definition": "UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)"
         }
       ],
       "description": "Mapping issuer đã đối chiếu readback broker cho từng credential và slot; control chỉ được đọc qua routine.",
@@ -7749,6 +8009,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Cấu hình NOTIFY theo schema, chỉ tồn tại ở nhánh NOTIFY; nội dung phải được validation/redact khi tạo Event."
+        },
+        {
+          "name": "action_definition_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "UUID từ định nghĩa draft v1, ổn định khi đổi thứ tự; NULL khi hàng lịch sử không có UUID."
         }
       ],
       "indexes": [
@@ -7763,6 +8030,10 @@
         {
           "name": "rule_draft_actions_pkey",
           "definition": "CREATE UNIQUE INDEX rule_draft_actions_pkey ON public.rule_draft_actions USING btree (workspace_id, rule_id, action_position)"
+        },
+        {
+          "name": "uq_rule_draft_action_definition",
+          "definition": "CREATE UNIQUE INDEX uq_rule_draft_action_definition ON public.rule_draft_actions USING btree (workspace_id, rule_id, action_definition_id)"
         },
         {
           "name": "uq_rule_draft_notify",
@@ -7804,6 +8075,11 @@
           "name": "rule_draft_actions_workspace_id_target_template_version_id_fkey",
           "type": "f",
           "definition": "FOREIGN KEY (workspace_id, target_template_version_id, target_stream_key) REFERENCES datastream_definitions(workspace_id, template_version_id, stream_key)"
+        },
+        {
+          "name": "uq_rule_draft_action_definition",
+          "type": "u",
+          "definition": "UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE"
         }
       ],
       "description": "Chuỗi action của rule draft theo thứ tự, với các nhánh SET_VALUE/WAIT/NOTIFY được biểu diễn typed. Lưu cấu hình hành động, không lưu kết quả chạy.",
@@ -8634,6 +8910,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Cấu hình NOTIFY theo schema, chỉ tồn tại ở nhánh NOTIFY; nội dung phải được validation/redact khi tạo Event."
+        },
+        {
+          "name": "action_definition_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "UUID định nghĩa đã pin theo version; tách biệt với action_execution_id và giữ NULL lịch sử."
         }
       ],
       "indexes": [
@@ -8648,6 +8931,10 @@
         {
           "name": "rule_version_actions_pkey",
           "definition": "CREATE UNIQUE INDEX rule_version_actions_pkey ON public.rule_version_actions USING btree (workspace_id, rule_version_id, action_position)"
+        },
+        {
+          "name": "uq_rule_version_action_definition",
+          "definition": "CREATE UNIQUE INDEX uq_rule_version_action_definition ON public.rule_version_actions USING btree (workspace_id, rule_version_id, action_definition_id)"
         },
         {
           "name": "uq_rule_version_notify",
@@ -8694,6 +8981,11 @@
           "name": "rule_version_actions_workspace_id_target_template_version__fkey",
           "type": "f",
           "definition": "FOREIGN KEY (workspace_id, target_template_version_id, target_stream_key) REFERENCES datastream_definitions(workspace_id, template_version_id, stream_key)"
+        },
+        {
+          "name": "uq_rule_version_action_definition",
+          "type": "u",
+          "definition": "UNIQUE (workspace_id, rule_version_id, action_definition_id)"
         }
       ],
       "description": "Chuỗi action thuộc rule version đã công bố. Dùng cùng action_position trong execution để xác định chính xác hành động nào được chạy.",
@@ -8917,6 +9209,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Identity cluster PostgreSQL tạo publication marker; kết hợp XID ngăn authority giả khi logical restore sang cluster khác. NULL ở parent lịch sử đã chốt."
+        },
+        {
+          "name": "source_draft_revision",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này."
         }
       ],
       "indexes": [
@@ -8934,6 +9233,11 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_rule_versions_source_draft_revision",
+          "type": "c",
+          "definition": "CHECK ((source_draft_revision > 0))"
+        },
         {
           "name": "ct_rule_version_actions",
           "type": "t",
@@ -9091,6 +9395,13 @@
           "default": "transaction_timestamp()",
           "nullable": "NO",
           "description": "Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng."
+        },
+        {
+          "name": "published_rule_version_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Version publish gần nhất trong cùng rule và workspace; độc lập với version đang chạy."
         }
       ],
       "indexes": [
@@ -9112,6 +9423,11 @@
           "name": "fk_rules_active_version",
           "type": "f",
           "definition": "FOREIGN KEY (workspace_id, rule_id, active_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id, rule_version_id) DEFERRABLE INITIALLY DEFERRED"
+        },
+        {
+          "name": "fk_rules_published_version",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id, rule_version_id) DEFERRABLE INITIALLY DEFERRED"
         },
         {
           "name": "rules_draft_revision_check",
@@ -12483,10 +12799,11 @@
     }
   ],
   "database": "iot_platform_lab",
-  "table_count": 96,
+  "table_count": 97,
   "catalog_table_count": 88,
   "catalog_missing": [],
   "extra_relations": [
+    "command_final_attempts",
     "datastream_capabilities",
     "datastream_enum_values",
     "ingress_device_authority",

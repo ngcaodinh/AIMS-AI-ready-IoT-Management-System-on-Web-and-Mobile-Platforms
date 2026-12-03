@@ -97,6 +97,29 @@ class CredentialProvisioningStaticContractTests(unittest.TestCase):
                 leaked = dict(replay, operation=dict(operation, **{field: "invalid-fixture-field"}))
                 self.assertFalse(matches_schema(leaked, metadata_schema, SCHEMA_PATH))
 
+    def test_uncertain_claim_commit_returns_only_error_until_metadata_reconciliation(self):
+        """Kh?a ranh gi?i wire IT-CRED-010: ch?a r? commit th? kh?ng c? bundle hay tr?ng th?i suy ?o?n."""
+        uncertain = self.fixture["claimCommitUncertain"]
+        response = uncertain["response"]
+        body = response["body"]
+        self.assertEqual(response["status"], 503)
+        self.assertEqual(response["headers"]["Cache-Control"], "no-store")
+        self.assert_wire_response("claimDeviceCredential", response["status"], body)
+        self.assertEqual(set(body), {"error"})
+        self.assertEqual(body["error"]["code"], "SERVICE_UNAVAILABLE")
+        self.assertEqual(body["error"]["details"], {})
+
+        claim = self.fixture["claim"]
+        receipt = claim["sameKeyReplay"]
+        metadata = receipt["body"]
+        self.assert_wire_response("getProvisioningOperation", receipt["status"], metadata)
+        self.assertEqual(uncertain["operationId"], metadata["operation"]["operationId"])
+        self.assertEqual(set(metadata), {"kind", "operation"})
+        self.assertEqual(metadata["kind"], "STATUS")
+        # Nh?nh GET ?? x?c nh?n CLAIMED ch? ph?c h?i metadata, kh?ng ph?t l?i secret.
+        self.assertEqual(metadata["operation"]["deliveryStatus"], "CLAIMED")
+        self.assertIs(metadata["operation"]["secretAvailable"], False)
+
     def test_generation_bindings_and_legacy_wire_compatibility(self):
         """Kiểm alias theo generation, reconnect cùng boot và wire legacy có mapping hợp lệ."""
         identity = self.fixture["identity"]

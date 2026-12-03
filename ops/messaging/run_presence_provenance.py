@@ -181,6 +181,7 @@ def check_qos_delivery(lab):
     topic = hello_topic(CLIENT_A)
     lab.start()
     lab.provision(password_a, password_b)
+    lab.expect_denied(secrets.token_hex(24))
     # B chỉ được đọc đúng topic thử nghiệm; giữ A là publisher ràng buộc theo client ID.
     lab.control(*(
         {"command": "addRoleACL", "rolename": CLIENT_B, "acltype": access, "topic": topic, "allow": True}

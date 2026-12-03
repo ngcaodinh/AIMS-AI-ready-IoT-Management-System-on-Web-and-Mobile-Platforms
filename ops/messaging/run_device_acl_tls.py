@@ -15,14 +15,19 @@ from run_presence_provenance import require
 
 
 class DeviceTlsAclLab(DeviceAclLab):
-    profile = Path(__file__).with_name("device_acl_tls.conf").resolve()
-    host = "localhost"
-    connection_options = ("-p", "18883", "--cafile", "/fixture-tls/ca.crt")
-
     # Param: certificates — thư mục chứa duy nhất các file TLS cần gắn chỉ đọc trong container.
     def __init__(self, certificates):
         super().__init__()
-        self.fixture_mounts = ("--mount", f"type=bind,src={certificates},dst=/fixture-tls,readonly")
+        configure_tls(self, certificates)
+
+
+# Param: lab — fixture dùng broker và CLI chung. Param: certificates — mount tạm chỉ đọc.
+# Side effects: mọi client dùng hostname có SAN và CA của lượt chạy, giữ xác minh TLS mặc định.
+def configure_tls(lab, certificates):
+    lab.profile = Path(__file__).with_name("device_acl_tls.conf").resolve()
+    lab.host = "localhost"
+    lab.connection_options = ("-p", "18883", "--cafile", "/fixture-tls/ca.crt")
+    lab.fixture_mounts = ("--mount", f"type=bind,src={certificates},dst=/fixture-tls,readonly")
 
 
 # Param: directory — thư mục tạm do lượt chạy sở hữu.

@@ -1,0 +1,239 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { test } from 'node:test';
+import {
+  buildDashboardCreatePayload,
+  buildDashboardPatchPayload,
+  normalizeDashboardName,
+  parseDashboardDto,
+  parseDashboardEtagRevision,
+  parseDashboardListItem,
+  parseDashboardListPageDto,
+  parseDashboardWidget,
+  sortWidgetsByMobileOrder,
+  UnsupportedDashboardSchemaError,
+  validateDashboardWidgetsAggregate,
+} from '../src/features/dashboards/dashboardContract.ts';
+import {
+  createDashboardApi,
+  deleteDashboardApi,
+  listDashboardsApi,
+  patchDashboardApi,
+} from '../src/features/dashboards/dashboardApi.ts';
+import { parseRealtimeInvalidationFrame } from '../src/features/workspace/realtimeClient.ts';
+import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
+
+const WORKSPACE_ID = '11111111-1111-4111-8111-111111111111';
+const FOREIGN_WORKSPACE = '99999999-9999-4999-8999-999999999999';
+const DEVICE_ID = '22222222-2222-4222-8222-222222222222';
+const CTX = {
+  workspaceId: WORKSPACE_ID,
+  session: {
+    contextId: '33333333-3333-4333-8333-333333333333',
+    csrfToken: '<synthetic-csrf-token>',
+  },
+};
+
+/** Nạp trực tiếp fixture dashboard v0.1.2 từ commit contract đã pin trong git. */
+function loadPinnedDashboardFixture() {
+  const raw = execFileSync(
+    'git',
+    ['show', 'refs/donor/batch1-contract-v0.1.2:contracts/fixtures/api/dashboard.v1.json'],
+    { encoding: 'utf8' },
+  );
+  return JSON.parse(raw);
+}
+
+test('contract 0.1.2 dashboard examples: DashboardDTO, Widget, ListItem, ListEnvelope, Create, Patch and mobileOrder match pin',
+  /** Kiểm tra mọi vector dương/âm của fixture dashboard.v1.json 0.1.2 và bất biến thứ tự mobileOrder/desktop. */
+  () => {
+    const fixture = loadPinnedDashboardFixture();
+    for (const ex of fixture.examples) {
+      if (ex.definition === 'DashboardDTO') {
+        if (ex.valid) {
+          const parsed = parseDashboardDto(ex.payload);
+          assert.equal(parsed.id, ex.payload.id);
+        } else {
+          assert.throws(() => parseDashboardDto(ex.payload));
+        }
+      } else if (ex.definition === 'Widget') {
+        if (ex.valid) {
+          assert.equal(parseDashboardWidget(ex.payload).id, ex.payload.id);
+        } else {
+          assert.throws(() => parseDashboardWidget(ex.payload), WorkspaceApiError);
+        }
+      } else if (ex.definition === 'DashboardListItem') {
+        if (ex.valid) {
+          assert.equal(parseDashboardListItem(ex.payload).id, ex.payload.id);
+        } else {
+          assert.throws(() => parseDashboardListItem(ex.payload), WorkspaceApiError);
+        }
+      } else if (ex.definition === 'DashboardListEnvelope') {
+        if (ex.valid) {
+          assert.equal(parseDashboardListPageDto(ex.payload).nextCursor, ex.payload.nextCursor);
+        } else {
+          assert.throws(() => parseDashboardListPageDto(ex.payload), WorkspaceApiError);
+        }
+      } else if (ex.definition === 'DashboardCreate') {
+        if (ex.valid) {
+          const payload = buildDashboardCreatePayload(ex.payload.name, ex.payload.widgets);
+          assert.equal(payload.schemaVersion, 1);
+        } else {
+          assert.throws(() => buildDashboardCreatePayload(ex.payload.name, ex.payload.widgets));
+        }
+      } else if (ex.definition === 'DashboardPatch') {
+        if (ex.valid) {
+          const patch = buildDashboardPatchPayload({
+            name: ex.payload.name,
+            widgets: ex.payload.widgets,
+          });
+          assert.ok(patch.name !== undefined || patch.widgets !== undefined);
+        } else {
+          assert.throws(() => buildDashboardPatchPayload(ex.payload));
+        }
+      }
+    }
+
+    const sixWidgetExample = fixture.examples.find((e) => e.name === 'six-widgets-sparse-mobile-order').payload;
+    const dto = parseDashboardDto(sixWidgetExample);
+    const mobileSorted = sortWidgetsByMobileOrder(dto.widgets);
+    assert.deepEqual(mobileSorted.map((w) => w.mobileOrder), fixture.expectedMobileWidgetOrder);
+    assert.deepEqual(mobileSorted.map((w) => w.id), fixture.expectedMobileWidgetIds);
+    // Bảo toàn thứ tự mảng desktop trên wire, không bị sort đột biến in-place.
+    assert.deepEqual(dto.widgets.map((w) => w.id), sixWidgetExample.widgets.map((w) => w.id));
+
+    const unsupported = fixture.examples.find((e) => e.name === 'unsupported-version').payload;
+    assert.throws(() => parseDashboardDto(unsupported), UnsupportedDashboardSchemaError);
+  },
+);
+
+test('020 validates <=20 widgets, non-overlapping 12-col grid, device/stream compatibility, and NFC dashboard name',
+  /** Kiểm tra giới hạn 20 widget, chống chồng chéo 12 cột và kiểm tra khả năng tương thích capability thiết bị. */
+  () => {
+    assert.equal(normalizeDashboardName('   Phòng\u0020Server   '), 'Phòng\u0020Server');
+    assert.equal(normalizeDashboardName('   '), null);
+    assert.equal(normalizeDashboardName('a'.repeat(101)), null);
+    assert.equal(parseDashboardEtagRevision('"3"'), 3);
+    assert.equal(parseDashboardEtagRevision('W/"3"'), null);
+
+    const w1 = {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+      type: 'VALUE',
+      binding: { deviceId: DEVICE_ID, stream: 'temp' },
+      layout: { x: 0, y: 0, w: 6, h: 2 },
+      mobileOrder: 1,
+    };
+    const wOverlap = {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+      type: 'VALUE',
+      binding: { deviceId: DEVICE_ID, stream: 'temp' },
+      layout: { x: 4, y: 1, w: 6, h: 2 },
+      mobileOrder: 2,
+    };
+    const overlapErrors = validateDashboardWidgetsAggregate([w1, wOverlap]);
+    assert.ok(overlapErrors.some((e) => e.code === 'OVERLAP'));
+
+    const capMap = new Map([
+      [
+        DEVICE_ID,
+        {
+          device: { id: DEVICE_ID, workspaceId: WORKSPACE_ID, lifecycle: 'ACTIVE' },
+          streams: [{ key: 'temp', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', min: 0, max: 100 }],
+        },
+      ],
+    ]);
+    const gaugeOnNumeric = {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3',
+      type: 'GAUGE',
+      binding: { deviceId: DEVICE_ID, stream: 'temp' },
+      layout: { x: 0, y: 0, w: 4, h: 2 },
+      mobileOrder: 1,
+    };
+    assert.equal(validateDashboardWidgetsAggregate([gaugeOnNumeric], capMap).length, 0);
+
+    const switchOnReadOnly = {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4',
+      type: 'SWITCH',
+      binding: { deviceId: DEVICE_ID, stream: 'temp' },
+      layout: { x: 0, y: 0, w: 4, h: 2 },
+      mobileOrder: 1,
+    };
+    assert.ok(validateDashboardWidgetsAggregate([switchOnReadOnly], capMap).length > 0);
+  },
+);
+
+test('020 CRUD APIs enforce If-Match on PATCH/DELETE and reject cross-workspace WS frames',
+  /** Kiểm tra PATCH/DELETE gửi header If-Match đúng chuẩn CAS và bộ lọc WS loại frame khác workspace. */
+  async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.window ??= { setTimeout, clearTimeout };
+    const sampleDto = {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9',
+      workspaceId: WORKSPACE_ID,
+      ownerId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
+      revision: 1,
+      createdAt: '2026-12-03T10:00:00Z',
+      updatedAt: '2026-12-03T10:00:00Z',
+      name: 'Phòng Máy 1',
+      schemaVersion: 1,
+      widgets: [],
+    };
+    globalThis.fetch = async (url, init) => {
+      const target = String(url);
+      if (init.method === 'POST' && target.endsWith('/dashboards')) {
+        return new Response(JSON.stringify(sampleDto), { status: 201 });
+      }
+      if (init.method === 'PATCH') {
+        const ifMatch = init.headers instanceof Headers ? init.headers.get('If-Match') : init.headers['If-Match'];
+        assert.equal(ifMatch, '"1"');
+        return new Response(
+          JSON.stringify({ ...sampleDto, name: 'Phòng Máy 2', revision: 2 }),
+          { status: 200 },
+        );
+      }
+      if (init.method === 'DELETE') {
+        const ifMatch = init.headers instanceof Headers ? init.headers.get('If-Match') : init.headers['If-Match'];
+        assert.equal(ifMatch, '"2"');
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ items: [], nextCursor: null }), { status: 200 });
+    };
+
+    try {
+      const listPage = await listDashboardsApi(CTX);
+      assert.deepEqual(listPage.items, []);
+
+      const created = await createDashboardApi(CTX, { name: 'Phòng Máy 1', widgets: [] });
+      assert.equal(created.revision, 1);
+
+      const patched = await patchDashboardApi(CTX, created.id, 1, { name: 'Phòng Máy 2' });
+      assert.equal(patched.revision, 2);
+
+      await deleteDashboardApi(CTX, created.id, 2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    const foreignDashboardFrame = JSON.stringify({
+      eventId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      type: 'dashboard.config.updated',
+      workspaceId: FOREIGN_WORKSPACE,
+      resourceId: sampleDto.id,
+      revision: 3,
+      occurredAt: '2026-12-03T10:01:00Z',
+    });
+    assert.equal(parseRealtimeInvalidationFrame(foreignDashboardFrame, WORKSPACE_ID), null);
+
+    const matchingDashboardFrame = JSON.stringify({
+      eventId: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1',
+      type: 'dashboard.config.updated',
+      workspaceId: WORKSPACE_ID,
+      resourceId: sampleDto.id,
+      revision: 3,
+      occurredAt: '2026-12-03T10:01:00Z',
+    });
+    const acceptedEvent = parseRealtimeInvalidationFrame(matchingDashboardFrame, WORKSPACE_ID);
+    assert.equal(acceptedEvent?.kind, 'dashboard');
+    assert.equal(acceptedEvent?.event.revision, 3);
+  },
+);

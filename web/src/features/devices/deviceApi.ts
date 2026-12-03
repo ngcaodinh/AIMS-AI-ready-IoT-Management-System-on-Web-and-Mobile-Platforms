@@ -11,13 +11,18 @@ import {
   parseActiveMembersPageDto,
   parseClaimCredentialResponse,
   parseCreateCredentialResponse,
+  parseDeviceDetailJsonText,
+  parseDevicePresenceSnapshotJsonText,
   parseDeviceRecoveryPageDto,
   parseDeviceRegisteredDto,
   parseProvisioningPollResponse,
   validateCanonicalSerial,
   type ClaimCredentialResponse,
+  type ClockBearingDevicePresenceSnapshotDto,
   type CreateCredentialResponse,
   type DeviceCreateInput,
+  type DeviceDetailDto,
+  type DevicePresenceSnapshotDto,
   type DeviceRecoveryPageDto,
   type DeviceRegisteredDto,
   type ProvisioningPollResponse,
@@ -209,6 +214,59 @@ export async function recoverDeviceBySerialApi(
     signal,
   });
   return parseDeviceRecoveryPageDto(body);
+}
+
+/**
+ * Đọc chi tiết thiết bị và immutable `templateSnapshot` đã pin (`GET /api/v1/devices/{id}`) theo phạm vi workspace/owner.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và metadata phiên hiện hành.
+ * Param: deviceId — UUID thiết bị cần xem.
+ * Param: signal — tín hiệu hủy khi đổi workspace hoặc đóng màn hình.
+ * Output: `DeviceDetailDto` gồm trường cơ sở, `templateSnapshot` và `snapshotAt`.
+ */
+export async function getDeviceDetailApi(
+  ctx: LiveDeviceContext,
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<DeviceDetailDto> {
+  if (!isContractUuid(deviceId)) {
+    throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
+  }
+  const { body } = await workspaceRequest(`/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'GET',
+    workspaceId: ctx.workspaceId,
+    session: ctx.session,
+    parseResponseText: parseDeviceDetailJsonText,
+    signal,
+  });
+  return body as DeviceDetailDto;
+}
+
+/**
+ * Đọc snapshot trạng thái presence có thẩm quyền (`GET /api/v1/devices/{id}/presence`)
+ * để lấy `clockStatus` (nếu backend hỗ trợ v2 draft) và cập nhật `presenceVersion`.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và metadata phiên hiện hành.
+ * Param: deviceId — UUID thiết bị cần lấy snapshot presence.
+ * Param: signal — tín hiệu hủy khi đổi workspace hoặc thiết bị.
+ * Output: `DevicePresenceSnapshotDto` hoặc `ClockBearingDevicePresenceSnapshotDto`.
+ */
+export async function getDevicePresenceSnapshotApi(
+  ctx: LiveDeviceContext,
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<DevicePresenceSnapshotDto | ClockBearingDevicePresenceSnapshotDto> {
+  if (!isContractUuid(deviceId)) {
+    throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
+  }
+  const { body } = await workspaceRequest(`/devices/${encodeURIComponent(deviceId)}/presence`, {
+    method: 'GET',
+    workspaceId: ctx.workspaceId,
+    session: ctx.session,
+    parseResponseText: parseDevicePresenceSnapshotJsonText,
+    signal,
+  });
+  return body as DevicePresenceSnapshotDto | ClockBearingDevicePresenceSnapshotDto;
 }
 
 /**

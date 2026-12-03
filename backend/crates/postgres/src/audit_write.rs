@@ -54,7 +54,10 @@ pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String
                 r#", "revision_before":{revision_before},"revision_after":{revision_after},"noOp":{no_op},"diff":[{diff}]"#
             )
         }
-        AuditDetail::NotificationRead { .. } => r#", "http_projection_version":1"#.to_owned(),
+        AuditDetail::NotificationRead { .. } => {
+            r#", "http_projection_version":1,"entry_point":"POST /api/v1/notifications/{id}/read""#
+                .to_owned()
+        }
         AuditDetail::LoginSucceeded { limited, .. } => format!(r#", "limited":{limited}"#),
         AuditDetail::PasswordChanged { .. }
         | AuditDetail::TemporaryPasswordReset { .. }
@@ -109,7 +112,7 @@ pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String
             let no_op = fields.is_empty();
             let diff = fields.join(",");
             format!(
-                r#", "http_projection_version":1,"revision_before":{revision_before},"revision_after":{revision_after},"noOp":{no_op},"diff":[{diff}]"#
+                r#", "http_projection_version":1,"entry_point":"PATCH /api/v1/me/workspace-notification-preferences","revision_before":{revision_before},"revision_after":{revision_after},"noOp":{no_op},"diff":[{diff}]"#
             )
         }
         AuditDetail::InvitationCreated { role, .. }

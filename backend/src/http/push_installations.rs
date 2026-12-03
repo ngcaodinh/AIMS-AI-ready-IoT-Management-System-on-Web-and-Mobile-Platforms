@@ -17,7 +17,10 @@ use iot_application::{
         InstallationSelector, InstallationStatus, InstallationUpdate, PushPermission,
     },
 };
-use iot_domain::identity::{ClientType, SecretString, SessionProof};
+use iot_domain::{
+    idempotency::IdempotencyKey,
+    identity::{ClientType, SecretString, SessionProof},
+};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -25,10 +28,62 @@ use uuid::Uuid;
 pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/me/push-installations", post(register))
+        .route("/api/v1/me/push-test", post(admit_push_test))
         .route(
             "/api/v1/me/push-installations/{id}",
             patch(update).delete(disable),
         )
+}
+
+/**
+ * Admit test chính chủ trong fixture opt-in, theo cap/idempotency và audit transaction.
+ * Input: full Android session, workspace header, Idempotency-Key và client installation ID.
+ * Output: 202 với notification ID đã lưu; không chứng minh provider nhận, OS hiển thị hay user đọc.
+ */
+async fn admit_push_test(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response, HttpError> {
+    let proof = android_proof(&state, &headers).await?;
+    let workspace = super::preferences::selected_workspace(&headers)?;
+    if !state.fixture_push_test_admission || state.push_vault.is_none() {
+        return Err(HttpError::code(503, "PUSH_UNAVAILABLE"));
+    }
+    let fields = read_json(request).await?;
+    allowed_fields(&fields, &["installationId"])?;
+    let installation = string_field(&fields, "installationId", "/installationId")?
+        .parse::<Uuid>()
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| HttpError::validation(422, "/installationId", "FORMAT"))?;
+    let key = security::single_header(&headers, "idempotency-key")?
+        .and_then(IdempotencyKey::new)
+        .ok_or_else(|| HttpError::validation(422, "/headers/Idempotency-Key", "FORMAT"))?;
+    let correlation = Uuid::new_v4();
+    let id = state
+        .auth
+        .admit_push_test(&proof, workspace, installation, &key, correlation)
+        .await
+        .map_err(|error| {
+            let mapped = match error {
+                ApplicationError::PushPermissionRequired => {
+                    HttpError::code(409, "PUSH_PERMISSION_REQUIRED")
+                }
+                ApplicationError::PushInstallationDisabled => {
+                    HttpError::code(409, "PUSH_INSTALLATION_DISABLED")
+                }
+                ApplicationError::PushPreferenceDisabled => {
+                    HttpError::code(409, "PUSH_PREFERENCE_DISABLED")
+                }
+                ApplicationError::AuditUnavailable => HttpError::code(503, "AUDIT_UNAVAILABLE"),
+                other => installation_error(other),
+            };
+            mapped.correlated(correlation)
+        })?;
+    let mut response = (StatusCode::ACCEPTED, Json(json!({"notificationId":id}))).into_response();
+    no_store(&mut response);
+    Ok(response)
 }
 
 /// POST Android kiểm full session trước khi parse registration và cấp proof mới nếu commit tạo hàng.

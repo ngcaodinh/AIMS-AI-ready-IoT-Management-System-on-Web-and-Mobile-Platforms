@@ -11,7 +11,6 @@ use iot_domain::{
     identity::SessionProof,
     workspace::{WorkspaceAdmission, WorkspaceRole},
 };
-use serde_json::Value;
 use std::future::Future;
 use uuid::Uuid;
 
@@ -41,20 +40,22 @@ pub struct ProjectionQuery {
 }
 
 /// Một hàng read model đã được allowlist kèm identity dùng tạo cursor tiếp theo.
-pub struct ProjectionRow {
+pub struct ProjectionRow<Payload> {
     pub id: Uuid,
     pub created_at: DateTime<Utc>,
-    pub body: Value,
+    pub body: Payload,
 }
 
 /// Read port độc lập với write producer và network.
 pub trait WorkspaceProjectionTransaction: PreferenceTransaction + WorkspaceTransaction {
+    /// Payload đã lọc thuộc adapter; application chỉ giữ transaction và quyền đọc.
+    type Payload: Send;
     /// Đọc projection theo scope hiện hành và bộ lọc đã chuẩn hóa; không chiếu raw ledger.
     fn read_projection(
         &mut self,
         scope: &WorkspaceAdmission,
         query: &ProjectionQuery,
-    ) -> impl Future<Output = Result<Vec<ProjectionRow>, ApplicationError>> + Send;
+    ) -> impl Future<Output = Result<Vec<ProjectionRow<Self::Payload>>, ApplicationError>> + Send;
 }
 
 impl<S: IdentityStore, C: IdentitySecurity> IdentityService<S, C>
@@ -71,7 +72,10 @@ where
         proof: &SessionProof,
         expected: &WorkspaceAdmission,
         query: &ProjectionQuery,
-    ) -> Result<Vec<ProjectionRow>, ApplicationError> {
+    ) -> Result<
+        Vec<ProjectionRow<<S::Transaction as WorkspaceProjectionTransaction>::Payload>>,
+        ApplicationError,
+    > {
         let mut transaction = self.store.begin().await?;
         let locked = transaction.lock_session(proof).await?;
         let principal =

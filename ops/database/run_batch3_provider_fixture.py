@@ -67,6 +67,11 @@ GRANT INSERT (audit_event_id,workspace_id,actor_user_id,session_id,event_type,ou
     SELECT(workspace_id,audit_event_id,created_at,actor_user_id,event_type,resource_type,resource_id,
     outcome,correlation_id,reason_code,occurred_at,redacted_diff) ON audit_events TO iot_repository_probe;
 GRANT SELECT ON events,rules,devices,rule_executions,push_deliveries,push_delivery_attempts TO iot_repository_probe;
+GRANT INSERT ON push_deliveries,notifications TO iot_repository_probe;
+GRANT UPDATE (state,lease_generation,lease_until,next_attempt_at,diagnostic_revision,diagnostic_updated_at,
+    diagnostic_reason_code,terminal_at) ON push_deliveries TO iot_repository_probe;
+GRANT INSERT,UPDATE ON push_delivery_attempts TO iot_repository_probe;
+GRANT SELECT,INSERT,UPDATE ON workspace_idempotency_records TO iot_repository_probe;
 GRANT SELECT,UPDATE(read_at) ON notifications TO iot_repository_probe;
 GRANT INSERT ON outbox_events,outbox_consumptions TO iot_repository_probe;
 GRANT EXECUTE ON FUNCTION public.assert_workspace_capable_admin(uuid) TO iot_repository_probe;
@@ -222,7 +227,10 @@ async def exercise(directory, receipt, session, run_id, serve, smoke):
     """Provision riêng, chạy kiểm chứng và tháo bridge/container đúng identity đã lưu."""
     environment, docker_path, cargo = tool_environment(directory)
     if SHARED_TARGET.is_dir():
-        environment['CARGO_TARGET_DIR'] = str(SHARED_TARGET)
+        # Cache chung theo volume, nhưng giữ artifact/fingerprint riêng theo worktree.
+        # Cargo path-dependency cùng tên trong hai checkout có thể lấy nhầm binary khi dùng cùng target root.
+        workspace_key = hashlib.sha256(os.fsencode(ROOT.resolve())).hexdigest()[:16]
+        environment['CARGO_TARGET_DIR'] = str(SHARED_TARGET / f'batch3-provider-{workspace_key}')
     binary = build_fixture(cargo, environment, receipt)
     docker_config = directory / 'docker'
     docker_config.mkdir()

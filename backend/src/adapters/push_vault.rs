@@ -3,6 +3,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iot_application::{
     error::ApplicationError,
+    push_dispatch::{DispatchIntent, PushDispatchVault},
     push_installations::{PushTokenVault, SealedPushToken},
 };
 use iot_domain::identity::SecretString;
@@ -22,6 +23,20 @@ pub struct PushVault {
     receipt: hmac::Key,
     key_reference: String,
     realm: String,
+}
+
+impl PushDispatchVault for PushVault {
+    /// Chỉ giải mã token của intent đã reserve, dùng installation ID và token generation từ ledger.
+    fn open_dispatch_token(
+        &self,
+        intent: &DispatchIntent,
+    ) -> Result<SecretString, ApplicationError> {
+        self.open(
+            intent.installation_id,
+            intent.token_generation,
+            &intent.token,
+        )
+    }
 }
 
 impl PushVault {

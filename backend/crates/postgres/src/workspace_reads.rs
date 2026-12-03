@@ -4,23 +4,31 @@ use crate::{PgUnitOfWork, notifications::list_notifications, storage_error};
 use chrono::{DateTime, TimeDelta, Utc};
 use iot_application::{
     error::ApplicationError,
+    notifications::NotificationSnapshot,
     workspace_reads::{
         ProjectionQuery, ProjectionRow, WorkspaceProjection, WorkspaceProjectionTransaction,
     },
 };
 use iot_domain::workspace::{WorkspaceAdmission, WorkspaceRole};
-use serde_json::Value;
+use sqlx::types::JsonValue;
 use uuid::Uuid;
 
+/// Hàng SQL đã chiếu DTO allowlist hoặc inbox typed để share serializer HTTP với detail và read.
+pub enum PgProjectionPayload {
+    Inbox(NotificationSnapshot),
+    Metadata(JsonValue),
+}
+
 impl WorkspaceProjectionTransaction for PgUnitOfWork {
+    type Payload = PgProjectionPayload;
     /// Chọn query tập trung theo projection, ghi nhận keyset từ dữ liệu thật đã được scope.
     async fn read_projection(
         &mut self,
         scope: &WorkspaceAdmission,
         query: &ProjectionQuery,
-    ) -> Result<Vec<ProjectionRow>, ApplicationError> {
+    ) -> Result<Vec<ProjectionRow<Self::Payload>>, ApplicationError> {
         let (before_at, before_id) = query.before.unzip();
-        let rows: Vec<(Uuid, DateTime<Utc>, Value)> = match query.kind {
+        let rows: Vec<(Uuid, DateTime<Utc>, JsonValue)> = match query.kind {
             WorkspaceProjection::Inbox => return list_notifications(self, scope, query).await,
             WorkspaceProjection::Events => sqlx::query_as(EVENTS)
                 .bind(scope.workspace_id)
@@ -71,7 +79,7 @@ impl WorkspaceProjectionTransaction for PgUnitOfWork {
             .map(|(id, created_at, body)| ProjectionRow {
                 id,
                 created_at,
-                body,
+                body: PgProjectionPayload::Metadata(body),
             })
             .collect())
     }
@@ -170,16 +178,16 @@ SELECT a.audit_event_id,a.created_at,jsonb_strip_nulls(jsonb_build_object(
   'links','[]'::jsonb,
   'occurredAt',to_char(a.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
   'createdAt',to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-  'correlationId',a.correlation_id,'entryPoint',
-  CASE a.event_type WHEN 'NOTIFICATION_READ' THEN 'POST /api/v1/notifications/{id}/read'
-    ELSE 'PATCH /api/v1/me/workspace-notification-preferences' END))
+  'correlationId',a.correlation_id,'entryPoint',a.redacted_diff->>'entry_point'))
 FROM audit_events a
 WHERE a.workspace_id=$1 AND a.created_at >= $2 AND a.created_at < $3
  AND a.redacted_diff @> '{"http_projection_version":1,"actor_type":"USER","phase":"MUTATION","result":"COMMITTED"}'::jsonb
  AND a.actor_user_id IS NOT NULL AND a.outcome='SUCCESS'
  AND a.resource_id ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
- AND ((a.event_type,a.resource_type,a.reason_code)=('WORKSPACE_PUSH_PREFERENCE_CHANGED','MEMBERSHIP','SELF_PUSH_PREFERENCE_CHANGED')
-   OR (a.event_type,a.resource_type,a.reason_code)=('NOTIFICATION_READ','NOTIFICATION','SELF_NOTIFICATION_READ'))
+ AND ((a.event_type,a.resource_type,a.reason_code,a.redacted_diff->>'entry_point')=
+        ('WORKSPACE_PUSH_PREFERENCE_CHANGED','MEMBERSHIP','SELF_PUSH_PREFERENCE_CHANGED','PATCH /api/v1/me/workspace-notification-preferences')
+   OR (a.event_type,a.resource_type,a.reason_code,a.redacted_diff->>'entry_point')=
+        ('NOTIFICATION_READ','NOTIFICATION','SELF_NOTIFICATION_READ','POST /api/v1/notifications/{id}/read'))
  AND ($4::timestamptz IS NULL OR (a.created_at,a.audit_event_id)<($4,$5))
  AND ($7::uuid IS NULL OR a.actor_user_id=$7)
  AND ($8::text IS NULL OR a.event_type=$8)

@@ -1316,10 +1316,12 @@ async fn provider_batch3_preferences_compare_and_swap() {
         .map_or("https://workspace.example.invalid", |serve| {
             serve.web_origin.as_str()
         });
+    let store = PgIdentityStore::new(runtime.clone());
     let state = HttpState::new(runtime, key, origin)
         .await
         .unwrap()
         .with_push_vault(vault)
+        .with_fixture_push_test_admission()
         .with_verified_audit_projection();
     let router = auth_router(state);
     if let Some(serve) = config.serve {
@@ -1330,6 +1332,377 @@ async fn provider_batch3_preferences_compare_and_swap() {
     verify_preferences(&router, &custodian, &fixtures, workspace_b, &csrf).await;
     verify_batch3_reads(&router, &custodian, &fixtures, workspace_b).await;
     verify_installation(&router, &custodian, &fixtures.actor_b).await;
+    let dispatch_vault = iot_platform_backend::adapters::push_vault::PushVault::new(
+        &keys[0],
+        &keys[1],
+        &keys[2],
+        "batch3-fixture-v1".into(),
+        "owned-pg-fixture".into(),
+    )
+    .unwrap();
+    verify_dispatch(
+        &router,
+        &custodian,
+        &fixtures,
+        &store,
+        &dispatch_vault,
+        workspace_b,
+    )
+    .await;
+}
+
+/// Transport giả lập không dùng network; kiểm lại từ kết nối thứ hai rằng intent đã commit trước send.
+struct ScriptedPush<'a> {
+    owner: &'a PgPool,
+    delivery_id: Uuid,
+    result: iot_platform_backend::domain::push_delivery::PushObservation,
+}
+
+impl iot_platform_backend::application::push_dispatch::PushTransport for ScriptedPush<'_> {
+    /// Nhận đúng payload bốn key và xác nhận ledger thật hiện diện trước khi trả kết quả synthetic.
+    async fn send(
+        &self,
+        _: &SecretString,
+        hint: &iot_platform_backend::application::push_dispatch::PushHint,
+        ttl_seconds: u32,
+    ) -> iot_platform_backend::application::push_dispatch::DispatchObservation {
+        use iot_platform_backend::application::push_dispatch::DispatchObservation;
+        let state: (String, i64) = sqlx::query_as(
+            "SELECT d.state,count(a.attempt_number) FROM push_deliveries d
+            JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id)
+            WHERE d.workspace_id=$1 AND d.push_delivery_id=$2 GROUP BY d.state",
+        )
+        .bind(hint.workspace_id)
+        .bind(self.delivery_id)
+        .fetch_one(self.owner)
+        .await
+        .unwrap();
+        assert_eq!(state, ("SENDING".into(), 1));
+        assert!((1..=3600).contains(&ttl_seconds));
+        assert_eq!(
+            iot_platform_backend::adapters::push_observation::push_hint_wire(hint),
+            json!({"schemaVersion":"1","routeType":"NOTIFICATION",
+            "workspaceId":hint.workspace_id,"notificationId":hint.notification_id})
+        );
+        DispatchObservation {
+            result: self.result,
+            http_status: Some(200),
+            retry_after: None,
+            latency_ms: Some(20),
+        }
+    }
+}
+
+/// Seed một PUSH_TEST personal có target tự thân, không tạo Event giả hay dùng provider thật.
+async fn seed_scripted_delivery(
+    owner: &PgPool,
+    workspace: Uuid,
+    receiver: Uuid,
+    installation: Uuid,
+) -> (Uuid, Uuid) {
+    let notification = Uuid::new_v4();
+    let delivery = Uuid::new_v4();
+    let mut tx = owner.begin().await.unwrap();
+    sqlx::query("INSERT INTO notifications(workspace_id,notification_id,recipient_user_id,kind,target_type,created_at)
+        VALUES($1,$2,$3,'PUSH_TEST','NOTIFICATION',clock_timestamp())")
+        .bind(workspace).bind(notification).bind(receiver).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO push_deliveries(workspace_id,push_delivery_id,notification_id,installation_id,
+        recipient_user_id,binding_generation,created_at,expires_at,diagnostic_revision,diagnostic_updated_at,active_session_id_snapshot)
+        SELECT n.workspace_id,$3,n.notification_id,$4,n.recipient_user_id,i.binding_generation,
+            n.created_at,n.created_at+interval '1 hour',1,n.created_at,i.active_session_id
+        FROM notifications n JOIN push_installations i ON i.installation_id=$4
+        WHERE n.workspace_id=$1 AND n.notification_id=$2")
+        .bind(workspace).bind(notification).bind(delivery).bind(installation)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    (notification, delivery)
+}
+
+/// Chứng minh suppression, commit-before-send, read độc lập, recovery lease và callback stale trên PostgreSQL thật.
+async fn verify_dispatch(
+    router: &Router,
+    owner: &PgPool,
+    fixtures: &Fixtures,
+    store: &PgIdentityStore,
+    vault: &iot_platform_backend::adapters::push_vault::PushVault,
+    workspace_b: Uuid,
+) {
+    use iot_platform_backend::{
+        application::push_dispatch::{DispatchObservation, PushDispatchStore, dispatch_one},
+        domain::push_delivery::PushObservation,
+    };
+    let actor = &fixtures.actor_b;
+    let workspace = fixtures.user_workspace_id;
+    let mut tx = owner.begin().await.unwrap();
+    sqlx::query("INSERT INTO memberships(workspace_id,user_id,role,current_grant_generation) VALUES($1,$2,'USER',1)")
+        .bind(workspace).bind(actor.user_id).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO membership_grants(workspace_id,user_id,grant_generation) VALUES($1,$2,1)",
+    )
+    .bind(workspace)
+    .bind(actor.user_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let token = generate_token();
+    let created = installation_request(
+        router,
+        actor,
+        "POST",
+        "/api/v1/me/push-installations",
+        None,
+        Some(
+            &json!({"installationId":Uuid::new_v4(),"platform":"ANDROID","appVersion":"1",
+            "permissionStatus":"GRANTED","token":token.expose(),"installationSequence":1}),
+        ),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED);
+    let installation: Uuid = created.1["id"].as_str().unwrap().parse().unwrap();
+
+    let (_, suppressed) =
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation).await;
+    assert!(store.reserve_due().await.unwrap().is_none());
+    let suppression: (String, String) = sqlx::query_as(
+        "SELECT state,diagnostic_reason_code FROM push_deliveries
+        WHERE workspace_id=$1 AND push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(suppressed)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        suppression,
+        ("SUPPRESSED".into(), "SUPPRESSED_PREFERENCE".into())
+    );
+    sqlx::query("INSERT INTO workspace_notification_preferences(workspace_id,user_id,enabled,minimum_severity)
+        VALUES($1,$2,true,'CRITICAL')").bind(workspace).bind(actor.user_id).execute(owner).await.unwrap();
+    assert!(store.reserve_due().await.unwrap().is_none());
+
+    let (notification, delivery_id) =
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation).await;
+    let accepted = ScriptedPush {
+        owner,
+        delivery_id,
+        result: PushObservation::Accepted,
+    };
+    assert!(dispatch_one(store, vault, &accepted).await.unwrap());
+    let state: (String, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as("SELECT d.state,n.read_at FROM push_deliveries d
+        JOIN notifications n USING(workspace_id,notification_id) WHERE d.workspace_id=$1 AND d.push_delivery_id=$2 AND n.notification_id=$3")
+        .bind(workspace).bind(delivery_id).bind(notification).fetch_one(owner).await.unwrap();
+    assert_eq!(state, ("ACCEPTED".into(), None));
+
+    let (_, restarted) =
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation).await;
+    let first = store.reserve_due().await.unwrap().unwrap();
+    assert_eq!(first.attempt, 1);
+    assert!(store.reserve_due().await.unwrap().is_none());
+    // Chỉ đồng hồ lease fixture đổi; recovery phải giữ attempt #1 là UNKNOWN và không phát ngay.
+    sqlx::query(
+        "UPDATE push_deliveries SET lease_until=clock_timestamp()-interval '1 second'
+        WHERE workspace_id=$1 AND push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(restarted)
+    .execute(owner)
+    .await
+    .unwrap();
+    assert!(store.reserve_due().await.unwrap().is_none());
+    let recovered: (String, String) = sqlx::query_as("SELECT d.state,a.outcome FROM push_deliveries d
+        JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id) WHERE d.workspace_id=$1 AND d.push_delivery_id=$2")
+        .bind(workspace).bind(restarted).fetch_one(owner).await.unwrap();
+    assert_eq!(recovered, ("RETRY_WAIT".into(), "UNKNOWN".into()));
+    store
+        .settle(
+            &first,
+            DispatchObservation {
+                result: PushObservation::Accepted,
+                http_status: Some(200),
+                retry_after: None,
+                latency_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE push_deliveries SET next_attempt_at=clock_timestamp()-interval '1 second'
+        WHERE workspace_id=$1 AND push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(restarted)
+    .execute(owner)
+    .await
+    .unwrap();
+    assert!(store.reserve_due().await.unwrap().is_none());
+    let reconciled: (String, i64) = sqlx::query_as(
+        "SELECT d.state,count(a.attempt_number) FROM push_deliveries d
+        JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id)
+        WHERE d.workspace_id=$1 AND d.push_delivery_id=$2 GROUP BY d.state",
+    )
+    .bind(workspace)
+    .bind(restarted)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert_eq!(reconciled, ("ACCEPTED".into(), 1));
+    let (_, delayed_error) =
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation).await;
+    let old_token_attempt = store.reserve_due().await.unwrap().unwrap();
+    let fresh_token = generate_token();
+    let path = format!("/api/v1/me/push-installations/{installation}");
+    let rotated = installation_request(
+        router,
+        actor,
+        "PATCH",
+        &path,
+        created.1["installationProof"].as_str(),
+        Some(&json!({"installationSequence":2,"token":fresh_token.expose()})),
+    )
+    .await;
+    assert_eq!(rotated.0, StatusCode::OK);
+    store
+        .settle(
+            &old_token_attempt,
+            DispatchObservation {
+                result: PushObservation::TokenUnregistered,
+                http_status: Some(404),
+                retry_after: None,
+                latency_ms: Some(12),
+            },
+        )
+        .await
+        .unwrap();
+    let protected: (String, bool, i64) = sqlx::query_as(
+        "SELECT d.state,i.enabled,i.token_generation
+        FROM push_deliveries d JOIN push_installations i USING(installation_id)
+        WHERE d.workspace_id=$1 AND d.push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(delayed_error)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert_eq!(protected, ("FAILED".into(), true, 2));
+    let client = created.1["installationId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    verify_push_test_admission(router, owner, actor, workspace, workspace_b, client).await;
+}
+
+/// Kiểm admission đơn, replay cùng key, cap account A/B và private diagnostic riêng của PUSH_TEST.
+async fn verify_push_test_admission(
+    router: &Router,
+    owner: &PgPool,
+    actor: &Actor,
+    workspace: Uuid,
+    workspace_b: Uuid,
+    client: Uuid,
+) {
+    let key = "batch3-push-test-valid-key";
+    // Chặn audit trước lần admit đầu để kiểm cả receipt, cap và target rollback cùng transaction.
+    sqlx::query("REVOKE INSERT(audit_event_id) ON public.audit_events FROM iot_repository_probe")
+        .execute(owner)
+        .await
+        .unwrap();
+    let failed = push_test_request(router, actor, workspace, client, key).await;
+    sqlx::query("GRANT INSERT(audit_event_id) ON public.audit_events TO iot_repository_probe")
+        .execute(owner)
+        .await
+        .unwrap();
+    assert_eq!(failed.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed.2["error"]["code"], "AUDIT_UNAVAILABLE");
+    let created = push_test_request(router, actor, workspace, client, key).await;
+    assert_eq!(created.0, StatusCode::ACCEPTED);
+    let replay = push_test_request(router, actor, workspace, client, key).await;
+    assert_eq!(replay.0, StatusCode::ACCEPTED);
+    assert_eq!(created.2, replay.2);
+    let notification = created.2["notificationId"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let result: (String, Option<Uuid>, i64) = sqlx::query_as(
+        "SELECT n.kind,n.event_id,count(d.push_delivery_id) FROM notifications n JOIN push_deliveries d
+          USING(workspace_id,notification_id) WHERE n.workspace_id=$1 AND n.notification_id=$2 GROUP BY n.kind,n.event_id",
+    ).bind(workspace).bind(notification).fetch_one(owner).await.unwrap();
+    assert_eq!(result, ("PUSH_TEST".into(), None, 1));
+    let get = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/notifications/{notification}"))
+                .header("authorization", format!("Bearer {}", actor.token.expose()))
+                .header("x-workspace-id", workspace.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(get.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(body["pushTestStatus"]["status"], "PENDING");
+    assert_eq!(body["pushTestStatus"]["attemptCount"], 0);
+    assert_eq!(body["readAt"], Value::Null);
+
+    let mut tx = owner.begin().await.unwrap();
+    sqlx::query("INSERT INTO memberships(workspace_id,user_id,role,current_grant_generation) VALUES($1,$2,'USER',1)")
+        .bind(workspace_b).bind(actor.user_id).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO membership_grants(workspace_id,user_id,grant_generation) VALUES($1,$2,1)",
+    )
+    .bind(workspace_b)
+    .bind(actor.user_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO workspace_notification_preferences(workspace_id,user_id,enabled,minimum_severity)
+        VALUES($1,$2,true,'INFO')").bind(workspace_b).bind(actor.user_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let limited = push_test_request(router, actor, workspace_b, client, key).await;
+    assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        (1..=60).contains(
+            &limited.1["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        )
+    );
+    assert_eq!(limited.2["error"]["code"], "RATE_LIMITED");
+}
+
+/// Enviar somente client installation ID, workspace e key não secreta pela API fixture de teste.
+async fn push_test_request(
+    router: &Router,
+    actor: &Actor,
+    workspace: Uuid,
+    installation: Uuid,
+    key: &str,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/me/push-test")
+                .header("authorization", format!("Bearer {}", actor.token.expose()))
+                .header("x-workspace-id", workspace.to_string())
+                .header("idempotency-key", key)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"installationId":installation}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (head, body) = response.into_parts();
+    let json = serde_json::from_slice(&to_bytes(body, 65_536).await.unwrap()).unwrap();
+    (head.status, head.headers, json)
 }
 
 /// Publica somente loopback com login real e credencial sintética recebida por stdin privado.
@@ -1752,4 +2125,60 @@ async fn verify_batch3_read_projections(
     assert!(audit.2["items"].as_array().unwrap().iter().all(|row| {
         row["action"] == "WORKSPACE_PUSH_PREFERENCE_CHANGED" && row.get("redactedDiff").is_none()
     }));
+    let csrf = csrf_token(router, user).await;
+    let admin_csrf = csrf_token(router, admin).await;
+    let read_path = format!("{detail_path}/read");
+    assert_eq!(
+        notification_read(router, admin, &admin_csrf, workspace, &read_path)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (first, duplicate) = tokio::join!(
+        notification_read(router, user, &csrf, workspace, &read_path),
+        notification_read(router, user, &csrf, workspace, &read_path),
+    );
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(first, duplicate);
+    assert_eq!(first.1["revision"], 2);
+    assert_ne!(first.1["readAt"], Value::Null);
+    assert_eq!(
+        scoped_get(router, user, workspace, &event_path).await.2["state"],
+        "OPEN"
+    );
+    let read_audit = scoped_get(
+        router,
+        admin,
+        workspace,
+        "/api/v1/audit-logs?action=NOTIFICATION_READ",
+    )
+    .await;
+    assert_eq!(read_audit.2["items"].as_array().unwrap().len(), 1);
+}
+
+/// Gọi explicit read qua cùng Web context, dùng body rỗng và giữ result để kiểm idempotency.
+async fn notification_read(
+    router: &Router,
+    actor: &Actor,
+    csrf: &str,
+    workspace: Uuid,
+    path: &str,
+) -> (StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("cookie", format!("iot_session={}", actor.token.expose()))
+                .header("origin", "https://workspace.example.invalid")
+                .header("x-auth-context-id", actor.auth_context_id.to_string())
+                .header("x-csrf-token", csrf)
+                .header("x-workspace-id", workspace.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (head, body) = response.into_parts();
+    let value = serde_json::from_slice(&to_bytes(body, 65_536).await.unwrap()).unwrap();
+    (head.status, value)
 }

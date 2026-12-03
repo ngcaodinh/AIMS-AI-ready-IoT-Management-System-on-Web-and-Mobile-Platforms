@@ -1,10 +1,12 @@
 //! Query follow/deep link trên mục inbox đã lưu; recipient và workspace đứng trong mọi predicate.
 
-use crate::{PgUnitOfWork, storage_error};
+use crate::{PgProjectionPayload, PgUnitOfWork, storage_error};
 use chrono::{DateTime, Utc};
 use iot_application::{
     error::ApplicationError,
-    notifications::{NotificationSnapshot, NotificationTarget, NotificationTransaction},
+    notifications::{
+        NotificationSnapshot, NotificationTarget, NotificationTransaction, PushTestStatus,
+    },
     workspace_reads::{ProjectionQuery, ProjectionRow},
 };
 use iot_domain::workspace::{WorkspaceAdmission, WorkspaceRole};
@@ -16,7 +18,7 @@ pub(crate) async fn list_notifications(
     transaction: &mut PgUnitOfWork,
     scope: &WorkspaceAdmission,
     query: &ProjectionQuery,
-) -> Result<Vec<ProjectionRow>, ApplicationError> {
+) -> Result<Vec<ProjectionRow<PgProjectionPayload>>, ApplicationError> {
     // Phần SQL dùng chung là hằng nội bộ, mọi selector/keyset/range đều bind.
     let statement = format!(
         "{NOTIFICATION_VISIBILITY}
@@ -42,7 +44,7 @@ pub(crate) async fn list_notifications(
             Ok(ProjectionRow {
                 id: notification.id,
                 created_at: notification.created_at,
-                body: notification.wire(scope.workspace_id, scope.user_id),
+                body: PgProjectionPayload::Inbox(notification),
             })
         })
         .collect()
@@ -95,11 +97,19 @@ impl NotificationTransaction for PgUnitOfWork {
         }
         // Intent riêng recipient; không route qua workspace broadcast hay consumer fanout của 037.
         let outbox_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO outbox_events(outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload,created_at)
+        let kind = if notification.event_id.is_some() {
+            "EVENT"
+        } else {
+            "PUSH_TEST"
+        };
+        sqlx::query(r#"INSERT INTO outbox_events(outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload,created_at)
              VALUES($1,$2,$3,'NOTIFICATION_READ',1,
-                jsonb_build_object('workspaceId',$2::uuid,'recipientId',$4::uuid,'notificationId',$5::uuid,'revision',2),$6)")
+                jsonb_build_object('schemaVersion',1,'workspaceId',$2::uuid,'recipientId',$4::uuid,
+                    'notificationId',$5::uuid,'kind',$7::text,'eventId',$8::uuid,'revision',2,
+                    'readAt',to_char($6::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                    'updatedAt',to_char($6::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),$6)"#)
             .bind(outbox_id).bind(scope.workspace_id).bind(format!("notification-read:{}", notification.id))
-            .bind(scope.user_id).bind(notification.id).bind(now)
+            .bind(scope.user_id).bind(notification.id).bind(now).bind(kind).bind(notification.event_id)
             .execute(&mut *self.transaction).await.map_err(storage_error)?;
         sqlx::query(
             "INSERT INTO outbox_consumptions(outbox_event_id,consumer_code,available_at)
@@ -114,15 +124,33 @@ impl NotificationTransaction for PgUnitOfWork {
     }
 }
 
-// D?ng chung predicate recipient/source/target cho detail v? list.
+// Dùng chung điều kiện recipient, nguồn và đích cho cả trang danh sách lẫn truy vấn chi tiết.
 const NOTIFICATION_VISIBILITY: &str = r#"SELECT n.notification_id,n.kind,n.event_id,n.target_type,n.target_device_id,n.target_rule_execution_id,
-                    n.created_at,n.read_at,e.safe_message
+                    n.created_at,n.read_at,e.safe_message,test.status AS push_test_status,
+                    test.reason_code AS push_test_reason,test.attempt_count AS push_test_attempts,
+                    test.updated_at AS push_test_updated_at
              FROM notifications n
              LEFT JOIN events e ON (e.workspace_id,e.event_id)=(n.workspace_id,n.event_id)
              LEFT JOIN devices source_device ON (source_device.workspace_id,source_device.device_id)=(e.workspace_id,e.source_device_id)
              LEFT JOIN rules source_rule ON (source_rule.workspace_id,source_rule.rule_id)=(e.workspace_id,e.source_rule_id)
              LEFT JOIN devices target_device ON (target_device.workspace_id,target_device.device_id)=(n.workspace_id,n.target_device_id)
              LEFT JOIN rule_executions target_execution ON (target_execution.workspace_id,target_execution.rule_execution_id)=(n.workspace_id,n.target_rule_execution_id)
+             LEFT JOIN LATERAL (
+               SELECT max(d.state) AS status,
+                   max(CASE WHEN d.diagnostic_reason_code IN (
+                       'SUPPRESSED_PERMISSION','SUPPRESSED_PREFERENCE','INSTALLATION_REBOUND','SESSION_REVOKED',
+                       'TOKEN_DISABLED','WORKSPACE_UNAVAILABLE','NOTIFICATION_UNAVAILABLE','TOKEN_INVALID',
+                       'PAYLOAD_INVALID','PROVIDER_CONFIGURATION','ATTEMPTS_EXHAUSTED','ATTEMPT_RESULT_UNKNOWN',
+                       'EXPIRED','RATE_LIMITED','PROVIDER_UNAVAILABLE','PROVIDER_PROTOCOL_ERROR')
+                       THEN d.diagnostic_reason_code END) AS reason_code,
+                   max((SELECT count(*) FROM push_delivery_attempts a
+                       WHERE (a.workspace_id,a.push_delivery_id)=(d.workspace_id,d.push_delivery_id))) AS attempt_count,
+                   max(d.diagnostic_updated_at) AS updated_at
+               FROM push_deliveries d
+               WHERE n.kind='PUSH_TEST' AND d.workspace_id=n.workspace_id AND d.notification_id=n.notification_id
+                 AND d.recipient_user_id=n.recipient_user_id AND d.diagnostic_revision IS NOT NULL
+               HAVING count(*)=1
+             ) test ON true
              WHERE n.workspace_id=$1 AND n.recipient_user_id=$2
                AND (n.kind='PUSH_TEST' AND n.event_id IS NULL AND n.target_type='NOTIFICATION'
                  OR n.kind='EVENT' AND (
@@ -136,7 +164,7 @@ const NOTIFICATION_VISIBILITY: &str = r#"SELECT n.notification_id,n.kind,n.event
                  ))
 "#;
 
-/// Gi?i m? target theo discriminator v? d?ng text ?? ???c producer l?c.
+/// Giải mã đích theo loại đã lưu và chỉ dùng nội dung do producer đã lọc.
 fn decode_notification(
     row: &sqlx::postgres::PgRow,
 ) -> Result<NotificationSnapshot, ApplicationError> {
@@ -160,6 +188,17 @@ fn decode_notification(
     } else {
         row.try_get("safe_message").map_err(storage_error)?
     };
+    let status: Option<String> = row.try_get("push_test_status").map_err(storage_error)?;
+    let push_test_status = status
+        .map(|status| -> Result<PushTestStatus, ApplicationError> {
+            Ok(PushTestStatus {
+                status,
+                reason_code: row.try_get("push_test_reason").map_err(storage_error)?,
+                attempt_count: row.try_get("push_test_attempts").map_err(storage_error)?,
+                updated_at: row.try_get("push_test_updated_at").map_err(storage_error)?,
+            })
+        })
+        .transpose()?;
     Ok(NotificationSnapshot {
         id,
         event_id,
@@ -167,5 +206,6 @@ fn decode_notification(
         text,
         created_at: row.try_get("created_at").map_err(storage_error)?,
         read_at: row.try_get("read_at").map_err(storage_error)?,
+        push_test_status,
     })
 }

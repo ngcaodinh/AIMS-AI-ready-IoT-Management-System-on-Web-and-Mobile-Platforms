@@ -66,6 +66,7 @@ pub struct HttpState {
     device_models: Option<ApprovedDeviceModels>,
     realtime: realtime::RealtimeHub,
     push_vault: Option<Arc<crate::adapters::push_vault::PushVault>>,
+    fixture_push_test_admission: bool,
     verified_audit_projection: bool,
     pub(super) signing_key: Arc<[u8; 32]>,
     pub(super) origin: Arc<str>,
@@ -130,6 +131,7 @@ impl HttpState {
             auth: IdentityService::new(store, crypto),
             realtime: realtime::RealtimeHub::with_handshake_db_capacity(handshake_db_capacity),
             push_vault: None,
+            fixture_push_test_admission: false,
             verified_audit_projection: false,
             signing_key: Arc::new(signing_key),
             origin: Arc::from(origin),
@@ -140,6 +142,13 @@ impl HttpState {
     #[must_use]
     pub fn with_push_vault(mut self, vault: crate::adapters::push_vault::PushVault) -> Self {
         self.push_vault = Some(Arc::new(vault));
+        self
+    }
+
+    /// Cho fixture explicit ghi PUSH_TEST đã scope; mặc định runtime chưa mở admission.
+    #[must_use]
+    pub fn with_fixture_push_test_admission(mut self) -> Self {
+        self.fixture_push_test_admission = true;
         self
     }
 

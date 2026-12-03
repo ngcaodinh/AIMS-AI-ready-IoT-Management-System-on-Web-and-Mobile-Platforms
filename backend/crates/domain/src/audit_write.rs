@@ -136,6 +136,9 @@ pub enum AuditDetail {
     NotificationRead {
         notification_id: Uuid,
     },
+    PushTestAdmitted {
+        notification_id: Uuid,
+    },
     TemplateCreated {
         template_id: Uuid,
     },
@@ -189,6 +192,7 @@ impl AuditDetail {
             Self::PreferencesChanged { .. } => "PREFERENCES_CHANGED",
             Self::WorkspacePushPreferenceChanged { .. } => "WORKSPACE_PUSH_PREFERENCE_CHANGED",
             Self::NotificationRead { .. } => "NOTIFICATION_READ",
+            Self::PushTestAdmitted { .. } => "PUSH_TEST_ADMITTED",
             Self::TemplateCreated { .. } => "TEMPLATE_CREATED",
             Self::TemplateDraftChanged { .. } => "TEMPLATE_DRAFT_CHANGED",
             Self::TemplatePublished { .. } => "TEMPLATE_PUBLISHED",
@@ -230,6 +234,7 @@ impl AuditDetail {
             Self::PreferencesChanged { .. } => "SELF_PREFERENCES_CHANGED",
             Self::WorkspacePushPreferenceChanged { .. } => "SELF_PUSH_PREFERENCE_CHANGED",
             Self::NotificationRead { .. } => "SELF_NOTIFICATION_READ",
+            Self::PushTestAdmitted { .. } => "SELF_PUSH_TEST_ADMITTED",
             Self::TemplateCreated { .. } => "TEMPLATE_CREATED",
             Self::TemplateDraftChanged { .. } => "TEMPLATE_DRAFT_REPLACED",
             Self::TemplatePublished { .. } => "TEMPLATE_PUBLISHED",
@@ -257,7 +262,10 @@ impl AuditDetail {
             | Self::TemporaryAccountCreated { user_id }
             | Self::PreferencesChanged { user_id, .. } => Some(("USER", *user_id)),
             Self::WorkspaceCreated { workspace_id } => Some(("WORKSPACE", *workspace_id)),
-            Self::NotificationRead { notification_id } => Some(("NOTIFICATION", *notification_id)),
+            Self::NotificationRead { notification_id }
+            | Self::PushTestAdmitted { notification_id } => {
+                Some(("NOTIFICATION", *notification_id))
+            }
             Self::InvitationCreated { invitation_id, .. }
             | Self::InvitationAccepted { invitation_id, .. }
             | Self::InvitationRevoked { invitation_id, .. } => Some(("INVITATION", *invitation_id)),
@@ -284,6 +292,7 @@ impl AuditDetail {
             Self::WorkspaceCreated { .. }
                 | Self::WorkspacePushPreferenceChanged { .. }
                 | Self::NotificationRead { .. }
+                | Self::PushTestAdmitted { .. }
                 | Self::DeviceRegistered { .. }
                 | Self::DeviceMetadataPatched { .. }
                 | Self::InvitationCreated { .. }

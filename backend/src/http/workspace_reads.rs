@@ -15,6 +15,7 @@ use iot_application::{
     workspace_reads::{ProjectionQuery, WorkspaceProjection, projection_authority},
 };
 use iot_domain::workspace::WorkspaceRole;
+use iot_postgres::PgProjectionPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -23,7 +24,9 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProjectionFilters {
     limit: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_utc")]
     from: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "deserialize_utc")]
     to: Option<DateTime<Utc>>,
     status: Option<String>,
     actor_id: Option<Uuid>,
@@ -32,6 +35,23 @@ struct ProjectionFilters {
     resource_id: Option<Uuid>,
     correlation_id: Option<Uuid>,
     cursor: Option<String>,
+}
+
+/// Chỉ nhận timestamp wire UTC có Z cho query và cursor, không chuẩn hóa offset khác thành UTC ngầm.
+fn deserialize_utc<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DateTime<Utc>>, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    value
+        .map(|value| {
+            if !value.ends_with('Z') {
+                return Err(serde::de::Error::custom("UTC timestamp required"));
+            }
+            value
+                .parse::<DateTime<Utc>>()
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -281,6 +301,9 @@ async fn page(
             .pop()
             .ok_or_else(|| HttpError::code(404, "RESOURCE_NOT_FOUND"))?
             .body;
+        let PgProjectionPayload::Metadata(body) = body else {
+            return Err(HttpError::unavailable());
+        };
         let mut response = Json(body).into_response();
         no_store(&mut response);
         return Ok(response);
@@ -303,7 +326,15 @@ async fn page(
     } else {
         None
     };
-    let bodies: Vec<_> = items.into_iter().map(|item| item.body).collect();
+    let bodies: Vec<_> = items
+        .into_iter()
+        .map(|item| match item.body {
+            PgProjectionPayload::Metadata(body) => body,
+            PgProjectionPayload::Inbox(notification) => {
+                super::notifications::notification_wire(workspace_id, user_id, &notification)
+            }
+        })
+        .collect();
     let mut response = Json(json!({"items":bodies,"nextCursor":next_cursor})).into_response();
     if kind == WorkspaceProjection::Audit {
         response.headers_mut().insert(

@@ -12,7 +12,6 @@ use iot_domain::{
     identity::{AuditRecord, SessionProof},
     workspace::WorkspaceAdmission,
 };
-use serde_json::{Value, json};
 use std::future::Future;
 use uuid::Uuid;
 
@@ -24,6 +23,15 @@ pub struct NotificationSnapshot {
     pub target: NotificationTarget,
     pub created_at: DateTime<Utc>,
     pub read_at: Option<DateTime<Utc>>,
+    pub push_test_status: Option<PushTestStatus>,
+}
+
+/// Trạng thái delivery chỉ trả cho chính recipient của PUSH_TEST, độc lập với readAt.
+pub struct PushTestStatus {
+    pub status: String,
+    pub reason_code: Option<String>,
+    pub attempt_count: i64,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Target do server lưu, không nhận URI/ID đích từ payload ngoài.
@@ -39,24 +47,6 @@ impl NotificationSnapshot {
     #[must_use]
     pub const fn revision(&self) -> i64 {
         if self.read_at.is_some() { 2 } else { 1 }
-    }
-
-    /// Chiếu cùng NotificationDTO cho detail, read và list sau khi caller đã áp recipient scope.
-    #[must_use]
-    pub fn wire(&self, workspace_id: Uuid, recipient: Uuid) -> Value {
-        let (kind, route, target) = match self.target {
-            NotificationTarget::Event(id) => ("EVENT", "EVENT", id),
-            NotificationTarget::Device(id) => ("EVENT", "DEVICE", id),
-            NotificationTarget::Execution(id) => ("EVENT", "EXECUTION", id),
-            NotificationTarget::PushTest(id) => ("PUSH_TEST", "NOTIFICATION", id),
-        };
-        json!({
-            "schemaVersion":1,"kind":kind,"workspaceId":workspace_id,
-            "notificationId":self.id,"eventId":self.event_id,"recipientId":recipient,
-            "text":self.text,"target":{"type":route,"id":target},
-            "createdAt":self.created_at,"readAt":self.read_at,
-            "revision":self.revision(),"updatedAt":self.read_at.unwrap_or(self.created_at)
-        })
     }
 }
 

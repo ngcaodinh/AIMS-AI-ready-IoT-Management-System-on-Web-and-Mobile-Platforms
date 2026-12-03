@@ -10,7 +10,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use iot_application::{error::ApplicationError, notifications::NotificationSnapshot};
+use iot_application::{
+    error::ApplicationError,
+    notifications::{NotificationSnapshot, NotificationTarget},
+};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Đăng ký detail và read riêng, không dùng Event route hoặc quyền Admin như inbox capability.
@@ -87,7 +91,37 @@ fn notification_response(
     recipient: Uuid,
     notification: &NotificationSnapshot,
 ) -> Response {
-    let mut response = Json(notification.wire(workspace_id, recipient)).into_response();
+    let mut response =
+        Json(notification_wire(workspace_id, recipient, notification)).into_response();
     no_store(&mut response);
     response
+}
+
+/// Chiếu một NotificationDTO giống nhau cho list, detail và read; push status chỉ có trên PUSH_TEST.
+pub(super) fn notification_wire(
+    workspace_id: Uuid,
+    recipient: Uuid,
+    notification: &NotificationSnapshot,
+) -> Value {
+    let (kind, route, target) = match notification.target {
+        NotificationTarget::Event(id) => ("EVENT", "EVENT", id),
+        NotificationTarget::Device(id) => ("EVENT", "DEVICE", id),
+        NotificationTarget::Execution(id) => ("EVENT", "EXECUTION", id),
+        NotificationTarget::PushTest(id) => ("PUSH_TEST", "NOTIFICATION", id),
+    };
+    let mut wire = json!({
+        "schemaVersion":1,"kind":kind,"workspaceId":workspace_id,
+        "notificationId":notification.id,"eventId":notification.event_id,"recipientId":recipient,
+        "text":notification.text,"target":{"type":route,"id":target},
+        "createdAt":notification.created_at,"readAt":notification.read_at,
+        "revision":notification.revision(),"updatedAt":notification.read_at.unwrap_or(notification.created_at)
+    });
+    if let Some(status) = &notification.push_test_status {
+        let mut body = json!({"status":status.status,"attemptCount":status.attempt_count,"updatedAt":status.updated_at});
+        if let Some(reason) = &status.reason_code {
+            body["reasonCode"] = json!(reason);
+        }
+        wire["pushTestStatus"] = body;
+    }
+    wire
 }

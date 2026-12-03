@@ -1,3 +1,6 @@
+import type { LiveTemplateContext } from './templateApi.ts';
+import { getTemplateApi } from './templateApi.ts';
+import { WorkspaceApiError } from '../workspace/workspaceApi.ts';
 import {
   attachExactDefaultNumberToken,
   attachExactSafeValueNumberToken,
@@ -12,7 +15,6 @@ import {
   type TemplatePatchInput,
 } from './templateContract.ts';
 import {
-  serializeFormForDirtyCheck,
   type TemplateCommandDraft,
   type TemplateDraftForm,
   type TemplateDto as EditorTemplateDto,
@@ -262,20 +264,22 @@ export function serializeStreamsState(
 ): string {
   return JSON.stringify(
     streams.map(
-      /** Gom toàn bộ thuộc tính cấu hình kênh kèm cờ tường minh và chuỗi `default` chưa bị trim. */
+      /** Gom toàn bộ thuộc tính cấu hình kênh đã chuẩn hóa khoảng trắng biên theo wire contract; giữ nguyên `STRING`/`ENUM`. */
       (stream) => {
         const entry = defaults[stream.localId];
+        const isNumeric = stream.type === 'NUMBER';
+        const trimScalarDefault = stream.type === 'NUMBER' || stream.type === 'BOOLEAN';
         return {
-          key: stream.key,
+          key: stream.key.trim(),
           type: stream.type,
           channelKind: stream.channelKind,
           direction: stream.direction,
-          unit: stream.unit,
-          minText: stream.minText,
-          maxText: stream.maxText,
+          unit: isNumeric ? stream.unit.trim() : stream.unit,
+          minText: isNumeric ? stream.minText.trim() : stream.minText,
+          maxText: isNumeric ? stream.maxText.trim() : stream.maxText,
           enumValues: stream.enumValues,
           defaultPresent: entry?.present ?? false,
-          defaultText: entry?.text ?? '',
+          defaultText: trimScalarDefault ? (entry?.text ?? '').trim() : (entry?.text ?? ''),
         };
       },
     ),
@@ -291,10 +295,10 @@ export function serializeStreamsState(
 export function serializeCommandsState(commands: readonly TemplateCommandDraft[]): string {
   return JSON.stringify(
     commands.map(
-      /** Giữ nguyên khóa kênh đích và giá trị `safeValueText` để so sánh thay đổi. */
+      /** Giữ nguyên khóa kênh đích đã trim và giá trị `safeValueText` để so sánh thay đổi. */
       (cmd) => ({
         type: cmd.type,
-        stream: cmd.stream,
+        stream: cmd.stream.trim(),
         safeValueText: cmd.safeValueText,
       }),
     ),
@@ -356,23 +360,18 @@ export function serializeDraftStateKey(
   form: TemplateDraftForm,
   streamDefaults: Readonly<Record<string, StreamDefaultInputState>>,
 ): string {
-  const defaultsList = form.streams.map(
-    /** Gắn cờ `present` và chuỗi `default` hiện hành theo đúng thứ tự kênh để bắt mọi thay đổi. */
-    (stream) => {
-      const entry = streamDefaults[stream.localId];
-      return [stream.localId, entry?.present ?? false, entry?.text ?? ''] as const;
-    },
-  );
   return JSON.stringify({
-    formKey: serializeFormForDirtyCheck(form),
-    defaultsList,
+    name: form.name.normalize('NFC').trim(),
+    model: form.model.trim(),
+    streamsKey: serializeStreamsState(form.streams, streamDefaults),
+    commandsKey: serializeCommandsState(form.commands),
   });
 }
 
 /**
  * Hòa giải thay đổi cục bộ của người dùng lên bản nháp `conflictRoot` mới nhất sau 412 VERSION_CONFLICT:
- * giữ từng phần (`name`, `model`, `streams` kèm `streamDefaults`, `commands`) thực sự bị người dùng sửa so với `prevRoot`,
- * và cập nhật các phần không sửa theo `conflictRoot` để không ghi đè thay đổi hợp lệ của người chỉnh sửa khác khi reapply.
+ * giữ từng phần (`name`, `model`, `streams` kèm `streamDefaults`, `commands`) thực sự bị người dùng sửa so với `prevRoot`
+ * sau chuẩn hóa canonical, và cập nhật các phần không sửa theo `conflictRoot` để không ghi đè thay đổi hợp lệ của tab khác.
  * Input
  * Param: prevRoot — bản ghi template tại revision cơ sở trước khi nhấn lưu.
  * Param: conflictRoot — bản ghi `DRAFT` mới nhất vừa tải lại từ máy chủ sau lỗi 412.
@@ -405,9 +404,10 @@ export function rebaseLocalDraftOntoServerRoot(
   const prevForm = liveDtoToForm(prevRoot);
   const prevDefaults = extractStreamDefaults(prevRoot);
 
-  // Chỉ giữ lại các phần người dùng thực sự đã thay đổi so với revision gốc; phần còn lại nhận snapshot mới từ máy chủ.
-  const nameChanged = localForm.name !== prevForm.name;
-  const modelChanged = localForm.model !== prevForm.model;
+  // So sánh theo giá trị canonical sau NFC/trim để thao tác chỉ thêm khoảng trắng không ghi đè rename/model từ tab khác.
+  const nameChanged =
+    localForm.name.normalize('NFC').trim() !== prevRoot.name.normalize('NFC').trim();
+  const modelChanged = localForm.model.trim() !== prevRoot.model.trim();
   const streamsChanged =
     serializeStreamsState(localForm.streams, localDefaults)
     !== serializeStreamsState(prevForm.streams, prevDefaults);
@@ -426,4 +426,34 @@ export function rebaseLocalDraftOntoServerRoot(
     streamDefaults: streamsChanged ? { ...localDefaults } : serverDefaults,
     baselineKey,
   };
+}
+
+/**
+ * Đọc tươi `GET /api/v1/templates/{id}` theo đúng phạm vi workspace và kiểm tra identity, trạng thái,
+ * và mốc `revision` tối thiểu đã biết để không nạp lại snapshot cũ hoặc khác scope khi reload/discard.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và metadata phiên hiện hành.
+ * Param: templateId — UUID template cần nạp lại từ máy chủ.
+ * Param: expectedWorkspaceId — UUID workspace đang hiệu lực để đối chiếu fail-closed.
+ * Param: minRevision — revision tối thiểu đã quan sát trước đó (không cho phép tụt revision).
+ * Param: signal — tín hiệu hủy request khi đổi scope hoặc thao tác mới hơn.
+ * Output: `LiveTemplateDto` tươi hợp lệ (`DRAFT`, `PUBLISHED` hoặc `ARCHIVED`).
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR', 200)` nếu sai identity hoặc tụt revision; giữ nguyên lỗi API/mạng.
+ */
+export async function fetchVerifiedFreshTemplateRoot(
+  ctx: LiveTemplateContext,
+  templateId: string,
+  expectedWorkspaceId: string,
+  minRevision: number,
+  signal?: AbortSignal,
+): Promise<LiveTemplateDto> {
+  const fresh = await getTemplateApi(ctx, templateId, signal);
+  if (
+    fresh.workspaceId !== expectedWorkspaceId
+    || fresh.id !== templateId
+    || fresh.revision < minRevision
+  ) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
+  }
+  return fresh;
 }

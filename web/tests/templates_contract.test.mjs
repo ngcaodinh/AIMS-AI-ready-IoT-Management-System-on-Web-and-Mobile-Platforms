@@ -32,6 +32,7 @@ import { liveFieldPathToElementId } from '../src/features/templates/templateFiel
 import {
   buildLiveDraftPatchPayload,
   extractStreamDefaults,
+  fetchVerifiedFreshTemplateRoot,
   liveDtoToForm,
   rebaseLocalDraftOntoServerRoot,
   serializeDraftStateKey,
@@ -1160,5 +1161,146 @@ test('PR18-001: rebaseLocalDraftOntoServerRoot preserves concurrent remote strea
     assert.equal(rebasedSecond.form.name, 'N1');
     assert.equal(rebasedSecond.form.commands[0].safeValueText, 'true');
     assert.deepEqual(buildLiveDraftPatchPayload(serverCmdChangedR3, rebasedSecond.form, rebasedSecond.streamDefaults), { name: 'N1' });
+
+    // PR18-001 canonical metadata: chỉnh sửa chỉ gồm khoảng trắng hoặc tương đương NFC trên name/model không tính dirty và không ghi đè rename/model concurrent.
+    const nfcRoot = parseTemplateDto({
+      ...prevRoot,
+      name: 'Café',
+      model: 'SYNTHETIC-ROOM',
+    });
+    const whitespaceOnlyForm = {
+      ...liveDtoToForm(nfcRoot),
+      name: '  Cafe\u0301  ',
+      model: '  SYNTHETIC-ROOM  ',
+    };
+    const whitespaceDefaults = extractStreamDefaults(nfcRoot);
+    assert.equal(
+      serializeDraftStateKey(whitespaceOnlyForm, whitespaceDefaults),
+      serializeDraftStateKey(liveDtoToForm(nfcRoot), whitespaceDefaults),
+    );
+
+    const concurrentRenameR2 = parseTemplateDto({
+      ...nfcRoot,
+      revision: 2,
+      name: 'N2 Concurrent',
+      model: 'SYNTHETIC-ROOM-V2',
+      updatedAt: '2026-11-27T05:01:45Z',
+    });
+    const localStreamPlusWhitespace = {
+      ...whitespaceOnlyForm,
+    };
+    const localStreamDefaults = {
+      ...whitespaceDefaults,
+      'live-stream-1-fan': { present: true, text: 'false' },
+    };
+    const rebasedWhitespace = rebaseLocalDraftOntoServerRoot(
+      nfcRoot,
+      concurrentRenameR2,
+      localStreamPlusWhitespace,
+      localStreamDefaults,
+    );
+    assert.equal(rebasedWhitespace.form.name, 'N2 Concurrent');
+    assert.equal(rebasedWhitespace.form.model, 'SYNTHETIC-ROOM-V2');
+    assert.deepEqual(rebasedWhitespace.streamDefaults['live-stream-1-fan'], { present: true, text: 'false' });
+    const whitespacePatch = buildLiveDraftPatchPayload(
+      concurrentRenameR2,
+      rebasedWhitespace.form,
+      rebasedWhitespace.streamDefaults,
+    );
+    assert.equal('name' in whitespacePatch, false);
+    assert.equal('model' in whitespacePatch, false);
+    assert.equal(whitespacePatch.streams?.[1].default, false);
+  },
+);
+
+test('PR18-003: fetchVerifiedFreshTemplateRoot fetches scoped fresh state after publish between 412 and discard and rejects stale/cross-scope/permission failures without mutating',
+  /** Hồi quy PR18-003: discard sau 412 phải GET tươi để thấy bản vừa bị publish, từ chối revision tụt/khác scope và giữ nguyên lỗi 403/404 mà không gửi PATCH/POST. */
+  async () => {
+    const requests = [];
+    globalThis.window = { setTimeout, clearTimeout };
+
+    // 1. Giữa 412 (R=2 DRAFT) và thao tác discard, writer khác đã publish lên R=3 PUBLISHED.
+    globalThis.fetch = async (url, init) => {
+      requests.push({ method: init.method, url, workspaceId: init.headers['X-Workspace-Id'] });
+      return jsonResponse({
+        id: TEMPLATE_ID,
+        workspaceId: WORKSPACE_ID,
+        status: 'PUBLISHED',
+        schemaVersion: 1,
+        revision: 3,
+        latestPublishedVersionId: VERSION_V1_ID,
+        name: 'Published Concurrent',
+        model: 'SYNTHETIC-ROOM',
+        streams: [{ key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: -20, max: 100 }],
+        commands: [],
+        createdAt: '2026-11-27T05:00:00Z',
+        updatedAt: '2026-11-27T05:03:00Z',
+      }, 200);
+    };
+
+    const freshPublished = await fetchVerifiedFreshTemplateRoot(CTX, TEMPLATE_ID, WORKSPACE_ID, 2);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, 'GET');
+    assert.equal(requests[0].url, `/api/v1/templates/${TEMPLATE_ID}`);
+    assert.equal(requests[0].workspaceId, WORKSPACE_ID);
+    assert.equal(freshPublished.status, 'PUBLISHED');
+    assert.equal(freshPublished.revision, 3);
+    assert.equal(freshPublished.latestPublishedVersionId, VERSION_V1_ID);
+    assert.equal(liveDtoToForm(freshPublished).status, 'PUBLISHED');
+
+    // 2. Từ chối phản hồi tụt revision (< minKnownRevision=2) hoặc sai workspace/template identity.
+    const invalidFreshPayloads = [
+      {
+        id: TEMPLATE_ID,
+        workspaceId: WORKSPACE_ID,
+        status: 'DRAFT',
+        schemaVersion: 1,
+        revision: 1,
+        latestPublishedVersionId: null,
+        name: 'Stale R1',
+        model: 'SYNTHETIC-ROOM',
+        streams: [],
+        commands: [],
+        createdAt: '2026-11-27T05:00:00Z',
+        updatedAt: '2026-11-27T05:00:00Z',
+      },
+      {
+        id: TEMPLATE_ID,
+        workspaceId: '00000000-0000-4000-8000-000000000099',
+        status: 'DRAFT',
+        schemaVersion: 1,
+        revision: 3,
+        latestPublishedVersionId: null,
+        name: 'Other Workspace',
+        model: 'SYNTHETIC-ROOM',
+        streams: [],
+        commands: [],
+        createdAt: '2026-11-27T05:00:00Z',
+        updatedAt: '2026-11-27T05:03:00Z',
+      },
+    ];
+    for (const badPayload of invalidFreshPayloads) {
+      globalThis.fetch = async (_url, init) => {
+        requests.push({ method: init.method, url: _url, workspaceId: init.headers['X-Workspace-Id'] });
+        return jsonResponse(badPayload, 200);
+      };
+      await assert.rejects(
+        () => fetchVerifiedFreshTemplateRoot(CTX, TEMPLATE_ID, WORKSPACE_ID, 2),
+        (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+      );
+    }
+
+    // 3. Bảo toàn phân loại lỗi 403/404 và không tự ghi/retry khi discard thất bại.
+    for (const [status, code] of [[403, 'FORBIDDEN'], [404, 'RESOURCE_NOT_FOUND']]) {
+      globalThis.fetch = async (_url, init) => {
+        requests.push({ method: init.method, url: _url, workspaceId: init.headers['X-Workspace-Id'] });
+        return jsonResponse({ error: { code, message: code, details: {} } }, status);
+      };
+      await assert.rejects(
+        () => fetchVerifiedFreshTemplateRoot(CTX, TEMPLATE_ID, WORKSPACE_ID, 2),
+        (err) => err instanceof WorkspaceApiError && err.status === status && err.code === code,
+      );
+    }
+    assert.equal(requests.every((r) => r.method === 'GET'), true);
   },
 );

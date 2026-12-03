@@ -26,6 +26,7 @@ import {
   buildLiveDraftPatchPayload,
   editorFormToWirePayload,
   extractStreamDefaults,
+  fetchVerifiedFreshTemplateRoot,
   liveDtoToForm,
   liveTemplateToEditorDto,
   rebaseLocalDraftOntoServerRoot,
@@ -1296,7 +1297,13 @@ export function TemplatesWorkbench({
         }
         if (error.status === 412 && editorForm.id) {
           try {
-            const latest = await getTemplateApi(ctx, editorForm.id, controller.signal);
+            const latest = await fetchVerifiedFreshTemplateRoot(
+              ctx,
+              editorForm.id,
+              owner.workspaceId,
+              currentRoot?.revision ?? 1,
+              controller.signal,
+            );
             if (!isCurrentSaveOwner()) return;
             conflictServerRootRef.current = latest;
             setSaveOutcome({
@@ -1484,29 +1491,68 @@ export function TemplatesWorkbench({
     }
   }
 
-  /** Nạp lại snapshot gốc từ máy chủ cho template hiện hành. */
+  /** Nạp tươi snapshot gốc từ máy chủ cho template hiện hành, kiểm tra quyền ADMIN, identity và không tụt revision. */
   async function handleReloadRoot(): Promise<void> {
-    if (!currentRoot || saveOwnerRef.current !== null || isSubmitting) return;
+    if (workspaceRole !== 'ADMIN' || !currentRoot || saveOwnerRef.current !== null || isSubmitting) return;
     const scope = versionScopeRef.current;
     const templateId = currentRoot.id;
     if (!isActiveVersionScope(scope) || scope.templateId !== templateId) return;
+    const cachedConflict = conflictServerRootRef.current;
+    const minKnownRevision = cachedConflict && cachedConflict.id === templateId
+      ? Math.max(currentRoot.revision, cachedConflict.revision)
+      : currentRoot.revision;
+
     rootActionAbortRef.current?.abort();
     const controller = new AbortController();
     rootActionAbortRef.current = controller;
     setIsSubmitting(true);
     try {
-      const fresh = await getTemplateApi(ctx, templateId, controller.signal);
+      const fresh = await fetchVerifiedFreshTemplateRoot(
+        ctx,
+        templateId,
+        scope.workspaceId,
+        minKnownRevision,
+        controller.signal,
+      );
       if (!isActiveVersionScope(scope) || scope.templateId !== templateId || controller.signal.aborted) return;
-      if (fresh.workspaceId !== scope.workspaceId || fresh.id !== templateId) {
-        throw new WorkspaceApiError('PROTOCOL_ERROR', 200);
-      }
       setPublishOutcome(null);
       applyLiveRootToEditor(fresh);
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
       if (!isActiveVersionScope(scope) || scope.templateId !== templateId || controller.signal.aborted) return;
       if (forwardAuthBoundary(error)) return;
-      setPublishOutcome({ kind: 'error', message: 'Không thể tải lại template từ máy chủ.' });
+      // Giữ nguyên bản nháp cục bộ (không ghi thay người dùng) nhưng surface đúng lỗi 403/404 ở banner trên cùng.
+      if (error instanceof WorkspaceApiError && error.status === 403) {
+        conflictServerRootRef.current = null;
+        setPublishOutcome(null);
+        setSaveOutcome({
+          ok: false,
+          kind: 'permission',
+          status: 403,
+          code: error.code,
+          message: `Bạn không có quyền truy cập template (${error.code}).`,
+        });
+        return;
+      }
+      if (error instanceof WorkspaceApiError && error.status === 404) {
+        conflictServerRootRef.current = null;
+        setPublishOutcome(null);
+        setSaveOutcome({
+          ok: false,
+          kind: 'not_found',
+          status: 404,
+          code: error.code,
+          message: `Không tìm thấy template (${error.code}).`,
+        });
+        return;
+      }
+      setPublishOutcome({
+        kind: 'error',
+        message:
+          error instanceof WorkspaceApiError && error.code === 'PROTOCOL_ERROR'
+            ? 'Phản hồi tải lại template không hợp lệ với workspace hoặc phiên bản hiện tại.'
+            : 'Không thể tải lại template từ máy chủ.',
+      });
     } finally {
       if (rootActionAbortRef.current === controller) {
         rootActionAbortRef.current = null;
@@ -1665,10 +1711,7 @@ export function TemplatesWorkbench({
     );
 
     if (!keepLocalChanges || serverTemplate.status !== 'DRAFT') {
-      if (hasMatchingConflictRoot && conflictRoot) {
-        commitLiveRootToEditor(conflictRoot, null);
-        return;
-      }
+      // Luôn tải tươi từ máy chủ thay vì dùng snapshot 412 đã cache để phát hiện bản vừa bị publish hoặc mất quyền.
       void handleReloadRoot();
       return;
     }

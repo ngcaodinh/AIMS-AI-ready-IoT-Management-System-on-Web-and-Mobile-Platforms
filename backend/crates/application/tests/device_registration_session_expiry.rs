@@ -8,7 +8,10 @@ use iot_application::{
     template_ports::TemplateDigest,
 };
 use iot_domain::{
-    device::{ApprovedDeviceModels, DeviceDraft, DevicePin, DeviceRecord, RegisteredDevice},
+    device::{
+        ApprovedDeviceModels, DeviceDraft, DeviceMetadataSnapshot, DevicePin, DeviceRecord,
+        DeviceUpdatedIntent, RegisteredDevice,
+    },
     identity::{
         AccountStatus, ActorAccountSnapshot, AuditRecord, ClientType, SessionProof, SessionSnapshot,
     },
@@ -70,6 +73,37 @@ impl DeviceStore for SpyStore {
 }
 
 impl DeviceTransaction for SpyTransaction {
+    /// Phát hiện test gọi nhầm đường khóa metadata ngoài phạm vi đang kiểm.
+    async fn lock_device_metadata(
+        &mut self,
+        _workspace_id: Uuid,
+        _device_id: Uuid,
+    ) -> Result<Option<DeviceMetadataSnapshot>, ApplicationError> {
+        panic!("unexpected metadata lock")
+    }
+
+    /// Phát hiện test gọi nhầm đường ghi metadata thay vì nghiệp vụ đang kiểm.
+    async fn update_device_metadata(
+        &mut self,
+        _workspace_id: Uuid,
+        _device_id: Uuid,
+        _expected_revision: i64,
+        _name: &str,
+        _room: Option<&str>,
+        _tags: &[String],
+        _updated_at: DateTime<Utc>,
+    ) -> Result<(), ApplicationError> {
+        panic!("unexpected metadata update")
+    }
+
+    /// Phát hiện test tạo nhầm intent metadata ngoài phạm vi đang kiểm.
+    async fn append_device_updated_intent(
+        &mut self,
+        _intent: DeviceUpdatedIntent,
+    ) -> Result<(), ApplicationError> {
+        panic!("unexpected metadata intent")
+    }
+
     /// Registration expiry cases must stop before serial recovery.
     async fn recover_device(
         &mut self,

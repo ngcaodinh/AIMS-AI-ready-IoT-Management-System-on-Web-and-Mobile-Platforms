@@ -359,6 +359,10 @@ class DeviceDetailContractTests(unittest.TestCase):
         self.assertEqual(patch_schema["properties"]["room"]["type"], ["string", "null"])
         self.assertEqual(patch_schema["properties"]["tags"]["x-order-significant"], True)
         self.assertEqual(patch_schema["properties"]["tags"]["x-duplicate-policy"], "REJECT_AFTER_NFC_TRIM_CASE_SENSITIVE")
+        self.assertEqual(patch_schema["properties"]["tags"]["maxItems"], 10)
+        self.assertIn("U+0000 returns 422 VALIDATION_ERROR/FORMAT", patch_schema["description"])
+        field_codes = self.openapi["components"]["schemas"]["DeviceMutationFieldError"]["properties"]["code"]["enum"]
+        self.assertIn("MAX_ITEMS", field_codes)
 
         self.assertEqual(
             patch_operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],

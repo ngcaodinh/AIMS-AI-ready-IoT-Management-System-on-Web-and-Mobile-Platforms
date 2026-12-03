@@ -139,7 +139,8 @@ COLUMN_PRIVILEGES = {
     'devices': {
         'SELECT': _columns('workspace_id', 'device_id', 'owner_user_id', 'template_version_id',
                            'serial_number', 'name', 'model', 'lifecycle_status', 'hardware_revision',
-                           'firmware_version', 'firmware_digest', 'revision', 'created_at', 'updated_at'),
+                           'firmware_version', 'firmware_digest', 'revision', 'created_at', 'updated_at',
+                           'room', 'tags'),
         'INSERT': _columns('device_id', 'workspace_id', 'serial_number', 'template_version_id',
                            'owner_user_id', 'name', 'model', 'lifecycle_status', 'created_at', 'updated_at'),
     },

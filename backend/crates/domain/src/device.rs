@@ -59,7 +59,7 @@ impl DeviceMetadataPatch {
      * Chuẩn hóa NFC/trim và kiểm length theo Unicode code point, giữ nguyên thứ tự tag.
      * Input: giá trị partial đã parse; room Some(None) hoặc chuỗi rỗng có nghĩa clear.
      * Output: patch canonical để so sánh và lưu; tag trùng sau normalize bị từ chối.
-     * Errors: EmptyPatch hoặc field lỗi hữu hạn, không giữ lại raw value.
+     * Errors: EmptyPatch hoặc field lỗi hữu hạn, kể cả NUL mà PostgreSQL text không lưu được.
      */
     pub fn normalize(mut self) -> Result<Self, DeviceMetadataValidation> {
         if self.name.is_none() && self.room.is_none() && self.tags.is_none() {
@@ -67,7 +67,7 @@ impl DeviceMetadataPatch {
         }
         if let Some(name) = self.name.take() {
             let normalized = normalize_metadata_text(&name);
-            if !(1..=100).contains(&normalized.chars().count()) {
+            if normalized.contains('\0') || !(1..=100).contains(&normalized.chars().count()) {
                 return Err(DeviceMetadataValidation::NameInvalid);
             }
             self.name = Some(normalized);
@@ -76,7 +76,7 @@ impl DeviceMetadataPatch {
             let normalized = room.map(|value| normalize_metadata_text(&value));
             if normalized
                 .as_ref()
-                .is_some_and(|value| value.chars().count() > 100)
+                .is_some_and(|value| value.contains('\0') || value.chars().count() > 100)
             {
                 return Err(DeviceMetadataValidation::RoomInvalid);
             }
@@ -90,7 +90,7 @@ impl DeviceMetadataPatch {
             let mut normalized_tags = Vec::with_capacity(tags.len());
             for (index, tag) in tags.into_iter().enumerate() {
                 let normalized = normalize_metadata_text(&tag);
-                if !(1..=30).contains(&normalized.chars().count()) {
+                if normalized.contains('\0') || !(1..=30).contains(&normalized.chars().count()) {
                     return Err(DeviceMetadataValidation::TagInvalid(index));
                 }
                 if !seen.insert(normalized.clone()) {

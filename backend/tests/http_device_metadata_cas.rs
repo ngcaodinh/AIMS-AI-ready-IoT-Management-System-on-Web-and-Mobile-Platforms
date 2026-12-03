@@ -1116,5 +1116,45 @@ async fn device_metadata_cas_http_transaction_contract() {
     assert_eq!(rollback_get.body["name"], rollback_state.name);
     assert_eq!(rollback_get.body["revision"], rollback_state.revision);
     println!("DEVICE_METADATA_CAS_STAGE_OUTBOX_COLLISION_ROLLBACK_ZERO_DELTA");
+
+    // Dùng revision hiện hành để lỗi text/giới hạn phải thắng CAS và không được ghi xuống DB.
+    let current = format!("\"{}\"", after_no_op.revision);
+    for (body, error_path, code) in [
+        (json!({"name": "a\0b"}), "/name", "FORMAT"),
+        (json!({"room": "a\0b"}), "/room", "FORMAT"),
+        (json!({"tags": ["valid", "a\0b"]}), "/tags/1", "FORMAT"),
+        (
+            json!({"tags": (0..11).map(|index| format!("tag-{index}")).collect::<Vec<_>>() }),
+            "/tags",
+            "MAX_ITEMS",
+        ),
+    ] {
+        let rejected = call(
+            &router,
+            token.expose(),
+            input.workspace_id,
+            "PATCH",
+            &path,
+            Some(&current),
+            Some(body.to_string()),
+        )
+        .await;
+        assert_eq!(
+            rejected.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{error_path}"
+        );
+        assert!(rejected.private_no_store);
+        assert_eq!(rejected.body["error"]["code"], "VALIDATION_ERROR");
+        assert_eq!(
+            rejected.body["error"]["details"]["fieldErrors"],
+            json!([{"path": error_path, "code": code}]),
+        );
+        assert_eq!(
+            atomic_snapshot(&observer, input.workspace_id, input.device_id).await,
+            before_rejection,
+        );
+    }
+    println!("DEVICE_METADATA_CAS_STAGE_NUL_AND_MAX_ITEMS_ZERO_DELTA");
     println!("DEVICE_METADATA_CAS_STAGE_COMPLETE");
 }

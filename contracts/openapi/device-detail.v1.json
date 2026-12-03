@@ -1012,7 +1012,7 @@
       },
       "DevicePatch": {
         "type": "object",
-        "description": "Partial metadata patch. Omitted properties remain unchanged. NFC normalization and trim occur before the documented Unicode code-point limits; unknown and immutable properties reject the entire request.",
+        "description": "Partial metadata patch. Omitted properties remain unchanged. NFC normalization and trim occur before the documented Unicode code-point limits. A text value containing U+0000 returns 422 VALIDATION_ERROR/FORMAT. Unknown and immutable properties reject the entire request.",
         "properties": {
           "name": {
             "type": "string",
@@ -1094,6 +1094,7 @@
               "INVALID_VALUE",
               "TYPE",
               "LENGTH",
+              "MAX_ITEMS",
               "EMPTY_PATCH",
               "FIELD_IMMUTABLE",
               "UNKNOWN_FIELD",

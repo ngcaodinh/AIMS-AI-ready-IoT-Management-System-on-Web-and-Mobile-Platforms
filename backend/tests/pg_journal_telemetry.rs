@@ -25,6 +25,7 @@ struct Fixture {
     consumer_password: String,
     incarnation: Uuid,
     message: Uuid,
+    invalid_message: Uuid,
     workspace: Uuid,
     device: Uuid,
     resumed: bool,
@@ -86,7 +87,7 @@ async fn resolves_ready_generation_and_settles_telemetry() {
         };
         let receipt: Value = serde_json::from_str(&ack).unwrap();
         assert_eq!(receipt["reason"], "STALE_AUTHORITY");
-        assert_eq!(receipt["cursor"], "7");
+        assert_eq!(receipt["cursor"], "8");
         return;
     }
     let mut tx = store.begin_device().await.unwrap();
@@ -129,6 +130,30 @@ async fn resolves_ready_generation_and_settles_telemetry() {
             _ => panic!("UNEXPECTED_TELEMETRY_RESULT"),
         }
     }
+    let JournalTelemetry::Committed {
+        ack,
+        result: StagedTelemetry::Blocked,
+        receipt: Some(receipt),
+    } = consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+        .await
+        .unwrap()
+    else {
+        panic!("EXPECTED_MIXED_INVALID_RECEIPT");
+    };
+    let decision: Value = serde_json::from_str(&ack).unwrap();
+    assert_eq!(decision["cursor"], "6");
+    assert_eq!(decision["reason"], "INVALID_PAYLOAD");
+    assert_eq!(receipt.workspace, fixture.workspace);
+    assert_eq!(receipt.device, fixture.device);
+    assert_eq!(
+        serde_json::to_value(receipt.payload).unwrap(),
+        serde_json::json!({
+            "messageId": fixture.invalid_message,
+            "status": "REJECTED",
+            "errorCode": "TELEMETRY_INVALID",
+            "pointIndex": 1,
+        })
+    );
     assert!(matches!(
         consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
             .await

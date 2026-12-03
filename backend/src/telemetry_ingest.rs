@@ -45,6 +45,8 @@ pub enum TelemetryReceipt {
         message_id: Uuid,
         #[serde(rename = "errorCode")]
         error_code: TelemetryReceiptError,
+        #[serde(rename = "pointIndex", skip_serializing_if = "Option::is_none")]
+        point_index: Option<usize>,
     },
 }
 
@@ -52,6 +54,7 @@ pub enum TelemetryReceipt {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TelemetryReceiptError {
     MessageIdConflict,
+    TelemetryInvalid,
 }
 
 /// Scope xác thực lúc commit; bên publish vẫn phải đối chiếu authority hiện hành.
@@ -146,9 +149,19 @@ pub async fn consume_journal_telemetry<D: TemplateDigest>(
                     Some(TelemetryReceipt::Rejected {
                         message_id: envelope.message_id,
                         error_code: TelemetryReceiptError::MessageIdConflict,
+                        point_index: None,
                     }),
                 ),
                 Ok(StagedTelemetry::Blocked) => return Ok(JournalTelemetry::Unresolved),
+                Err(IngestError::Wire(DeviceWireError::InvalidPoint(index))) => (
+                    IngressDecision::InvalidPayload,
+                    StagedTelemetry::Blocked,
+                    Some(TelemetryReceipt::Rejected {
+                        message_id: envelope.message_id,
+                        error_code: TelemetryReceiptError::TelemetryInvalid,
+                        point_index: Some(index),
+                    }),
+                ),
                 Err(IngestError::Wire(_)) => (
                     IngressDecision::InvalidPayload,
                     StagedTelemetry::Blocked,

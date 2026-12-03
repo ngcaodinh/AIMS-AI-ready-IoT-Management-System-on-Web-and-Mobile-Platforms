@@ -1,0 +1,332 @@
+/* Giao diện chi tiết thiết bị WB-06 (FEAT-TN-010) đồng bộ token màu và hình khối Nexa. */
+.dd-panel {
+  display: grid;
+  gap: 18px;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  min-width: 0;
+}
+
+.dd-head,
+.dd-subhead,
+.dd-actions,
+.dd-badge-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.dd-badge-row,
+.dd-actions {
+  justify-content: flex-start;
+  align-items: center;
+}
+
+.dd-eyebrow {
+  display: inline-block;
+  font-size: .72rem;
+  font-weight: 700;
+  letter-spacing: .08em;
+  color: var(--teal-deep);
+}
+
+.dd-head h2 {
+  margin: 4px 0;
+  font-family: var(--ff-display);
+  font-size: 1.35rem;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.dd-subcard {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.dd-subcard h3 {
+  margin: 0;
+  font-family: var(--ff-display);
+  font-size: 1.02rem;
+  color: var(--ink);
+}
+
+.dd-sections {
+  display: grid;
+  gap: 16px;
+}
+
+.dd-hint {
+  margin: 0;
+  font-size: .84rem;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.dd-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: .84em;
+  overflow-wrap: anywhere;
+}
+
+.dd-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: .88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dd-btn:hover:enabled {
+  border-color: var(--teal);
+  background: var(--teal-soft);
+}
+
+.dd-btn:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.dd-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: .78rem;
+  font-weight: 700;
+}
+
+.dd-badge-ok {
+  background: var(--teal-soft);
+  color: var(--ink);
+}
+
+.dd-badge-warn {
+  background: var(--amber-soft);
+  color: var(--ink);
+}
+
+.dd-badge-error {
+  background: var(--coral-soft);
+  border-color: color-mix(in srgb, var(--coral) 45%, var(--line));
+  color: var(--ink);
+}
+
+.dd-badge-neutral {
+  background: var(--bg-2);
+  color: var(--muted);
+}
+
+.dd-notice {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  font-size: .85rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.dd-notice p {
+  margin: 0;
+}
+
+.dd-notice-warn {
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+  color: var(--ink);
+}
+
+.dd-notice-error {
+  background: var(--coral-soft);
+  border-color: color-mix(in srgb, var(--coral) 45%, var(--line));
+  color: var(--ink);
+}
+
+.dd-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin: 0;
+}
+
+.dd-meta-grid > div {
+  min-width: 0;
+}
+
+.dd-meta-grid dt {
+  font-size: .76rem;
+  color: var(--muted);
+}
+
+.dd-meta-grid dd {
+  margin: 2px 0 0;
+  font-size: .9rem;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.dd-table-wrap {
+  overflow-x: auto;
+}
+
+.dd-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .85rem;
+}
+
+.dd-table th,
+.dd-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.dd-table th {
+  font-size: .76rem;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.dd-reasons {
+  margin: 0;
+  padding-left: 18px;
+  font-size: .84rem;
+  color: var(--ink);
+  display: grid;
+  gap: 4px;
+}
+
+.dd-cap-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.dd-cap-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.dd-cap-item > div {
+  display: grid;
+  gap: 2px;
+}
+
+.dd-skeleton {
+  display: grid;
+  gap: 10px;
+}
+
+.dd-skeleton span {
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: linear-gradient(90deg, var(--surface) 0%, var(--teal-soft) 50%, var(--surface) 100%);
+  background-size: 200% 100%;
+}
+
+.dd-workbench {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+
+.dd-lookup-form {
+  display: grid;
+  gap: 10px;
+}
+
+.dd-lookup-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dd-lookup-field label {
+  font-size: .82rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.dd-lookup-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dd-input {
+  flex: 1 1 280px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: .88rem;
+}
+
+.dd-input[aria-invalid="true"] {
+  border-color: var(--coral);
+}
+
+.dd-field-error {
+  margin: 0;
+  font-size: .8rem;
+  color: var(--coral);
+}
+
+.dd-inline-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
+@media (max-width: 760px) {
+  .dd-panel {
+    padding: 18px;
+  }
+
+  .dd-meta-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

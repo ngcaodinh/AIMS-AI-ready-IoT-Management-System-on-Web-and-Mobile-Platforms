@@ -16,7 +16,9 @@ use serde::Serialize;
 use std::num::NonZeroUsize;
 use uuid::Uuid;
 
-use crate::adapters::ingress_record::{IngressRecord, IngressTopic};
+use crate::adapters::ingress_record::{
+    IngressRecord, IngressRecordKey, IngressTopic, LifecycleRecord,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum IngestError {
@@ -66,40 +68,77 @@ pub struct ScopedTelemetryReceipt {
 }
 
 /// ACK chỉ được trả khi DB xác nhận commit; producer MQTT và STORED delivery là hai boundary khác.
-pub enum JournalTelemetry {
-    NoTelemetryHead,
+pub enum JournalProgress {
+    Empty,
+    UnsupportedTopic,
     Unresolved,
-    Committed {
+    LifecycleCommitted {
+        ack: String,
+    },
+    PresenceCommitted {
+        ack: String,
+    },
+    TelemetryCommitted {
         ack: String,
         result: StagedTelemetry,
         receipt: Option<ScopedTelemetryReceipt>,
     },
 }
 
-/// Param: store, digest, slot, budget — DB consumer của slot và budget record đã cấu hình.
-/// Output: quyết định telemetry head đã commit, hoặc dừng nếu prefix/authority chưa giải được.
-pub async fn consume_journal_telemetry<D: TemplateDigest>(
+/** Điều phối đúng một head để lifecycle, presence và telemetry giữ nguyên thứ tự prefix.
+ * Input
+ * Param: store — kho PostgreSQL dùng danh tính consumer.
+ * Param: digest — bộ kiểm snapshot template cho telemetry.
+ * Param: slot — term và incarnation hiện hành đã xác minh.
+ * Param: budget — giới hạn byte của bản ghi journal.
+ * Output: chỉ trả ACK sau commit; dừng ở head chưa đủ bằng chứng hoặc chưa có xử lý.
+ */
+pub async fn consume_journal_head<D: TemplateDigest>(
     store: &PgIdentityStore,
     digest: &D,
     slot: &JournalSlot<'_>,
     budget: NonZeroUsize,
-) -> Result<JournalTelemetry, IngestError> {
+) -> Result<JournalProgress, IngestError> {
     let mut tx = store.begin_device().await?;
     let Some(head) = tx.lock_next_ingress(slot).await? else {
-        return Ok(JournalTelemetry::NoTelemetryHead);
+        return Ok(JournalProgress::Empty);
     };
-    let Ok(record) = IngressRecord::decode(head.record.as_bytes(), budget) else {
-        // Shape khác cần dispatcher riêng; không đoán key để ACK.
-        return Ok(JournalTelemetry::Unresolved);
-    };
-    if record.topic != IngressTopic::Telemetry {
-        return Ok(JournalTelemetry::NoTelemetryHead);
+    if let Ok(record) = LifecycleRecord::decode(head.record.as_bytes(), budget) {
+        if !matches_journal_slot(&record.key, slot) {
+            return Ok(JournalProgress::Unresolved);
+        }
+        let ack = tx
+            .stage_ingress_lifecycle(slot, record.key.sequence.get())
+            .await?;
+        tx.commit_device().await?;
+        return Ok(JournalProgress::LifecycleCommitted { ack });
     }
-    if record.key.broker_slot != slot.name
-        || record.key.term.get() != slot.term
-        || record.key.incarnation != slot.incarnation
-    {
-        return Ok(JournalTelemetry::Unresolved);
+    let Ok(record) = IngressRecord::decode(head.record.as_bytes(), budget) else {
+        // Không suy đoán khóa để ACK bản ghi sai định dạng.
+        return Ok(JournalProgress::Unresolved);
+    };
+    if !matches_journal_slot(&record.key, slot) {
+        return Ok(JournalProgress::Unresolved);
+    }
+    match record.topic {
+        IngressTopic::Hello | IngressTopic::Heartbeat => {
+            let sequence = record.key.sequence.get();
+            let ack = if head.eligible {
+                let Some(ack) = tx.stage_ingress_presence(slot, sequence).await? else {
+                    return Ok(JournalProgress::Unresolved);
+                };
+                ack
+            } else {
+                tx.stage_ingress_decision(slot, sequence, IngressDecision::StaleAuthority)
+                    .await?
+            };
+            tx.commit_device().await?;
+            return Ok(JournalProgress::PresenceCommitted { ack });
+        }
+        IngressTopic::Telemetry => {}
+        IngressTopic::Results | IngressTopic::OtaStatus => {
+            return Ok(JournalProgress::UnsupportedTopic);
+        }
     }
     let (decision, result, receipt) = if !head.eligible {
         (
@@ -118,7 +157,7 @@ pub async fn consume_journal_telemetry<D: TemplateDigest>(
             )
             .await?
         else {
-            return Ok(JournalTelemetry::Unresolved);
+            return Ok(JournalProgress::Unresolved);
         };
         match TelemetryEnvelope::parse(&record.payload) {
             Err(_) => (
@@ -152,7 +191,7 @@ pub async fn consume_journal_telemetry<D: TemplateDigest>(
                         point_index: None,
                     }),
                 ),
-                Ok(StagedTelemetry::Blocked) => return Ok(JournalTelemetry::Unresolved),
+                Ok(StagedTelemetry::Blocked) => return Ok(JournalProgress::Unresolved),
                 Err(IngestError::Wire(DeviceWireError::InvalidPoint(index))) => (
                     IngressDecision::InvalidPayload,
                     StagedTelemetry::Blocked,
@@ -175,7 +214,7 @@ pub async fn consume_journal_telemetry<D: TemplateDigest>(
         .stage_ingress_decision(slot, record.key.sequence.get(), decision)
         .await?;
     tx.commit_device().await?;
-    Ok(JournalTelemetry::Committed {
+    Ok(JournalProgress::TelemetryCommitted {
         ack,
         result,
         receipt: receipt.map(|payload| ScopedTelemetryReceipt {
@@ -184,6 +223,13 @@ pub async fn consume_journal_telemetry<D: TemplateDigest>(
             payload,
         }),
     })
+}
+
+/// Param: key, slot — chỉ dùng sequence nếu khóa thuộc đúng prefix đã khóa trong DB.
+fn matches_journal_slot(key: &IngressRecordKey, slot: &JournalSlot<'_>) -> bool {
+    key.broker_slot == slot.name
+        && key.term.get() == slot.term
+        && key.incarnation == slot.incarnation
 }
 
 impl From<ApplicationError> for IngestError {

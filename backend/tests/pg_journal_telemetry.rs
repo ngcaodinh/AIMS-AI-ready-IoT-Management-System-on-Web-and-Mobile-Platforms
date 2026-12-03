@@ -5,12 +5,9 @@
 use std::num::NonZeroUsize;
 
 use iot_platform_backend::{
-    application::{
-        device_ports::{DeviceStore, DeviceTransaction},
-        template_ports::TemplateDigest,
-    },
+    application::template_ports::TemplateDigest,
     postgres::{JournalSlot, PgIdentityStore},
-    telemetry_ingest::{JournalTelemetry, StagedTelemetry, consume_journal_telemetry},
+    telemetry_ingest::{JournalProgress, StagedTelemetry, consume_journal_head},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -75,11 +72,11 @@ async fn resolves_ready_generation_and_settles_telemetry() {
     };
     let budget = NonZeroUsize::new(4096).unwrap();
     if fixture.resumed {
-        let JournalTelemetry::Committed {
+        let JournalProgress::TelemetryCommitted {
             ack,
             result: StagedTelemetry::Blocked,
             receipt: None,
-        } = consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+        } = consume_journal_head(&store, &FixtureDigest, &slot, budget)
             .await
             .unwrap()
         else {
@@ -88,20 +85,50 @@ async fn resolves_ready_generation_and_settles_telemetry() {
         let receipt: Value = serde_json::from_str(&ack).unwrap();
         assert_eq!(receipt["reason"], "STALE_AUTHORITY");
         assert_eq!(receipt["cursor"], "8");
+        let JournalProgress::LifecycleCommitted { ack } =
+            consume_journal_head(&store, &FixtureDigest, &slot, budget)
+                .await
+                .unwrap()
+        else {
+            panic!("EXPECTED_CLOSE_ACK");
+        };
+        let receipt: Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(receipt["reason"], "ACCEPTED_LIFECYCLE");
+        assert_eq!(receipt["cursor"], "9");
+        assert!(matches!(
+            consume_journal_head(&store, &FixtureDigest, &slot, budget)
+                .await
+                .unwrap(),
+            JournalProgress::Empty
+        ));
         return;
     }
-    let mut tx = store.begin_device().await.unwrap();
-    tx.stage_ingress_lifecycle(&slot, 1).await.unwrap();
-    tx.commit_device().await.unwrap();
-    let mut tx = store.begin_device().await.unwrap();
-    assert!(tx.stage_ingress_presence(&slot, 2).await.unwrap().is_some());
-    tx.commit_device().await.unwrap();
+    let JournalProgress::LifecycleCommitted { ack } =
+        consume_journal_head(&store, &FixtureDigest, &slot, budget)
+            .await
+            .unwrap()
+    else {
+        panic!("EXPECTED_OPEN_ACK");
+    };
+    let receipt: Value = serde_json::from_str(&ack).unwrap();
+    assert_eq!(receipt["reason"], "ACCEPTED_LIFECYCLE");
+    assert_eq!(receipt["cursor"], "1");
+    let JournalProgress::PresenceCommitted { ack } =
+        consume_journal_head(&store, &FixtureDigest, &slot, budget)
+            .await
+            .unwrap()
+    else {
+        panic!("EXPECTED_HELLO_ACK");
+    };
+    let receipt: Value = serde_json::from_str(&ack).unwrap();
+    assert_eq!(receipt["reason"], "APPLIED");
+    assert_eq!(receipt["cursor"], "2");
     for (sequence, expected) in [(3, "APPLIED"), (4, "DUPLICATE"), (5, "INVALID_PAYLOAD")] {
-        let JournalTelemetry::Committed {
+        let JournalProgress::TelemetryCommitted {
             ack,
             result,
             receipt,
-        } = consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+        } = consume_journal_head(&store, &FixtureDigest, &slot, budget)
             .await
             .unwrap()
         else {
@@ -130,11 +157,11 @@ async fn resolves_ready_generation_and_settles_telemetry() {
             _ => panic!("UNEXPECTED_TELEMETRY_RESULT"),
         }
     }
-    let JournalTelemetry::Committed {
+    let JournalProgress::TelemetryCommitted {
         ack,
         result: StagedTelemetry::Blocked,
         receipt: Some(receipt),
-    } = consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+    } = consume_journal_head(&store, &FixtureDigest, &slot, budget)
         .await
         .unwrap()
     else {
@@ -155,17 +182,17 @@ async fn resolves_ready_generation_and_settles_telemetry() {
         })
     );
     assert!(matches!(
-        consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+        consume_journal_head(&store, &FixtureDigest, &slot, budget)
             .await
             .unwrap(),
-        JournalTelemetry::Committed {
+        JournalProgress::TelemetryCommitted {
             result: StagedTelemetry::Blocked,
             receipt: None,
             ..
         }
     ));
     assert!(
-        consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+        consume_journal_head(&store, &FixtureDigest, &slot, budget)
             .await
             .is_err()
     );

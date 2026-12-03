@@ -10,6 +10,8 @@ mod dashboard_document;
 mod device;
 mod idempotency;
 mod identity;
+mod ingress_journal;
+pub use ingress_journal::{IngressDecision, JournalHead, JournalSlot};
 mod invitation;
 mod invitation_management;
 mod invitation_receipts;

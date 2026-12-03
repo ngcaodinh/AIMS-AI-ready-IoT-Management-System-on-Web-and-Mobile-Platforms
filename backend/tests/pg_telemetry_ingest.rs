@@ -2,15 +2,18 @@
 
 #![cfg(feature = "integrated-lab")]
 
+use std::num::NonZeroUsize;
+
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use iot_platform_backend::{
+    adapters::ingress_record::{IngressRecord, IngressTopic},
     application::{
-        device_ports::DeviceStore,
+        device_ports::{DeviceStore, DeviceTransaction},
         telemetry_ingest::{IngestOutcome, TelemetryIngress},
         template_ports::TemplateDigest,
     },
     device_messages::TelemetryEnvelope,
-    postgres::PgIdentityStore,
+    postgres::{IngressDecision, JournalSlot, PgIdentityStore},
     telemetry_ingest::{StagedTelemetry, stage_telemetry, store_telemetry},
 };
 use serde::Deserialize;
@@ -29,6 +32,16 @@ struct Fixture {
     boot: Uuid,
     time: DateTime<Utc>,
     rollback_message: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JournalFixture {
+    database_port: u16,
+    consumer_password: String,
+    incarnation: Uuid,
+    boot: Uuid,
+    message: Uuid,
 }
 
 #[derive(Clone)]
@@ -55,6 +68,111 @@ fn packet(
         "values":[{"key":"temperature","value":value}]
     }))
     .unwrap()
+}
+
+/// Kiểm đúng consumer role và commit chung record, receipt, outbox và cursor.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL with the scoped ingress consumer role"]
+async fn journal_and_telemetry_share_commit() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let fixture: JournalFixture =
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("JOURNAL_INGEST_FIXTURE"));
+    drop(line);
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(
+            PgConnectOptions::new_without_pgpass()
+                .host("127.0.0.1")
+                .port(fixture.database_port)
+                .username("iot_ingress_consumer_fixture")
+                .password(&fixture.consumer_password)
+                .database("iot_platform_lab")
+                .ssl_mode(PgSslMode::Disable),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("JOURNAL_INGEST_CONNECT"));
+    let scoped: bool = sqlx::query_scalar(
+        "SELECT session_user='iot_ingress_consumer_fixture'
+         AND NOT has_table_privilege(session_user,'public.ingress_journal','SELECT,INSERT,UPDATE')
+         AND NOT has_column_privilege(session_user,'public.outbox_events','payload','SELECT')
+         AND NOT has_function_privilege(session_user,'public.append_ingress_v1(text,bigint,uuid,bytea)','EXECUTE')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(scoped);
+    let store = PgIdentityStore::new(pool.clone());
+    let slot = JournalSlot {
+        name: "fixture-slot",
+        term: 1,
+        incarnation: fixture.incarnation,
+    };
+    for should_commit in [false, true] {
+        let mut tx = store.begin_device().await.unwrap();
+        let head = tx.lock_next_ingress(&slot).await.unwrap().unwrap();
+        assert!(head.eligible);
+        let record =
+            IngressRecord::decode(head.record.as_bytes(), NonZeroUsize::new(4096).unwrap())
+                .unwrap();
+        assert!(record.topic == IngressTopic::Telemetry);
+        assert_eq!(record.key.sequence.get(), 1);
+        let envelope = TelemetryEnvelope::parse(&record.payload).unwrap();
+        // Fixture injects the trusted current boot, DB session generation and clock fact.
+        let ingress = TelemetryIngress {
+            workspace: record.binding.workspace_id,
+            device: record.binding.device_id,
+            credential_generation: record.binding.credential_generation.get(),
+            connection_generation: 1,
+            boot: fixture.boot,
+            clock_synced: true,
+            received_at: record.received_at,
+        };
+        assert_eq!(
+            stage_telemetry(&mut tx, &FixtureDigest, &ingress, &envelope)
+                .await
+                .unwrap(),
+            StagedTelemetry::Inserted {
+                message_id: fixture.message
+            }
+        );
+        let ack = tx
+            .stage_ingress_decision(&slot, 1, IngressDecision::Applied)
+            .await
+            .unwrap();
+        let ack: serde_json::Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(ack["cursor"], "1");
+        assert_eq!(ack["reason"], "APPLIED");
+        let persisted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM telemetry_receipts WHERE message_id=$1)",
+        )
+        .bind(fixture.message.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!persisted);
+        if should_commit {
+            tx.commit_device().await.unwrap();
+        } else {
+            drop(tx);
+        }
+    }
+    let mut tx = store.begin_device().await.unwrap();
+    assert!(tx.lock_next_ingress(&slot).await.unwrap().is_none());
+    let replay = tx
+        .stage_ingress_decision(&slot, 1, IngressDecision::Applied)
+        .await
+        .unwrap();
+    let replay: serde_json::Value = serde_json::from_str(&replay).unwrap();
+    assert_eq!(replay["cursor"], "1");
+    tx.commit_device().await.unwrap();
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM telemetry_receipts WHERE message_id=$1")
+            .bind(fixture.message.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(receipts, 1);
 }
 
 /// Kiểm receipt bền vững, cạnh tranh cùng identity, stale conflict và latest/outbox trong DB thật.

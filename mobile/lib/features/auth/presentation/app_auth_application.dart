@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../../core/validation/uuid_validation.dart';
 import '../../../ui/nexa_auth_theme.dart';
+import '../../devices/presentation/device_detail_screen.dart';
 import '../../workspaces/presentation/workspace_selection_screen.dart';
 import '../../workspaces/presentation/workspace_selection_state.dart';
 import '../data/app_auth_failure.dart';
@@ -115,6 +117,7 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
     final logoutRequested = _coordinator.logoutPending;
     final canReturn =
         page == AppAuthPage.summary ||
+        page == AppAuthPage.deviceDetail ||
         (page == AppAuthPage.password && state.phase == AppSessionPhase.full);
     final seconds = _coordinator.retryAfterSeconds;
     final key = ValueKey('${page.name}:$epoch');
@@ -128,8 +131,14 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
         /// Back/refresh luôn tải lại server, không mở selection cache.
         () => _coordinator.refreshWorkspaces(expectedGeneration: epoch);
     final VoidCallback back =
-        /// Native/visible back full chỉ phát GET mới khi epoch còn hiện hành.
-        () => unawaited(refresh());
+        /// Native/visible back: từ deviceDetail về summary; từ summary/full password về danh sách workspace.
+        () {
+          if (page == AppAuthPage.deviceDetail) {
+            _coordinator.closeDeviceDetail(expectedGeneration: epoch);
+          } else {
+            unawaited(refresh());
+          }
+        };
     Widget screen;
     if (seconds > 0) {
       screen = AuthStatusScreen(
@@ -216,8 +225,31 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
               workspaceName: _workspaceName(state.selectedWorkspace!.name),
               isAdmin: state.selectedWorkspace!.role == 'ADMIN',
             ),
+            const SizedBox(height: 16),
+            _DeviceUuidLookupCard(
+              key: ValueKey(
+                'device-lookup:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
+              ),
+              onOpenDevice:
+                  /// Mở màn chi tiết thiết bị theo UUID trong đúng ngữ cảnh `epoch` hiện tại.
+                  /// Input
+                  /// Param: deviceId — UUID 36 ký tự người dùng nhập.
+                  (deviceId) => _coordinator.openDeviceDetail(
+                    deviceId,
+                    expectedGeneration: epoch,
+                  ),
+            ),
           ],
           actions: [
+            for (final option in _switchableWorkspaces(state))
+              _action(
+                'summary-switch-${option.id}',
+                'Chuyển sang ${option.name}',
+                () => _coordinator.selectWorkspace(
+                  option,
+                  expectedGeneration: epoch,
+                ),
+              ),
             _action('session-back', 'Đổi workspace', refresh),
             OutlinedButton(
               key: const ValueKey('session-password'),
@@ -230,6 +262,42 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
             if (_coordinator.canLogout)
               _action('session-logout', 'Đăng xuất', logout),
           ],
+        ),
+        AppAuthPage.deviceDetail => DeviceDetailScreen(
+          key: ValueKey(
+            'device-detail:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
+          ),
+          state: _coordinator.deviceDetail,
+          workspaceName: _workspaceName(state.selectedWorkspace!.name),
+          workspaceRoleLabel: state.selectedWorkspace!.role == 'ADMIN'
+              ? 'Quản trị viên'
+              : 'Thành viên',
+          workspaceOperational: state.selectedWorkspace!.isOperational,
+          switchableWorkspaces: _switchableWorkspaces(state),
+          onBack:
+              /// Đóng màn thiết bị và ngắt socket WS nhưng vẫn giữ workspace đang chọn.
+              () => _coordinator.closeDeviceDetail(expectedGeneration: epoch),
+          onRefresh:
+              /// Tải lại snapshot thiết bị từ server cho đúng ngữ cảnh hiện hành.
+              () => _coordinator.openDeviceDetail(
+                _coordinator.deviceDetail.deviceId ?? '',
+                expectedGeneration: epoch,
+                bypassCache: true,
+              ),
+          onReconnectRealtime:
+              /// Kết nối lại kênh realtime bằng ticket mới cho đúng `contextGeneration`.
+              () => _coordinator.reconnectDeviceRealtime(
+                expectedGeneration: epoch,
+              ),
+          onSwitchWorkspace:
+              /// Chuyển trực tiếp sang workspace khác, tăng `contextGeneration` và hủy cache cũ.
+              (option) => _coordinator.selectWorkspace(
+                option,
+                expectedGeneration: epoch,
+              ),
+          onChangeWorkspace: refresh,
+          onLogout: _coordinator.canLogout ? logout : null,
+          onToggleTheme: _toggleTheme,
         ),
         AppAuthPage.recovery => AuthStatusScreen(
           key: const ValueKey('app-recovery'),
@@ -351,6 +419,27 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
       ],
       hasMore: state.nextWorkspaceCursor != null,
     );
+  }
+
+  /// Lấy danh sách workspace ACTIVE khác workspace hiện hành để chuyển nhanh trên UI.
+  /// Input
+  /// Param: state — snapshot phiên chứa danh sách summary đã tải từ `GET /workspaces`.
+  /// Output: danh sách `WorkspaceOption` khác workspace đang chọn.
+  List<WorkspaceOption> _switchableWorkspaces(AppSessionState state) {
+    final currentId = state.selectedWorkspace?.id.toLowerCase();
+    return [
+      for (final item in state.workspaces)
+        if (item.id.toLowerCase() != currentId && item.status == 'ACTIVE')
+          WorkspaceOption(
+            id: item.id,
+            name: _workspaceName(item.name),
+            role: item.role == 'ADMIN'
+                ? WorkspaceRole.admin
+                : WorkspaceRole.user,
+            revision: item.revision,
+            status: WorkspaceStatus.active,
+          ),
+    ];
   }
 
   /// Tên trống từ schema tương thích cần fallback plain text, không sửa identity hoặc dữ liệu server.
@@ -505,6 +594,111 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
       );
 }
 
+/// Thẻ nhập UUID thiết bị tại workspace đang kết nối để mở `GET /api/v1/devices/{id}`.
+class _DeviceUuidLookupCard extends StatefulWidget {
+  /// Nhận callback mở thiết bị gắn với đúng epoch hiện tại của coordinator.
+  /// Input
+  /// Param: onOpenDevice — hành động điều hướng sang màn chi tiết thiết bị theo UUID.
+  const _DeviceUuidLookupCard({super.key, required this.onOpenDevice});
+
+  final Future<void> Function(String deviceId) onOpenDevice;
+
+  /// Output: state quản lý `TextEditingController` và thông báo lỗi định dạng UUID tại chỗ.
+  @override
+  State<_DeviceUuidLookupCard> createState() => _DeviceUuidLookupCardState();
+}
+
+class _DeviceUuidLookupCardState extends State<_DeviceUuidLookupCard> {
+  final _controller = TextEditingController();
+  String? _validationError;
+
+  /// Giải phóng controller khi đổi workspace hoặc rời màn hình.
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  /// Kiểm tra định dạng UUID 36 ký tự tại client trước khi gọi API `GET /api/v1/devices/{id}`.
+  void _submit() {
+    final trimmed = _controller.text.trim();
+    if (trimmed.length != 36 || !isUuid(trimmed)) {
+      setState(
+        /// Hiển thị lỗi cục bộ và không gửi HTTP request với UUID sai định dạng.
+        () {
+          _validationError =
+              'UUID thiết bị phải đúng định dạng 36 ký tự (8-4-4-4-12).';
+        },
+      );
+      return;
+    }
+    setState(
+      /// Xóa lỗi cũ trước khi giao quyền mở chi tiết thiết bị cho coordinator.
+      () {
+        _validationError = null;
+      },
+    );
+    unawaited(widget.onOpenDevice(trimmed));
+  }
+
+  /// Dựng ô nhập UUID và nút mở chi tiết đạt chuẩn vùng chạm 48dp.
+  /// Input
+  /// Param: context — theme hiện tại.
+  /// Output: thẻ tra cứu thiết bị gắn chặt ngữ cảnh workspace hiện hành.
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final tokens = NexaAuthTokens.of(context);
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: tokens.surfaceAlt.withValues(alpha: .88),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: tokens.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Mở chi tiết thiết bị theo UUID',
+            style: Theme.of(context).textTheme.titleMedium
+                ?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Nhập UUID thiết bị thuộc workspace đang kết nối (Quản trị viên hoặc chủ sở hữu được gán).',
+            style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const ValueKey('device-uuid-input'),
+            controller: _controller,
+            textInputAction: TextInputAction.done,
+            onSubmitted:
+                /// Cho phép mở thiết bị ngay bằng phím xác nhận trên bàn phím.
+                /// Input
+                /// Param: _ — giá trị nhập, hàm tự đọc controller đã trim.
+                (_) => _submit(),
+            decoration: InputDecoration(
+              labelText: 'Device UUID',
+              hintText: '00000000-0000-4000-8000-000000000006',
+              errorText: _validationError,
+              prefixIcon: const Icon(Icons.memory_rounded),
+            ),
+          ),
+          const SizedBox(height: 12),
+          FilledButton(
+            key: const ValueKey('device-open'),
+            onPressed: _submit,
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: const Text('Xem chi tiết thiết bị'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// Shell nghiệp vụ cho bootstrap/recovery/summary/config; cuộn cả header để chữ lớn không che control.
 class AuthStatusScreen extends StatelessWidget {
   /// Nhận copy an toàn và actions đã admission; không nhận exception/payload/token.
@@ -656,9 +850,9 @@ class AuthStatusScreen extends StatelessWidget {
                               NexaGradientHeading(
                                 text: title,
                                 liveRegion: !loading,
-                                style: Theme.of(
-                                  context,
-                                ).textTheme.headlineMedium,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .headlineMedium,
                               ),
                             const SizedBox(height: 10),
                             Text(

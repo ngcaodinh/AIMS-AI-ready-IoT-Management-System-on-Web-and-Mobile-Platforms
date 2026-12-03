@@ -6,10 +6,19 @@ import 'package:flutter/foundation.dart';
 import '../data/app_auth_failure.dart';
 import '../data/app_session_repository.dart';
 import '../data/app_session_state.dart';
+import '../../devices/presentation/device_detail_state.dart';
 import '../../workspaces/presentation/workspace_selection_state.dart';
 
 /// Trang nghiệp vụ; không dùng route làm bằng chứng authorization server.
-enum AppAuthPage { loading, login, password, workspaces, summary, recovery }
+enum AppAuthPage {
+  loading,
+  login,
+  password,
+  workspaces,
+  summary,
+  deviceDetail,
+  recovery,
+}
 
 /// Ngữ cảnh intent để lỗi của operation trước không bị gắn vào form khác.
 enum AppAuthIntent {
@@ -38,11 +47,13 @@ final class AppAuthCoordinator extends ChangeNotifier {
     _stopwatch.start();
     _elapsedSeconds = elapsedSeconds ?? _readElapsedSeconds;
     _subscription = _repository.changes.listen(_receive);
+    _deviceSubscription = _repository.deviceChanges.listen(_receiveDevice);
   }
   final AppSessionRepository _repository;
   final _stopwatch = Stopwatch();
   late final int Function() _elapsedSeconds;
   late final StreamSubscription<AppSessionState> _subscription;
+  late final StreamSubscription<DeviceDetailState> _deviceSubscription;
   AppAuthIntent _intent = AppAuthIntent.none;
   AppAuthIntent _cooldownIntent = AppAuthIntent.none;
   int _generation = 0;
@@ -55,6 +66,7 @@ final class AppAuthCoordinator extends ChangeNotifier {
   bool _suspended = false;
   bool _disposed = false;
   bool _passwordOpened = false;
+  bool _deviceDetailOpened = false;
   Timer? _timer;
   Future<void>? _resumeFuture;
   Future<void>? _latestRepositoryResume;
@@ -62,6 +74,15 @@ final class AppAuthCoordinator extends ChangeNotifier {
 
   /// Output: snapshot hiện tại không có secret, không replay event cũ.
   AppSessionState get session => _repository.state;
+
+  /// Output: snapshot chi tiết thiết bị hiện hành theo `contextGeneration`.
+  DeviceDetailState get deviceDetail => _repository.deviceState;
+
+  /// Output: thế hệ ngữ cảnh workspace hiện hành từ repository.
+  int get contextGeneration => _repository.contextGeneration;
+
+  /// Output: thế hệ phiên đăng nhập hiện hành từ repository.
+  int get sessionGeneration => _repository.sessionGeneration;
 
   /// Output: route chỉ từ snapshot hiện hành; busy/lifecycle luôn che protected state ngay.
   AppAuthPage get page {
@@ -78,7 +99,9 @@ final class AppAuthCoordinator extends ChangeNotifier {
         _passwordOpened
             ? AppAuthPage.password
             : session.selectedWorkspace != null
-            ? AppAuthPage.summary
+            ? (_deviceDetailOpened
+                  ? AppAuthPage.deviceDetail
+                  : AppAuthPage.summary)
             : AppAuthPage.workspaces,
       AppSessionPhase.pending ||
       AppSessionPhase.storageFailure ||
@@ -147,9 +170,12 @@ final class AppAuthCoordinator extends ChangeNotifier {
     if (!_accept(expectedGeneration, {
           AppAuthPage.workspaces,
           AppAuthPage.summary,
+          AppAuthPage.deviceDetail,
         }) ||
         session.phase != AppSessionPhase.full)
       return;
+    _deviceDetailOpened = false;
+    _repository.closeDeviceDetail();
     _passwordOpened = true;
     _intent = AppAuthIntent.none;
     _emit();
@@ -176,15 +202,19 @@ final class AppAuthCoordinator extends ChangeNotifier {
     );
   }
 
-  /// So row hiện tại trước server recheck; revision client không là authority của workspace.
+  /// So row hiện tại trước server recheck; cho phép chuyển trực tiếp từ picker, summary hoặc device detail.
   /// Input
   /// Param: option — row đã render cần kiểm lại revision/status.
-  /// Param: expectedGeneration — epoch của picker hiện hành.
+  /// Param: expectedGeneration — epoch của màn hình phát hành động chuyển workspace.
   Future<void> selectWorkspace(
     WorkspaceOption option, {
     required int expectedGeneration,
   }) {
-    if (!_accept(expectedGeneration, {AppAuthPage.workspaces}) ||
+    if (!_accept(expectedGeneration, {
+          AppAuthPage.workspaces,
+          AppAuthPage.summary,
+          AppAuthPage.deviceDetail,
+        }) ||
         !session.workspacesLoaded ||
         session.failure != null ||
         option.status != WorkspaceStatus.active)
@@ -193,6 +223,7 @@ final class AppAuthCoordinator extends ChangeNotifier {
       if (current.id == option.id &&
           current.revision == option.revision &&
           current.status == 'ACTIVE') {
+        _deviceDetailOpened = false;
         return _run(
           AppAuthIntent.select,
 
@@ -204,18 +235,62 @@ final class AppAuthCoordinator extends ChangeNotifier {
     return Future<void>.value();
   }
 
-  /// Tải lại cũng là đường back từ summary/full password; xóa selection bằng request mới.
+  /// Mở màn hình chi tiết thiết bị theo UUID cho workspace đang chọn.
+  /// Input
+  /// Param: deviceId — chuỗi UUID thiết bị từ người dùng hoặc deep link.
+  /// Param: expectedGeneration — epoch UI lúc người dùng bấm mở/làm mới.
+  /// Param: bypassCache — true khi làm mới để bỏ qua bộ nhớ đệm RAM.
+  Future<void> openDeviceDetail(
+    String deviceId, {
+    required int expectedGeneration,
+    bool bypassCache = false,
+  }) async {
+    if (!_accept(expectedGeneration, {
+          AppAuthPage.summary,
+          AppAuthPage.deviceDetail,
+        }) ||
+        session.selectedWorkspace == null) {
+      return;
+    }
+    _deviceDetailOpened = true;
+    _emit();
+    await _repository.openDeviceDetail(deviceId, bypassCache: bypassCache);
+  }
+
+  /// Đóng màn chi tiết thiết bị, ngắt WS và quay về tóm tắt workspace hiện hành.
+  /// Input
+  /// Param: expectedGeneration — epoch nút quay lại đang hiển thị.
+  void closeDeviceDetail({required int expectedGeneration}) {
+    if (!_accept(expectedGeneration, {AppAuthPage.deviceDetail})) return;
+    _deviceDetailOpened = false;
+    _repository.closeDeviceDetail();
+    _emit();
+  }
+
+  /// Chủ động xin ticket mới và nối lại WS khi đang xem chi tiết thiết bị.
+  /// Input
+  /// Param: expectedGeneration — epoch nút kết nối lại đang hiển thị.
+  Future<void> reconnectDeviceRealtime({
+    required int expectedGeneration,
+  }) async {
+    if (!_accept(expectedGeneration, {AppAuthPage.deviceDetail})) return;
+    await _repository.reconnectDeviceRealtime();
+  }
+
+  /// Tải lại cũng là đường back từ summary/device/full password; xóa selection bằng request mới.
   /// Input
   /// Param: expectedGeneration — epoch của nút tải lại/back.
   Future<void> refreshWorkspaces({required int expectedGeneration}) {
     if (!_accept(expectedGeneration, {
           AppAuthPage.workspaces,
           AppAuthPage.summary,
+          AppAuthPage.deviceDetail,
           AppAuthPage.password,
         }) ||
         session.phase != AppSessionPhase.full)
       return Future<void>.value();
     _passwordOpened = false;
+    _deviceDetailOpened = false;
     return _run(AppAuthIntent.list, _repository.loadWorkspaces);
   }
 
@@ -258,9 +333,11 @@ final class AppAuthCoordinator extends ChangeNotifier {
       AppAuthPage.password,
       AppAuthPage.workspaces,
       AppAuthPage.summary,
+      AppAuthPage.deviceDetail,
       AppAuthPage.recovery,
     }))
       return Future<void>.value();
+    _deviceDetailOpened = false;
     return _run(AppAuthIntent.logout, _repository.logout);
   }
 
@@ -268,6 +345,7 @@ final class AppAuthCoordinator extends ChangeNotifier {
   void suspend() {
     if (_disposed || _suspended) return;
     _suspended = true;
+    _deviceDetailOpened = false;
     _lifecycleVersion++;
     _repository.suspend();
     _emit();
@@ -328,7 +406,10 @@ final class AppAuthCoordinator extends ChangeNotifier {
       if (_disposed || _suspended || lifecycleVersion != _lifecycleVersion)
         return;
       _startCooldown(intent);
-      if (session.phase == AppSessionPhase.signedOut) _passwordOpened = false;
+      if (session.phase == AppSessionPhase.signedOut) {
+        _passwordOpened = false;
+        _deviceDetailOpened = false;
+      }
       await _bootstrap();
     } finally {
       _working = false;
@@ -407,7 +488,22 @@ final class AppAuthCoordinator extends ChangeNotifier {
   /// Input
   /// Param: snapshot — event repository đã lọc, vẫn đối chiếu current object trước notify.
   void _receive(AppSessionState snapshot) {
-    if (!_disposed && identical(snapshot, session)) _emit();
+    if (!_disposed && identical(snapshot, session)) {
+      if (session.phase != AppSessionPhase.full ||
+          session.selectedWorkspace == null) {
+        _deviceDetailOpened = false;
+      }
+      _emit();
+    }
+  }
+
+  /// Nhận cập nhật chi tiết thiết bị từ repository nếu vẫn khớp `contextGeneration` và snapshot hiện tại.
+  /// Input
+  /// Param: snapshot — snapshot chi tiết thiết bị mới nhất từ repository.
+  void _receiveDevice(DeviceDetailState snapshot) {
+    if (!_disposed && identical(snapshot, deviceDetail)) {
+      _emit();
+    }
   }
 
   /// Mỗi chuyển trạng thái logic vô hiệu callback cũ; timer chỉ notify để không reset form mỗi giây.
@@ -441,6 +537,7 @@ final class AppAuthCoordinator extends ChangeNotifier {
   /// Param: drain — ACK của repository.dispose đã invalidate đồng bộ trước khi await.
   Future<void> _closeAfterDrain(Future<void> drain) async {
     await _subscription.cancel();
+    await _deviceSubscription.cancel();
     await drain;
     await _resumeFuture;
   }

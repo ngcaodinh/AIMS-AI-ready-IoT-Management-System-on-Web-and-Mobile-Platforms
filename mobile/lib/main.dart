@@ -6,6 +6,7 @@ import 'features/auth/data/app_session_repository.dart';
 import 'features/auth/data/session_token_store.dart';
 import 'features/auth/presentation/app_auth_application.dart';
 import 'features/auth/presentation/app_auth_coordinator.dart';
+import 'features/devices/data/device_realtime_client.dart';
 import 'ui/nexa_auth_theme.dart';
 
 /// Khởi tạo binding trước secure storage; main dùng API thật, không chạy preview/mock.
@@ -50,11 +51,17 @@ class _MainAppState extends State<MainApp> {
         labCertificate: widget.labCertificate,
       );
       final api = HttpAppAuthApi(uri, createClient: createClient);
+      final realtimeClient = WebSocketDeviceRealtimeClient(
+        uri,
+        createClient: createClient,
+      );
       _coordinator = AppAuthCoordinator(
         repository: AppSessionRepository(
           api: api,
           workspaceApi: api,
           passwordApi: api,
+          deviceApi: api,
+          realtimeClient: realtimeClient,
           tokenStore: const SecureSessionTokenStore(),
         ),
       );

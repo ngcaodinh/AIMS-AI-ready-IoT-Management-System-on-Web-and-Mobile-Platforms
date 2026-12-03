@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 from uuid import uuid4
 
-from repository_probe_database import CLUSTER, ProbeDatabase
+from repository_probe_database import CLUSTER, OWNER, ProbeDatabase, migrations
 from repository_probe_runtime import (
     Bridge, DatabaseContainer, Docker, ProbeError, prove_port_closed, start_owned, stop_owned,
 )
@@ -26,6 +26,92 @@ from run_repository_probe import ROOT, Receipt, tool_environment
 TEST = 'http_workspace_create'
 CASE = 'provider_batch3_preferences_compare_and_swap'
 SHARED_TARGET = Path('C:/ao-cargo-target')
+MIGRATIONS = ROOT / 'backend/migrations'
+BATCH3_VERSIONS = {'0041', '0042', '0043', '0044'}
+
+
+def seed_upgrade_rows(database, filename):
+    """Tạo account có preference và account thiếu preference ngay trước migration backfill."""
+    if not filename.startswith('0041_'):
+        return
+    database.sql('BATCH3_UPGRADE_SEED', f"""
+BEGIN;
+SET LOCAL ROLE {OWNER};
+INSERT INTO users(user_id,email_normalized,password_hash,account_status,activation_provenance)
+VALUES('00000000-0000-4000-8000-000000000041','missing-batch3@example.invalid','fixture-marker','ACTIVE','TEST_FIXTURE'),
+      ('00000000-0000-4000-8000-000000000042','existing-batch3@example.invalid','fixture-marker','ACTIVE','TEST_FIXTURE');
+INSERT INTO user_preferences(user_id,display_timezone,revision,updated_at)
+VALUES('00000000-0000-4000-8000-000000000042','Asia/Ho_Chi_Minh',7,'2024-01-01T00:00:00Z');
+INSERT INTO push_installations(installation_id,installation_proof_digest,platform,permission_state)
+VALUES('00000000-0000-4000-8000-000000000043',decode(repeat('00',32),'hex'),'ANDROID','UNKNOWN');
+COMMIT;
+""")
+
+
+def verify_candidate_catalog(database, receipt):
+    """Xác minh replay byte-exact, guard catalog và dữ liệu legacy giữ nguyên trên PostgreSQL riêng."""
+    candidates = [row for row in migrations(MIGRATIONS) if row[0][:4] in BATCH3_VERSIONS]
+    if {filename[:4] for filename, *_ in candidates} != BATCH3_VERSIONS:
+        raise ProbeError('BATCH3_MIGRATION_SOURCE_SET')
+    template = (MIGRATIONS / 'runner/apply.sql').read_text(encoding='utf-8')
+    ledger = (MIGRATIONS / 'runner/ledger.sql').read_text(encoding='utf-8')
+    fingerprint = (MIGRATIONS / 'runner/fingerprint.sql').read_text(encoding='utf-8')
+    before = database.sql('BATCH3_CATALOG_BEFORE_REPLAY', fingerprint)
+    for filename, version, checksum, body in candidates:
+        statement = template.replace('{{ledger_sql}}', ledger).replace('{{migration_sql}}', body)
+        result = database.sql('BATCH3_REPLAY_' + filename[:4], f'SET ROLE {OWNER};\n' + statement,
+                              variables=(('migration_version', version), ('migration_checksum', checksum)))
+        if result.splitlines() != ['ALREADY_APPLIED']:
+            raise ProbeError('BATCH3_MIGRATION_REPLAY')
+    _, version, checksum, body = candidates[-1]
+    statement = template.replace('{{ledger_sql}}', ledger).replace('{{migration_sql}}', body)
+    drifted = ('0' if checksum[0] != '0' else '1') + checksum[1:]
+    try:
+        database.sql('BATCH3_CHECKSUM_DRIFT', f'SET ROLE {OWNER};\n' + statement,
+                     variables=(('migration_version', version), ('migration_checksum', drifted)))
+    except ProbeError as error:
+        if str(error) != 'BATCH3_CHECKSUM_DRIFT_P0001':
+            raise
+    else:
+        raise ProbeError('BATCH3_CHECKSUM_DRIFT_ACCEPTED')
+    if database.sql('BATCH3_CATALOG_AFTER_REPLAY', fingerprint) != before:
+        raise ProbeError('BATCH3_REPLAY_CATALOG_CHANGED')
+    observed_checksum = database.sql('BATCH3_LEDGER_AFTER_DRIFT',
+                                     "SELECT checksum FROM migration_control.applied_migrations WHERE version=:'version';",
+                                     variables=(('version', version),))
+    if observed_checksum != checksum:
+        raise ProbeError('BATCH3_REPLAY_LEDGER_CHANGED')
+    checks = database.sql('BATCH3_CATALOG', """
+SELECT json_build_array(
+  (SELECT display_timezone='UTC' AND revision=1 FROM user_preferences
+   WHERE user_id='00000000-0000-4000-8000-000000000041'),
+  (SELECT display_timezone='Asia/Ho_Chi_Minh' AND revision=7 AND updated_at='2024-01-01T00:00:00Z'
+   FROM user_preferences WHERE user_id='00000000-0000-4000-8000-000000000042'),
+  (SELECT client_installation_id IS NULL AND last_request_digest IS NULL AND last_registered_at IS NULL
+   FROM push_installations WHERE installation_id='00000000-0000-4000-8000-000000000043'),
+  (SELECT count(*)=4 FROM pg_constraint WHERE convalidated AND
+   conname IN ('ck_push_installation_registration','ck_events_wire_provenance','ck_push_delivery_diagnostic','ck_push_dispatch_attempt_fence')),
+  (SELECT count(*)=5 FROM pg_index WHERE indisvalid AND indpred IS NOT NULL AND indexrelid::regclass::text IN
+   ('uq_push_installations_client_id','ix_push_delivery_diagnostic_page','ix_audit_http_projection_page',
+    'ix_push_delivery_expired_leases','ix_push_test_account_cap')),
+  (SELECT count(*)=20 AND bool_and(col_description(attrelid,attnum) IS NOT NULL)
+   FROM pg_attribute WHERE attnum>0 AND NOT attisdropped AND
+   (attrelid,attname) IN (
+     ('push_installations'::regclass,'client_installation_id'),('push_installations'::regclass,'last_request_digest'),
+     ('push_installations'::regclass,'last_registered_at'),('push_installations'::regclass,'token_invalidated_at'),
+     ('push_installations'::regclass,'registration_disabled'),('events'::regclass,'wire_event_type'),
+     ('events'::regclass,'wire_payload_digest'),('events'::regclass,'wire_updated_at'),
+     ('events'::regclass,'resolved_by_user_id'),('events'::regclass,'resolution_reason'),
+     ('push_deliveries'::regclass,'diagnostic_revision'),('push_deliveries'::regclass,'diagnostic_updated_at'),
+     ('push_deliveries'::regclass,'diagnostic_reason_code'),('push_deliveries'::regclass,'active_session_id_snapshot'),
+     ('push_delivery_attempts'::regclass,'diagnostic_http_status'),('push_delivery_attempts'::regclass,'diagnostic_error_code'),
+     ('push_delivery_attempts'::regclass,'diagnostic_latency_ms'),('push_delivery_attempts'::regclass,'dispatch_token_digest'),
+     ('push_delivery_attempts'::regclass,'dispatch_lease_generation'),('push_delivery_attempts'::regclass,'late_accepted_at'))));
+""")
+    if json.loads(checks) != [True] * 6:
+        raise ProbeError('BATCH3_MIGRATION_CATALOG')
+    receipt.record(probe='passed', case='candidate-migration-upgrade',
+                   migrationChecksums={filename: checksum for filename, _, checksum, _ in candidates})
 
 
 def build_fixture(cargo, environment, receipt):
@@ -223,7 +309,7 @@ async def serve_http(binary, environment, config, receipt, smoke):
             prove_port_closed(port)
 
 
-async def exercise(directory, receipt, session, run_id, serve, smoke):
+async def exercise(directory, receipt, session, run_id, serve, smoke, upgrade):
     """Provision riêng, chạy kiểm chứng và tháo bridge/container đúng identity đã lưu."""
     environment, docker_path, cargo = tool_environment(directory)
     if SHARED_TARGET.is_dir():
@@ -231,7 +317,7 @@ async def exercise(directory, receipt, session, run_id, serve, smoke):
         # Cargo path-dependency cùng tên trong hai checkout có thể lấy nhầm binary khi dùng cùng target root.
         workspace_key = hashlib.sha256(os.fsencode(ROOT.resolve())).hexdigest()[:16]
         environment['CARGO_TARGET_DIR'] = str(SHARED_TARGET / f'batch3-provider-{workspace_key}')
-    binary = build_fixture(cargo, environment, receipt)
+    binary = None if upgrade else build_fixture(cargo, environment, receipt)
     docker_config = directory / 'docker'
     docker_config.mkdir()
     container = DatabaseContainer(Docker(docker_path, docker_config, environment), receipt, run_id, session)
@@ -240,7 +326,11 @@ async def exercise(directory, receipt, session, run_id, serve, smoke):
     try:
         await container.create()
         await container.start()
-        await database.bootstrap(ROOT / 'backend/migrations')
+        hook = (lambda filename: seed_upgrade_rows(database, filename)) if upgrade else None
+        await database.bootstrap(MIGRATIONS, before_migration=hook)
+        if upgrade:
+            verify_candidate_catalog(database, receipt)
+            return
         runtime, owner, observer = (secrets.token_hex(32) for _ in range(3))
         await grant_fixture(database, runtime, owner, observer)
         bridge = Bridge(container, receipt)
@@ -271,6 +361,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--serve', action='store_true', help='Run synthetic HTTP fixture on local loopback.')
     mode.add_argument('--http-smoke', action='store_true', help='Start a random loopback port, exercise HTTP, then stop.')
+    mode.add_argument('--migration-upgrade', action='store_true', help='Verify Batch 3 upgrade and replay without an HTTP listener.')
     parser.add_argument('--port', type=int, default=None, help='Loopback port; default 3000 for Web and random for smoke.')
     args = parser.parse_args()
     serve = None
@@ -292,7 +383,7 @@ def main():
         directory = Path(work)
         receipt = Receipt(directory, run_id, [], [], session)
         try:
-            asyncio.run(exercise(directory, receipt, session, run_id, serve, args.http_smoke))
+            asyncio.run(exercise(directory, receipt, session, run_id, serve, args.http_smoke, args.migration_upgrade))
         except KeyboardInterrupt:
             print(json.dumps({'status': 'stopped', 'cleanup': receipt.data['cleanup']}))
             return 0 if receipt.data['cleanup'] == 'verified' else 1
@@ -303,8 +394,11 @@ def main():
             print(json.dumps({'status': str(error), 'cleanup': receipt.data['cleanup'],
                               'location': receipt.data.get('rustFailureLocation')}))
             return 1
-        print(json.dumps({'status': receipt.data['probe'], 'case': receipt.data['case'], 'cleanup': receipt.data['cleanup'],
-                          'binarySha256': receipt.data['binarySha256']}))
+        result = {'status': receipt.data['probe'], 'case': receipt.data['case'], 'cleanup': receipt.data['cleanup']}
+        for optional in ('binarySha256', 'migrationChecksums'):
+            if optional in receipt.data:
+                result[optional] = receipt.data[optional]
+        print(json.dumps(result))
         return 0
 
 

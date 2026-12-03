@@ -8,9 +8,12 @@ The runner builds with two GNU jobs. When `C:/ao-cargo-target` exists, it stores
 python ops/database/run_batch3_provider_fixture.py --disposable
 python ops/database/run_batch3_provider_fixture.py --disposable --http-smoke
 python ops/database/run_batch3_provider_fixture.py --disposable --serve
+python ops/database/run_batch3_provider_fixture.py --disposable --migration-upgrade
 ```
 
 The first command runs the focused HTTP router assertions. The second uses an OS-assigned HTTP port, logs in over real HTTP, checks the provider routes and closes the port. The third starts a fixture you can use for client QA. It requires an interactive terminal. Enter a new disposable password at the hidden prompt. All three synthetic accounts use that password for this run only.
+
+The migration command seeds synthetic rows immediately before 0041. It checks preservation and backfill, all four ledger replays, checksum drift rejection, and the catalog fingerprint. It starts no HTTP listener and writes no canonical bundle or snapshot.
 
 | Persona | Email | Scope |
 | --- | --- | --- |

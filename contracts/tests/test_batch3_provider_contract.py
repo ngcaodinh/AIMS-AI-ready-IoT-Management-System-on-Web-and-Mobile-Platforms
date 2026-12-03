@@ -17,6 +17,33 @@ def load(relative_path):
 class Batch3ProviderContract(unittest.TestCase):
     """Giữ projection và payload đã được các consumer thống nhất."""
 
+    def test_candidate_documents_resolve_local_references(self):
+        """Đối chiếu từng JSON Pointer liên file để client tooling tải cùng schema đã khai."""
+        documents = (
+            'openapi/preferences.v1.json', 'openapi/android-push.v1.json',
+            'openapi/batch3-workspace-reads.v1.json', 'openapi/event-mutations.v1.json',
+        )
+        for name in documents:
+            source = ROOT / name
+            pending = [load(name)]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, list):
+                    pending.extend(item)
+                if not isinstance(item, dict):
+                    continue
+                pending.extend(item.values())
+                if '$ref' not in item:
+                    continue
+                with self.subTest(document=name, reference=item['$ref']):
+                    file, _, pointer = item['$ref'].partition('#')
+                    target = (source.parent / file).resolve() if file else source
+                    self.assertTrue(target.is_relative_to(ROOT))
+                    resolved = load(target.relative_to(ROOT))
+                    for token in pointer.split('/')[1:]:
+                        resolved = resolved[token.replace('~1', '/').replace('~0', '~')]
+                    self.assertIsInstance(resolved, dict)
+
     def test_route_hint_allowlist(self):
         """Mọi hint hợp lệ có đúng bốn string field; forged action/route hoặc version bị loại."""
         schema = load('schemas/push/route-hint.v1.json')

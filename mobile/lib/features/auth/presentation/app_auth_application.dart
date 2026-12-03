@@ -20,8 +20,18 @@ class AppAuthApplication extends StatefulWidget {
   /// Nhận coordinator do composition tạo đúng một lần.
   /// Input
   /// Param: coordinator — chủ presentation lifetime, không bearer/password.
-  const AppAuthApplication({super.key, required this.coordinator});
+  /// Param: onOpenDashboards — callback tùy chọn mở luồng dashboard khi workspace đã xác minh.
+  const AppAuthApplication({
+    super.key,
+    required this.coordinator,
+    this.onOpenDashboards,
+    this.workspaceBuilder,
+  });
   final AppAuthCoordinator coordinator;
+  final void Function(BuildContext context, AppSessionState session)?
+  onOpenDashboards;
+  final Widget Function(AppSessionState session, VoidCallback close)?
+  workspaceBuilder;
 
   /// Output: host lifecycle/theming, không tái tạo repository khi rebuild.
   @override
@@ -31,6 +41,16 @@ class AppAuthApplication extends StatefulWidget {
 class _AppAuthApplicationState extends State<AppAuthApplication>
     with WidgetsBindingObserver {
   ThemeMode _themeMode = ThemeMode.system;
+  int? _dashboardEpoch;
+  ({String account, String workspace})? _resumeDashboards;
+
+  /// Đóng dashboard về summary mà không giữ route chứa dữ liệu workspace.
+  void _closeDashboards() {
+    setState(() {
+      _dashboardEpoch = null;
+      _resumeDashboards = null;
+    });
+  }
 
   /// Output: một coordinator duy nhất được composition truyền vào lifetime hiện tại.
   AppAuthCoordinator get _coordinator => widget.coordinator;
@@ -72,10 +92,45 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      unawaited(_coordinator.resume());
+      unawaited(_resumeWorkspace());
     } else {
+      final session = _coordinator.session;
+      if (_dashboardEpoch == _coordinator.generation &&
+          session.profile != null &&
+          session.selectedWorkspace != null) {
+        _resumeDashboards = (
+          account: session.profile!.userId,
+          workspace: session.selectedWorkspace!.id,
+        );
+      }
       _coordinator.suspend();
     }
+  }
+
+  /// Recheck phiên và workspace trước khi mở danh sách dashboard khi quay lại foreground.
+  Future<void> _resumeWorkspace() async {
+    final previous = _resumeDashboards;
+    await _coordinator.resume();
+    if (!mounted ||
+        previous == null ||
+        _resumeDashboards != previous ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)
+      return;
+    _resumeDashboards = null;
+    if (_coordinator.session.profile?.userId != previous.account ||
+        _coordinator.page != AppAuthPage.workspaces)
+      return;
+    await _coordinator.recheckDashboardWorkspace(
+      previous.workspace,
+      accountId: previous.account,
+    );
+    if (!mounted ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        _coordinator.page != AppAuthPage.summary ||
+        _coordinator.session.profile?.userId != previous.account ||
+        _coordinator.session.selectedWorkspace?.id != previous.workspace)
+      return;
+    setState(() => _dashboardEpoch = _coordinator.generation);
   }
 
   /// Đổi sáng/tối trong RAM theo Nexa, không thay session hoặc giữ cấu hình account.
@@ -113,6 +168,11 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
     final epoch = _coordinator.generation;
     final page = _coordinator.page;
     final state = _coordinator.session;
+    if (page == AppAuthPage.summary &&
+        _dashboardEpoch == epoch &&
+        widget.workspaceBuilder != null) {
+      return widget.workspaceBuilder!(state, _closeDashboards);
+    }
     // Phân nhánh recovery của thao tác đăng xuất từ trạng thái pending của coordinator để giữ ngữ cảnh qua recover/resume và outbox khôi phục.
     final logoutRequested = _coordinator.logoutPending;
     final canReturn =
@@ -241,6 +301,26 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
             ),
           ],
           actions: [
+            if (widget.onOpenDashboards != null ||
+                widget.workspaceBuilder != null)
+              FilledButton(
+                key: const ValueKey('session-dashboards'),
+                onPressed:
+                    /// Chỉ mở khi host cấp capability dashboard và workspace hiện hành đã xác minh.
+                    () {
+                      if (_coordinator.generation != epoch) return;
+                      if (widget.workspaceBuilder != null) {
+                        setState(() => _dashboardEpoch = epoch);
+                      } else {
+                        widget.onOpenDashboards!(context, state);
+                      }
+                    },
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  shape: const StadiumBorder(),
+                ),
+                child: const Text('Mở Dashboard'),
+              ),
             for (final option in _switchableWorkspaces(state))
               _action(
                 'summary-switch-${option.id}',

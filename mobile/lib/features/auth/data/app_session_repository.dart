@@ -13,6 +13,7 @@ import 'app_login_response.dart';
 import 'app_session_state.dart';
 import 'full_session_profile.dart';
 import 'session_token_store.dart';
+import 'workspace_transport.dart';
 
 /// Sở hữu một store suốt app lifetime; chỉ admission sau ACK và server, không cache password.
 final class AppSessionRepository {
@@ -106,6 +107,58 @@ final class AppSessionRepository {
 
   /// Output: trạng thái hiện tại không chứa bearer.
   AppSessionState get state => _state;
+
+  /// Chỉ gửi REST từ phiên full và workspace đã được chọn qua server.
+  /// Input
+  /// Param: workspaceId — scope của màn hình đã mở.
+  /// Param: request — tác vụ Batch 1 đã được adapter tạo.
+  /// Output: phản hồi của đúng generation; bearer không rời data layer.
+  Future<WorkspaceResponse> requestWorkspace(
+    String workspaceId,
+    WorkspaceRequest request,
+  ) async {
+    final snapshot = _state;
+    final api = _api;
+    if (api is! HttpAppAuthApi ||
+        !_canUseCapabilities ||
+        snapshot.phase != AppSessionPhase.full ||
+        snapshot.selectedWorkspace?.id.toLowerCase() !=
+            workspaceId.toLowerCase()) {
+      throw const WorkspaceFailure('CONTEXT_CHANGED');
+    }
+    try {
+      final response = await api.requestWorkspace(
+        _token!,
+        workspaceId,
+        request,
+
+        /// Chặn request chưa gửi nếu auth hoặc workspace đổi trong lúc mở socket.
+        isCurrent: () => identical(snapshot, _state) && _canUseCapabilities,
+      );
+      if (!identical(snapshot, _state) || !_canUseCapabilities) {
+        throw const WorkspaceFailure('CONTEXT_CHANGED');
+      }
+      return response;
+    } on WorkspaceFailure catch (failure) {
+      if (!identical(snapshot, _state) || !_canUseCapabilities) {
+        throw const WorkspaceFailure('CONTEXT_CHANGED');
+      }
+      if (failure.status == 401 || failure.code == 'PASSWORD_CHANGE_REQUIRED') {
+        // Khóa scope cũ trước khi bất kỳ request song song nào được render.
+        final generation = ++_generation;
+        await _workspaceFailure(
+          generation,
+          AppAuthFailure(switch (failure.code) {
+            'PASSWORD_CHANGE_REQUIRED' =>
+              AppAuthFailureKind.passwordChangeRequired,
+            _ => AppAuthFailureKind.sessionExpired,
+          }),
+          snapshot.profile,
+        );
+      }
+      rethrow;
+    }
+  }
 
   /// Output: stream thay đổi; consumer luôn đối chiếu generation với state hiện tại.
   Stream<AppSessionState> get changes => _events.stream.where(

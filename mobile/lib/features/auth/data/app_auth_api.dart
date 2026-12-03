@@ -11,6 +11,7 @@ import '../../workspaces/data/workspace_access_detail.dart';
 import 'app_auth_failure.dart';
 import 'app_login_response.dart';
 import 'full_session_profile.dart';
+import 'workspace_transport.dart';
 
 /// Boundary mạng không admission session; repository vẫn phải xác minh identity và storage ACK.
 abstract interface class AppAuthApi {
@@ -100,6 +101,195 @@ final class HttpAppAuthApi
   final Uri _baseUri;
   final HttpClient Function() _createClient;
   final Duration _timeout;
+
+  /// Gửi request Batch 1 cùng origin với auth và giữ nguyên deadline toàn request.
+  /// Input
+  /// Param: token — bearer phiên đã được repository thừa nhận.
+  /// Param: workspaceId — workspace đã recheck, chỉ dùng trong header.
+  /// Param: operation — route, dữ liệu và kiểu phản hồi mong đợi.
+  /// Output: body có giới hạn và metadata đã kiểm tra.
+  Future<WorkspaceResponse> requestWorkspace(
+    String token,
+    String workspaceId,
+    WorkspaceRequest operation, {
+    bool Function()? isCurrent,
+  }) async {
+    final budget = _RequestBudget(_timeout);
+    HttpClient? client;
+    try {
+      if (!_isBearer(token) || !isUuid(workspaceId)) {
+        throw const WorkspaceFailure('INVALID_WORKSPACE_CONTEXT');
+      }
+      final uri = _baseUri.replace(
+        pathSegments: ['api', 'v1', ...operation.path],
+        queryParameters: operation.query.isEmpty ? null : operation.query,
+      );
+      final body = operation.body;
+      final bytes = body == null ? null : utf8.encode(jsonEncode(body));
+      if (utf8.encode(uri.toString()).length > 64 * 1024 ||
+          (bytes != null && bytes.length > 64 * 1024)) {
+        throw const WorkspaceFailure('VALIDATION_ERROR');
+      }
+      client = _createClient()
+        ..findProxy = null
+        ..connectionTimeout = _timeout
+        ..autoUncompress = false;
+      budget.check();
+      return await _exchangeWorkspace(
+        client,
+        uri,
+        bytes,
+        token,
+        workspaceId,
+        operation,
+        budget,
+        isCurrent,
+      ).timeout(_timeout - budget.watch.elapsed);
+    } on WorkspaceFailure {
+      rethrow;
+    } on FormatException {
+      throw const WorkspaceFailure('PROTOCOL_ERROR');
+    } catch (_) {
+      throw const WorkspaceFailure('NETWORK_UNAVAILABLE');
+    } finally {
+      budget.cancelled = true;
+      client?.close(force: true);
+    }
+  }
+
+  /// Đọc một phản hồi Batch 1, tắt redirect và giữ đúng byte CSV để kiểm toàn vẹn.
+  /// Input
+  /// Param: client — client TLS chỉ thuộc request này.
+  /// Param: uri — URL đã mã hóa trên origin cấu hình.
+  /// Param: bytes — JSON mutation hoặc null cho GET.
+  /// Param: token — bearer chỉ gửi trong Authorization.
+  /// Param: workspaceId — scope đã recheck trước lúc gửi.
+  /// Param: operation — trạng thái thành công và metadata request.
+  /// Param: budget — deadline chung, kiểm lại sau mỗi I/O.
+  /// Output: phản hồi không chứa cookie hoặc payload lỗi thô.
+  Future<WorkspaceResponse> _exchangeWorkspace(
+    HttpClient client,
+    Uri uri,
+    List<int>? bytes,
+    String token,
+    String workspaceId,
+    WorkspaceRequest operation,
+    _RequestBudget budget,
+    bool Function()? isCurrent,
+  ) async {
+    final request = await client.openUrl(bytes == null ? 'GET' : 'POST', uri);
+    budget.check();
+    // Kiểm scope sau openUrl để request cũ không bắt đầu gửi khi app đã khóa.
+    if (isCurrent?.call() == false) {
+      throw const WorkspaceFailure('CONTEXT_CHANGED');
+    }
+    request
+      ..followRedirects = false
+      ..maxRedirects = 0
+      ..persistentConnection = false
+      ..contentLength = bytes?.length ?? 0;
+    request.cookies.clear();
+    request.headers
+      ..set(
+        HttpHeaders.acceptHeader,
+        operation.csv ? 'text/csv' : 'application/json',
+      )
+      ..set(HttpHeaders.acceptEncodingHeader, 'identity')
+      ..set(HttpHeaders.authorizationHeader, 'Bearer $token')
+      ..set(HttpHeaders.cacheControlHeader, 'no-store')
+      ..set('X-Workspace-Id', workspaceId);
+    if (operation.idempotencyKey case final key?) {
+      request.headers.set('Idempotency-Key', key);
+    }
+    if (operation.expectedRevision case final revision?) {
+      request.headers.set('If-Match', '"$revision"');
+    }
+    if (bytes != null) {
+      request.headers.contentType = ContentType.json;
+      request.add(bytes);
+    }
+    final response = await request.close();
+    budget.check();
+    final headers = response.headers;
+    final status = response.statusCode;
+    final success = status == operation.successStatus;
+    final csv = success && operation.csv;
+    // Mất quyền được xử lý theo HTTP ngay cả khi body lỗi không đúng schema.
+    if (status == 401) {
+      throw const WorkspaceFailure('AUTH_REQUIRED', status: 401);
+    }
+    if (status == 503) {
+      throw const WorkspaceFailure('SERVICE_UNAVAILABLE', status: 503);
+    }
+    final cacheControl = _singleHeader(headers, HttpHeaders.cacheControlHeader);
+    if ((cacheControl != 'private, no-store' && cacheControl != 'no-store') ||
+        headers[HttpHeaders.setCookieHeader] != null ||
+        headers['x-auth-context-id'] != null ||
+        headers['x-csrf-token'] != null) {
+      throw WorkspaceFailure('PROTOCOL_ERROR', status: status);
+    }
+    final contentType = _contentType(headers);
+    if (contentType.mimeType != (csv ? 'text/csv' : 'application/json') ||
+        (contentType.charset != null &&
+            contentType.charset!.toLowerCase() != 'utf-8')) {
+      throw WorkspaceFailure('PROTOCOL_ERROR', status: status);
+    }
+    // Giới hạn byte thực đọc, kể cả khi server dùng chunked.
+    final limit = csv ? 32 * 1024 * 1024 : 2 * 1024 * 1024;
+    final payload = BytesBuilder(copy: false);
+    try {
+      if (response.contentLength > limit ||
+          (csv && response.contentLength <= 0)) {
+        throw const FormatException('INVALID_RESPONSE_LENGTH');
+      }
+      await for (final chunk in response) {
+        budget.check();
+        if (chunk.length > limit - payload.length) {
+          throw const FormatException('INVALID_RESPONSE_LENGTH');
+        }
+        payload.add(chunk);
+      }
+      if (csv && payload.length != response.contentLength) {
+        throw const FormatException('INCOMPLETE_CSV');
+      }
+    } catch (_) {
+      throw WorkspaceFailure(
+        csv ? 'INCOMPLETE_TRANSFER' : 'PROTOCOL_ERROR',
+        status: status,
+      );
+    }
+    final result = WorkspaceResponse(
+      payload.takeBytes(),
+      headers: {
+        for (final name in [
+          'etag',
+          'content-disposition',
+          'x-content-type-options',
+          'x-export-requested-range',
+          'x-export-coverage-range',
+          'x-export-retention-truncated',
+          'x-export-row-count',
+        ])
+          if (_singleHeader(headers, name) case final value?) name: value,
+      },
+    );
+    if (!success) {
+      final envelope = result.json;
+      final error = envelope is Map<String, Object?> ? envelope['error'] : null;
+      final code = error is Map<String, Object?> ? error['code'] : null;
+      final details = error is Map<String, Object?> ? error['details'] : null;
+      final revision = details is Map<String, Object?>
+          ? details['currentRevision']
+          : null;
+      throw WorkspaceFailure(
+        code is String ? code : 'PROTOCOL_ERROR',
+        status: status,
+        currentRevision: revision is int && revision > 0 ? revision : null,
+      );
+    }
+    budget.check();
+    return result;
+  }
 
   /// Gửi login bearer-channel của Android; chưa lưu token hoặc đổi UI từ adapter.
   /// Input

@@ -277,6 +277,28 @@ final class AppAuthCoordinator extends ChangeNotifier {
     await _repository.reconnectDeviceRealtime();
   }
 
+  /// Recheck lại dashboard scope sau resume, chỉ với cùng principal và workspace còn trong danh sách.
+  Future<void> recheckDashboardWorkspace(
+    String workspaceId, {
+    required String accountId,
+  }) {
+    if (!_accept(_generation, {AppAuthPage.workspaces}) ||
+        session.profile?.userId != accountId ||
+        !session.workspacesLoaded ||
+        session.failure != null ||
+        !session.workspaces.any(
+          /// So UUID của workspace cũ với danh sách ACTIVE vừa đọc lại.
+          (item) => item.id == workspaceId && item.status == 'ACTIVE',
+        ))
+      return Future<void>.value();
+    return _run(
+      AppAuthIntent.select,
+
+      /// Chỉ GET detail có thẩm quyền, không replay bất kỳ thao tác dashboard nào.
+      () => _repository.selectWorkspace(workspaceId),
+    );
+  }
+
   /// Tải lại cũng là đường back từ summary/device/full password; xóa selection bằng request mới.
   /// Input
   /// Param: expectedGeneration — epoch của nút tải lại/back.

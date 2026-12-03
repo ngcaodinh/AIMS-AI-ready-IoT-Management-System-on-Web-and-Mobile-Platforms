@@ -607,6 +607,12 @@ fn dashboard_widget_document_is_strict_and_canonical() {
     invalid_kind["type"] = json!("GAUGE");
     let mut invalid_uuid = canonical.clone();
     invalid_uuid["binding"]["deviceId"] = json!("10000000000040008000000000000001");
+    let mut array_binding = canonical.clone();
+    array_binding["binding"] = json!([canonical["binding"]["deviceId"], "temperature"]);
+    let mut array_layout = canonical.clone();
+    array_layout["layout"] = json!([0, 1, 4, 2]);
+    let mut array_config = canonical.clone();
+    array_config["config"] = json!([]);
 
     for invalid in [
         unknown_widget,
@@ -616,6 +622,16 @@ fn dashboard_widget_document_is_strict_and_canonical() {
         null_config,
         invalid_kind,
         invalid_uuid,
+        array_binding,
+        array_layout,
+        array_config,
+        json!([
+            canonical["id"],
+            "VALUE",
+            canonical["binding"],
+            canonical["layout"],
+            canonical["mobileOrder"]
+        ]),
     ] {
         let invalid_array = json!([invalid]);
         assert!(

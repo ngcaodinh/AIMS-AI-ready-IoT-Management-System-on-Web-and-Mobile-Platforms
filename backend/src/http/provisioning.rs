@@ -187,10 +187,21 @@ impl<'a> OperationDto<'a> {
      *
      * # Output
      * DTO metadata; không serial hóa ciphertext, verifier hoặc credential material.
+     *
+     * # Errors
+     * Trả lỗi 503 đã lọc nếu trạng thái escrow và dấu claim mâu thuẫn.
      */
-    fn new(operation: &'a CredentialOperation, now: DateTime<Utc>) -> Self {
+    fn new(operation: &'a CredentialOperation, now: DateTime<Utc>) -> Result<Self, HttpError> {
+        // Chặn metadata mâu thuẫn để poll không suy đoán trạng thái claim.
+        if matches!(
+            (operation.delivery_status, operation.claimed_at.is_some()),
+            (DeliveryStatus::Pending | DeliveryStatus::Available, true)
+                | (DeliveryStatus::Claimed, false)
+        ) {
+            return Err(HttpError::unavailable());
+        }
         let delivery = operation.delivery_at(now);
-        Self {
+        Ok(Self {
             kind: "CREDENTIAL",
             operation_id: operation.operation_id,
             device_id: operation.device_id,
@@ -217,7 +228,7 @@ impl<'a> OperationDto<'a> {
             claimed_at: operation.claimed_at,
             error_code: operation.error_code.as_deref(),
             retry_count: operation.retry_count,
-        }
+        })
     }
 }
 
@@ -257,7 +268,7 @@ async fn poll(
         StatusCode::OK,
         MetadataResponse {
             kind: "STATUS",
-            operation: OperationDto::new(&operation, now),
+            operation: OperationDto::new(&operation, now)?,
         },
     ))
 }
@@ -355,7 +366,8 @@ mod tests {
         };
         let payload = serde_json::to_value(MetadataResponse {
             kind: "STATUS",
-            operation: OperationDto::new(&operation, now),
+            operation: OperationDto::new(&operation, now)
+                .unwrap_or_else(|_| panic!("pending operation metadata must be readable")),
         })
         .unwrap();
 
@@ -364,5 +376,50 @@ mod tests {
         assert_eq!(payload["operation"]["secretAvailable"], false);
         assert!(payload["operation"].get("credential").is_none());
         assert!(payload["operation"].get("password").is_none());
+    }
+
+    /** Kiểm trạng thái mâu thuẫn, TTL và không mở lại escrow đã consume. */
+    #[test]
+    fn operation_dto_rejects_inconsistent_claim_evidence() {
+        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut operation = CredentialOperation {
+            operation_id: Uuid::from_u128(0x301),
+            device_id: Uuid::from_u128(0x201),
+            delivery_mode: DeliveryMode::UsbOneTime,
+            status: ProvisioningStatus::Ready,
+            delivery_status: DeliveryStatus::Available,
+            escrow_expires_at: now + TimeDelta::minutes(10),
+            claimed_at: None,
+            error_code: None,
+            retry_count: 0,
+        };
+
+        for (state, claimed_at) in [
+            (DeliveryStatus::Available, Some(now)),
+            (DeliveryStatus::Pending, Some(now)),
+            (DeliveryStatus::Claimed, None),
+        ] {
+            operation.delivery_status = state;
+            operation.claimed_at = claimed_at;
+            let Err(error) = OperationDto::new(&operation, now) else {
+                panic!("inconsistent claim metadata must be rejected");
+            };
+            assert_eq!(error.status, 503);
+            assert_eq!(error.code, "SERVICE_UNAVAILABLE");
+        }
+
+        operation.delivery_status = DeliveryStatus::Claimed;
+        operation.claimed_at = Some(now);
+        let claimed = OperationDto::new(&operation, now + TimeDelta::minutes(11))
+            .unwrap_or_else(|_| panic!("confirmed metadata must remain readable"));
+        assert_eq!(claimed.delivery_status, "CLAIMED");
+        assert!(!claimed.secret_available);
+
+        operation.delivery_status = DeliveryStatus::Available;
+        operation.claimed_at = None;
+        let expired = OperationDto::new(&operation, operation.escrow_expires_at)
+            .unwrap_or_else(|_| panic!("expired metadata must remain readable"));
+        assert_eq!(expired.delivery_status, "EXPIRED");
+        assert!(!expired.secret_available);
     }
 }

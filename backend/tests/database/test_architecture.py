@@ -13,7 +13,8 @@ class ArchitectureTests(unittest.TestCase):
 
     def test_core_dependencies_point_inward(self):
         """Manifest core không thể vô tình thêm SQLx/Tokio/HTTP hoặc import implementation adapter."""
-        allowed={"domain":{"chrono","uuid"},"application":{"iot-domain","chrono","uuid"}}
+        # Domain chuẩn hóa Unicode cho các invariant tên đã có trong dev.
+        allowed={"domain":{"chrono","unicode-normalization","uuid"},"application":{"iot-domain","chrono","uuid"}}
         for crate,dependencies in allowed.items():
             manifest=tomllib.loads((ROOT/f"backend/crates/{crate}/Cargo.toml").read_text(encoding="utf-8"))
             self.assertEqual(set(manifest.get("dependencies",{})),dependencies)

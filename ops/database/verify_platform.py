@@ -41,6 +41,7 @@ SOURCE_NAMES = (
     "0028_device_metadata.sql",
     "0029_invitation_expired_revoke.sql",
     "0030_dashboard_cas.sql",
+    "0031_realtime_outbox.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (

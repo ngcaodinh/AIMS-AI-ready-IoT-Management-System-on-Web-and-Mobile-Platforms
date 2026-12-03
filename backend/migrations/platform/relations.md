@@ -137,7 +137,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một dashboard.
 Khóa tối thiểu theo constraints: (workspace_id, dashboard_id).
-Thuộc tính: workspace_id, dashboard_id, owner_user_id, title, schema_version, revision, lifecycle_status, created_at, updated_at.
+Thuộc tính: workspace_id, dashboard_id, owner_user_id, title, schema_version, revision, lifecycle_status, created_at, updated_at, widget_config.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

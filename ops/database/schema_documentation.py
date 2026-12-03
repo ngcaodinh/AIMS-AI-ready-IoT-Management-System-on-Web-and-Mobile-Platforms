@@ -372,6 +372,7 @@ COLUMN_DESCRIPTIONS = {
     "target_type": "Loại đích deep link EVENT/EXECUTION/DEVICE/NOTIFICATION, quyết định target FK nào phải có hoặc phải NULL.",
     "target_rule_execution_id": "Execution đích của notification; giữ identity lịch sử nhưng không kéo dài quyền đọc history sau retention/mất quyền.",
     "position": "Thứ tự widget trên mobile, từ 0 đến 19 và duy nhất trong dashboard; khác tọa độ layout grid Web.",
+    "widget_config": "Mảng widget canonical của DashboardDTO, lưu nguyên tử cùng revision; không chứa credential hoặc authority.",
     "widget_type": "Loại widget VALUE/GAUGE/STATUS/SWITCH/BUTTON/CHART; backend còn phải kiểm tương thích datatype/capability và config.",
     "presentation": "Cấu hình hiển thị theo loại widget dưới dạng JSON object; không phải nơi lưu resource authority, secret hoặc script tùy ý.",
     "layout_x": "Tọa độ cột bắt đầu trong grid Web 12 cột, từ 0 đến 11; phải cộng width không vượt 12.",

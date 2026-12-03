@@ -2108,6 +2108,13 @@
           "default": "transaction_timestamp()",
           "nullable": "NO",
           "description": "Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng."
+        },
+        {
+          "name": "widget_config",
+          "type": "jsonb",
+          "default": "'[]'::jsonb",
+          "nullable": "NO",
+          "description": "Mảng widget canonical của DashboardDTO, lưu nguyên tử cùng revision; không chứa credential hoặc authority."
         }
       ],
       "indexes": [
@@ -2121,6 +2128,16 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_dashboards_safe_revision",
+          "type": "c",
+          "definition": "CHECK ((revision <= '9007199254740991'::bigint))"
+        },
+        {
+          "name": "ck_dashboards_widget_config",
+          "type": "c",
+          "definition": "CHECK (\nCASE\n    WHEN (jsonb_typeof(widget_config) = 'array'::text) THEN (jsonb_array_length(widget_config) <= 20)\n    ELSE false\nEND)"
+        },
         {
           "name": "dashboards_lifecycle_status_check",
           "type": "c",
@@ -11800,8 +11817,8 @@
       ]
     }
   ],
-  "trigger_count": 273,
-  "function_count": 42,
+  "trigger_count": 274,
+  "function_count": 44,
   "internal_tables": [
     {
       "name": "applied_migrations",

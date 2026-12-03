@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict MAx3otVfTZk6T7bhH9TMg1yeQXlUgERt6dQyEOPx7YpVphOct033IREyFFsbHq2
+\restrict YX0UQTYDknO7xM3bB5phMunZlsli0FZqlvgLu2mWYtoumz1WM9FE2gEFm0nwmCK
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -971,6 +971,21 @@ COMMENT ON FUNCTION public.maintain_ota_workspace_quota() IS 'Giữ active_ota_j
 
 
 --
+-- Name: notify_realtime_outbox(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_realtime_outbox() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+    PERFORM pg_notify('iot_realtime_outbox_v1', NEW.outbox_event_id::text);
+    RETURN NULL;
+END
+$$;
+
+
+--
 -- Name: purge_expired_telemetry(integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -988,6 +1003,51 @@ CREATE FUNCTION public.purge_expired_telemetry(batch_limit integer) RETURNS inte
  END LOOP;
  RETURN removed_count;
 END $$;
+
+
+--
+-- Name: read_realtime_outbox_v1(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) RETURNS TABLE(event_id uuid, event_type text, resource_id text, revision text, created_at timestamp with time zone, occurred_at text, data jsonb)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+SELECT outbox_event_id, event_type,
+       CASE WHEN event_type IN ('config.updated', 'command.updated') THEN payload->>'resourceId'
+            ELSE payload->>'deviceId' END AS resource_id,
+       CASE WHEN event_type = 'device.presence.changed' THEN payload->>'presenceVersion'
+            ELSE payload->>'revision' END AS revision,
+       created_at,
+       CASE WHEN event_type = 'telemetry.stored' THEN payload->>'receivedAt'
+            WHEN event_type IN ('device.presence.changed', 'config.updated', 'command.updated')
+                 THEN payload->>'occurredAt'
+            ELSE NULL END AS occurred_at,
+       CASE event_type
+           WHEN 'device.updated' THEN jsonb_build_object(
+               'changedFields', payload->'data'->'changedFields')
+           WHEN 'config.updated' THEN jsonb_build_object('changeKind', payload->'data'->'changeKind')
+           -- Lấy deviceId từ command cùng tenant; payload sai không được chuyển sang client.
+           WHEN 'command.updated' THEN jsonb_build_object('deviceId', (
+               SELECT command.device_id FROM public.commands command
+               WHERE command.workspace_id = target_workspace
+                 AND command.command_id = CASE
+                     WHEN pg_input_is_valid(payload->>'resourceId', 'uuid')
+                     THEN (payload->>'resourceId')::uuid END
+                 AND command.device_id::text = payload->'data'->>'deviceId'))
+           WHEN 'device.presence.changed' THEN jsonb_build_object(
+               'transitionId', payload->'transitionId', 'from', payload->'from',
+               'to', payload->'to', 'reason', payload->'reason',
+               'lastSeen', payload->'lastSeen', 'maintenanceJobId', payload->'maintenanceJobId')
+           ELSE '{}'::jsonb
+       END AS data
+FROM public.outbox_events
+WHERE workspace_id = target_workspace AND outbox_event_id = target_event
+  AND payload_schema_version = 1
+  AND (event_type <> 'config.updated' OR payload->'data'->>'resourceType' = 'DASHBOARD')
+  AND event_type IN ('device.updated', 'device.presence.changed', 'telemetry.stored',
+                     'config.updated', 'command.updated')
+$$;
 
 
 --
@@ -4609,6 +4669,9 @@ CREATE TABLE public.dashboards (
     -- NOT NULL: bắt buộc có giá trị.
     -- DEFAULT 1: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
     -- UPDATE.
+    -- Ràng buộc hiện hành ck_dashboards_safe_revision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((revision <= '9007199254740991'::bigint))
     -- Ràng buộc hiện hành dashboards_revision_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
     -- phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((revision > 0))
@@ -4639,6 +4702,28 @@ CREATE TABLE public.dashboards (
     -- DEFAULT transaction_timestamp(): thời điểm bắt đầu transaction, giữ nguyên trong transaction; không phải đồng hồ
     -- thay đổi theo từng statement.
     updated_at timestamp with time zone DEFAULT transaction_timestamp() NOT NULL,
+
+    -- Mảng widget canonical của DashboardDTO, lưu nguyên tử cùng revision; không chứa credential hoặc authority.
+    -- jsonb: tài liệu JSON lưu dạng nhị phân; kiểm object/scalar không thay validation đầy đủ cấu trúc và tham chiếu
+    -- nghiệp vụ.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT '[]'::jsonb: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp
+    -- lại khi UPDATE.
+    -- Ràng buộc hiện hành ck_dashboards_widget_config: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (jsonb_typeof(widget_config) = 'array'::text) THEN (jsonb_array_length(widget_config) <=
+    -- 20)     ELSE false END)
+    widget_config jsonb DEFAULT '[]'::jsonb NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_dashboards_safe_revision CHECK ((revision <= '9007199254740991'::bigint)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_dashboards_widget_config CHECK (
+CASE
+    WHEN (jsonb_typeof(widget_config) = 'array'::text) THEN (jsonb_array_length(widget_config) <= 20)
+    ELSE false
+END),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT dashboards_lifecycle_status_check CHECK ((lifecycle_status = ANY (ARRAY['ACTIVE'::text, 'ARCHIVED'::text]))),
@@ -4719,6 +4804,13 @@ COMMENT ON COLUMN public.dashboards.created_at IS 'Thời điểm tạo bản gh
 --
 
 COMMENT ON COLUMN public.dashboards.updated_at IS 'Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng.';
+
+
+--
+-- Name: COLUMN dashboards.widget_config; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.dashboards.widget_config IS 'Mảng widget canonical của DashboardDTO, lưu nguyên tử cùng revision; không chứa credential hoặc authority.';
 
 
 --
@@ -18775,9 +18867,9 @@ CREATE TABLE public.workspace_invitations (
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     -- Ràng buộc hiện hành workspace_invitations_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((expires_at = (issued_at + '24:00:00'::interval)))
@@ -18790,9 +18882,9 @@ CREATE TABLE public.workspace_invitations (
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     -- Ràng buộc hiện hành workspace_invitations_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((expires_at = (issued_at + '24:00:00'::interval)))
@@ -18803,9 +18895,9 @@ CREATE TABLE public.workspace_invitations (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     used_at timestamp with time zone,
 
     -- Thời điểm thu hồi quyền/credential; NULL nghĩa chưa ghi nhận thu hồi, không đồng nghĩa mọi điều kiện xác thực
@@ -18814,9 +18906,9 @@ CREATE TABLE public.workspace_invitations (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     revoked_at timestamp with time zone,
 
     -- Thời điểm backend đã đánh dấu lời mời hết hạn để giải phóng pending slot; khác expires_at là deadline gốc.
@@ -18824,9 +18916,9 @@ CREATE TABLE public.workspace_invitations (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     expired_at timestamp with time zone,
 
     -- Revision dương của metadata invitation cho If-Match; mặc định1, engine tự tăng khi row thay đổi, no-op giữ
@@ -21970,6 +22062,13 @@ CREATE CONSTRAINT TRIGGER ct_user_admin AFTER UPDATE ON public.users DEFERRABLE 
 --
 
 CREATE CONSTRAINT TRIGGER ct_workspace_admin AFTER INSERT OR UPDATE ON public.workspaces DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.validate_capable_administrators();
+
+
+--
+-- Name: outbox_events notify_realtime_outbox; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER notify_realtime_outbox AFTER INSERT ON public.outbox_events FOR EACH ROW WHEN (((new.workspace_id IS NOT NULL) AND (new.payload_schema_version = 1) AND (new.event_type = ANY (ARRAY['device.updated'::text, 'device.presence.changed'::text, 'telemetry.stored'::text, 'config.updated'::text, 'command.updated'::text])))) EXECUTE FUNCTION public.notify_realtime_outbox();
 
 
 --
@@ -25143,6 +25242,7 @@ REVOKE ALL ON FUNCTION public.advance_invitation_revision() FROM PUBLIC;
 -- Name: COLUMN datastream_definitions.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.datastream_definitions TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.datastream_definitions TO iot_dbeaver_reader;
 
 
@@ -25150,6 +25250,7 @@ GRANT SELECT(workspace_id) ON TABLE public.datastream_definitions TO iot_dbeaver
 -- Name: COLUMN datastream_definitions.template_version_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(template_version_id) ON TABLE public.datastream_definitions TO iot_runtime;
 GRANT SELECT(template_version_id) ON TABLE public.datastream_definitions TO iot_dbeaver_reader;
 
 
@@ -25157,6 +25258,7 @@ GRANT SELECT(template_version_id) ON TABLE public.datastream_definitions TO iot_
 -- Name: COLUMN datastream_definitions.stream_key; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(stream_key) ON TABLE public.datastream_definitions TO iot_runtime;
 GRANT SELECT(stream_key) ON TABLE public.datastream_definitions TO iot_dbeaver_reader;
 
 
@@ -25178,6 +25280,7 @@ GRANT SELECT(data_type) ON TABLE public.datastream_definitions TO iot_dbeaver_re
 -- Name: COLUMN datastream_definitions.direction; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(direction) ON TABLE public.datastream_definitions TO iot_runtime;
 GRANT SELECT(direction) ON TABLE public.datastream_definitions TO iot_dbeaver_reader;
 
 
@@ -25392,10 +25495,25 @@ REVOKE ALL ON FUNCTION public.maintain_ota_workspace_quota() FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION notify_realtime_outbox(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.notify_realtime_outbox() FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION purge_expired_telemetry(batch_limit integer); Type: ACL; Schema: public; Owner: -
 --
 
 REVOKE ALL ON FUNCTION public.purge_expired_telemetry(batch_limit integer) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION read_realtime_outbox_v1(target_workspace uuid, target_event uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) TO iot_runtime;
 
 
 --
@@ -26283,6 +26401,7 @@ GRANT SELECT(result_snapshot) ON TABLE public.command_result_receipts TO iot_dbe
 -- Name: COLUMN commands.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.commands TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.commands TO iot_dbeaver_reader;
 
 
@@ -26290,6 +26409,7 @@ GRANT SELECT(workspace_id) ON TABLE public.commands TO iot_dbeaver_reader;
 -- Name: COLUMN commands.command_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(command_id) ON TABLE public.commands TO iot_runtime;
 GRANT SELECT(command_id) ON TABLE public.commands TO iot_dbeaver_reader;
 
 
@@ -26297,6 +26417,7 @@ GRANT SELECT(command_id) ON TABLE public.commands TO iot_dbeaver_reader;
 -- Name: COLUMN commands.device_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(device_id) ON TABLE public.commands TO iot_runtime;
 GRANT SELECT(device_id) ON TABLE public.commands TO iot_dbeaver_reader;
 
 
@@ -26528,6 +26649,7 @@ GRANT SELECT(stream_key) ON TABLE public.dashboard_widget_bindings TO iot_dbeave
 -- Name: COLUMN dashboard_widgets.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.dashboard_widgets TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.dashboard_widgets TO iot_dbeaver_reader;
 
 
@@ -26535,6 +26657,7 @@ GRANT SELECT(workspace_id) ON TABLE public.dashboard_widgets TO iot_dbeaver_read
 -- Name: COLUMN dashboard_widgets.dashboard_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(dashboard_id) ON TABLE public.dashboard_widgets TO iot_runtime;
 GRANT SELECT(dashboard_id) ON TABLE public.dashboard_widgets TO iot_dbeaver_reader;
 
 
@@ -26598,6 +26721,7 @@ GRANT SELECT(layout_height) ON TABLE public.dashboard_widgets TO iot_dbeaver_rea
 -- Name: COLUMN dashboards.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id),INSERT(workspace_id) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -26605,6 +26729,7 @@ GRANT SELECT(workspace_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.dashboard_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(dashboard_id),INSERT(dashboard_id) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(dashboard_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -26612,6 +26737,7 @@ GRANT SELECT(dashboard_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.owner_user_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(owner_user_id),INSERT(owner_user_id) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(owner_user_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -26619,6 +26745,7 @@ GRANT SELECT(owner_user_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.title; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(title),INSERT(title),UPDATE(title) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(title) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -26626,6 +26753,7 @@ GRANT SELECT(title) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.schema_version; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(schema_version) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(schema_version) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -26633,6 +26761,7 @@ GRANT SELECT(schema_version) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.revision; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(revision),UPDATE(revision) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(revision) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -26640,6 +26769,7 @@ GRANT SELECT(revision) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.lifecycle_status; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(lifecycle_status),UPDATE(lifecycle_status) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(lifecycle_status) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -26647,6 +26777,7 @@ GRANT SELECT(lifecycle_status) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.created_at; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(created_at),INSERT(created_at) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(created_at) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -26654,7 +26785,16 @@ GRANT SELECT(created_at) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.updated_at; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(updated_at),INSERT(updated_at),UPDATE(updated_at) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(updated_at) ON TABLE public.dashboards TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN dashboards.widget_config; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(widget_config),UPDATE(widget_config) ON TABLE public.dashboards TO iot_runtime;
+GRANT SELECT(widget_config) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
 --
@@ -31652,7 +31792,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict MAx3otVfTZk6T7bhH9TMg1yeQXlUgERt6dQyEOPx7YpVphOct033IREyFFsbHq2
+\unrestrict YX0UQTYDknO7xM3bB5phMunZlsli0FZqlvgLu2mWYtoumz1WM9FE2gEFm0nwmCK
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */

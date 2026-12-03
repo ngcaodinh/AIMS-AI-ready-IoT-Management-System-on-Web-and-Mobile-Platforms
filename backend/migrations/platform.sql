@@ -4949,3 +4949,182 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 \endif
 COMMIT;
+
+\set migration_version platform-0030-dashboard-cas
+\set migration_checksum 9cfbb401997c2fcc9e855d9ec049c0b7e8c8e85205aed62dfe64d0b65bfc9d24
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+-- Lưu cấu hình wire theo aggregate để giữ ID ASCII và mobileOrder thưa.
+-- Không tạo giả dữ liệu từ widget UUID legacy; GET/PATCH tiếp tục chặn row legacy chưa có codec.
+ALTER TABLE public.dashboards
+    ADD COLUMN widget_config jsonb NOT NULL DEFAULT '[]'::jsonb,
+    ADD CONSTRAINT ck_dashboards_widget_config CHECK (
+        CASE WHEN jsonb_typeof(widget_config) = 'array'
+             THEN jsonb_array_length(widget_config) <= 20 ELSE false END
+    ),
+    ADD CONSTRAINT ck_dashboards_safe_revision CHECK (revision <= 9007199254740991);
+
+COMMENT ON COLUMN public.dashboards.widget_config IS
+    'Mảng widget canonical của DashboardDTO, lưu nguyên tử cùng revision; không chứa credential hoặc authority.';
+
+-- Chỉ mở cột cần cho create/read/CAS và giao dịch outbox, không cấp DELETE hay quyền đổi owner.
+GRANT SELECT (workspace_id,dashboard_id,owner_user_id,title,schema_version,revision,lifecycle_status,created_at,updated_at,widget_config),
+      INSERT (workspace_id,dashboard_id,owner_user_id,title,created_at,updated_at),
+      UPDATE (title,revision,lifecycle_status,updated_at,widget_config)
+ON public.dashboards TO iot_runtime;
+GRANT SELECT (workspace_id,dashboard_id) ON public.dashboard_widgets TO iot_runtime;
+GRANT SELECT (workspace_id,device_id,owner_user_id,template_version_id,lifecycle_status),
+      UPDATE (updated_at) ON public.devices TO iot_runtime;
+GRANT SELECT (workspace_id,template_version_id,stream_key,direction)
+ON public.datastream_definitions TO iot_runtime;
+GRANT INSERT (outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload,created_at)
+ON public.outbox_events TO iot_runtime;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0031-realtime-outbox
+\set migration_checksum e3de9a8af9c85c845c5a8f783f883708a007c8bc5b5212974e5d47573349c019
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/*
+ * Báo cho WebSocket khi outbox v1 commit, giữ nguyên writer và ledger delivery.
+ * CREATE TRIGGER khóa outbox ngắn hạn; không backfill, không replay hàng cũ.
+ * Chỉ cấp quyền đọc projection WS và cột cần đối chiếu phạm vi resource.
+ */
+
+-- Chuyển duy nhất ID occurrence; PostgreSQL chỉ giao NOTIFY sau commit.
+CREATE FUNCTION public.notify_realtime_outbox() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    PERFORM pg_notify('iot_realtime_outbox_v1', NEW.outbox_event_id::text);
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION public.notify_realtime_outbox() FROM PUBLIC;
+
+CREATE TRIGGER notify_realtime_outbox
+AFTER INSERT ON public.outbox_events
+FOR EACH ROW
+WHEN (NEW.workspace_id IS NOT NULL AND NEW.payload_schema_version = 1
+    AND NEW.event_type IN ('device.updated', 'device.presence.changed', 'telemetry.stored',
+                           'config.updated', 'command.updated'))
+EXECUTE FUNCTION public.notify_realtime_outbox();
+
+-- Chỉ chiếu metadata của một occurrence trong workspace truyền vào. Hàm chạy dưới
+-- owner migration để runtime không cần SELECT payload gốc; không có SQL động.
+CREATE FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid)
+RETURNS TABLE (event_id uuid, event_type text, resource_id text, revision text,
+               created_at timestamptz, occurred_at text, data jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+SELECT outbox_event_id, event_type,
+       CASE WHEN event_type IN ('config.updated', 'command.updated') THEN payload->>'resourceId'
+            ELSE payload->>'deviceId' END AS resource_id,
+       CASE WHEN event_type = 'device.presence.changed' THEN payload->>'presenceVersion'
+            ELSE payload->>'revision' END AS revision,
+       created_at,
+       CASE WHEN event_type = 'telemetry.stored' THEN payload->>'receivedAt'
+            WHEN event_type IN ('device.presence.changed', 'config.updated', 'command.updated')
+                 THEN payload->>'occurredAt'
+            ELSE NULL END AS occurred_at,
+       CASE event_type
+           WHEN 'device.updated' THEN jsonb_build_object(
+               'changedFields', payload->'data'->'changedFields')
+           WHEN 'config.updated' THEN jsonb_build_object('changeKind', payload->'data'->'changeKind')
+           -- Lấy deviceId từ command cùng tenant; payload sai không được chuyển sang client.
+           WHEN 'command.updated' THEN jsonb_build_object('deviceId', (
+               SELECT command.device_id FROM public.commands command
+               WHERE command.workspace_id = target_workspace
+                 AND command.command_id = CASE
+                     WHEN pg_input_is_valid(payload->>'resourceId', 'uuid')
+                     THEN (payload->>'resourceId')::uuid END
+                 AND command.device_id::text = payload->'data'->>'deviceId'))
+           WHEN 'device.presence.changed' THEN jsonb_build_object(
+               'transitionId', payload->'transitionId', 'from', payload->'from',
+               'to', payload->'to', 'reason', payload->'reason',
+               'lastSeen', payload->'lastSeen', 'maintenanceJobId', payload->'maintenanceJobId')
+           ELSE '{}'::jsonb
+       END AS data
+FROM public.outbox_events
+WHERE workspace_id = target_workspace AND outbox_event_id = target_event
+  AND payload_schema_version = 1
+  AND (event_type <> 'config.updated' OR payload->'data'->>'resourceType' = 'DASHBOARD')
+  AND event_type IN ('device.updated', 'device.presence.changed', 'telemetry.stored',
+                     'config.updated', 'command.updated')
+$$;
+
+REVOKE ALL ON FUNCTION public.read_realtime_outbox_v1(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.read_realtime_outbox_v1(uuid, uuid) TO iot_runtime;
+GRANT SELECT (workspace_id, dashboard_id, owner_user_id, lifecycle_status)
+    ON public.dashboards TO iot_runtime;
+GRANT SELECT (workspace_id, command_id, device_id)
+    ON public.commands TO iot_runtime;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;

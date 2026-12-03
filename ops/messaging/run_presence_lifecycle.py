@@ -39,6 +39,9 @@ class LifecycleLab:
     profile = PROFILE
     broker_version = "2.0.23"
     plugin = None
+    fixture_mounts = ()
+    host = "127.0.0.1"
+    connection_options = ()
 
     # Tạo định danh container và mật khẩu quản trị ngẫu nhiên cho riêng lượt chạy.
     def __init__(self):
@@ -89,7 +92,8 @@ class LifecycleLab:
              "--tmpfs", "/mosquitto/data:rw,noexec,nosuid,nodev,uid=1883,gid=1883,mode=0700",
              "--tmpfs", "/mosquitto/log:rw,noexec,nosuid,nodev,uid=1883,gid=1883,mode=0700",
              "--mount", f"type=bind,src={self.profile},dst=/presence.conf,readonly",
-             *plugin_mount, "--entrypoint", "/bin/sh", self.image, "-c", bootstrap],
+             *plugin_mount, *self.fixture_mounts,
+             "--entrypoint", "/bin/sh", self.image, "-c", bootstrap],
             capture_output=True, check=True, text=True, timeout=TIMEOUT,
         )
         container_id = created.stdout.strip()
@@ -125,7 +129,7 @@ class LifecycleLab:
     # Trả lệnh CLI MQTT 3.1.1 cho tool/identity và cách đọc stdin của lệnh.
     def mqtt_command(self, tool, identity, *options, read_input=READ_PASSWORD):
         return ["docker", "exec", "-i", self.name, "/bin/sh", "-c", read_input,
-                tool, "-h", "127.0.0.1", "-V", "mqttv311", "-q", "1",
+                tool, "-h", self.host, *self.connection_options, "-V", "mqttv311", "-q", "1",
                 "-u", identity, *options]
 
     # Gửi commands qua kênh quản trị; trả phản hồi đã ghép đúng thứ tự để kiểm tra readback.

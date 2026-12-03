@@ -95,10 +95,12 @@ class DeviceAclLab(LifecycleLab):
                 "Unexpected retained publish success")
 
 
-# Dùng hai principal cô lập để kiểm tra quyền thuận/ngược, wildcard và revoke trên broker thật.
-def verify():
+# Param: lab — broker fixture tùy chọn. Param: extra_checks — kiểm riêng trên cùng broker sau khi ACL đã xác minh.
+# Side effects: kiểm quyền thuận/ngược, wildcard và revoke rồi dọn container do lượt chạy sở hữu.
+def verify(lab=None, extra_checks=None):
     verify_runtime_image()
-    lab = DeviceAclLab()
+    if lab is None:
+        lab = DeviceAclLab()
     try:
         lab.start()
         defaults = [
@@ -162,6 +164,8 @@ def verify():
         lab.check_subscribe("acl-b", "acl-client-b", password_b, f"{own}/commands", 1)
         lab.check_delivery("acl-b", "acl-client-b", password_b, f"{foreign}/commands", f"{own}/commands")
         print("PASS core ACL, default deny, client ID binding and revocation")
+        if extra_checks is not None:
+            extra_checks(lab)
     finally:
         lab.close()
         print(f"PASS owned broker cleanup: {lab.container_id}")

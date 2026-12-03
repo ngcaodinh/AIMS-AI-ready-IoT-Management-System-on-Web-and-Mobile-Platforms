@@ -21,6 +21,7 @@ from verify_platform import temporary_schema_prefix, template_guard_catalog_chec
 
 TEST = 'http_workspace_invitations_m2'
 CASE = 'invitation_m2_runtime_fixture'
+LOST_ADMIN_CASE = 'invitation_m2_replay_lost_authority'
 ROLLBACK_CASE = 'invitation_m2_materialized_audit_rollback'
 M2_MIGRATION = '0029_invitation_expired_revoke.sql'
 BUILD_CACHE_ROOT = Path('C:/ao-cargo-target')
@@ -48,6 +49,11 @@ def new_fixture(run_id):
         variables[f'{name}_session'] = str(uuid4())
         variables[f'{name}_digest'] = hashlib.sha256(token.encode('ascii')).hexdigest()
         config[f'{name}_token'] = token
+    web_token = secrets.token_hex(32)
+    variables['web_session'] = str(uuid4())
+    variables['web_context'] = str(uuid4())
+    variables['web_digest'] = hashlib.sha256(web_token.encode('ascii')).hexdigest()
+    config.update(web_token=web_token, web_context=variables['web_context'])
     for name in ('used', 'clock', 'materialized'):
         variables[f'{name}_email'] = f'{name}-{run_id}@example.invalid'
     config.update(runtime_password=secrets.token_hex(32), observer_password=secrets.token_hex(32),
@@ -230,6 +236,22 @@ SELECT jsonb_build_array(
 """)
 
 
+def revoke_admin(database, variables):
+    """Bổ nhiệm Admin fixture thay thế rồi thu grant cũ, giữ nguyên ACL của runtime."""
+    database.sql('M2_REPLAY_REVOKE_ACTOR', f"""
+BEGIN;
+SET LOCAL ROLE {OWNER};
+UPDATE public.memberships SET role='ADMIN',revision=revision+1,authorization_version=authorization_version+1
+WHERE workspace_id=:'workspace' AND user_id=:'member';
+UPDATE public.membership_grants SET revoked_at=clock_timestamp()
+WHERE workspace_id=:'workspace' AND user_id=:'admin' AND grant_generation=1;
+UPDATE public.memberships SET status='REMOVED',removed_at=clock_timestamp(),
+    revision=revision+1,authorization_version=authorization_version+1
+WHERE workspace_id=:'workspace' AND user_id=:'admin';
+COMMIT;
+""", variables=tuple((key, variables[key]) for key in ('workspace', 'member', 'admin')))
+
+
 async def exercise(directory, receipt, run_id, config, variables, session, target):
     """Đi theo chính xác build → bootstrap → ACL/seed → bridge → HTTP → cleanup."""
     environment, docker_path, cargo = tool_environment(directory)
@@ -271,9 +293,14 @@ async def exercise(directory, receipt, run_id, config, variables, session, targe
         await run_test(binary, config, environment, receipt, CASE)
         if retained_side_effect_state(database) != baseline:
             raise ProbeError('M2_REVOKE_SIDE_EFFECTS')
+        revoke_admin(database, variables)
+        revoked_baseline = retained_side_effect_state(database)
+        await run_test(binary, config, environment, receipt, LOST_ADMIN_CASE)
+        if retained_side_effect_state(database) != revoked_baseline:
+            raise ProbeError('M2_DENIED_REPLAY_SIDE_EFFECTS')
         if bridge.failed:
             raise ProbeError('M2_RELAY_RUNTIME')
-        receipt.record(probe='passed', probeChecks=2,
+        receipt.record(probe='passed', probeChecks=3,
                        runtimeCheckout='iot_runtime', observerCheckout='iot_m2_observer')
     finally:
         teardown = asyncio.create_task(cleanup(receipt, bridge, container))

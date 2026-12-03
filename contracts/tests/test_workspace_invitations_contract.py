@@ -91,6 +91,11 @@ class WorkspaceInvitationsContractTests(unittest.TestCase):
             for method in HTTP_METHODS & resolved.keys():
                 cls.operations[(method, template)] = (document, resolved[method])
 
+    def test_invitation_list_keeps_origin_denial_in_403(self):
+        """Giữ mã Origin guard của GET trong tập lỗi 403 mà client decode."""
+        _, operation = self.operations[("get", INVITATIONS_PATH)]
+        self.assertIn("CSRF_INVALID", operation["x-error-codes"]["403"])
+
     def test_source_routes_and_references(self):
         """Giữ sáu thao tác nguồn và dùng đúng định nghĩa route member của 003."""
         self.assertEqual(self.openapi["openapi"], "3.1.0")

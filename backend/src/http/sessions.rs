@@ -78,8 +78,7 @@ pub(super) async fn inspect(
     .await
 }
 
-/// Resolve session cho PATCH metadata, chỉ coi mismatch từ kiểm tra Web context là 409.
-#[cfg(feature = "integrated-lab")]
+/// Resolve session cho resource metadata, chỉ coi mismatch từ kiểm tra Web context là 409.
 pub(super) async fn inspect_metadata_admission(
     state: &HttpState,
     headers: &HeaderMap,
@@ -112,7 +111,7 @@ async fn inspect_session(
 }
 
 /// Giữ 409 cho lỗi Web context có kiểu và lọc conflict storage thành 503 tại admission.
-fn session_admission_error(error: ApplicationError) -> HttpError {
+pub(super) fn session_admission_error(error: ApplicationError) -> HttpError {
     match error {
         ApplicationError::AuthContextMismatch => HttpError::context_mismatch(),
         ApplicationError::Conflict => HttpError::unavailable(),

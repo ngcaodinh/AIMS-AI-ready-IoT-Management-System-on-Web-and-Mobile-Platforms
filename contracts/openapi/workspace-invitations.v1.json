@@ -222,6 +222,7 @@
           "403": [
             "FORBIDDEN",
             "PASSWORD_CHANGE_REQUIRED",
+            "CSRF_INVALID",
             "WORKSPACE_MISMATCH"
           ],
           "404": [

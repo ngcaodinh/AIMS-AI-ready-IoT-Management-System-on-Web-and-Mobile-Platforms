@@ -24,6 +24,8 @@ struct Fixture {
     runtime_password: String,
     observer_password: String,
     admin_token: String,
+    web_token: String,
+    web_context: Uuid,
     member_token: String,
     foreign_token: String,
     workspace: Uuid,
@@ -153,9 +155,14 @@ async fn request(
     if let Some((name, value)) = header {
         builder = builder.header(name, value);
     }
+    dispatch(router, builder.body(body).expect("M2 fixture request")).await
+}
+
+/// Chạy request trên router thật, gom response giới hạn và kiểm cache/bodyless.
+async fn dispatch(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let response = router
         .clone()
-        .oneshot(builder.body(body).expect("M2 fixture request"))
+        .oneshot(request)
         .await
         .expect("M2 auth router response");
     let status = response.status();
@@ -333,6 +340,61 @@ async fn invitation_m2_runtime_fixture() {
             "FORBIDDEN",
         );
     }
+    // Web Origin sai bị từ chối ở GET; context sai vẫn thắng Origin và mọi mutation guard.
+    for (method, path, context, status, code) in [
+        (
+            Method::GET,
+            collection.clone(),
+            fixture.web_context,
+            403,
+            "CSRF_INVALID",
+        ),
+        (
+            Method::GET,
+            collection.clone(),
+            Uuid::nil(),
+            409,
+            "AUTH_CONTEXT_MISMATCH",
+        ),
+        (
+            Method::POST,
+            collection.clone(),
+            Uuid::nil(),
+            409,
+            "AUTH_CONTEXT_MISMATCH",
+        ),
+        (
+            Method::DELETE,
+            format!("{collection}/{}", fixture.used_invite),
+            Uuid::nil(),
+            409,
+            "AUTH_CONTEXT_MISMATCH",
+        ),
+    ] {
+        let hostile = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", format!("iot_session={}", fixture.web_token))
+            .header("x-auth-context", context.to_string())
+            .header("origin", "https://foreign.example.invalid")
+            .body(Body::empty())
+            .expect("Web invitation guard request");
+        assert_error(dispatch(&router, hostile).await, status, code);
+    }
+    assert_error(
+        request(
+            &router,
+            Method::GET,
+            &collection,
+            &fixture.admin_token,
+            Some(("origin", "https://foreign.example.invalid")),
+            Body::empty(),
+        )
+        .await,
+        403,
+        "CSRF_INVALID",
+    );
+
     // Receipt owner seed đã hết hạn; runtime không có DELETE, create phải đi qua scoped upsert.
     let body = json!({"email":fixture.email,"role":"USER"}).to_string();
     let (status, created) = request(
@@ -518,6 +580,56 @@ async fn invitation_m2_runtime_fixture() {
      .bind(fixture.clock_invite).bind(fixture.used_invite)
      .fetch_one(&observer).await.expect("read redacted M2 database evidence");
     assert!(observed, "M2 persisted evidence mismatch");
+    drop(router);
+    observer.close().await;
+    runtime.close().await;
+}
+
+/// Đọc projection receipt, số row lời mời và audit tạo qua observer trước/sau replay bị cấm.
+async fn replay_evidence(observer: &PgPool, fixture: &Fixture) -> Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_array(
+          (SELECT count(*) FROM public.workspace_invitations WHERE workspace_id=$1 AND email_normalized=$2),
+          (SELECT sanitized_result FROM public.workspace_idempotency_records
+           WHERE workspace_id=$1 AND idempotency_record_id=$3 AND route_key='INVITATION_CREATE_V1'
+             AND state='COMPLETED' AND response_status=201),
+          (SELECT count(*) FROM public.audit_events WHERE workspace_id=$1 AND event_type='INVITATION_CREATED'))",
+    ).bind(fixture.workspace).bind(&fixture.email).bind(fixture.receipt)
+      .fetch_one(observer).await.expect("observe invitation replay evidence")
+}
+
+/// Actor giữ session hợp lệ nhưng đã mất grant Admin, nên replay phải bị từ chối trước receipt.
+#[tokio::test]
+#[ignore = "requires the disposable runner to revoke the original Admin grant"]
+async fn invitation_m2_replay_lost_authority() {
+    let fixture = fixture_from_stdin();
+    let runtime = verified_pool(fixture.port, "iot_runtime", &fixture.runtime_password).await;
+    let observer = verified_pool(fixture.port, "iot_m2_observer", &fixture.observer_password).await;
+    let before = replay_evidence(&observer, &fixture).await;
+    assert!(before[0] == 1 && before[1]["invitationId"].is_string() && before[2] == 1);
+    let router = auth_router(
+        HttpState::new(
+            runtime.clone(),
+            fixture.signing_key,
+            "https://m2.example.invalid",
+        )
+        .await
+        .expect("compose M2 lost authority runtime pool"),
+    );
+    let path = format!("/api/v1/workspaces/{}/invitations", fixture.workspace);
+    let body = json!({"email":fixture.email,"role":"USER"}).to_string();
+    let response = request(
+        &router,
+        Method::POST,
+        &path,
+        &fixture.admin_token,
+        Some(("idempotency-key", &fixture.key)),
+        Body::from(body),
+    )
+    .await;
+    assert!(response.1.get("invitation").is_none() && response.1.get("invitationToken").is_none());
+    assert_error(response, 403, "FORBIDDEN");
+    assert!(replay_evidence(&observer, &fixture).await == before);
     drop(router);
     observer.close().await;
     runtime.close().await;

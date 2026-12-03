@@ -1,6 +1,7 @@
 //! Admin quản trị metadata/revoke; token/digest không đi qua response và CAS không đổi truth đã dùng.
 
 use crate::{
+    auth_read::session_access_error,
     error::ApplicationError,
     identity::IdentityService,
     invitation_ports::{InvitationMutationError, InvitationRevision, InvitationTransaction},
@@ -85,10 +86,10 @@ where
         }
         let mut transaction = self.store.begin().await?;
         let locked = transaction.lock_session(proof).await?;
-        let principal =
-            locked
-                .session
-                .authorize(&locked.account, proof, locked.observed_at, false)?;
+        let principal = locked
+            .session
+            .authorize(&locked.account, proof, locked.observed_at, false)
+            .map_err(session_access_error)?;
         let admission = transaction
             .lock_workspace(workspace_id, principal.user_id())
             .await?
@@ -96,7 +97,8 @@ where
         let now = transaction.invitation_now().await?;
         locked
             .session
-            .authorize(&locked.account, proof, now, false)?;
+            .authorize(&locked.account, proof, now, false)
+            .map_err(session_access_error)?;
         let mut rows = transaction
             .list_invitation_metadata(
                 workspace_id,

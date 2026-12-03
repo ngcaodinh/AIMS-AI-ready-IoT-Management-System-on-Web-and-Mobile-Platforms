@@ -73,7 +73,14 @@ async fn full_session(
     headers: &HeaderMap,
     mutation: bool,
 ) -> Result<(SessionProof, SessionInspection), HttpError> {
-    let (proof, transport, session) = sessions::inspect(state, headers, false, false).await?;
+    let (proof, transport, session) =
+        sessions::inspect_metadata_admission(state, headers, async |proof, transport| {
+            state
+                .auth
+                .inspect_session_with_context_error(proof, transport, false)
+                .await
+        })
+        .await?;
     if session.limited {
         return Err(HttpError::code(403, "PASSWORD_CHANGE_REQUIRED"));
     }
@@ -424,9 +431,6 @@ fn json_response(status: StatusCode, body: Value) -> Response {
 /// Giữ mã lỗi intent/precondition riêng với lỗi session/authority/storage.
 fn mutation_error(error: InvitationMutationError) -> HttpError {
     match error {
-        InvitationMutationError::Application(ApplicationError::Conflict) => {
-            HttpError::unavailable()
-        }
         InvitationMutationError::Application(error) => application_error(error),
         InvitationMutationError::AuthContextMismatch => {
             HttpError::code(409, "AUTH_CONTEXT_MISMATCH")
@@ -447,7 +451,7 @@ fn application_error(error: ApplicationError) -> HttpError {
         ApplicationError::MemberExists => HttpError::code(409, "MEMBER_EXISTS"),
         ApplicationError::StaleRevision => HttpError::code(412, "VERSION_CONFLICT"),
         ApplicationError::InvalidInput => HttpError::validation(422, "/email", "FORMAT"),
-        error => HttpError::from(error),
+        error => sessions::session_admission_error(error),
     }
 }
 
@@ -456,6 +460,78 @@ mod tests {
     use super::*;
     use axum::{body::to_bytes, http::HeaderValue};
     use iot_domain::{identity::SecretString, invitation_management::InvitationMetadata};
+
+    /// Kiểm transport thật, tiêm lỗi đã lọc từ adapter tại admission chung của cả ba route.
+    #[tokio::test]
+    async fn workspace_invitation_admission_separates_web_context_from_storage() {
+        use iot_domain::identity::ClientType;
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+        let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+        let state = HttpState::new(pool, [7; 32], "https://m2.example.invalid")
+            .await
+            .ok()
+            .expect("compose test HTTP state");
+        let token = "a".repeat(64);
+        let mut web = HeaderMap::new();
+        web.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("iot_session={token}")).unwrap(),
+        );
+        web.insert(
+            "x-auth-context",
+            HeaderValue::from_str(&Uuid::nil().to_string()).unwrap(),
+        );
+        web.insert(
+            "origin",
+            HeaderValue::from_static("https://foreign.example.invalid"),
+        );
+        let mut bearer = HeaderMap::new();
+        bearer.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        for (headers, transport) in [(&web, ClientType::Web), (&bearer, ClientType::Android)] {
+            let error =
+                sessions::inspect_metadata_admission(&state, headers, async |_, resolved| {
+                    assert!(resolved.matches_transport(transport));
+                    Err(ApplicationError::Conflict)
+                })
+                .await
+                .err()
+                .expect("storage conflict");
+            assert_eq!((error.status, error.code), (503, "SERVICE_UNAVAILABLE"));
+        }
+        let error = sessions::inspect_metadata_admission(&state, &web, async |proof, resolved| {
+            assert!(resolved.matches_transport(ClientType::Web));
+            assert_eq!(proof.expected_context, Some(Uuid::nil()));
+            Err(ApplicationError::AuthContextMismatch)
+        })
+        .await
+        .err()
+        .expect("Web auth context mismatch");
+        assert_eq!((error.status, error.code), (409, "AUTH_CONTEXT_MISMATCH"));
+    }
+
+    /// Giữ phân loại lỗi của bước đọc list, kể cả lỗi context ở lần kiểm dưới khóa.
+    #[test]
+    fn workspace_invitation_list_maps_only_typed_web_context_to_context_conflict() {
+        for (input, expected) in [
+            (ApplicationError::Conflict, (503, "SERVICE_UNAVAILABLE")),
+            (
+                ApplicationError::AuthContextMismatch,
+                (409, "AUTH_CONTEXT_MISMATCH"),
+            ),
+            (
+                ApplicationError::InvitationExists,
+                (409, "INVITATION_EXISTS"),
+            ),
+            (ApplicationError::Forbidden, (403, "FORBIDDEN")),
+        ] {
+            let error = application_error(input);
+            assert_eq!((error.status, error.code), expected);
+        }
+    }
 
     /// Đối chiếu header syntax với oracle đã khóa mà không cần kết nối cơ sở dữ liệu.
     #[test]

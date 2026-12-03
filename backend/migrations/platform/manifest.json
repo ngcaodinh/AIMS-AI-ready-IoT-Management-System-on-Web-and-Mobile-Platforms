@@ -3297,6 +3297,20 @@
           "default": "transaction_timestamp()",
           "nullable": "NO",
           "description": "Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng."
+        },
+        {
+          "name": "room",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Cloud metadata room label; NULL means cleared/unassigned. PATCH normalizes NFC+trim and limits to100 Unicode code points. Does not represent device presence."
+        },
+        {
+          "name": "tags",
+          "type": "ARRAY",
+          "default": "ARRAY[]::text[]",
+          "nullable": "NO",
+          "description": "Cloud metadata tags in caller-supplied order; empty array means cleared. PATCH normalizes NFC+trim, rejects normalized duplicates, and limits to10 tags of1..30 Unicode code points."
         }
       ],
       "indexes": [
@@ -3332,9 +3346,19 @@
           "definition": "CHECK ((lifecycle_status = ANY (ARRAY['REGISTERED'::text, 'ACTIVE'::text, 'SUSPENDED'::text, 'ARCHIVED'::text])))"
         },
         {
+          "name": "ck_device_room_length",
+          "type": "c",
+          "definition": "CHECK (((room IS NULL) OR (char_length(room) <= 100)))"
+        },
+        {
           "name": "ck_device_serial",
           "type": "c",
           "definition": "CHECK ((serial_number ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$'::text))"
+        },
+        {
+          "name": "ck_device_tags_shape",
+          "type": "c",
+          "definition": "CHECK (((cardinality(tags) <= 10) AND (array_position(tags, NULL::text) IS NULL)))"
         },
         {
           "name": "devices_authorization_version_check",

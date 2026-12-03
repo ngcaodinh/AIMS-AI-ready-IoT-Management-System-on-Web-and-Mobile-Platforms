@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict S1h5eUNuRTb9juV3jTqZqmZBdseq5E9Nc9YjAsPyQv3A5QJF0247cI63MQg38t2
+\restrict MAx3otVfTZk6T7bhH9TMg1yeQXlUgERt6dQyEOPx7YpVphOct033IREyFFsbHq2
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -746,6 +746,7 @@ END $$;
 -- Name: enforce_template_published_child_insert(); Type: FUNCTION; Schema: public; Owner: -
 --
 
+-- Kiểm marker của đúng workspace/version trước khi chấp nhận child trong cùng transaction.
 CREATE FUNCTION public.enforce_template_published_child_insert() RETURNS trigger
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'pg_temp'
@@ -6252,11 +6253,38 @@ CREATE TABLE public.devices (
     -- thay đổi theo từng statement.
     updated_at timestamp with time zone DEFAULT transaction_timestamp() NOT NULL,
 
+    -- Cloud metadata room label; NULL means cleared/unassigned. PATCH normalizes NFC+trim and limits to100 Unicode
+    -- code points. Does not represent device presence.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_device_room_length: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((room IS NULL) OR (char_length(room) <= 100)))
+    room text,
+
+    -- Cloud metadata tags in caller-supplied order; empty array means cleared. PATCH normalizes NFC+trim, rejects
+    -- normalized duplicates, and limits to10 tags of1..30 Unicode code points.
+    -- Kiểu PostgreSQL ARRAY: lưu giá trị theo miền kiểu, kết hợp ràng buộc bên dưới.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT ARRAY[]::text[]: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự
+    -- áp lại khi UPDATE.
+    -- Ràng buộc hiện hành ck_device_tags_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((cardinality(tags) <= 10) AND (array_position(tags, NULL::text) IS NULL)))
+    tags text[] DEFAULT ARRAY[]::text[] NOT NULL,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_device_lifecycle CHECK ((lifecycle_status = ANY (ARRAY['REGISTERED'::text, 'ACTIVE'::text, 'SUSPENDED'::text, 'ARCHIVED'::text]))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_device_room_length CHECK (((room IS NULL) OR (char_length(room) <= 100))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_device_serial CHECK ((serial_number ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$'::text)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_device_tags_shape CHECK (((cardinality(tags) <= 10) AND (array_position(tags, NULL::text) IS NULL))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT devices_authorization_version_check CHECK ((authorization_version > 0)),
@@ -6386,6 +6414,20 @@ COMMENT ON COLUMN public.devices.created_at IS 'Thời điểm tạo bản ghi d
 --
 
 COMMENT ON COLUMN public.devices.updated_at IS 'Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng.';
+
+
+--
+-- Name: COLUMN devices.room; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.devices.room IS 'Cloud metadata room label; NULL means cleared/unassigned. PATCH normalizes NFC+trim and limits to100 Unicode code points. Does not represent device presence.';
+
+
+--
+-- Name: COLUMN devices.tags; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.devices.tags IS 'Cloud metadata tags in caller-supplied order; empty array means cleared. PATCH normalizes NFC+trim, rejects normalized duplicates, and limits to10 tags of1..30 Unicode code points.';
 
 
 --
@@ -21842,6 +21884,7 @@ CREATE UNIQUE INDEX uq_workspace_operations_unsettled ON public.workspace_operat
 -- Name: ux_template_versions_source_revision; Type: INDEX; Schema: public; Owner: -
 --
 
+-- Một revision đã biết chỉ xuất bản một lần trong mỗi workspace và family.
 CREATE UNIQUE INDEX ux_template_versions_source_revision ON public.template_versions USING btree (workspace_id, template_id, source_revision) WHERE (source_revision IS NOT NULL);
 
 
@@ -27031,6 +27074,7 @@ GRANT SELECT(current_boot_id) ON TABLE public.device_runtime TO iot_dbeaver_read
 -- Name: COLUMN devices.device_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(device_id) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(device_id) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
@@ -27038,6 +27082,7 @@ GRANT SELECT(device_id) ON TABLE public.devices TO iot_dbeaver_reader;
 -- Name: COLUMN devices.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
@@ -27052,6 +27097,7 @@ GRANT SELECT(serial_number) ON TABLE public.devices TO iot_dbeaver_reader;
 -- Name: COLUMN devices.template_version_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(template_version_id) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(template_version_id) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
@@ -27059,6 +27105,7 @@ GRANT SELECT(template_version_id) ON TABLE public.devices TO iot_dbeaver_reader;
 -- Name: COLUMN devices.owner_user_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(owner_user_id) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(owner_user_id) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
@@ -27066,6 +27113,7 @@ GRANT SELECT(owner_user_id) ON TABLE public.devices TO iot_dbeaver_reader;
 -- Name: COLUMN devices.name; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(name),UPDATE(name) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(name) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
@@ -27108,6 +27156,7 @@ GRANT SELECT(firmware_digest) ON TABLE public.devices TO iot_dbeaver_reader;
 -- Name: COLUMN devices.lifecycle_status; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(lifecycle_status) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(lifecycle_status) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
@@ -27115,6 +27164,7 @@ GRANT SELECT(lifecycle_status) ON TABLE public.devices TO iot_dbeaver_reader;
 -- Name: COLUMN devices.revision; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(revision),UPDATE(revision) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(revision) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
@@ -27136,7 +27186,24 @@ GRANT SELECT(created_at) ON TABLE public.devices TO iot_dbeaver_reader;
 -- Name: COLUMN devices.updated_at; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(updated_at),UPDATE(updated_at) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(updated_at) ON TABLE public.devices TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN devices.room; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(room),UPDATE(room) ON TABLE public.devices TO iot_runtime;
+GRANT SELECT(room) ON TABLE public.devices TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN devices.tags; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(tags),UPDATE(tags) ON TABLE public.devices TO iot_runtime;
+GRANT SELECT(tags) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
 --
@@ -28557,6 +28624,7 @@ GRANT SELECT(completed_at) ON TABLE public.outbox_consumptions TO iot_dbeaver_re
 -- Name: COLUMN outbox_events.outbox_event_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT INSERT(outbox_event_id) ON TABLE public.outbox_events TO iot_runtime;
 GRANT SELECT(outbox_event_id) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -28564,6 +28632,7 @@ GRANT SELECT(outbox_event_id) ON TABLE public.outbox_events TO iot_dbeaver_reade
 -- Name: COLUMN outbox_events.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT INSERT(workspace_id) ON TABLE public.outbox_events TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -28571,6 +28640,7 @@ GRANT SELECT(workspace_id) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 -- Name: COLUMN outbox_events.event_key; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT INSERT(event_key) ON TABLE public.outbox_events TO iot_runtime;
 GRANT SELECT(event_key) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -28578,6 +28648,7 @@ GRANT SELECT(event_key) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 -- Name: COLUMN outbox_events.event_type; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT INSERT(event_type) ON TABLE public.outbox_events TO iot_runtime;
 GRANT SELECT(event_type) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -28585,6 +28656,7 @@ GRANT SELECT(event_type) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 -- Name: COLUMN outbox_events.payload_schema_version; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT INSERT(payload_schema_version) ON TABLE public.outbox_events TO iot_runtime;
 GRANT SELECT(payload_schema_version) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -28592,6 +28664,7 @@ GRANT SELECT(payload_schema_version) ON TABLE public.outbox_events TO iot_dbeave
 -- Name: COLUMN outbox_events.payload; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT INSERT(payload) ON TABLE public.outbox_events TO iot_runtime;
 GRANT SELECT(payload) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -28599,6 +28672,7 @@ GRANT SELECT(payload) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 -- Name: COLUMN outbox_events.created_at; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT INSERT(created_at) ON TABLE public.outbox_events TO iot_runtime;
 GRANT SELECT(created_at) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -31578,7 +31652,9 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict S1h5eUNuRTb9juV3jTqZqmZBdseq5E9Nc9YjAsPyQv3A5QJF0247cI63MQg38t2
+\unrestrict MAx3otVfTZk6T7bhH9TMg1yeQXlUgERt6dQyEOPx7YpVphOct033IREyFFsbHq2
+
+
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */
 GRANT USAGE ON SCHEMA public TO PUBLIC;
 

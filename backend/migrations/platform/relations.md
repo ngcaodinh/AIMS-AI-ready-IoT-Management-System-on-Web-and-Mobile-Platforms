@@ -217,7 +217,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một device đăng ký.
 Khóa tối thiểu theo constraints: (device_id); (serial_number).
-Thuộc tính: device_id, workspace_id, serial_number, template_version_id, owner_user_id, name, description, model, hardware_revision, firmware_version, firmware_digest, lifecycle_status, revision, authorization_version, created_at, updated_at.
+Thuộc tính: device_id, workspace_id, serial_number, template_version_id, owner_user_id, name, description, model, hardware_revision, firmware_version, firmware_digest, lifecycle_status, revision, authorization_version, created_at, updated_at, room, tags.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

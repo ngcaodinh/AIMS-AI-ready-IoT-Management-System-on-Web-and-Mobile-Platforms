@@ -12,7 +12,9 @@ use iot_application::{
 };
 use iot_domain::template::StreamValue;
 use iot_postgres::{IngressDecision, JournalSlot, PgIdentityStore};
+use serde::Serialize;
 use std::num::NonZeroUsize;
+use uuid::Uuid;
 
 use crate::adapters::ingress_record::{IngressRecord, IngressTopic};
 
@@ -31,6 +33,35 @@ pub enum StagedTelemetry {
     Blocked,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TelemetryReceipt {
+    Stored {
+        #[serde(rename = "messageId")]
+        message_id: Uuid,
+    },
+    Rejected {
+        #[serde(rename = "messageId")]
+        message_id: Uuid,
+        #[serde(rename = "errorCode")]
+        error_code: TelemetryReceiptError,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TelemetryReceiptError {
+    MessageIdConflict,
+}
+
+/// Scope xác thực lúc commit; bên publish vẫn phải đối chiếu authority hiện hành.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScopedTelemetryReceipt {
+    pub workspace: Uuid,
+    pub device: Uuid,
+    pub payload: TelemetryReceipt,
+}
+
 /// ACK chỉ được trả khi DB xác nhận commit; producer MQTT và STORED delivery là hai boundary khác.
 pub enum JournalTelemetry {
     NoTelemetryHead,
@@ -38,6 +69,7 @@ pub enum JournalTelemetry {
     Committed {
         ack: String,
         result: StagedTelemetry,
+        receipt: Option<ScopedTelemetryReceipt>,
     },
 }
 
@@ -66,8 +98,12 @@ pub async fn consume_journal_telemetry<D: TemplateDigest>(
     {
         return Ok(JournalTelemetry::Unresolved);
     }
-    let (decision, result) = if !head.eligible {
-        (IngressDecision::StaleAuthority, StagedTelemetry::Blocked)
+    let (decision, result, receipt) = if !head.eligible {
+        (
+            IngressDecision::StaleAuthority,
+            StagedTelemetry::Blocked,
+            None,
+        )
     } else {
         let Some(source) = tx
             .journal_telemetry_source(
@@ -82,23 +118,42 @@ pub async fn consume_journal_telemetry<D: TemplateDigest>(
             return Ok(JournalTelemetry::Unresolved);
         };
         match TelemetryEnvelope::parse(&record.payload) {
-            Err(_) => (IngressDecision::InvalidPayload, StagedTelemetry::Blocked),
+            Err(_) => (
+                IngressDecision::InvalidPayload,
+                StagedTelemetry::Blocked,
+                None,
+            ),
             Ok(envelope) if envelope.boot_id != source.boot => {
-                (IngressDecision::Ineligible, StagedTelemetry::Blocked)
+                (IngressDecision::Ineligible, StagedTelemetry::Blocked, None)
             }
             Ok(envelope) => match stage_telemetry(&mut tx, digest, &source, &envelope).await {
-                Ok(result @ StagedTelemetry::Inserted { .. }) => {
+                Ok(result @ StagedTelemetry::Inserted { message_id }) => {
                     tx.stage_journal_telemetry_activity(&source).await?;
-                    (IngressDecision::Applied, result)
+                    (
+                        IngressDecision::Applied,
+                        result,
+                        Some(TelemetryReceipt::Stored { message_id }),
+                    )
                 }
-                Ok(result @ StagedTelemetry::Replayed { .. }) => {
-                    (IngressDecision::Duplicate, result)
-                }
-                Ok(result @ StagedTelemetry::Conflict) => (IngressDecision::InvalidPayload, result),
+                Ok(result @ StagedTelemetry::Replayed { message_id }) => (
+                    IngressDecision::Duplicate,
+                    result,
+                    Some(TelemetryReceipt::Stored { message_id }),
+                ),
+                Ok(result @ StagedTelemetry::Conflict) => (
+                    IngressDecision::InvalidPayload,
+                    result,
+                    Some(TelemetryReceipt::Rejected {
+                        message_id: envelope.message_id,
+                        error_code: TelemetryReceiptError::MessageIdConflict,
+                    }),
+                ),
                 Ok(StagedTelemetry::Blocked) => return Ok(JournalTelemetry::Unresolved),
-                Err(IngestError::Wire(_)) => {
-                    (IngressDecision::InvalidPayload, StagedTelemetry::Blocked)
-                }
+                Err(IngestError::Wire(_)) => (
+                    IngressDecision::InvalidPayload,
+                    StagedTelemetry::Blocked,
+                    None,
+                ),
                 Err(error) => return Err(error),
             },
         }
@@ -107,7 +162,15 @@ pub async fn consume_journal_telemetry<D: TemplateDigest>(
         .stage_ingress_decision(slot, record.key.sequence.get(), decision)
         .await?;
     tx.commit_device().await?;
-    Ok(JournalTelemetry::Committed { ack, result })
+    Ok(JournalTelemetry::Committed {
+        ack,
+        result,
+        receipt: receipt.map(|payload| ScopedTelemetryReceipt {
+            workspace: record.binding.workspace_id,
+            device: record.binding.device_id,
+            payload,
+        }),
+    })
 }
 
 impl From<ApplicationError> for IngestError {

@@ -4,6 +4,7 @@ mod audit;
 mod audit_retention;
 mod audit_write;
 mod auth_read;
+mod command_expiry;
 pub mod connection;
 mod dashboard;
 mod dashboard_document;

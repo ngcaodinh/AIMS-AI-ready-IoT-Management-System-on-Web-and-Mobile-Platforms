@@ -1,0 +1,605 @@
+{
+  "contract": "workspace-invitations.v1.json",
+  "contractVersion": "0.1.0",
+  "status": "SPECIFICATION_ONLY_NOT_EXECUTED",
+  "fixtureNote": "Synthetic expected wire and setup only. Context names and tokenRef are fixture symbols. headerLines preserves separate field lines for duplicate-header cases. currentRevisionDecimal carries an exact setup value beyond JSON's interoperable integer range. Tests materialize an all-zero 32-byte placeholder solely for the first 201 schema check. Runtime runners must use isolated data and redact the live token and its URL. Effects are expected outcomes, not observed state.",
+  "runtimeVerificationPending": {
+    "RC-WSMEM-007": "Concurrent Admin transitions and fresh actor/eligible Admin count",
+    "RC-WSMEM-008": "Accept/revoke/expiry races and crash atomicity",
+    "RC-WSMEM-010": "Workspace fence and duplicate pending creation race",
+    "RC-WSMEM-012": "Account reset, password change and disable lock graph",
+    "RC-WSMEM-013": "Current key intersection and webhook permission fence",
+    "RC-WSMEM-014": "W1 pending effects, W2 isolation and ingestion",
+    "RC-WSMEM-015": "Already dispatched command/OTA continues reconciliation",
+    "RC-WSMEM-016": "URL redaction canary and link preview behavior",
+    "RC-WSMEM-017": "Late response and context generation",
+    "RC-WSMEM-018": "Durable outbox crash/retry and old-grant fencing",
+    "AT-WF-066-01": "Wrong-account runtime denial",
+    "AT-WF-066-02": "W1 WAIT stops while W2 continues",
+    "AT-WF-066-03": "Last eligible Admin remains unchanged"
+  },
+  "examples": {
+    "invitationCreated": {"invitation":{"id":"00000000-0000-4000-8000-00000000000c","workspaceId":"00000000-0000-4000-8000-00000000000a","email":"recipient@example.test","role":"USER","status":"PENDING","expiresAt":"2030-01-02T12:00:00Z","usedAt":null,"revokedAt":null,"revision":1}},
+    "invitationReplay": {"invitation":{"id":"00000000-0000-4000-8000-00000000000c","workspaceId":"00000000-0000-4000-8000-00000000000a","email":"recipient@example.test","role":"USER","status":"PENDING","expiresAt":"2030-01-02T12:00:00Z","usedAt":null,"revokedAt":null,"revision":1},"secretAvailable":false},
+    "revokedReplay": {"invitation":{"id":"00000000-0000-4000-8000-00000000000c","workspaceId":"00000000-0000-4000-8000-00000000000a","email":"recipient@example.test","role":"USER","status":"REVOKED","expiresAt":"2030-01-02T12:00:00Z","usedAt":null,"revokedAt":"2030-01-01T12:30:00Z","revision":2},"secretAvailable":false},
+    "invitationPage": {"items":[{"id":"00000000-0000-4000-8000-00000000000c","workspaceId":"00000000-0000-4000-8000-00000000000a","email":"recipient@example.test","role":"USER","status":"PENDING","expiresAt":"2030-01-02T12:00:00Z","usedAt":null,"revokedAt":null,"revision":1}],"nextCursor":"synthetic-opaque-cursor"},
+    "usedPage": {"items":[{"id":"00000000-0000-4000-8000-00000000000c","workspaceId":"00000000-0000-4000-8000-00000000000a","email":"recipient@example.test","role":"USER","status":"USED","expiresAt":"2030-01-02T12:00:00Z","usedAt":"2030-01-01T12:30:00Z","revokedAt":null,"revision":2}],"nextCursor":null},
+    "revokedPage": {"items":[{"id":"00000000-0000-4000-8000-00000000000c","workspaceId":"00000000-0000-4000-8000-00000000000a","email":"recipient@example.test","role":"USER","status":"REVOKED","expiresAt":"2030-01-02T12:00:00Z","usedAt":null,"revokedAt":"2030-01-01T12:30:00Z","revision":2}],"nextCursor":null},
+    "expiredPage": {"items":[{"id":"00000000-0000-4000-8000-00000000000c","workspaceId":"00000000-0000-4000-8000-00000000000a","email":"recipient@example.test","role":"USER","status":"EXPIRED","expiresAt":"2030-01-02T12:00:00Z","usedAt":null,"revokedAt":null,"revision":1}],"nextCursor":null},
+    "emptyPage": {"items":[],"nextCursor":null},
+    "accepted": {"membership":{"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":null,"role":"USER","status":"ACTIVE","authzVersion":1,"revision":1},"acceptedAt":"2030-01-01T12:30:00Z"},
+    "replayCurrent": {"membership":{"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":null,"role":"ADMIN","status":"ACTIVE","authzVersion":2,"revision":2},"acceptedAt":"2030-01-01T12:30:00Z"},
+    "rejoined": {"membership":{"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":null,"role":"USER","status":"ACTIVE","authzVersion":5,"revision":8},"acceptedAt":"2030-01-01T12:30:00Z"},
+    "memberPage": {"items":[{"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":null,"role":"USER","status":"ACTIVE","authzVersion":1,"revision":1}],"nextCursor":null},
+    "memberNoop": {"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":null,"role":"USER","status":"ACTIVE","authzVersion":1,"revision":2},
+    "memberAlias": {"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":"Operator","role":"USER","status":"ACTIVE","authzVersion":1,"revision":2},
+    "memberRemoved": {"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":null,"role":"USER","status":"REMOVED","authzVersion":2,"revision":2},
+    "errorEnvelope": {"error":{"message":"Yêu cầu bị từ chối.","details":{},"correlationId":"00000000-0000-4000-8000-00000000000f"}}
+  },
+  "scenarios": [
+    {
+      "id": "create-limited-recipient",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {"now":"2030-01-01T12:00:00Z","recipientAccount":"LIMITED_PASSWORD_CHANGE_REQUIRED"},
+      "expected": {"status":201,"bodyRef":"invitationCreated","syntheticTokenField":"invitationToken","headers":{"Cache-Control":"no-store"},"assertions":["expiry-is-24-hours","digest-only-storage","manual-share-once","no-membership-or-account-mutation"]}
+    },
+    {
+      "id": "create-absent-account",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {"now":"2030-01-01T12:00:00Z","recipientAccount":"ABSENT"},
+      "expected": {"status":201,"bodyRef":"invitationCreated","syntheticTokenField":"invitationToken","headers":{"Cache-Control":"no-store"},"assertions":["no-implicit-account-creation","no-global-account-status-disclosure"]}
+    },
+    {
+      "id": "create-replay-lost-response",
+      "coverageIds": ["CT-WSMEM-001","RC-WSMEM-009"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {"receipt":"SAME_KEY_COMMITTED","firstResponse":"LOST","invitationStatus":"PENDING"},
+      "expected": {"status":200,"bodyRef":"invitationReplay","headers":{"Cache-Control":"no-store"},"assertions":["same-invitation-and-expiry","metadata-only","no-secret-in-receipt"]}
+    },
+    {
+      "id": "create-replay-after-revoke",
+      "coverageIds": ["RC-WSMEM-009"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {"receipt":"SAME_KEY_COMMITTED","invitationStatus":"REVOKED"},
+      "expected": {"status":200,"bodyRef":"revokedReplay","headers":{"Cache-Control":"no-store"},"assertions":["same-invitation-and-expiry","metadata-only","no-new-invitation"]}
+    },
+    {
+      "id": "create-replay-lost-authority",
+      "coverageIds": ["RC-WSMEM-009"],
+      "contextRef": "FORMER_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {"receipt":"SAME_KEY_COMMITTED"},
+      "expected": {"status":403,"errorCode":"FORBIDDEN","headers":{"Cache-Control":"no-store"},"assertions":["current-authority-before-receipt"]}
+    },
+    {
+      "id": "create-pending-conflict",
+      "coverageIds": ["CT-WSMEM-001","RC-WSMEM-009","RC-WSMEM-010"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-002"},"body":{"email":" Recipient@Example.Test ","role":"ADMIN"}},
+      "given": {"invitationStatus":"PENDING","existingRole":"USER","originalKey":"fixture-intent-001"},
+      "expected": {"status":409,"errorCode":"INVITATION_EXISTS","headers":{"Cache-Control":"no-store"},"assertions":["no-role-or-expiry-change"]}
+    },
+    {
+      "id": "create-key-fingerprint-conflict",
+      "coverageIds": ["RC-WSMEM-009"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":" Recipient@Example.Test ","role":"ADMIN"}},
+      "given": {"receipt":"SAME_KEY_COMMITTED","originalRole":"USER"},
+      "expected": {"status":409,"errorCode":"IDEMPOTENCY_CONFLICT","headers":{"Cache-Control":"no-store"},"assertions":["original-invitation-unchanged"]}
+    },
+    {
+      "id": "create-existing-member",
+      "coverageIds": ["RC-WSMEM-002"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {"membershipStatus":"SUSPENDED"},
+      "expected": {"status":409,"errorCode":"MEMBER_EXISTS","headers":{"Cache-Control":"no-store"},"assertions":["no-membership-resume-or-role-change"]}
+    },
+    {
+      "id": "create-key-missing",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {},
+      "expected": {"status":400,"errorCode":"IDEMPOTENCY_KEY_REQUIRED","headers":{"Cache-Control":"no-store"},"assertions":["key-validation-before-receipt","no-mutation","no-header-value-echo"]}
+    },
+    {
+      "id": "create-key-space",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture intent 001"},"body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {},
+      "expected": {"status":400,"errorCode":"IDEMPOTENCY_KEY_INVALID","headers":{"Cache-Control":"no-store"},"assertions":["key-validation-before-receipt","no-mutation","no-header-value-echo"]}
+    },
+    {
+      "id": "create-key-duplicate",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headerLines":[["Idempotency-Key","fixture-intent-001"],["idempotency-key","fixture-intent-002"]],"body":{"email":" Recipient@Example.Test ","role":"USER"}},
+      "given": {},
+      "expected": {"status":400,"errorCode":"IDEMPOTENCY_KEY_INVALID","headers":{"Cache-Control":"no-store"},"assertions":["key-validation-before-receipt","no-mutation","no-header-value-echo"]}
+    },
+    {
+      "id": "create-missing-role",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":"recipient@example.test"}},
+      "given": {},
+      "expected": {"status":422,"errorCode":"VALIDATION_ERROR","headers":{"Cache-Control":"no-store"},"assertions":["no-mutation"]}
+    },
+    {
+      "id": "create-workspace-body-injection",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"POST","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"Idempotency-Key":"fixture-intent-001"},"body":{"email":" Recipient@Example.Test ","role":"USER","workspaceId":"00000000-0000-4000-8000-00000000000b"}},
+      "given": {},
+      "expected": {"status":422,"errorCode":"VALIDATION_ERROR","headers":{"Cache-Control":"no-store"},"assertions":["server-resolves-scope","no-mutation"]}
+    },
+    {
+      "id": "list-default-pending",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations"},
+      "given": {"workspaceId":"00000000-0000-4000-8000-00000000000a"},
+      "expected": {"status":200,"bodyRef":"invitationPage","headers":{"Cache-Control":"no-store"},"assertions":["only-current-workspace","default-pending","cursor-is-opaque-and-bound"]}
+    },
+    {
+      "id": "list-used",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","query":{"status":"USED","limit":20}},
+      "given": {},
+      "expected": {"status":200,"bodyRef":"usedPage","headers":{"Cache-Control":"no-store"},"assertions":["used-status","metadata-only"]}
+    },
+    {
+      "id": "list-revoked",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","query":{"status":"REVOKED","limit":20}},
+      "given": {},
+      "expected": {"status":200,"bodyRef":"revokedPage","headers":{"Cache-Control":"no-store"},"assertions":["revoked-status","metadata-only"]}
+    },
+    {
+      "id": "list-expired-at-deadline",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","query":{"status":"EXPIRED","limit":20}},
+      "given": {"now":"2030-01-02T12:00:00Z"},
+      "expected": {"status":200,"bodyRef":"expiredPage","headers":{"Cache-Control":"no-store"},"assertions":["expiry-is-inclusive","clock-does-not-advance-revision"]}
+    },
+    {
+      "id": "list-empty",
+      "coverageIds": ["CT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations"},
+      "given": {"pendingInvitationCount":0},
+      "expected": {"status":200,"bodyRef":"emptyPage","headers":{"Cache-Control":"no-store"},"assertions":["empty-page"]}
+    },
+    {
+      "id": "list-cursor-cross-workspace",
+      "coverageIds": ["SEC-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","query":{"cursor":"synthetic-foreign-cursor"}},
+      "given": {"cursorWorkspaceId":"00000000-0000-4000-8000-00000000000b"},
+      "expected": {"status":400,"errorCode":"CURSOR_INVALID","headers":{"Cache-Control":"no-store"},"assertions":["cursor-grants-no-authority"]}
+    },
+    {
+      "id": "list-member-role-denied",
+      "coverageIds": ["SEC-WSMEM-001"],
+      "contextRef": "CURRENT_USER_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations"},
+      "given": {},
+      "expected": {"status":403,"errorCode":"FORBIDDEN","headers":{"Cache-Control":"no-store"},"assertions":["no-invitation-metadata"]}
+    },
+    {
+      "id": "list-path-header-mismatch",
+      "coverageIds": ["SEC-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations","headers":{"X-Workspace-Id":"00000000-0000-4000-8000-00000000000b"}},
+      "given": {},
+      "expected": {"status":403,"errorCode":"WORKSPACE_MISMATCH","headers":{"Cache-Control":"no-store"},"assertions":["no-invitation-metadata"]}
+    },
+    {
+      "id": "revoke-pending",
+      "coverageIds": ["IT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"1\""}},
+      "given": {"invitationStatus":"PENDING","currentRevision":1},
+      "expected": {"status":204,"headers":{"Cache-Control":"no-store"},"assertions":["revocation-and-revision-committed","no-membership-mutation"]}
+    },
+    {
+      "id": "revoke-expired",
+      "coverageIds": ["IT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"1\""}},
+      "given": {"invitationStatus":"EXPIRED","currentRevision":1},
+      "expected": {"status":204,"headers":{"Cache-Control":"no-store"},"assertions":["unused-expired-can-be-marked-revoked","no-membership-mutation"]}
+    },
+    {
+      "id": "revoke-already-revoked",
+      "coverageIds": ["IT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"2\""}},
+      "given": {"invitationStatus":"REVOKED","currentRevision":2},
+      "expected": {"status":204,"headers":{"Cache-Control":"no-store"},"assertions":["no-op-keeps-revision","no-membership-mutation"]}
+    },
+    {
+      "id": "revoke-used",
+      "coverageIds": ["RC-WSMEM-008"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"2\""}},
+      "given": {"invitationStatus":"USED","currentRevision":2,"requestCorrelationId":"00000000-0000-4000-8000-00000000001a"},
+      "expected": {
+        "status": 409,
+        "headers": {"Cache-Control":"no-store"},
+        "body": {
+          "error": {
+            "code": "INVALID_TRANSITION",
+            "message": "Không thể thu hồi lời mời đã được sử dụng.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-00000000001a"
+          }
+        },
+        "assertions": ["invitation-revision-and-membership-unchanged","no-sensitive-output"]
+      }
+    },
+    {
+      "id": "revoke-web-auth-context-mismatch",
+      "coverageIds": ["RC-WSMEM-008"],
+      "contextRef": "WEB_ADMIN_AUTH_CONTEXT_MISMATCH",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"2\""}},
+      "given": {"invitationStatus":"USED","currentRevision":2},
+      "expected": {"status":409,"errorCode":"AUTH_CONTEXT_MISMATCH","headers":{"Cache-Control":"no-store"},"assertions":["web-auth-context-before-cas-and-state","no-mutation"]}
+    },
+    {
+      "id": "revoke-stale",
+      "coverageIds": ["IT-WSMEM-001","RC-WSMEM-008"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"1\""}},
+      "given": {"invitationStatus":"USED","currentRevision":2},
+      "expected": {"status":412,"errorCode":"VERSION_CONFLICT","headers":{"Cache-Control":"no-store"},"assertions":["cas-before-transition","no-mutation"]}
+    },
+    {
+      "id": "revoke-max-revision-noop",
+      "coverageIds": ["IT-WSMEM-001","RC-WSMEM-008"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"9223372036854775807\""}},
+      "given": {"invitationStatus":"REVOKED","currentRevisionDecimal":"9223372036854775807"},
+      "expected": {"status":204,"headers":{"Cache-Control":"no-store"},"assertions":["signed-bigint-max-accepted","no-op-keeps-revision"]}
+    },
+    {
+      "id": "revoke-overflow-precedes-used",
+      "coverageIds": ["IT-WSMEM-001","RC-WSMEM-008"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"9223372036854775808\""}},
+      "given": {"invitationStatus":"USED","currentRevision":2},
+      "expected": {"status":400,"errorCode":"INVALID_IF_MATCH","headers":{"Cache-Control":"no-store"},"assertions":["overflow-rejected-before-cas-and-state","no-mutation"]}
+    },
+    {
+      "id": "revoke-duplicate-if-match",
+      "coverageIds": ["IT-WSMEM-001","RC-WSMEM-008"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headerLines":[["If-Match","\"1\""],["if-match","\"1\""]]},
+      "given": {"invitationStatus":"PENDING","currentRevision":1},
+      "expected": {"status":400,"errorCode":"INVALID_IF_MATCH","headers":{"Cache-Control":"no-store"},"assertions":["duplicate-if-match-rejected","no-mutation"]}
+    },
+    {
+      "id": "revoke-foreign-malformed-revision",
+      "coverageIds": ["IT-WSMEM-001","RC-WSMEM-008"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"W/\"1\""}},
+      "given": {"invitationWorkspaceId":"00000000-0000-4000-8000-00000000000b"},
+      "expected": {"status":404,"errorCode":"RESOURCE_NOT_FOUND","headers":{"Cache-Control":"no-store"},"assertions":["visibility-before-if-match","no-cross-workspace-disclosure-or-mutation"]}
+    },
+    {
+      "id": "revoke-lost-admin-malformed-revision",
+      "coverageIds": ["IT-WSMEM-001","RC-WSMEM-008"],
+      "contextRef": "FORMER_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"W/\"1\""}},
+      "given": {"invitationStatus":"PENDING","currentRevision":1},
+      "expected": {"status":403,"errorCode":"FORBIDDEN","headers":{"Cache-Control":"no-store"},"assertions":["authority-before-if-match","no-invitation-metadata-or-mutation"]}
+    },
+    {
+      "id": "revoke-missing-revision",
+      "coverageIds": ["IT-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{}},
+      "given": {"invitationStatus":"PENDING","currentRevision":1},
+      "expected": {"status":428,"errorCode":"PRECONDITION_REQUIRED","headers":{"Cache-Control":"no-store"},"assertions":["no-mutation"]}
+    },
+    {
+      "id": "revoke-foreign-invitation",
+      "coverageIds": ["SEC-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"DELETE","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/invitations/00000000-0000-4000-8000-00000000000c","headers":{"If-Match":"\"1\""}},
+      "given": {"invitationWorkspaceId":"00000000-0000-4000-8000-00000000000b"},
+      "expected": {"status":404,"errorCode":"RESOURCE_NOT_FOUND","headers":{"Cache-Control":"no-store"},"assertions":["no-cross-workspace-disclosure-or-mutation"]}
+    },
+    {
+      "id": "accept-fresh",
+      "coverageIds": ["CT-WSMEM-002","RC-WSMEM-016"],
+      "contextRef": "FULL_RECIPIENT_WEB",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001","X-Workspace-Id":"00000000-0000-4000-8000-00000000000b"},"tokenRef":"INVITATION_ONE"},
+      "given": {"now":"2030-01-01T12:30:00Z","invitationStatus":"PENDING","invitationWorkspaceId":"00000000-0000-4000-8000-00000000000a"},
+      "expected": {"status":200,"bodyRef":"accepted","headers":{"Cache-Control":"no-store"},"assertions":["token-resolves-workspace","consume-membership-audit-receipt-atomic","no-auto-switch"]}
+    },
+    {
+      "id": "accept-key-missing",
+      "coverageIds": ["CT-WSMEM-002"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","tokenRef":"INVITATION_ONE"},
+      "given": {"invitationStatus":"PENDING"},
+      "expected": {"status":400,"errorCode":"IDEMPOTENCY_KEY_REQUIRED","headers":{"Cache-Control":"no-store"},"assertions":["key-validation-before-receipt","no-mutation","no-header-value-echo"]}
+    },
+    {
+      "id": "accept-key-space",
+      "coverageIds": ["CT-WSMEM-002"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture intent 001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"invitationStatus":"PENDING"},
+      "expected": {"status":400,"errorCode":"IDEMPOTENCY_KEY_INVALID","headers":{"Cache-Control":"no-store"},"assertions":["key-validation-before-receipt","no-mutation","no-header-value-echo"]}
+    },
+    {
+      "id": "accept-key-duplicate",
+      "coverageIds": ["CT-WSMEM-002"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headerLines":[["Idempotency-Key","fixture-intent-001"],["idempotency-key","fixture-intent-002"]],"tokenRef":"INVITATION_ONE"},
+      "given": {"invitationStatus":"PENDING"},
+      "expected": {"status":400,"errorCode":"IDEMPOTENCY_KEY_INVALID","headers":{"Cache-Control":"no-store"},"assertions":["key-validation-before-receipt","no-mutation","no-header-value-echo"]}
+    },
+    {
+      "id": "accept-recipient-mismatch",
+      "coverageIds": ["CT-WSMEM-002","SEC-WSMEM-002","RC-WSMEM-016"],
+      "contextRef": "FULL_WRONG_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"invitationStatus":"PENDING"},
+      "expected": {"status":403,"errorCode":"INVITATION_RECIPIENT_MISMATCH","headers":{"Cache-Control":"no-store"},"assertions":["token-not-consumed","no-membership"]}
+    },
+    {
+      "id": "accept-limited-session",
+      "coverageIds": ["CT-WSMEM-001","CT-WSMEM-002"],
+      "contextRef": "LIMITED_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"invitationStatus":"PENDING"},
+      "expected": {"status":403,"errorCode":"PASSWORD_CHANGE_REQUIRED","headers":{"Cache-Control":"no-store"},"assertions":["token-not-consumed","no-membership"]}
+    },
+    {
+      "id": "accept-api-key-denied",
+      "coverageIds": ["SEC-WSMEM-001"],
+      "contextRef": "API_KEY_W1",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {},
+      "expected": {"status":401,"errorCode":"AUTH_INVALID","headers":{"Cache-Control":"no-store"},"assertions":["session-required","no-token-consume"]}
+    },
+    {
+      "id": "accept-malformed-token",
+      "coverageIds": ["CT-WSMEM-002"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"MALFORMED_SYNTHETIC"},
+      "given": {},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["no-token-echo","no-membership"]}
+    },
+    {
+      "id": "accept-unknown-token",
+      "coverageIds": ["CT-WSMEM-002"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"UNKNOWN_SYNTHETIC"},
+      "given": {},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["no-membership"]}
+    },
+    {
+      "id": "accept-expired-token",
+      "coverageIds": ["CT-WSMEM-002","RC-WSMEM-008"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"now":"2030-01-02T12:00:00Z","invitationStatus":"EXPIRED"},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["expiry-is-inclusive","no-token-consume"]}
+    },
+    {
+      "id": "accept-revoked-token",
+      "coverageIds": ["CT-WSMEM-002","RC-WSMEM-008"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"invitationStatus":"REVOKED"},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["no-membership"]}
+    },
+    {
+      "id": "accept-used-new-key",
+      "coverageIds": ["CT-WSMEM-002","RC-WSMEM-005"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-002"},"tokenRef":"INVITATION_ONE"},
+      "given": {"invitationStatus":"USED","originalKey":"fixture-intent-001"},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["no-duplicate-membership"]}
+    },
+    {
+      "id": "accept-used-expired-receipt",
+      "coverageIds": ["RC-WSMEM-005"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"invitationStatus":"USED","receipt":"EXPIRED"},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["no-duplicate-membership"]}
+    },
+    {
+      "id": "accept-replay-current-role",
+      "coverageIds": ["CT-WSMEM-002","RC-WSMEM-005"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"receipt":"SAME_KEY_COMMITTED","invitationStatus":"USED","currentGrant":"SAME_ACTIVE","currentRole":"ADMIN"},
+      "expected": {"status":200,"bodyRef":"replayCurrent","headers":{"Cache-Control":"no-store"},"assertions":["current-role","original-accepted-at","no-duplicate-membership"]}
+    },
+    {
+      "id": "accept-replay-suspended",
+      "coverageIds": ["RC-WSMEM-006"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"receipt":"SAME_KEY_COMMITTED","invitationStatus":"USED","currentGrant":"SAME_SUSPENDED"},
+      "expected": {"status":403,"errorCode":"FORBIDDEN","headers":{"Cache-Control":"no-store"},"assertions":["no-rejoin"]}
+    },
+    {
+      "id": "accept-replay-removed",
+      "coverageIds": ["RC-WSMEM-004","RC-WSMEM-006"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"receipt":"SAME_KEY_COMMITTED","invitationStatus":"USED","currentGrant":"REMOVED"},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["no-rejoin"]}
+    },
+    {
+      "id": "accept-replay-replaced-grant",
+      "coverageIds": ["RC-WSMEM-004","RC-WSMEM-006"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"receipt":"SAME_KEY_COMMITTED","invitationStatus":"USED","currentGrant":"DIFFERENT_ACTIVE"},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["old-grant-does-not-revive"]}
+    },
+    {
+      "id": "accept-replay-workspace-suspended",
+      "coverageIds": ["RC-WSMEM-006"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"receipt":"SAME_KEY_COMMITTED","workspaceStatus":"SUSPENDED","currentGrant":"SAME_ACTIVE"},
+      "expected": {"status":409,"errorCode":"WORKSPACE_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["lifecycle-denial-before-replay"]}
+    },
+    {
+      "id": "accept-key-fingerprint-conflict",
+      "coverageIds": ["RC-WSMEM-005"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"OTHER_SYNTHETIC_INVITATION"},
+      "given": {"receipt":"SAME_KEY_DIFFERENT_INVITATION"},
+      "expected": {"status":409,"errorCode":"IDEMPOTENCY_CONFLICT","headers":{"Cache-Control":"no-store"},"assertions":["no-consume"]}
+    },
+    {
+      "id": "accept-existing-active",
+      "coverageIds": ["RC-WSMEM-002"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"membershipStatus":"ACTIVE","membershipRole":"USER","invitedRole":"ADMIN"},
+      "expected": {"status":409,"errorCode":"MEMBER_EXISTS","headers":{"Cache-Control":"no-store"},"assertions":["no-role-escalation"]}
+    },
+    {
+      "id": "accept-existing-suspended",
+      "coverageIds": ["RC-WSMEM-002"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"membershipStatus":"SUSPENDED"},
+      "expected": {"status":409,"errorCode":"MEMBER_EXISTS","headers":{"Cache-Control":"no-store"},"assertions":["no-membership-resume"]}
+    },
+    {
+      "id": "accept-stale-issuer",
+      "coverageIds": ["RC-WSMEM-003"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"issuerRole":"ADMIN","issuerAuthzVersionAtIssue":4,"issuerAuthzVersionNow":6,"cleanup":"PENDING"},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["demote-promote-does-not-revive-invite"]}
+    },
+    {
+      "id": "accept-stale-target-epoch",
+      "coverageIds": ["RC-WSMEM-003"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-001"},"tokenRef":"INVITATION_ONE"},
+      "given": {"membershipStatus":"REMOVED","targetEpochAtIssue":2,"targetEpochNow":3},
+      "expected": {"status":410,"errorCode":"INVITATION_UNAVAILABLE","headers":{"Cache-Control":"no-store"},"assertions":["pre-removal-invitation-cannot-rejoin"]}
+    },
+    {
+      "id": "accept-rejoin-new-grant",
+      "coverageIds": ["RC-WSMEM-004"],
+      "contextRef": "FULL_RECIPIENT_APP",
+      "request": {"method":"POST","path":"/api/v1/workspace-invitations/{token}/accept","headers":{"Idempotency-Key":"fixture-intent-002"},"tokenRef":"NEW_POST_REMOVAL_INVITATION"},
+      "given": {"membershipStatus":"REMOVED","revision":7,"authzVersion":4,"previousGrant":"ENDED"},
+      "expected": {"status":200,"bodyRef":"rejoined","headers":{"Cache-Control":"no-store"},"assertions":["monotonic-revision-and-authz-version","new-grant","preserve-history-and-owner"]}
+    },
+    {
+      "id": "members-default-active",
+      "coverageIds": ["CT-WSMEM-003"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"GET","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members"},
+      "given": {"workspaceId":"00000000-0000-4000-8000-00000000000a"},
+      "expected": {"status":200,"bodyRef":"memberPage","headers":{"Cache-Control":"no-store"},"assertions":["only-current-workspace","default-active"]}
+    },
+    {
+      "id": "member-remove-w1",
+      "coverageIds": ["CT-WSMEM-003","CT-WSMEM-004","RC-WSMEM-014","RC-WSMEM-018"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{"If-Match":"\"1\""},"body":{"status":"REMOVED"}},
+      "given": {"membershipStatus":"ACTIVE","revision":1,"authzVersion":1,"unaffectedWorkspaceId":"00000000-0000-4000-8000-00000000000b"},
+      "expected": {"status":200,"bodyRef":"memberRemoved","headers":{"Cache-Control":"no-store"},"assertions":["revision-and-authz-version-advance","w1-current-authority-fence","w2-and-global-session-unaffected","physical-socket-and-job-effects-require-runtime"]}
+    },
+    {
+      "id": "member-scoped-alias-spelling",
+      "coverageIds": ["CT-WSMEM-003","RC-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{"If-Match":"\"1\""},"body":{"membershipStatus":"REMOVED"}},
+      "given": {},
+      "expected": {"status":422,"errorCode":"VALIDATION_ERROR","headers":{"Cache-Control":"no-store"},"assertions":["no-mutation"]}
+    },
+    {
+      "id": "member-scoped-both-spellings",
+      "coverageIds": ["CT-WSMEM-003","RC-WSMEM-001"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{"If-Match":"\"1\""},"body":{"status":"REMOVED","membershipStatus":"REMOVED"}},
+      "given": {},
+      "expected": {"status":422,"errorCode":"VALIDATION_ERROR","headers":{"Cache-Control":"no-store"},"assertions":["no-mutation"]}
+    },
+    {
+      "id": "member-empty-patch",
+      "coverageIds": ["CT-WSMEM-003"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{"If-Match":"\"1\""},"body":{}},
+      "given": {},
+      "expected": {"status":422,"errorCode":"VALIDATION_ERROR","headers":{"Cache-Control":"no-store"},"assertions":["no-mutation"]}
+    },
+    {
+      "id": "member-last-eligible-admin",
+      "coverageIds": ["CT-WSMEM-003","RC-WSMEM-007"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000e","headers":{"If-Match":"\"1\""},"body":{"status":"REMOVED"}},
+      "given": {"eligibleAdminCount":1,"otherAdminAccount":"LIMITED_PASSWORD_CHANGE_REQUIRED"},
+      "expected": {"status":409,"errorCode":"LAST_ADMIN_REQUIRED","headers":{"Cache-Control":"no-store"},"assertions":["membership-unchanged"]}
+    },
+    {
+      "id": "member-current-noop",
+      "coverageIds": ["RC-WSMEM-011"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{"If-Match":"\"1\""},"body":{"role":"USER"}},
+      "given": {"current":{"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":null,"role":"USER","status":"ACTIVE","authzVersion":1,"revision":1}},
+      "expected": {"status":200,"bodyRef":"memberNoop","headers":{"Cache-Control":"no-store"},"assertions":["revision-advances","authz-version-and-effects-unchanged","no-op-audit"]}
+    },
+    {
+      "id": "member-stale-noop",
+      "coverageIds": ["RC-WSMEM-011"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{"If-Match":"\"1\""},"body":{"role":"USER"}},
+      "given": {"currentRevision":2},
+      "expected": {"status":412,"errorCode":"VERSION_CONFLICT","headers":{"Cache-Control":"no-store"},"assertions":["no-mutation"]}
+    },
+    {
+      "id": "member-alias-only",
+      "coverageIds": ["RC-WSMEM-011"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{"If-Match":"\"1\""},"body":{"alias":"Operator"}},
+      "given": {"current":{"workspaceId":"00000000-0000-4000-8000-00000000000a","userId":"00000000-0000-4000-8000-00000000000d","email":"recipient@example.test","alias":null,"role":"USER","status":"ACTIVE","authzVersion":1,"revision":1}},
+      "expected": {"status":200,"bodyRef":"memberAlias","headers":{"Cache-Control":"no-store"},"assertions":["revision-advances","authz-version-and-effects-unchanged"]}
+    },
+    {
+      "id": "member-removed-no-reactivate",
+      "coverageIds": ["RC-WSMEM-011"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{"If-Match":"\"1\""},"body":{"status":"ACTIVE"}},
+      "given": {"membershipStatus":"REMOVED"},
+      "expected": {"status":409,"errorCode":"INVALID_TRANSITION","headers":{"Cache-Control":"no-store"},"assertions":["new-invitation-required"]}
+    },
+    {
+      "id": "member-missing-revision",
+      "coverageIds": ["CT-WSMEM-003"],
+      "contextRef": "CURRENT_ADMIN_W1",
+      "request": {"method":"PATCH","path":"/api/v1/workspaces/00000000-0000-4000-8000-00000000000a/members/00000000-0000-4000-8000-00000000000d","headers":{},"body":{"role":"ADMIN"}},
+      "given": {},
+      "expected": {"status":428,"errorCode":"PRECONDITION_REQUIRED","headers":{"Cache-Control":"no-store"},"assertions":["no-mutation"]}
+    }
+  ]
+}

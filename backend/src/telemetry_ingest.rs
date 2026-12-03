@@ -18,6 +18,15 @@ pub enum IngestError {
     Storage(ApplicationError),
 }
 
+/// Kết quả trong transaction chưa commit; chỉ caller đã xác nhận COMMIT mới được phát STORED.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StagedTelemetry {
+    Inserted { message_id: uuid::Uuid },
+    Replayed { message_id: uuid::Uuid },
+    Conflict,
+    Blocked,
+}
+
 impl From<ApplicationError> for IngestError {
     /// Giữ lỗi commit UNKNOWN riêng với kết quả nghiệp vụ và không phát STORED.
     fn from(error: ApplicationError) -> Self {
@@ -55,8 +64,43 @@ pub async fn store_telemetry<
         return Ok(IngestOutcome::Blocked);
     }
     let mut tx = store.begin_device().await?;
+    let result = match stage_telemetry(&mut tx, digest, ingress, &envelope).await? {
+        StagedTelemetry::Inserted { message_id } => IngestOutcome::Stored {
+            message_id,
+            replay: false,
+        },
+        StagedTelemetry::Replayed { message_id } => IngestOutcome::Stored {
+            message_id,
+            replay: true,
+        },
+        StagedTelemetry::Conflict => IngestOutcome::Conflict,
+        StagedTelemetry::Blocked => return Ok(IngestOutcome::Blocked),
+    };
+    tx.commit_device().await?;
+    Ok(result)
+}
+
+/**
+ * Ghi telemetry vào transaction của consumer để cursor, quyết định và presence có thể commit cùng.
+ * Input
+ * Param: tx — transaction do caller sở hữu; caller phải nối fence slot trước mọi khóa Workspace → Device.
+ * Param: digest — bộ xác minh immutable template pin.
+ * Param: ingress — provenance và thời điểm đã xác thực, vẫn phải đối chiếu dưới fence DB.
+ * Param: envelope — payload đã parse strict; nội dung và boot chưa được coi là hợp lệ.
+ * Output: kết quả tạm trong transaction. Không cấp quyền ACK hoặc phát STORED.
+ * Errors: caller phải rollback khi xảy ra lỗi ghi hoặc chưa xác định được authority.
+ */
+pub async fn stage_telemetry<T: TelemetryTransaction, D: TemplateDigest>(
+    tx: &mut T,
+    digest: &D,
+    ingress: &TelemetryIngress,
+    envelope: &TelemetryEnvelope,
+) -> Result<StagedTelemetry, IngestError> {
+    if envelope.boot_id != ingress.boot {
+        return Ok(StagedTelemetry::Blocked);
+    }
     let Some(fence) = tx.fence_telemetry(ingress).await? else {
-        return Ok(IngestOutcome::Blocked);
+        return Ok(StagedTelemetry::Blocked);
     };
     let identity = TelemetryIdentity {
         message: envelope.message_id,
@@ -65,16 +109,13 @@ pub async fn store_telemetry<
         observed_at: envelope.observed_at,
     };
     if let Some(stored) = tx.telemetry_receipt(ingress, identity.message).await? {
-        let result = if stored == identity.digest {
-            IngestOutcome::Stored {
+        return Ok(if stored == identity.digest {
+            StagedTelemetry::Replayed {
                 message_id: identity.message,
-                replay: true,
             }
         } else {
-            IngestOutcome::Conflict
-        };
-        tx.commit_device().await?;
-        return Ok(result);
+            StagedTelemetry::Conflict
+        });
     }
     // Baseline lưu floor 0 kể cả chưa compact; chỉ floor dương chứng minh frontier đã dịch.
     if fence.source_sequence_floor > 0 && identity.sequence <= fence.source_sequence_floor {
@@ -116,9 +157,7 @@ pub async fn store_telemetry<
         .collect::<Result<Vec<_>, ApplicationError>>()?;
     tx.insert_telemetry(ingress, &identity, &fence, &points)
         .await?;
-    tx.commit_device().await?;
-    Ok(IngestOutcome::Stored {
+    Ok(StagedTelemetry::Inserted {
         message_id: identity.message,
-        replay: false,
     })
 }

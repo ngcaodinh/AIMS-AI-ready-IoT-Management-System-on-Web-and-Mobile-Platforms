@@ -5,11 +5,13 @@
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use iot_platform_backend::{
     application::{
+        device_ports::DeviceStore,
         telemetry_ingest::{IngestOutcome, TelemetryIngress},
         template_ports::TemplateDigest,
     },
+    device_messages::TelemetryEnvelope,
     postgres::PgIdentityStore,
-    telemetry_ingest::store_telemetry,
+    telemetry_ingest::{StagedTelemetry, stage_telemetry, store_telemetry},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -175,6 +177,38 @@ async fn stores_replays_and_projects_under_device_fence() {
         Err(iot_platform_backend::telemetry_ingest::IngestError::Storage(_))
     ));
 
+    let staged_message = Uuid::new_v4();
+    let staged = TelemetryEnvelope::parse(&packet(
+        fixture.boot,
+        staged_message,
+        ingress.received_at,
+        3,
+        json!(4),
+    ))
+    .unwrap();
+    let mut consumer_tx = store.begin_device().await.unwrap();
+    assert_eq!(
+        stage_telemetry(&mut consumer_tx, &FixtureDigest, &ingress, &staged)
+            .await
+            .unwrap(),
+        StagedTelemetry::Inserted {
+            message_id: staged_message
+        }
+    );
+    // Reader thứ hai không thấy receipt trước commit của consumer, kể cả khi stage đã thành công.
+    let visible: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM telemetry_receipts
+         WHERE workspace_id=$1 AND device_id=$2 AND message_id=$3)",
+    )
+    .bind(fixture.workspace)
+    .bind(fixture.device)
+    .bind(staged_message.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!visible, "STAGED_RECEIPT_MUST_WAIT_FOR_CONSUMER_COMMIT");
+    drop(consumer_tx);
+
     // Đọc metadata của rows tổng hợp bằng chính role writer của fixture, không nâng quyền runtime.
     let invariants: bool = sqlx::query_scalar(
         "SELECT
@@ -192,6 +226,7 @@ async fn stores_replays_and_projects_under_device_fence() {
                  AND payload->>'deviceId'=$2::uuid::text)",
     ).bind(fixture.workspace).bind(fixture.device).fetch_one(&pool).await.unwrap();
     assert!(invariants, "INGEST_ATOMIC_RECEIPT_LATEST_OUTBOX");
+    println!("INGEST_NEGATIVE_CONSUMER_TX_ROLLBACK");
     println!("INGEST_NEGATIVE_OUTBOX_ROLLBACK");
     println!("INGEST_POSITIVE_LATEST_OUTBOX");
     pool.close().await;

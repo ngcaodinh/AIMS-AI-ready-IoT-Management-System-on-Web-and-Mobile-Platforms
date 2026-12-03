@@ -25,6 +25,9 @@ struct Fixture {
     invalid_message: Uuid,
     workspace: Uuid,
     device: Uuid,
+    credential: Uuid,
+    connection: Uuid,
+    boot: Uuid,
     resumed: bool,
 }
 
@@ -35,6 +38,24 @@ impl TemplateDigest for FixtureDigest {
     fn content_digest(&self, content: &[u8]) -> [u8; 32] {
         Sha256::digest(content).into()
     }
+}
+
+/// Param: receipt, fixture, sequence — đối chiếu lineage đã commit trước khi publisher kiểm lại.
+fn assert_receipt_lineage(
+    receipt: &iot_platform_backend::telemetry_ingest::ScopedTelemetryReceipt,
+    fixture: &Fixture,
+    sequence: i64,
+) {
+    assert_eq!(receipt.journal_key.broker_slot, "fixture-slot");
+    assert_eq!(receipt.journal_key.term.get(), 1);
+    assert_eq!(receipt.journal_key.incarnation, fixture.incarnation);
+    assert_eq!(receipt.journal_key.sequence.get(), sequence);
+    assert_eq!(receipt.binding.workspace_id, fixture.workspace);
+    assert_eq!(receipt.binding.device_id, fixture.device);
+    assert_eq!(receipt.binding.credential_id, fixture.credential);
+    assert_eq!(receipt.binding.credential_generation.get(), 1);
+    assert_eq!(receipt.binding.connection_id, fixture.connection);
+    assert_eq!(receipt.boot, fixture.boot);
 }
 
 /// Đọc head từ journal thật: commit đúng một telemetry, duplicate không thêm và fence stale không ghi.
@@ -138,8 +159,7 @@ async fn resolves_ready_generation_and_settles_telemetry() {
         assert_eq!(decision["cursor"], sequence.to_string());
         assert_eq!(decision["reason"], expected);
         let receipt = receipt.expect("committed authorized telemetry receipt");
-        assert_eq!(receipt.workspace, fixture.workspace);
-        assert_eq!(receipt.device, fixture.device);
+        assert_receipt_lineage(&receipt, &fixture, sequence);
         let payload = serde_json::to_value(receipt.payload).unwrap();
         match (expected, result) {
             ("APPLIED", StagedTelemetry::Inserted { message_id })
@@ -170,8 +190,7 @@ async fn resolves_ready_generation_and_settles_telemetry() {
     let decision: Value = serde_json::from_str(&ack).unwrap();
     assert_eq!(decision["cursor"], "6");
     assert_eq!(decision["reason"], "INVALID_PAYLOAD");
-    assert_eq!(receipt.workspace, fixture.workspace);
-    assert_eq!(receipt.device, fixture.device);
+    assert_receipt_lineage(&receipt, &fixture, 6);
     assert_eq!(
         serde_json::to_value(receipt.payload).unwrap(),
         serde_json::json!({

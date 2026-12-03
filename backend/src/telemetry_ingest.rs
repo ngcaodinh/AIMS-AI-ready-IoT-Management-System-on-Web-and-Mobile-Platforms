@@ -17,7 +17,7 @@ use std::num::NonZeroUsize;
 use uuid::Uuid;
 
 use crate::adapters::ingress_record::{
-    IngressRecord, IngressRecordKey, IngressTopic, LifecycleRecord,
+    BrokerBinding, IngressRecord, IngressRecordKey, IngressTopic, LifecycleRecord,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,11 +59,11 @@ pub enum TelemetryReceiptError {
     TelemetryInvalid,
 }
 
-/// Scope xác thực lúc commit; bên publish vẫn phải đối chiếu authority hiện hành.
-#[derive(Debug, PartialEq, Eq)]
+/// Nguồn gốc nội bộ lúc commit; publisher phải đối chiếu lại binding và boot hiện hành.
 pub struct ScopedTelemetryReceipt {
-    pub workspace: Uuid,
-    pub device: Uuid,
+    pub journal_key: IngressRecordKey,
+    pub binding: BrokerBinding,
+    pub boot: Uuid,
     pub payload: TelemetryReceipt,
 }
 
@@ -159,7 +159,7 @@ pub async fn consume_journal_head<D: TemplateDigest>(
         else {
             return Ok(JournalProgress::Unresolved);
         };
-        match TelemetryEnvelope::parse(&record.payload) {
+        let (decision, result, payload) = match TelemetryEnvelope::parse(&record.payload) {
             Err(_) => (
                 IngressDecision::InvalidPayload,
                 StagedTelemetry::Blocked,
@@ -208,7 +208,12 @@ pub async fn consume_journal_head<D: TemplateDigest>(
                 ),
                 Err(error) => return Err(error),
             },
-        }
+        };
+        (
+            decision,
+            result,
+            payload.map(|payload| (payload, source.boot)),
+        )
     };
     let ack = tx
         .stage_ingress_decision(slot, record.key.sequence.get(), decision)
@@ -217,9 +222,10 @@ pub async fn consume_journal_head<D: TemplateDigest>(
     Ok(JournalProgress::TelemetryCommitted {
         ack,
         result,
-        receipt: receipt.map(|payload| ScopedTelemetryReceipt {
-            workspace: record.binding.workspace_id,
-            device: record.binding.device_id,
+        receipt: receipt.map(|(payload, boot)| ScopedTelemetryReceipt {
+            journal_key: record.key,
+            binding: record.binding,
+            boot,
             payload,
         }),
     })

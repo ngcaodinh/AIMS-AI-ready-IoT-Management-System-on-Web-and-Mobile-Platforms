@@ -18845,7 +18845,7 @@ CREATE TABLE public.workspace_invitations (
     CONSTRAINT ck_invitation_revision_positive CHECK ((revision > 0)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
-    CONSTRAINT ck_invitation_terminal_shape CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at) AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL) OR (expired_at >= expires_at)))),
+    CONSTRAINT ck_invitation_terminal_shape CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at)))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT workspace_invitations_check CHECK ((expires_at = (issued_at + '24:00:00'::interval))),

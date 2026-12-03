@@ -29,6 +29,7 @@ struct Fixture {
     workspace: Uuid,
     used_invite: Uuid,
     clock_invite: Uuid,
+    materialized_invite: Uuid,
     receipt: Uuid,
     other_receipt: Uuid,
     key: String,
@@ -189,6 +190,94 @@ fn assert_error(response: (StatusCode, Value), status: u16, code: &str) {
     assert!(response.1["error"]["correlationId"].as_str().is_some());
 }
 
+/// Đọc profile synthetic từ private stdin, không giữ bản JSON thô hoặc in credentials.
+fn fixture_from_stdin() -> Fixture {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .expect("read private M2 profile");
+    serde_json::from_str(&input).expect("decode private M2 profile")
+}
+
+/**
+ * Đọc bằng chứng expiry với observer hiện có; chỉ trả timestamp, revision và audit count.
+ * Input
+ * Param: observer — pool chỉ đọc.
+ * Param: fixture — workspace và invitation đã materialize expiry.
+ */
+async fn materialized_state(
+    observer: &PgPool,
+    fixture: &Fixture,
+) -> (chrono::DateTime<chrono::Utc>, i64, bool, i64) {
+    sqlx::query_as(
+        "SELECT expired_at,revision,revoked_at IS NOT NULL,
+                (SELECT count(*) FROM public.audit_events WHERE workspace_id=$1
+                 AND resource_id=$2::uuid::text AND event_type='INVITATION_REVOKED')
+         FROM public.workspace_invitations
+         WHERE workspace_id=$1 AND invitation_id=$2 AND used_at IS NULL",
+    )
+    .bind(fixture.workspace)
+    .bind(fixture.materialized_invite)
+    .fetch_one(observer)
+    .await
+    .expect("observe materialized expiry")
+}
+
+/**
+ * Ép INSERT audit bị từ chối trong đúng runtime pool; revoke phải rollback revision và giữ expiry.
+ * Output: 503 với current CAS, 412 với stale CAS, observer không thấy audit hoặc mutation.
+ */
+#[tokio::test]
+#[ignore = "requires the disposable runner to temporarily deny one audit column"]
+async fn invitation_m2_materialized_audit_rollback() {
+    let fixture = fixture_from_stdin();
+    let runtime = verified_pool(fixture.port, "iot_runtime", &fixture.runtime_password).await;
+    let observer = verified_pool(fixture.port, "iot_m2_observer", &fixture.observer_password).await;
+    acl_canary(
+        &runtime,
+        "UPDATE public.workspace_invitations SET revoked_at=NULL WHERE FALSE",
+        &["INSERT INTO public.audit_events(redacted_diff) SELECT '{}'::jsonb WHERE FALSE"],
+    )
+    .await;
+    let before = materialized_state(&observer, &fixture).await;
+    assert_eq!((before.1, before.2, before.3), (1, false, 0));
+    let router = auth_router(
+        HttpState::new(
+            runtime.clone(),
+            fixture.signing_key,
+            "https://m2.example.invalid",
+        )
+        .await
+        .expect("compose M2 rollback runtime pool"),
+    );
+    let path = format!(
+        "/api/v1/workspaces/{}/invitations/{}",
+        fixture.workspace, fixture.materialized_invite
+    );
+    for (revision, status, code) in [
+        (r#""2""#, 412, "VERSION_CONFLICT"),
+        (r#""1""#, 503, "SERVICE_UNAVAILABLE"),
+    ] {
+        assert_error(
+            request(
+                &router,
+                Method::DELETE,
+                &path,
+                &fixture.admin_token,
+                Some(("if-match", revision)),
+                Body::empty(),
+            )
+            .await,
+            status,
+            code,
+        );
+    }
+    assert_eq!(before, materialized_state(&observer, &fixture).await);
+    drop(router);
+    observer.close().await;
+    runtime.close().await;
+}
+
 /**
  * Chạy HTTP M2 với fixture PostgreSQL disposable, observer chỉ đọc và owner seed ngoài test process.
  * Output: chứng minh ACL, create/replay, scope và revoke CAS đã có oracle.
@@ -196,12 +285,7 @@ fn assert_error(response: (StatusCode, Value), status: u16, code: &str) {
 #[tokio::test]
 #[ignore = "requires the M2 disposable runner and private stdin"]
 async fn invitation_m2_runtime_fixture() {
-    let mut input = String::new();
-    std::io::stdin()
-        .read_to_string(&mut input)
-        .expect("read private M2 profile");
-    let fixture: Fixture = serde_json::from_str(&input).expect("decode private M2 profile");
-    drop(input);
+    let fixture = fixture_from_stdin();
     let runtime = verified_pool(fixture.port, "iot_runtime", &fixture.runtime_password).await;
     let observer = verified_pool(fixture.port, "iot_m2_observer", &fixture.observer_password).await;
     acl_canary(
@@ -358,6 +442,59 @@ async fn invitation_m2_runtime_fixture() {
         .await
         .0,
         StatusCode::NO_CONTENT
+    );
+
+    // Hai CAS cùng revision trên expiry đã ghi: một 204, một stale 412 và audit đúng một lần.
+    let materialized = format!("{collection}/{}", fixture.materialized_invite);
+    let materialized_before = materialized_state(&observer, &fixture).await;
+    assert_eq!(
+        (
+            materialized_before.1,
+            materialized_before.2,
+            materialized_before.3
+        ),
+        (1, false, 0)
+    );
+    let (left, right) = tokio::join!(
+        request(
+            &router,
+            Method::DELETE,
+            &materialized,
+            &fixture.admin_token,
+            Some(("if-match", r#""1""#)),
+            Body::empty()
+        ),
+        request(
+            &router,
+            Method::DELETE,
+            &materialized,
+            &fixture.admin_token,
+            Some(("if-match", r#""1""#)),
+            Body::empty()
+        ),
+    );
+    if left.0 == StatusCode::NO_CONTENT {
+        assert_error(right, 412, "VERSION_CONFLICT");
+    } else {
+        assert_eq!(right.0, StatusCode::NO_CONTENT);
+        assert_error(left, 412, "VERSION_CONFLICT");
+    }
+    assert_eq!(
+        request(
+            &router,
+            Method::DELETE,
+            &materialized,
+            &fixture.admin_token,
+            Some(("if-match", r#""2""#)),
+            Body::empty()
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        materialized_state(&observer, &fixture).await,
+        (materialized_before.0, 2, true, 1)
     );
 
     // Observer kiểm receipt, khóa tenant và một audit cho mỗi mutation, không có quyền seed.

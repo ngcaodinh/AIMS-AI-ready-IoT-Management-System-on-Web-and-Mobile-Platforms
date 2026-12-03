@@ -67,15 +67,28 @@ fn revoke_accepts_clock_expired_invitation_at_current_revision() {
     );
 }
 
-/// Schema 0016 chỉ cho một terminal timestamp; row đã có expired_at tạm thời fail closed.
+/// CAS cho phép thu hồi sau expiry đã ghi, giữ mốc cũ và ưu tiên stale trước trạng thái.
 #[test]
-fn materialized_expiry_preserves_native_terminal_marker() {
+fn revoke_accepts_materialized_expiry_without_moving_its_clock() {
     let mut row = invitation();
     row.expired_at = Some(row.expires_at);
     assert_eq!(
-        row.revoke(1, row.expires_at),
+        row.revoke(2, row.expires_at),
+        Err(RevokeFailure::StaleRevision)
+    );
+    assert_eq!(
+        row.revoke(1, row.expires_at - Duration::microseconds(1)),
         Err(RevokeFailure::Unavailable)
     );
+    assert_eq!(
+        row.revoke(1, row.expires_at),
+        Ok(RevokeDecision::Revoke { next_revision: 2 })
+    );
+    row.revoked_at = Some(row.expires_at);
+    row.revision = 2;
+    assert_eq!(row.status(row.expires_at), InvitationStatus::Revoked);
+    assert_eq!(row.revoke(2, row.expires_at), Ok(RevokeDecision::Noop));
+    assert_eq!(row.expired_at, Some(row.expires_at));
 }
 
 /// Counter hết miền hoặc clock lùi không tạo token terminal giả.

@@ -92,7 +92,7 @@ impl InvitationManagementTransaction for PgUnitOfWork {
     }
 
     /**
-     * CAS revoke chưa có terminal timestamp, kể cả quá deadline; trigger tự tăng revision.
+     * CAS revoke invitation chưa dùng hoặc thu hồi, giữ expired_at và để trigger tăng revision.
      * Input
      * Param: `workspace_id` — tenant đã khóa và current-authorize.
      * Param: `invitation_id` — row đã đọc dưới lock, không raw capability.
@@ -107,7 +107,7 @@ impl InvitationManagementTransaction for PgUnitOfWork {
         expected_revision: i64,
         now: DateTime<Utc>,
     ) -> Result<i64, ApplicationError> {
-        // Scope, revision và terminal truth vẫn phải khớp; expires_at chỉ chặn consume.
-        sqlx::query_scalar("UPDATE workspace_invitations SET revoked_at=$4 WHERE workspace_id=$1 AND invitation_id=$2 AND revision=$3 AND used_at IS NULL AND revoked_at IS NULL AND expired_at IS NULL AND issued_at<=$4 RETURNING revision").bind(workspace_id).bind(invitation_id).bind(expected_revision).bind(now).fetch_optional(&mut *self.transaction).await.map_err(storage_error)?.ok_or(ApplicationError::StaleRevision)
+        // Giữ tenant, CAS và USED guard; nếu expiry đã ghi, chỉ thêm revoke không sớm hơn mốc đó.
+        sqlx::query_scalar("UPDATE workspace_invitations SET revoked_at=$4 WHERE workspace_id=$1 AND invitation_id=$2 AND revision=$3 AND used_at IS NULL AND revoked_at IS NULL AND issued_at<=$4 AND (expired_at IS NULL OR expired_at<=$4) RETURNING revision").bind(workspace_id).bind(invitation_id).bind(expected_revision).bind(now).fetch_optional(&mut *self.transaction).await.map_err(storage_error)?.ok_or(ApplicationError::StaleRevision)
     }
 }

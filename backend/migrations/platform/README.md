@@ -170,3 +170,15 @@ intent `device.updated` đã redacted. Migration không tạo `outbox_consumptio
 và ACL, ledger restore không có hàng, và chạy lại bundle giữ nguyên ledger đều đạt. Target Rust
 mounted-router bị ignore tường minh; target kiểm CAS, rollback, audit/intent, bảo toàn heartbeat
 đã seed và các đường đọc detail hiện hành.
+
+### FEAT-TN-066 M2 revoke sau expiry đã ghi (0029)
+
+`0029_invitation_expired_revoke.sql` thay CHECK terminal sau 0028, không backfill.
+USED vẫn loại trừ expiry và revoke. Revoke có thể đi sau expiry đã ghi, giữ nguyên
+mốc cũ và revision do trigger quản lý. ALTER TABLE lấy ACCESS EXCLUSIVE khi kiểm
+hàng hiện có. Rollback ứng dụng giữ các mốc đã commit, không áp ngược CHECK 0016.
+
+Bundle được dựng bằng renderer canonical. Catalogue/snapshot là bản chiếu từ
+CHECK 0029. Runner disposable M2 đối chiếu definition thật và restore snapshot
+trong transaction rollback trước khi seed. Fixture ACL chỉ dùng cho test,
+không cấp quyền production cho runtime 001/065/066.

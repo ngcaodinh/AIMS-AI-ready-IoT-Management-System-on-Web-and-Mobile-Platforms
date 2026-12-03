@@ -7,18 +7,22 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from repository_probe_database import CLUSTER, DATABASE, ProbeDatabase, migrations
+from repository_probe_database import CLUSTER, DATABASE, OWNER, ProbeDatabase, migrations
 from repository_probe_runtime import Bridge, DatabaseContainer, Docker, ProbeError, start_owned, stop_owned
 from run_repository_probe import ROOT, TARGET, Receipt, remove_work_files, tool_environment
+from verify_platform import temporary_schema_prefix, template_guard_catalog_check
 
 
 TEST = 'http_workspace_invitations_m2'
 CASE = 'invitation_m2_runtime_fixture'
+ROLLBACK_CASE = 'invitation_m2_materialized_audit_rollback'
+M2_MIGRATION = '0029_invitation_expired_revoke.sql'
 MIGRATIONS = ROOT / 'backend/migrations'
 BUILD = ('test', '--offline', '--locked', '--jobs', '2', '--features', 'http-server',
          '--test', TEST, '--no-run', '--message-format=json', '--target', TARGET)
@@ -32,9 +36,9 @@ host all all all reject
 def new_fixture(run_id):
     """Tạo UUID/digest cho owner seed và config bí mật chỉ đưa tới test qua private stdin."""
     variables = {key: str(uuid4()) for key in (
-        'workspace', 'foreign_workspace', 'used_invite', 'clock_invite', 'receipt', 'other_receipt',
+        'workspace', 'foreign_workspace', 'used_invite', 'clock_invite', 'materialized_invite', 'receipt', 'other_receipt',
     )}
-    config = {key: variables[key] for key in ('workspace', 'used_invite', 'clock_invite', 'receipt', 'other_receipt')}
+    config = {key: variables[key] for key in ('workspace', 'used_invite', 'clock_invite', 'materialized_invite', 'receipt', 'other_receipt')}
     for name in ('admin', 'member', 'foreign'):
         token = secrets.token_hex(32)
         variables[name] = str(uuid4())
@@ -43,7 +47,7 @@ def new_fixture(run_id):
         variables[f'{name}_session'] = str(uuid4())
         variables[f'{name}_digest'] = hashlib.sha256(token.encode('ascii')).hexdigest()
         config[f'{name}_token'] = token
-    for name in ('used', 'clock'):
+    for name in ('used', 'clock', 'materialized'):
         variables[f'{name}_email'] = f'{name}-{run_id}@example.invalid'
     config.update(runtime_password=secrets.token_hex(32), observer_password=secrets.token_hex(32),
                   key=secrets.token_hex(24), email=f'new-{run_id}@example.invalid',
@@ -119,23 +123,22 @@ FROM pg_hba_file_rules;
     database.receipt.record(role='fixtureRuntimeAndObserverProvisioned')
 
 
-async def run_test(binary, config, environment, receipt):
+async def run_test(binary, config, environment, receipt, case):
     """Chạy một case ignored đã pin; chỉ chấp nhận một kết quả thành công và không in stdout thô."""
     receipt.record(process='spawnPending', probe='started')
     process = None
     try:
-        process = await start_owned([str(binary), '--ignored', '--exact', CASE, '--test-threads=1'],
+        process = await start_owned([str(binary), '--ignored', '--exact', case, '--test-threads=1'],
                                     {key: environment[key] for key in ('SystemRoot', 'PATH')})
         receipt.record(process='owned', probePid=process.pid)
         output, _ = await asyncio.wait_for(process.communicate(json.dumps(config).encode('utf-8')), timeout=120)
-        if process.returncode or f'test {CASE} ... ok'.encode() not in output or b'1 passed; 0 failed' not in output:
+        if process.returncode or f'test {case} ... ok'.encode() not in output or b'1 passed; 0 failed' not in output:
             # Chỉ giữ tọa độ Rust có định dạng cố định, không giữ giá trị response hoặc credentials.
             location = re.search(rb'http_workspace_invitations_m2\.rs:(\d+):(\d+)', output)
             if location:
                 receipt.record(rustFailureLocation=':'.join(part.decode('ascii') for part in location.groups()))
             raise ProbeError('M2_HTTP_FIXTURE_FAILED')
-        receipt.record(probe='passed', probeChecks=1,
-                       runtimeCheckout='iot_runtime', observerCheckout='iot_m2_observer')
+        receipt.record(probe='casePassed', passedCase=case)
     except OSError:
         if process is None:
             receipt.record(process='notStarted')
@@ -169,10 +172,58 @@ async def cleanup(receipt, bridge, container):
         raise ProbeError('M2_CUSTODY_RETAINED') from None
 
 
+def verify_expiry_catalogue(database, receipt):
+    """Đối chiếu CHECK, chạy lại ledger và restore schema trong transaction chỉ trên cluster fixture."""
+    migration = MIGRATIONS / 'platform' / M2_MIGRATION
+    template = (MIGRATIONS / 'runner/apply.sql').read_text(encoding='utf-8')
+    ledger = (MIGRATIONS / 'runner/ledger.sql').read_text(encoding='utf-8')
+    name = 'platform-' + migration.stem.replace('_', '-')
+    checksum = hashlib.sha256(migration.read_bytes()).hexdigest()
+    script = template.replace('{{ledger_sql}}', ledger).replace('{{migration_sql}}', migration.read_text(encoding='utf-8'))
+    replay = database.sql('M2_LEDGER_REPLAY', f'SET ROLE {OWNER};\n' + script,
+                          variables=(('migration_version', name), ('migration_checksum', checksum)))
+    if [line for line in replay.splitlines() if line] != ['ALREADY_APPLIED']:
+        raise ProbeError('M2_LEDGER_REPLAY_UNPROVEN')
+    definition = """
+SELECT pg_get_constraintdef(oid) FROM pg_constraint
+WHERE conrelid='public.workspace_invitations'::regclass AND conname='ck_invitation_terminal_shape' AND convalidated;
+"""
+    manifest = json.loads((MIGRATIONS / 'platform/manifest.json').read_text(encoding='utf-8'))
+    table = next(table for table in manifest['tables'] if table['name'] == 'workspace_invitations')
+    expected = next(c['definition'] for c in table['constraints'] if c['name'] == 'ck_invitation_terminal_shape')
+    if database.sql('M2_CATALOGUE', definition) != expected:
+        raise ProbeError('M2_CATALOGUE_MISMATCH')
+    # Snapshot có ACL inspection; role này NOLOGIN và không có trong HBA của cluster fixture.
+    database.sql('M2_SNAPSHOT_ROLE', 'CREATE ROLE iot_dbeaver_reader NOLOGIN;', database='postgres')
+    snapshot = (MIGRATIONS / 'platform/schema.sql').read_text(encoding='utf-8')
+    restored = database.sql('M2_SNAPSHOT_RESTORE', f'SET ROLE {OWNER};\n' + temporary_schema_prefix()
+                            + snapshot + template_guard_catalog_check() + definition + '\nROLLBACK;')
+    if restored.splitlines()[-1:] != [expected] or database.sql('M2_CATALOGUE_RETAINED', definition) != expected:
+        raise ProbeError('M2_SNAPSHOT_CATALOGUE_MISMATCH')
+    receipt.record(migration0029Checksum=checksum, migration0029Replay='alreadyApplied',
+                   expiryCatalogue='verifiedAfterApplyAndSnapshotRestoreRollback')
+
+
+def retained_side_effect_state(database):
+    """Owner chỉ đối chiếu dữ liệu fixture; runtime/observer không được thêm quyền đọc."""
+    return database.sql('M2_SIDE_EFFECT_READBACK', """
+SELECT jsonb_build_array(
+    (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.workspace_id,m.user_id) FROM public.memberships m),
+    (SELECT jsonb_agg(to_jsonb(g) ORDER BY g.workspace_id,g.user_id,g.grant_generation) FROM public.membership_grants g),
+    (SELECT count(*) FROM public.outbox_events),
+    (SELECT count(*) FROM public.action_jobs)
+);
+""")
+
+
 async def exercise(directory, receipt, run_id, config, variables, session):
     """Đi theo chính xác build → bootstrap → ACL/seed → bridge → HTTP → cleanup."""
     environment, docker_path, cargo = tool_environment(directory)
+    if shutil.disk_usage(directory).free < 6 * 1024**3:
+        raise ProbeError('M2_C_BUILD_HEADROOM')
     binary = build_test(directory, environment, cargo, receipt)
+    if shutil.disk_usage(directory).free < 4 * 1024**3:
+        raise ProbeError('M2_C_FREE_SPACE')
     docker_config = directory / 'docker'
     docker_config.mkdir()
     docker = Docker(docker_path, docker_config, environment)
@@ -185,14 +236,30 @@ async def exercise(directory, receipt, run_id, config, variables, session):
         await container.start()
         await database.bootstrap(MIGRATIONS)
         await asyncio.sleep(0)
+        verify_expiry_catalogue(database, receipt)
+        await asyncio.sleep(0)
         await provision(database, config, variables)
         await asyncio.sleep(0)
         bridge = Bridge(container, receipt)
         await bridge.start()
         config['port'] = bridge.port
-        await run_test(binary, config, environment, receipt)
+        baseline = retained_side_effect_state(database)
+        database.sql('M2_AUDIT_DENIAL',
+                     'REVOKE INSERT(redacted_diff) ON public.audit_events FROM iot_runtime;')
+        try:
+            await run_test(binary, config, environment, receipt, ROLLBACK_CASE)
+        finally:
+            database.sql('M2_AUDIT_RESTORE',
+                         'GRANT INSERT(redacted_diff) ON public.audit_events TO iot_runtime;')
+        if retained_side_effect_state(database) != baseline:
+            raise ProbeError('M2_ROLLBACK_SIDE_EFFECTS')
+        await run_test(binary, config, environment, receipt, CASE)
+        if retained_side_effect_state(database) != baseline:
+            raise ProbeError('M2_REVOKE_SIDE_EFFECTS')
         if bridge.failed:
             raise ProbeError('M2_RELAY_RUNTIME')
+        receipt.record(probe='passed', probeChecks=2,
+                       runtimeCheckout='iot_runtime', observerCheckout='iot_m2_observer')
     finally:
         teardown = asyncio.create_task(cleanup(receipt, bridge, container))
         try:
@@ -203,7 +270,7 @@ async def exercise(directory, receipt, run_id, config, variables, session):
 
 
 def main(argv=None):
-    """Yêu cầu opt-in, checkout C sạch và prefix 0028; xuất chỉ custody hoặc mã lỗi đã lọc."""
+    """Yêu cầu opt-in, checkout C sạch và thứ tự 0028 rồi 0029; xuất chỉ custody hoặc mã lỗi đã lọc."""
     parser = argparse.ArgumentParser(description='Run the disposable FEAT-TN-066 M2 HTTP fixture.', allow_abbrev=False)
     parser.add_argument('--disposable', required=True, action='store_true')
     parser.parse_args(argv)
@@ -220,8 +287,8 @@ def main(argv=None):
         if not re.fullmatch(r'[a-f0-9]{40}', head) or subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT):
             raise ProbeError('M2_CHECKOUT_NOT_PINNED')
         sources = migrations(MIGRATIONS)
-        if not sources or sources[-1][0] != '0028_device_metadata.sql':
-            raise ProbeError('M2_PREFIX_NOT_0028')
+        if [entry[0] for entry in sources[-2:]] != ['0028_device_metadata.sql', M2_MIGRATION]:
+            raise ProbeError('M2_PREFIX_NOT_0029')
         run_id = str(uuid4())
         config, variables = new_fixture(run_id)
         directory = Path(tempfile.mkdtemp(prefix=f'iot-invitation-m2-{run_id}-', dir=temp)).resolve()

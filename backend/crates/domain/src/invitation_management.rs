@@ -88,7 +88,7 @@ impl InvitationMetadata {
      * Áp dụng CAS trước trạng thái để caller có revision cũ luôn nhận stale.
      * Input
      * Param: `expected_revision` — If-Match dương phải khớp row dưới lock.
-     * Param: now — clock DB sau khóa để từ chối thời điểm trước khi phát hành.
+     * Param: now — clock DB sau khóa, phải sau hoặc bằng lúc phát hành và mốc expiry đã ghi.
      * Output: no-op cho REVOKED hoặc revision kế tiếp cho lời mời chưa dùng.
      * # Errors
      * Used/stale/unavailable/overflow; không thay account, credential, grant hoặc audit.
@@ -107,9 +107,8 @@ impl InvitationMetadata {
         if self.revoked_at.is_some() {
             return Ok(RevokeDecision::Noop);
         }
-        // Schema 0016 chỉ cho một terminal timestamp, trigger 0011 giữ dấu hết hạn đã ghi.
-        // Deadline tự vượt qua không ghi expired_at nên vẫn có thể revoke bằng CAS.
-        if self.expired_at.is_some() || now < self.issued_at {
+        // 0029 cho phép giữ expiry, nhưng không ghi revoke trước mốc đã được DB xác nhận.
+        if now < self.issued_at || self.expired_at.is_some_and(|expired_at| now < expired_at) {
             return Err(RevokeFailure::Unavailable);
         }
         Ok(RevokeDecision::Revoke {

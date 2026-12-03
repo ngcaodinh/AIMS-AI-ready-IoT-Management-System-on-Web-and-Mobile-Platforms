@@ -22,3 +22,19 @@ SELECT CASE WHEN revision=2 THEN 'PASS:invitation_revision_native_transition' EL
 FROM workspace_invitations WHERE invitation_id=pg_temp.fixture_id(960);
 SELECT pg_temp.rejects('invitation_terminal_irreversible',
  $$UPDATE workspace_invitations SET revoked_at=NULL WHERE invitation_id='00000000-0000-0000-0000-000000000960'$$,'23514','ck_one_way_timestamp');
+
+/* WF066 M2: expiry đã ghi có thể cùng tồn tại với một revoke muộn hơn, không cùng USED. */
+INSERT INTO membership_admission_fences(workspace_id,email_digest,admission_generation)
+VALUES(pg_temp.fixture_id(101),decode(repeat('63',32),'hex'),1);
+INSERT INTO workspace_invitations(workspace_id,invitation_id,token_digest,email_normalized,email_digest,role,issued_by_user_id,issuer_grant_generation,issuer_authorization_version,admission_generation,issued_at,expires_at,expired_at)
+VALUES(pg_temp.fixture_id(101),pg_temp.fixture_id(962),decode(repeat('64',32),'hex'),'expired-revision@example.invalid',decode(repeat('63',32),'hex'),'USER',pg_temp.fixture_id(1),1,1,1,now()-interval '25 hours',now()-interval '1 hour',now()-interval '1 hour');
+SELECT pg_temp.rejects('invitation_expired_cannot_be_used',
+ $$UPDATE workspace_invitations SET used_at=issued_at WHERE invitation_id=pg_temp.fixture_id(962)$$,'23514','ck_invitation_terminal_shape');
+SELECT pg_temp.rejects('invitation_revoke_cannot_predate_expiry',
+ $$UPDATE workspace_invitations SET revoked_at=expired_at-interval '1 microsecond' WHERE invitation_id=pg_temp.fixture_id(962)$$,'23514','ck_invitation_terminal_shape');
+UPDATE workspace_invitations SET revoked_at=expired_at WHERE invitation_id=pg_temp.fixture_id(962);
+SELECT CASE WHEN revision=2 AND expired_at=expires_at AND revoked_at=expired_at AND used_at IS NULL
+ THEN 'PASS:invitation_materialized_expiry_revoke' ELSE 'FAIL:invitation_materialized_expiry_revoke' END
+FROM workspace_invitations WHERE invitation_id=pg_temp.fixture_id(962);
+SELECT pg_temp.rejects('invitation_revoke_keeps_expiry_marker',
+ $$UPDATE workspace_invitations SET expired_at=NULL WHERE invitation_id=pg_temp.fixture_id(962)$$,'23514','ck_one_way_timestamp');

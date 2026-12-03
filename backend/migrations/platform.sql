@@ -4888,3 +4888,64 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 \endif
 COMMIT;
+
+\set migration_version platform-0029-invitation-expired-revoke
+\set migration_checksum 74af96ec1cfd3a96700cdf311fc24b7458040489fd3730b2343087ad5ae80999
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/*
+ * WF066 M2 cho phép Admin thu hồi lời mời chưa dùng dù expiry đã được ghi.
+ * Thay CHECK trong một ALTER TABLE dưới transaction ledger; kiểm hàng hiện có,
+ * không backfill hoặc sửa bất kỳ timestamp, revision, grant hay membership nào.
+ * Trigger 0011 giữ nguyên mốc đã ghi. Trigger 0016 vẫn quản lý revision.
+ * Rollback DDL trước commit giữ CHECK cũ; sau khi đã có hàng vừa expired vừa
+ * revoked, rollback ứng dụng không xóa bằng chứng hoặc áp ngược CHECK 0016.
+ */
+ALTER TABLE public.workspace_invitations
+    DROP CONSTRAINT ck_invitation_terminal_shape,
+    ADD CONSTRAINT ck_invitation_terminal_shape CHECK (
+        (used_at IS NULL OR (
+            revoked_at IS NULL AND expired_at IS NULL
+            AND used_at >= issued_at AND used_at < expires_at
+        ))
+        AND (revoked_at IS NULL OR (
+            revoked_at >= issued_at AND (expired_at IS NULL OR revoked_at >= expired_at)
+        ))
+        AND (expired_at IS NULL OR expired_at >= expires_at)
+    );
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;

@@ -63,15 +63,18 @@ VALUES (:'workspace',:'admin',1),(:'workspace',:'member',1),(:'foreign_workspace
 INSERT INTO public.workspace_runtime_quotas(workspace_id)
 VALUES (:'workspace'),(:'foreign_workspace');
 
--- Hai nhánh CAS được seed từ owner: USED và chỉ hết hạn theo DB clock, chưa ghi expired_at.
+-- Ba nhánh CAS: USED, hết hạn theo clock và expiry đã ghi trước yêu cầu revoke.
 INSERT INTO public.membership_admission_fences(workspace_id,email_digest,admission_generation)
-VALUES (:'workspace',decode(repeat('11',32),'hex'),1),(:'workspace',decode(repeat('22',32),'hex'),1);
+VALUES (:'workspace',decode(repeat('11',32),'hex'),1),(:'workspace',decode(repeat('22',32),'hex'),1),
+       (:'workspace',decode(repeat('66',32),'hex'),1);
 INSERT INTO public.workspace_invitations(workspace_id,invitation_id,token_digest,email_normalized,email_digest,role,
-    issued_by_user_id,issuer_grant_generation,issuer_authorization_version,admission_generation,issued_at,expires_at,used_at)
+    issued_by_user_id,issuer_grant_generation,issuer_authorization_version,admission_generation,issued_at,expires_at,used_at,expired_at)
 VALUES (:'workspace',:'used_invite',decode(repeat('33',32),'hex'),:'used_email',decode(repeat('11',32),'hex'),'USER',
-    :'admin',1,1,1,now()-interval '1 hour',now()+interval '23 hours',now()),
+    :'admin',1,1,1,now()-interval '1 hour',now()+interval '23 hours',now(),NULL),
        (:'workspace',:'clock_invite',decode(repeat('44',32),'hex'),:'clock_email',decode(repeat('22',32),'hex'),'USER',
-    :'admin',1,1,1,now()-interval '25 hours',now()-interval '1 hour',NULL);
+    :'admin',1,1,1,now()-interval '25 hours',now()-interval '1 hour',NULL,NULL),
+       (:'workspace',:'materialized_invite',decode(repeat('77',32),'hex'),:'materialized_email',decode(repeat('66',32),'hex'),'USER',
+    :'admin',1,1,1,now()-interval '25 hours',now()-interval '1 hour',NULL,now()-interval '30 minutes');
 -- Cùng actor/key, chỉ INVITATION_CREATE_V1 phải đổi receipt khi request mới tới.
 INSERT INTO public.workspace_idempotency_records(workspace_id,idempotency_record_id,user_id,route_key,
     key_digest,request_digest,admitted_at,expires_at,state,response_status,sanitized_result)

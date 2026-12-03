@@ -6,12 +6,60 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use iot_domain::{
-    identity::{SecretString, SessionProof},
+    identity::{AccessFailure, SecretString, SessionProof},
     invitation::{InvitationIssuer, InvitationSnapshot},
     invitation_management::InvitationMetadata,
 };
 use std::future::Future;
 use uuid::Uuid;
+
+/// Tách xung đột intent và lỗi precondition khỏi lỗi session hoặc hạ tầng.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InvitationMutationError {
+    Application(ApplicationError),
+    AuthContextMismatch,
+    IdempotencyConflict,
+    MissingRevision,
+    InvalidRevision,
+}
+
+impl From<ApplicationError> for InvitationMutationError {
+    /// Giữ lỗi application đã lọc để adapter áp mapping của route.
+    fn from(error: ApplicationError) -> Self {
+        Self::Application(error)
+    }
+}
+
+impl From<AccessFailure> for InvitationMutationError {
+    /// Giữ cùng phân loại quyền của session và workspace với các use case hiện có.
+    fn from(error: AccessFailure) -> Self {
+        match error {
+            AccessFailure::ContextMismatch => Self::AuthContextMismatch,
+            error => Self::Application(error.into()),
+        }
+    }
+}
+
+impl From<InvitationMutationError> for ApplicationError {
+    /// Giữ kết quả cũ cho caller nội bộ không sử dụng HTTP precondition.
+    fn from(error: InvitationMutationError) -> Self {
+        match error {
+            InvitationMutationError::Application(error) => error,
+            InvitationMutationError::AuthContextMismatch
+            | InvitationMutationError::IdempotencyConflict => Self::Conflict,
+            InvitationMutationError::MissingRevision | InvitationMutationError::InvalidRevision => {
+                Self::InvalidInput
+            }
+        }
+    }
+}
+
+/// Kết quả phân tích header chưa được gửi cho caller trước khi kiểm quyền và visibility.
+pub enum InvitationRevision {
+    Missing,
+    Invalid,
+    Supplied(i64),
+}
 
 /// Profile crypto riêng của 066 để giữ nguyên các caller 003 và phiên.
 pub trait WorkspaceInvitationSecurity: IdentitySecurity {

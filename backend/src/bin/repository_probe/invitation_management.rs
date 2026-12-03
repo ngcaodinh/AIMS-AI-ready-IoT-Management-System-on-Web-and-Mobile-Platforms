@@ -7,7 +7,7 @@ use super::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iot_platform_backend::{
     adapters::security::{CryptoService, PasswordService},
-    application::ports::IdentitySecurity,
+    application::{invitation_ports::InvitationMutationError, ports::IdentitySecurity},
     domain::{
         idempotency::IdempotencyKey, identity::SessionProof,
         invitation_management::InvitationStatus,
@@ -194,11 +194,13 @@ async fn verify_workspace_invitation_create(
     if !safe
         || !matches!(
             create(context.second, WorkspaceRole::Admin, &request_key()).await,
-            Err(ApplicationError::InvitationExists)
+            Err(InvitationMutationError::Application(
+                ApplicationError::InvitationExists
+            ))
         )
         || !matches!(
             create(context.second, WorkspaceRole::Admin, &key).await,
-            Err(ApplicationError::Conflict)
+            Err(InvitationMutationError::IdempotencyConflict)
         )
     {
         return Err(ApplicationError::Conflict);
@@ -230,8 +232,14 @@ async fn verify_workspace_invitation_create(
         create(context.second, WorkspaceRole::Admin, &admin_key),
     );
     let (replacement, role) = match (user, admin) {
-        (Ok(issued), Err(ApplicationError::InvitationExists)) => (issued, WorkspaceRole::User),
-        (Err(ApplicationError::InvitationExists), Ok(issued)) => (issued, WorkspaceRole::Admin),
+        (
+            Ok(issued),
+            Err(InvitationMutationError::Application(ApplicationError::InvitationExists)),
+        ) => (issued, WorkspaceRole::User),
+        (
+            Err(InvitationMutationError::Application(ApplicationError::InvitationExists)),
+            Ok(issued),
+        ) => (issued, WorkspaceRole::Admin),
         _ => return Err(ApplicationError::Conflict),
     };
     if replacement.token.is_none()

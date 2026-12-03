@@ -4,8 +4,8 @@ use crate::{
     error::ApplicationError,
     identity::IdentityService,
     invitation_ports::{
-        InvitationClaim, InvitationReceipt, InvitationReceiptScope, InvitationTransaction,
-        WorkspaceInvitationSecurity,
+        InvitationClaim, InvitationMutationError, InvitationReceipt, InvitationReceiptScope,
+        InvitationTransaction, WorkspaceInvitationSecurity,
     },
     ports::{IdentitySecurity, IdentityStore, IdentityTransaction, WorkspaceTransaction},
 };
@@ -90,7 +90,7 @@ where
         role: WorkspaceRole,
         key: &IdempotencyKey,
         correlation_id: Uuid,
-    ) -> Result<WorkspaceInvitationIssue, ApplicationError>
+    ) -> Result<WorkspaceInvitationIssue, InvitationMutationError>
     where
         C: WorkspaceInvitationSecurity,
     {
@@ -126,7 +126,7 @@ where
         key: &IdempotencyKey,
         correlation_id: Uuid,
         issue_token: fn(&C) -> Result<(SecretString, [u8; 32]), ApplicationError>,
-    ) -> Result<WorkspaceInvitationIssue, ApplicationError> {
+    ) -> Result<WorkspaceInvitationIssue, InvitationMutationError> {
         let (email, role) = recipient;
         let email_normalized =
             normalize_email(email).map_err(|_| ApplicationError::InvalidInput)?;
@@ -159,11 +159,11 @@ where
                 result,
             } => {
                 if stored != request_digest {
-                    return Err(ApplicationError::Conflict);
+                    return Err(InvitationMutationError::IdempotencyConflict);
                 }
                 let result = result.ok_or(ApplicationError::Conflict)?;
                 if result.workspace_id != workspace_id {
-                    return Err(ApplicationError::Unavailable);
+                    return Err(ApplicationError::Unavailable.into());
                 }
                 let metadata = transaction
                     .invitation_metadata(workspace_id, result.invitation_id)

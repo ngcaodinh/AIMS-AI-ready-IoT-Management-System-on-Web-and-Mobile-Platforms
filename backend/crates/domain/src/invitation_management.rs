@@ -48,6 +48,7 @@ pub struct WorkspaceInvitationIssue {
 pub struct InvitationPage {
     pub entries: Vec<InvitationView>,
     pub next_cursor: Option<InvitationCursor>,
+    pub authority_fingerprint: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]

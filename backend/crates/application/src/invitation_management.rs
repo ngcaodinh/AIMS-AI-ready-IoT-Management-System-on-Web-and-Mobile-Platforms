@@ -3,7 +3,8 @@
 use crate::{
     error::ApplicationError,
     identity::IdentityService,
-    invitation_ports::InvitationTransaction,
+    invitation_ports::{InvitationMutationError, InvitationRevision, InvitationTransaction},
+    membership::admission_fingerprint,
     ports::{IdentitySecurity, IdentityStore, IdentityTransaction, WorkspaceTransaction},
 };
 use chrono::{DateTime, Utc};
@@ -88,7 +89,7 @@ where
             locked
                 .session
                 .authorize(&locked.account, proof, locked.observed_at, false)?;
-        transaction
+        let admission = transaction
             .lock_workspace(workspace_id, principal.user_id())
             .await?
             .authorize(&principal, true)?;
@@ -126,6 +127,7 @@ where
         Ok(InvitationPage {
             entries,
             next_cursor,
+            authority_fingerprint: admission_fingerprint(&admission),
         })
     }
 
@@ -187,6 +189,37 @@ where
         expected_revision: i64,
         correlation_id: Uuid,
     ) -> Result<(), ApplicationError> {
+        self.revoke_workspace_invitation(
+            proof,
+            workspace_id,
+            invitation_id,
+            InvitationRevision::Supplied(expected_revision),
+            correlation_id,
+        )
+        .await
+        .map_err(Into::into)
+    }
+
+    /**
+     * Kiểm authority và visibility dưới fence rồi mới phân loại If-Match và CAS.
+     * Input
+     * Param: proof — full session Admin phải được đọc lại trong transaction.
+     * Param: `workspace_id` — tenant trên path, chưa cấp quyền.
+     * Param: `invitation_id` — ID lời mời phải thuộc tenant hiện hành.
+     * Param: revision — header đã phân loại, chỉ công bố lỗi sau visibility.
+     * Param: `correlation_id` — ID request không chứa dữ liệu nhạy cảm.
+     * Output: no-op hoặc revoke cùng audit đã commit.
+     * # Errors
+     * Từ chối scope, precondition thiếu/sai, stale, USED hoặc storage.
+     */
+    pub async fn revoke_workspace_invitation(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        invitation_id: Uuid,
+        revision: InvitationRevision,
+        correlation_id: Uuid,
+    ) -> Result<(), InvitationMutationError> {
         let mut transaction = self.store.begin().await?;
         let locked = transaction.lock_session(proof).await?;
         let principal =
@@ -204,13 +237,21 @@ where
         locked
             .session
             .authorize(&locked.account, proof, now, false)?;
-        if let RevokeDecision::Revoke { next_revision } = metadata.revoke(expected_revision, now)? {
+        let expected_revision = match revision {
+            InvitationRevision::Missing => return Err(InvitationMutationError::MissingRevision),
+            InvitationRevision::Invalid => return Err(InvitationMutationError::InvalidRevision),
+            InvitationRevision::Supplied(revision) => revision,
+        };
+        if let RevokeDecision::Revoke { next_revision } = metadata
+            .revoke(expected_revision, now)
+            .map_err(ApplicationError::from)?
+        {
             if transaction
                 .revoke_invitation_row(workspace_id, invitation_id, metadata.revision, now)
                 .await?
                 != next_revision
             {
-                return Err(ApplicationError::Unavailable);
+                return Err(ApplicationError::Unavailable.into());
             }
             transaction
                 .append_audit(AuditRecord {
@@ -227,6 +268,7 @@ where
                 })
                 .await?;
         }
-        transaction.commit().await
+        transaction.commit().await?;
+        Ok(())
     }
 }

@@ -346,7 +346,9 @@ class DeviceDetailScreen extends StatelessWidget {
       detail,
       workspaceOperational: workspaceOperational,
       realtimeAuthenticated:
-          state.realtimePhase == RealtimeConnectionPhase.authenticated,
+          state.realtimePhase == RealtimeConnectionPhase.authenticated &&
+          !state.isPresenceStale &&
+          !state.isCachedSnapshot,
     );
 
     return Column(
@@ -359,10 +361,12 @@ class DeviceDetailScreen extends StatelessWidget {
           ),
           const SizedBox(height: 12),
         ],
-        if (detail.isLastSeenStale) ...[
-          const _DeviceNoticeBanner(
-            key: ValueKey('device-stale-banner'),
-            message: 'Thời điểm hoạt động gần nhất đã quá 15 giây so với thời điểm đọc snapshot.',
+        if (detail.isLastSeenStale || state.isPresenceStale) ...[
+          _DeviceNoticeBanner(
+            key: const ValueKey('device-stale-banner'),
+            message: state.isPresenceStale
+                ? 'Dữ liệu trạng thái đang ở trạng thái cũ do chưa đồng bộ lại được từ máy chủ.'
+                : 'Thời điểm hoạt động gần nhất đã quá 15 giây so với thời điểm đọc snapshot.',
           ),
           const SizedBox(height: 12),
         ],

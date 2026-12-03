@@ -64,10 +64,19 @@ final class AppSessionRepository {
   int _contextGeneration = 0;
   int _deviceRequestCounter = 0;
   int _realtimeAttemptCounter = 0;
+  int _deviceOpSequence = 0;
+  int _presenceInvalidationVersion = 0;
+  bool _presenceRefetchInFlight = false;
+  int? _activePresenceRefetchAttemptId;
   static const Duration _deviceCacheTtl = Duration(minutes: 15);
   static const int _maxDeviceCacheEntries = 32;
+  static const int _maxPresenceRefetchRounds = 3;
 
+  final _monotonicClock = Stopwatch()..start();
   final _deviceCache = <String, _CachedDeviceEntry>{};
+  final _deniedWorkspaceMinSequence = <String, int>{};
+  final _deniedDeviceMinSequence = <String, int>{};
+  Timer? _deviceCacheExpiryTimer;
   AppRealtimeHandle? _realtimeHandle;
   StreamSubscription<AppRealtimeSocketEvent>? _realtimeSubscription;
   String? _token;
@@ -340,6 +349,7 @@ final class AppSessionRepository {
     final sessionGen = _sessionGeneration;
     final accountId = identity.$1;
     final requestId = ++_deviceRequestCounter;
+    final opSeq = ++_deviceOpSequence;
     _realtimeAttemptCounter++;
     unawaited(_closeRealtimeHandle());
 
@@ -380,6 +390,15 @@ final class AppSessionRepository {
             isCachedSnapshot: true,
           ),
         );
+        _scheduleDeviceCacheExpiryForEntry(
+          entry: fallbackEntry,
+          accountId: accountId,
+          sessionGeneration: sessionGen,
+          workspaceId: workspace.id,
+          contextGeneration: contextGen,
+          deviceId: deviceId,
+          cacheKey: cacheKey,
+        );
         return;
       }
       _publishDeviceState(
@@ -411,15 +430,29 @@ final class AppSessionRepository {
       );
       // FEAT-TN-067 §8.3: nếu contextGeneration/workspace/session đã đổi trong lúc chờ HTTP, hủy kết quả ngay.
       if (!_isDeviceScopeCurrent(
-        accountId: accountId,
-        sessionGeneration: sessionGen,
-        workspaceId: workspace.id,
-        contextGeneration: contextGen,
-        requestId: requestId,
-      )) {
+            accountId: accountId,
+            sessionGeneration: sessionGen,
+            workspaceId: workspace.id,
+            contextGeneration: contextGen,
+            requestId: requestId,
+          ) ||
+          opSeq <=
+              _latestDenialSequence(
+                accountId: accountId,
+                workspaceId: workspace.id,
+                deviceId: deviceId,
+              )) {
         return;
       }
-      _putDeviceCacheEntry(cacheKey, snapshot);
+      _putDeviceCacheEntry(
+        _deviceCacheKey(
+          accountId: accountId,
+          workspace: _state.selectedWorkspace!,
+          deviceId: deviceId,
+        ),
+        snapshot,
+        authorizedSequence: opSeq,
+      );
       _publishDeviceState(
         DeviceDetailState(
           contextGeneration: contextGen,
@@ -470,6 +503,7 @@ final class AppSessionRepository {
         contextGeneration: contextGen,
         requestId: requestId,
         deviceId: deviceId,
+        opSequence: opSeq,
       );
     } catch (_) {
       if (!_isDeviceScopeCurrent(
@@ -495,6 +529,7 @@ final class AppSessionRepository {
   /// Đóng kết nối WS và quay về màn workspace đã chọn mà không đổi workspace đang hoạt động.
   void closeDeviceDetail() {
     if (_disposed) return;
+    _cancelDeviceCacheExpiryTimer();
     _deviceRequestCounter++;
     _realtimeAttemptCounter++;
     _closeRealtimeHandle();
@@ -530,6 +565,7 @@ final class AppSessionRepository {
     final accountId = identity.$1;
     final deviceId = detail.id;
     final requestId = ++_deviceRequestCounter;
+    final opSeq = ++_deviceOpSequence;
     _realtimeAttemptCounter++;
     unawaited(_closeRealtimeHandle());
 
@@ -556,12 +592,18 @@ final class AppSessionRepository {
         deviceId,
       );
       if (!_isDeviceScopeCurrent(
-        accountId: accountId,
-        sessionGeneration: sessionGen,
-        workspaceId: workspace.id,
-        contextGeneration: contextGen,
-        requestId: requestId,
-      )) {
+            accountId: accountId,
+            sessionGeneration: sessionGen,
+            workspaceId: workspace.id,
+            contextGeneration: contextGen,
+            requestId: requestId,
+          ) ||
+          opSeq <=
+              _latestDenialSequence(
+                accountId: accountId,
+                workspaceId: workspace.id,
+                deviceId: deviceId,
+              )) {
         return;
       }
       final currentWorkspace = _state.selectedWorkspace!;
@@ -572,6 +614,7 @@ final class AppSessionRepository {
           deviceId: deviceId,
         ),
         refreshed,
+        authorizedSequence: opSeq,
       );
       _publishDeviceState(
         DeviceDetailState(
@@ -630,6 +673,7 @@ final class AppSessionRepository {
         contextGeneration: contextGen,
         requestId: requestId,
         deviceId: deviceId,
+        opSequence: opSeq,
       );
     } catch (_) {
       if (!_isDeviceScopeCurrent(
@@ -786,6 +830,7 @@ final class AppSessionRepository {
     if (_disposed) return;
     _logoutRetryTimer?.cancel();
     _logoutRetryTimer = null;
+    _cancelDeviceCacheExpiryTimer();
     _suspended = true;
     _generation++;
     _advanceContextAndPurgeDeviceState();
@@ -815,12 +860,18 @@ final class AppSessionRepository {
     _suspended = true;
     _logoutRetryTimer?.cancel();
     _logoutRetryTimer = null;
+    _cancelDeviceCacheExpiryTimer();
     _generation++;
     _sessionGeneration++;
     _contextGeneration++;
     _deviceRequestCounter++;
     _realtimeAttemptCounter++;
+    _presenceInvalidationVersion = 0;
+    _presenceRefetchInFlight = false;
+    _activePresenceRefetchAttemptId = null;
     _deviceCache.clear();
+    _deniedWorkspaceMinSequence.clear();
+    _deniedDeviceMinSequence.clear();
     _deviceState = DeviceDetailState.idle(
       contextGeneration: _contextGeneration,
     );
@@ -1048,6 +1099,12 @@ final class AppSessionRepository {
     if (_logoutPending) {
       _quarantined = true;
       _publish(generation, AppSessionPhase.pending, failure: _protocolFailure);
+      return;
+    }
+    // PR29-010: Phiên hiện hành đã nhận 401 terminal (kể cả trước/trong suspend khi POST unknown)
+    // phải dọn credential trước khi thử `/me` để resume offline không giữ lại phiên đã bị thu hồi.
+    if (_terminalRevokedSessionGeneration == _sessionGeneration) {
+      await _clearQuarantine(generation);
       return;
     }
     if (_quarantined) {
@@ -1559,6 +1616,7 @@ final class AppSessionRepository {
     final realtimeClient = _realtimeClient;
     if (deviceApi == null || realtimeClient == null) return;
     final attemptId = ++_realtimeAttemptCounter;
+    final opSeq = ++_deviceOpSequence;
     unawaited(_closeRealtimeHandle());
     if (_deviceState.detail != null &&
         _deviceState.contextGeneration == contextGeneration) {
@@ -1580,6 +1638,8 @@ final class AppSessionRepository {
         workspaceId: workspaceId,
         contextGeneration: contextGeneration,
         attemptId: attemptId,
+        deviceId: deviceId,
+        opSequence: opSeq,
       );
       return;
     } catch (_) {
@@ -1647,15 +1707,34 @@ final class AppSessionRepository {
               return;
             }
             final previousRev = _deviceState.lastPresenceRevision ?? 0;
-            if (frame.revision < previousRev) {
-              // Bỏ qua sự kiện presence có revision cũ hơn để tránh lùi trạng thái.
+            if (frame.revision <= previousRev) {
+              // Bỏ qua sự kiện presence trùng revision hoặc cũ hơn để tránh regress/refetch dư thừa.
               return;
             }
+            // FEAT-TN-010 §8.5 / IT-DETAIL-005: dùng sự kiện presence làm tín hiệu invalidation theo ngữ cảnh,
+            // gộp bounded tối đa 3 vòng GET trên subscription hiện có thay vì mở lại socket mỗi lần.
+            _presenceInvalidationVersion++;
             _publishDeviceState(
               _deviceState.copyWithRealtime(
                 realtimePhase: RealtimeConnectionPhase.authenticated,
                 lastPresenceRevision: frame.revision,
                 lastRealtimeEventAt: frame.occurredAt,
+                isPresenceStale: true,
+              ),
+            );
+            if (_presenceRefetchInFlight &&
+                _activePresenceRefetchAttemptId == attemptId) {
+              return;
+            }
+            unawaited(
+              _runCoalescedPresenceRefetch(
+                accountId: accountId,
+                sessionGeneration: sessionGeneration,
+                workspaceId: workspaceId,
+                contextGeneration: contextGeneration,
+                attemptId: attemptId,
+                deviceId: deviceId,
+                token: token,
               ),
             );
           case AppRealtimeClosedEvent(:final failed, :final closeCode):
@@ -1723,6 +1802,7 @@ final class AppSessionRepository {
     required String deviceId,
     required String token,
   }) async {
+    final opSeq = ++_deviceOpSequence;
     try {
       await _api.getProfile(token);
       if (!_isDeviceScopeCurrent(
@@ -1752,12 +1832,18 @@ final class AppSessionRepository {
         deviceId,
       );
       if (!_isDeviceScopeCurrent(
-        accountId: accountId,
-        sessionGeneration: sessionGeneration,
-        workspaceId: workspaceId,
-        contextGeneration: contextGeneration,
-        requestId: requestId,
-      )) {
+            accountId: accountId,
+            sessionGeneration: sessionGeneration,
+            workspaceId: workspaceId,
+            contextGeneration: contextGeneration,
+            requestId: requestId,
+          ) ||
+          opSeq <=
+              _latestDenialSequence(
+                accountId: accountId,
+                workspaceId: workspaceId,
+                deviceId: deviceId,
+              )) {
         return;
       }
       final workspace = _state.selectedWorkspace!;
@@ -1768,6 +1854,7 @@ final class AppSessionRepository {
           deviceId: deviceId,
         ),
         refreshed,
+        authorizedSequence: opSeq,
       );
       _publishDeviceState(
         DeviceDetailState(
@@ -1788,6 +1875,7 @@ final class AppSessionRepository {
         contextGeneration: contextGeneration,
         requestId: requestId,
         deviceId: deviceId,
+        opSequence: opSeq,
       );
     } catch (_) {
       if (!_isDeviceScopeCurrent(
@@ -1819,6 +1907,7 @@ final class AppSessionRepository {
   /// Param: contextGeneration — thế hệ ngữ cảnh lúc gửi request.
   /// Param: requestId — số thứ tự yêu cầu chi tiết thiết bị.
   /// Param: deviceId — UUID thiết bị đã yêu cầu.
+  /// Param: opSequence — thứ tự phát request nhằm vô hiệu hóa cache cũ nhưng không xóa kết quả mới hơn.
   Future<void> _handleDeviceFailure({
     required AppAuthFailure failure,
     required String accountId,
@@ -1827,9 +1916,9 @@ final class AppSessionRepository {
     required int contextGeneration,
     required int requestId,
     required String deviceId,
+    required int opSequence,
   }) async {
     if (_disposed ||
-        _suspended ||
         sessionGeneration != _sessionGeneration ||
         _identity?.$1 != accountId) {
       return;
@@ -1837,9 +1926,17 @@ final class AppSessionRepository {
     // FEAT-TN-067 RC-WSISO-004: 401 hoặc PASSWORD_CHANGE_REQUIRED của session hiện hành vẫn thu hồi/chuyển limited kể cả từ W cũ.
     if (failure.kind == AppAuthFailureKind.sessionExpired ||
         failure.kind == AppAuthFailureKind.invalidCredentials) {
+      _pendingPasswordChangeSessionGeneration = null;
+      _terminalRevokedSessionGeneration = sessionGeneration;
+      if (_suspended) {
+        return;
+      }
       // Xóa ngay cache và chi tiết thiết bị đang giữ trước khi thu hồi phiên.
       _advanceContextAndPurgeDeviceState();
       await _expireCurrentSession(sessionGeneration);
+      return;
+    }
+    if (_suspended) {
       return;
     }
     if (failure.kind == AppAuthFailureKind.passwordChangeRequired) {
@@ -1847,29 +1944,62 @@ final class AppSessionRepository {
       await _requirePasswordChangeCurrentSession(sessionGeneration);
       return;
     }
-    if (!_isDeviceScopeCurrent(
-      accountId: accountId,
-      sessionGeneration: sessionGeneration,
-      workspaceId: workspaceId,
-      contextGeneration: contextGeneration,
-      requestId: requestId,
-    )) {
+    // Từ chối 403/404 cùng phiên/ngữ cảnh vẫn phải xóa cache cũ ngay cả khi người dùng vừa đóng màn chi tiết,
+    // nhưng giữ nguyên nếu đã có một lượt xác thực thành công mới hơn (`authorizedSequence > opSequence`).
+    if (contextGeneration == _contextGeneration) {
+      if (failure.kind == AppAuthFailureKind.permissionDenied) {
+        _recordWorkspaceDenial(
+          accountId: accountId,
+          workspaceId: workspaceId,
+          opSequence: opSequence,
+        );
+        _purgeWorkspaceDeviceCache(
+          accountId: accountId,
+          workspaceId: workspaceId,
+          maxAuthorizedSequence: opSequence,
+        );
+      } else if (failure.kind == AppAuthFailureKind.resourceNotFound) {
+        _recordDeviceDenial(
+          accountId: accountId,
+          workspaceId: workspaceId,
+          deviceId: deviceId,
+          opSequence: opSequence,
+        );
+        _purgeDeviceCacheEntry(
+          accountId: accountId,
+          workspaceId: workspaceId,
+          deviceId: deviceId,
+          maxAuthorizedSequence: opSequence,
+        );
+      }
+    }
+    final isShowingDeniedCachedSnapshot =
+        (failure.kind == AppAuthFailureKind.permissionDenied ||
+            failure.kind == AppAuthFailureKind.resourceNotFound) &&
+        contextGeneration == _contextGeneration &&
+        _deviceState.phase == DeviceDetailPhase.ready &&
+        _deviceState.isCachedSnapshot &&
+        _deviceState.contextGeneration == contextGeneration &&
+        _deviceState.workspaceId?.toLowerCase() == workspaceId.toLowerCase() &&
+        (failure.kind == AppAuthFailureKind.permissionDenied ||
+            _deviceState.deviceId?.toLowerCase() == deviceId.toLowerCase()) &&
+        !_hasCachedDeviceEntry(
+          accountId: accountId,
+          workspace: _state.selectedWorkspace,
+          deviceId: _deviceState.deviceId ?? deviceId,
+        );
+    if (!isShowingDeniedCachedSnapshot &&
+        !_isDeviceScopeCurrent(
+          accountId: accountId,
+          sessionGeneration: sessionGeneration,
+          workspaceId: workspaceId,
+          contextGeneration: contextGeneration,
+          requestId: requestId,
+        )) {
       return;
     }
-    // Từ chối 403/404 mới phải xóa cache đã cấp quyền trước đó để không rơi về dữ liệu cũ; lỗi mạng/503 giữ phạm vi offline.
-    if (failure.kind == AppAuthFailureKind.permissionDenied) {
-      _purgeWorkspaceDeviceCache(
-        accountId: accountId,
-        workspaceId: workspaceId,
-      );
-      _realtimeAttemptCounter++;
-      unawaited(_closeRealtimeHandle());
-    } else if (failure.kind == AppAuthFailureKind.resourceNotFound) {
-      _purgeDeviceCacheEntry(
-        accountId: accountId,
-        workspaceId: workspaceId,
-        deviceId: deviceId,
-      );
+    if (failure.kind == AppAuthFailureKind.permissionDenied ||
+        failure.kind == AppAuthFailureKind.resourceNotFound) {
       _realtimeAttemptCounter++;
       unawaited(_closeRealtimeHandle());
     }
@@ -1895,7 +2025,7 @@ final class AppSessionRepository {
     );
   }
 
-  /// Xử lý lỗi xin ticket realtime: 401/limited tác động session hiện hành, lỗi khác giữ snapshot xem đọc.
+  /// Xử lý lỗi xin ticket realtime: 401/limited tác động session hiện hành, 403/404 xóa cache cũ dù đã đóng màn.
   /// Input
   /// Param: failure — lỗi HTTP đã chuẩn hóa từ `POST /api/v1/realtime/tickets`.
   /// Param: accountId — UUID account lúc gọi.
@@ -1903,6 +2033,8 @@ final class AppSessionRepository {
   /// Param: workspaceId — UUID workspace đích.
   /// Param: contextGeneration — thế hệ ngữ cảnh lúc gọi.
   /// Param: attemptId — mã lượt kết nối realtime hiện tại.
+  /// Param: deviceId — UUID thiết bị gắn với lượt xin ticket.
+  /// Param: opSequence — thứ tự phát request ticket để giữ nguyên cache mới hơn nếu có.
   Future<void> _handleRealtimeTicketFailure({
     required AppAuthFailure failure,
     required String accountId,
@@ -1910,17 +2042,26 @@ final class AppSessionRepository {
     required String workspaceId,
     required int contextGeneration,
     required int attemptId,
+    required String deviceId,
+    required int opSequence,
   }) async {
     if (_disposed ||
-        _suspended ||
         sessionGeneration != _sessionGeneration ||
         _identity?.$1 != accountId) {
       return;
     }
     if (failure.kind == AppAuthFailureKind.sessionExpired ||
         failure.kind == AppAuthFailureKind.invalidCredentials) {
+      _pendingPasswordChangeSessionGeneration = null;
+      _terminalRevokedSessionGeneration = sessionGeneration;
+      if (_suspended) {
+        return;
+      }
       _advanceContextAndPurgeDeviceState();
       await _expireCurrentSession(sessionGeneration);
+      return;
+    }
+    if (_suspended) {
       return;
     }
     if (failure.kind == AppAuthFailureKind.passwordChangeRequired) {
@@ -1928,32 +2069,64 @@ final class AppSessionRepository {
       await _requirePasswordChangeCurrentSession(sessionGeneration);
       return;
     }
-    if (!_isRealtimeScopeCurrent(
-          accountId: accountId,
-          sessionGeneration: sessionGeneration,
-          workspaceId: workspaceId,
-          contextGeneration: contextGeneration,
-          attemptId: attemptId,
-        ) ||
-        _deviceState.detail == null) {
-      return;
-    }
-    // 403/404 từ bước cấp ticket realtime đồng nghĩa mất quyền/không còn tài nguyên -> xóa ngay detail & cache thay vì giữ snapshot.
-    if (failure.kind == AppAuthFailureKind.permissionDenied ||
-        failure.kind == AppAuthFailureKind.resourceNotFound) {
-      final deniedDeviceId = _deviceState.deviceId ?? _deviceState.detail!.id;
+    // 403/404 từ bước cấp ticket realtime đồng nghĩa mất quyền/không còn tài nguyên
+    // -> xóa cache cũ cùng phiên/ngữ cảnh ngay cả khi user vừa đóng màn, vẫn giữ cache mới hơn `opSequence`.
+    if (contextGeneration == _contextGeneration) {
       if (failure.kind == AppAuthFailureKind.permissionDenied) {
+        _recordWorkspaceDenial(
+          accountId: accountId,
+          workspaceId: workspaceId,
+          opSequence: opSequence,
+        );
         _purgeWorkspaceDeviceCache(
           accountId: accountId,
           workspaceId: workspaceId,
+          maxAuthorizedSequence: opSequence,
         );
-      } else {
+      } else if (failure.kind == AppAuthFailureKind.resourceNotFound) {
+        _recordDeviceDenial(
+          accountId: accountId,
+          workspaceId: workspaceId,
+          deviceId: deviceId,
+          opSequence: opSequence,
+        );
         _purgeDeviceCacheEntry(
           accountId: accountId,
           workspaceId: workspaceId,
-          deviceId: deniedDeviceId,
+          deviceId: deviceId,
+          maxAuthorizedSequence: opSequence,
         );
       }
+    }
+    final isShowingDeniedCachedSnapshot =
+        (failure.kind == AppAuthFailureKind.permissionDenied ||
+            failure.kind == AppAuthFailureKind.resourceNotFound) &&
+        contextGeneration == _contextGeneration &&
+        _deviceState.phase == DeviceDetailPhase.ready &&
+        _deviceState.isCachedSnapshot &&
+        _deviceState.contextGeneration == contextGeneration &&
+        _deviceState.workspaceId?.toLowerCase() == workspaceId.toLowerCase() &&
+        (failure.kind == AppAuthFailureKind.permissionDenied ||
+            _deviceState.deviceId?.toLowerCase() == deviceId.toLowerCase()) &&
+        !_hasCachedDeviceEntry(
+          accountId: accountId,
+          workspace: _state.selectedWorkspace,
+          deviceId: _deviceState.deviceId ?? deviceId,
+        );
+    final isCurrentScreen = _isRealtimeScopeCurrent(
+      accountId: accountId,
+      sessionGeneration: sessionGeneration,
+      workspaceId: workspaceId,
+      contextGeneration: contextGeneration,
+      attemptId: attemptId,
+    );
+    if ((!isCurrentScreen || _deviceState.detail == null) &&
+        !isShowingDeniedCachedSnapshot) {
+      return;
+    }
+    if (failure.kind == AppAuthFailureKind.permissionDenied ||
+        failure.kind == AppAuthFailureKind.resourceNotFound) {
+      final deniedDeviceId = _deviceState.deviceId ?? deviceId;
       _deviceRequestCounter++;
       _realtimeAttemptCounter++;
       unawaited(_closeRealtimeHandle());
@@ -2061,12 +2234,173 @@ final class AppSessionRepository {
         },
       );
 
+  /// Thực hiện refetch có gộp tối đa `_maxPresenceRefetchRounds` vòng trên subscription hiện tại khi có sự kiện presence.
+  /// Input
+  /// Param: accountId — UUID account hiện hành.
+  /// Param: sessionGeneration — thế hệ phiên hiện hành.
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: contextGeneration — thế hệ ngữ cảnh hiện hành.
+  /// Param: attemptId — mã kết nối WS hiện tại để chặn đóng/tái kết nối dư và lọc kết quả muộn.
+  /// Param: deviceId — UUID thiết bị cần đọc lại snapshot mới.
+  /// Param: token — bearer thuộc phiên hiện hành.
+  Future<void> _runCoalescedPresenceRefetch({
+    required String accountId,
+    required int sessionGeneration,
+    required String workspaceId,
+    required int contextGeneration,
+    required int attemptId,
+    required String deviceId,
+    required String token,
+  }) async {
+    final deviceApi = _deviceApi;
+    if (deviceApi == null) return;
+    _presenceRefetchInFlight = true;
+    _activePresenceRefetchAttemptId = attemptId;
+    var rounds = 0;
+    try {
+      while (rounds < _maxPresenceRefetchRounds) {
+        if (!_isRealtimeScopeCurrent(
+              accountId: accountId,
+              sessionGeneration: sessionGeneration,
+              workspaceId: workspaceId,
+              contextGeneration: contextGeneration,
+              attemptId: attemptId,
+            ) ||
+            _deviceState.deviceId?.toLowerCase() != deviceId.toLowerCase()) {
+          return;
+        }
+        final targetVersion = _presenceInvalidationVersion;
+        final activeScreenRequestId = _deviceRequestCounter;
+        rounds++;
+        final opSeq = ++_deviceOpSequence;
+        try {
+          final refreshed = await deviceApi.getDeviceDetail(
+            token,
+            workspaceId,
+            deviceId,
+          );
+          if (!_isRealtimeScopeCurrent(
+                accountId: accountId,
+                sessionGeneration: sessionGeneration,
+                workspaceId: workspaceId,
+                contextGeneration: contextGeneration,
+                attemptId: attemptId,
+              ) ||
+              _deviceState.deviceId?.toLowerCase() != deviceId.toLowerCase() ||
+              opSeq <=
+                  _latestDenialSequence(
+                    accountId: accountId,
+                    workspaceId: workspaceId,
+                    deviceId: deviceId,
+                  )) {
+            return;
+          }
+          final workspace = _state.selectedWorkspace!;
+          _putDeviceCacheEntry(
+            _deviceCacheKey(
+              accountId: accountId,
+              workspace: workspace,
+              deviceId: deviceId,
+            ),
+            refreshed,
+            authorizedSequence: opSeq,
+          );
+          final synced = _presenceInvalidationVersion == targetVersion;
+          if (!synced && rounds >= _maxPresenceRefetchRounds) {
+            _publishDeviceState(
+              _deviceState.copyWithRealtime(
+                realtimePhase: _deviceState.realtimePhase,
+                detail: refreshed,
+                isPresenceStale: true,
+              ),
+            );
+            return;
+          }
+          // IT-DETAIL-005 / FEAT-TN-010 §8.5: xuất bản snapshot mới kể cả khi config `revision` không đổi;
+          // chỉ đánh hết stale khi chưa có invalidation chen vào trong vòng fetch hiện tại.
+          _publishDeviceState(
+            _deviceState.copyWithRealtime(
+              realtimePhase: _deviceState.realtimePhase,
+              detail: refreshed,
+              isPresenceStale: !synced,
+            ),
+          );
+          if (synced) {
+            return;
+          }
+        } on AppAuthFailure catch (failure) {
+          if (failure.kind == AppAuthFailureKind.sessionExpired ||
+              failure.kind == AppAuthFailureKind.invalidCredentials ||
+              failure.kind == AppAuthFailureKind.passwordChangeRequired ||
+              failure.kind == AppAuthFailureKind.permissionDenied ||
+              failure.kind == AppAuthFailureKind.resourceNotFound) {
+            await _handleDeviceFailure(
+              failure: failure,
+              accountId: accountId,
+              sessionGeneration: sessionGeneration,
+              workspaceId: workspaceId,
+              contextGeneration: contextGeneration,
+              requestId: activeScreenRequestId,
+              deviceId: deviceId,
+              opSequence: opSeq,
+            );
+            return;
+          }
+          if (_isRealtimeScopeCurrent(
+                accountId: accountId,
+                sessionGeneration: sessionGeneration,
+                workspaceId: workspaceId,
+                contextGeneration: contextGeneration,
+                attemptId: attemptId,
+              ) &&
+              _deviceState.deviceId?.toLowerCase() == deviceId.toLowerCase()) {
+            _publishDeviceState(
+              _deviceState.copyWithRealtime(
+                realtimePhase: _deviceState.realtimePhase,
+                isPresenceStale: true,
+              ),
+            );
+          }
+          return;
+        } catch (_) {
+          if (_isRealtimeScopeCurrent(
+                accountId: accountId,
+                sessionGeneration: sessionGeneration,
+                workspaceId: workspaceId,
+                contextGeneration: contextGeneration,
+                attemptId: attemptId,
+              ) &&
+              _deviceState.deviceId?.toLowerCase() == deviceId.toLowerCase()) {
+            _publishDeviceState(
+              _deviceState.copyWithRealtime(
+                realtimePhase: _deviceState.realtimePhase,
+                isPresenceStale: true,
+              ),
+            );
+          }
+          return;
+        }
+      }
+    } finally {
+      if (_activePresenceRefetchAttemptId == attemptId) {
+        _presenceRefetchInFlight = false;
+        _activePresenceRefetchAttemptId = null;
+      }
+    }
+  }
+
   /// Tăng `contextGeneration`, đóng WS cũ và xóa sạch mọi cache/state thiết bị của workspace trước.
   void _advanceContextAndPurgeDeviceState() {
+    _cancelDeviceCacheExpiryTimer();
     _contextGeneration++;
     _deviceRequestCounter++;
     _realtimeAttemptCounter++;
+    _presenceInvalidationVersion = 0;
+    _presenceRefetchInFlight = false;
+    _activePresenceRefetchAttemptId = null;
     _deviceCache.clear();
+    _deniedWorkspaceMinSequence.clear();
+    _deniedDeviceMinSequence.clear();
     unawaited(_closeRealtimeHandle());
     _publishDeviceState(
       DeviceDetailState.idle(contextGeneration: _contextGeneration),
@@ -2139,6 +2473,15 @@ final class AppSessionRepository {
         isCachedSnapshot: true,
       ),
     );
+    _scheduleDeviceCacheExpiryForEntry(
+      entry: stillValid,
+      accountId: accountId,
+      sessionGeneration: _sessionGeneration,
+      workspaceId: workspace.id,
+      contextGeneration: contextGeneration,
+      deviceId: deviceId,
+      cacheKey: cacheKey,
+    );
     return true;
   }
 
@@ -2146,20 +2489,215 @@ final class AppSessionRepository {
   /// Input
   /// Param: nowUtc — thời điểm UTC hiện hành dùng đối chiếu hạn TTL.
   void _evictExpiredDeviceCache(DateTime nowUtc) {
+    final monotonicElapsedMs = _monotonicClock.elapsedMilliseconds;
     _deviceCache.removeWhere(
       /// Input
       /// Param: _ — khóa cache thiết bị.
       /// Param: entry — bản ghi cache cần kiểm hạn.
-      /// Output: true nếu bản ghi đã vượt quá `_deviceCacheTtl`.
-      (_, entry) => nowUtc.difference(entry.cachedAt) > _deviceCacheTtl,
+      /// Output: true nếu bản ghi đã vượt quá `_deviceCacheTtl` theo clock hoặc thời gian đơn điệu.
+      (_, entry) =>
+          nowUtc.isBefore(entry.cachedAt) ||
+          nowUtc.difference(entry.cachedAt) > _deviceCacheTtl ||
+          (monotonicElapsedMs - entry.cachedElapsedMs) >
+              _deviceCacheTtl.inMilliseconds,
     );
+  }
+
+  /// Hẹn giờ dọn giao diện `isCachedSnapshot` khi màn hình đang đứng yên vượt quá TTL 15 phút (`FEAT-TN-043`/`067`).
+  /// Input
+  /// Param: entry — bản ghi cache đang hiển thị ngoại tuyến.
+  /// Param: accountId — UUID tài khoản đang sở hữu.
+  /// Param: sessionGeneration — thế hệ phiên hiện hành.
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: contextGeneration — thế hệ ngữ cảnh hiện hành.
+  /// Param: deviceId — UUID thiết bị đang hiển thị.
+  /// Param: cacheKey — khóa cache cần đối chiếu lại khi timer chạy.
+  void _scheduleDeviceCacheExpiryForEntry({
+    required _CachedDeviceEntry entry,
+    required String accountId,
+    required int sessionGeneration,
+    required String workspaceId,
+    required int contextGeneration,
+    required String deviceId,
+    required String cacheKey,
+  }) {
+    _cancelDeviceCacheExpiryTimer();
+    if (_disposed || _suspended) return;
+    final nowUtc = _now().toUtc();
+    if (nowUtc.isBefore(entry.cachedAt)) {
+      _expireIdleCachedDisplay(
+        expectedEntry: entry,
+        accountId: accountId,
+        sessionGeneration: sessionGeneration,
+        workspaceId: workspaceId,
+        contextGeneration: contextGeneration,
+        deviceId: deviceId,
+        cacheKey: cacheKey,
+      );
+      return;
+    }
+    final wallElapsed = nowUtc.difference(entry.cachedAt);
+    final monoElapsed = Duration(
+      milliseconds: _monotonicClock.elapsedMilliseconds - entry.cachedElapsedMs,
+    );
+    final effectiveElapsed = wallElapsed > monoElapsed
+        ? wallElapsed
+        : monoElapsed;
+    final remaining =
+        (_deviceCacheTtl - effectiveElapsed) + const Duration(milliseconds: 1);
+    _deviceCacheExpiryTimer = _retryTimerFactory(
+      remaining.isNegative ? Duration.zero : remaining,
+
+      /// Kiểm hạn TTL 15 phút khi bộ đếm kết thúc và dọn detail ngoại tuyến nếu đã quá hạn.
+      () => _expireIdleCachedDisplay(
+        expectedEntry: entry,
+        accountId: accountId,
+        sessionGeneration: sessionGeneration,
+        workspaceId: workspaceId,
+        contextGeneration: contextGeneration,
+        deviceId: deviceId,
+        cacheKey: cacheKey,
+      ),
+    );
+  }
+
+  /// Hủy bộ đếm hết hạn cache chi tiết thiết bị đang chờ (idempotent).
+  void _cancelDeviceCacheExpiryTimer() {
+    _deviceCacheExpiryTimer?.cancel();
+    _deviceCacheExpiryTimer = null;
+  }
+
+  /// Xóa bản snapshot ngoại tuyến đang đứng yên trên màn hình ngay khi vượt ngưỡng TTL 15 phút.
+  /// Input
+  /// Param: expectedEntry — bản ghi cache cụ thể đã gắn deadline để không xóa nhầm bản ghi mới hơn.
+  /// Param: accountId — UUID tài khoản khi lập lịch.
+  /// Param: sessionGeneration — thế hệ phiên khi lập lịch.
+  /// Param: workspaceId — UUID workspace khi lập lịch.
+  /// Param: contextGeneration — thế hệ ngữ cảnh khi lập lịch.
+  /// Param: deviceId — UUID thiết bị đang hiển thị.
+  /// Param: cacheKey — khóa cache gắn với snapshot.
+  void _expireIdleCachedDisplay({
+    required _CachedDeviceEntry expectedEntry,
+    required String accountId,
+    required int sessionGeneration,
+    required String workspaceId,
+    required int contextGeneration,
+    required String deviceId,
+    required String cacheKey,
+  }) {
+    _deviceCacheExpiryTimer = null;
+    if (_disposed ||
+        _suspended ||
+        _sessionGeneration != sessionGeneration ||
+        _contextGeneration != contextGeneration ||
+        _identity?.$1 != accountId ||
+        _deviceState.phase != DeviceDetailPhase.ready ||
+        !_deviceState.isCachedSnapshot ||
+        _deviceState.workspaceId?.toLowerCase() != workspaceId.toLowerCase() ||
+        _deviceState.deviceId?.toLowerCase() != deviceId.toLowerCase()) {
+      return;
+    }
+    final currentEntry = _deviceCache[cacheKey];
+    if (currentEntry != null && !identical(currentEntry, expectedEntry)) {
+      return;
+    }
+    final nowUtc = _now().toUtc();
+    _evictExpiredDeviceCache(nowUtc);
+    final remainingEntry = _deviceCache[cacheKey];
+    if (remainingEntry != null) {
+      if (!identical(remainingEntry, expectedEntry)) {
+        return;
+      }
+      _scheduleDeviceCacheExpiryForEntry(
+        entry: remainingEntry,
+        accountId: accountId,
+        sessionGeneration: sessionGeneration,
+        workspaceId: workspaceId,
+        contextGeneration: contextGeneration,
+        deviceId: deviceId,
+        cacheKey: cacheKey,
+      );
+      return;
+    }
+    _realtimeAttemptCounter++;
+    unawaited(_closeRealtimeHandle());
+    _publishDeviceState(
+      DeviceDetailState(
+        contextGeneration: contextGeneration,
+        workspaceId: workspaceId,
+        deviceId: deviceId,
+        phase: DeviceDetailPhase.networkUnavailable,
+      ),
+    );
+  }
+
+  /// Ghi nhận mốc từ chối workspace (403) để vô hiệu hóa mọi phản hồi đọc cũ còn đang chờ.
+  /// Input
+  /// Param: accountId — UUID account hiện hành.
+  /// Param: workspaceId — UUID workspace bị từ chối.
+  /// Param: opSequence — thứ tự phát request nhận 403.
+  void _recordWorkspaceDenial({
+    required String accountId,
+    required String workspaceId,
+    required int opSequence,
+  }) {
+    final key = '${accountId.toLowerCase()}|${workspaceId.toLowerCase()}';
+    final previous = _deniedWorkspaceMinSequence[key];
+    if (previous == null || opSequence > previous) {
+      _deniedWorkspaceMinSequence[key] = opSequence;
+    }
+  }
+
+  /// Ghi nhận mốc từ chối thiết bị (404) để chặn đọc cũ đưa dữ liệu bị từ chối trở lại RAM.
+  /// Input
+  /// Param: accountId — UUID account hiện hành.
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: deviceId — UUID thiết bị bị từ chối.
+  /// Param: opSequence — thứ tự phát request nhận 404.
+  void _recordDeviceDenial({
+    required String accountId,
+    required String workspaceId,
+    required String deviceId,
+    required int opSequence,
+  }) {
+    final key =
+        '${accountId.toLowerCase()}|${workspaceId.toLowerCase()}|${deviceId.toLowerCase()}';
+    final previous = _deniedDeviceMinSequence[key];
+    if (previous == null || opSequence > previous) {
+      _deniedDeviceMinSequence[key] = opSequence;
+    }
+  }
+
+  /// Lấy mốc thứ tự request từ chối mới nhất cho phạm vi workspace/device (0 nếu chưa có).
+  /// Input
+  /// Param: accountId — UUID account hiện hành.
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: deviceId — UUID thiết bị cần kiểm tra.
+  /// Output: số thứ tự `opSequence` cao nhất đã bị 403/404 trong cùng ngữ cảnh.
+  int _latestDenialSequence({
+    required String accountId,
+    required String workspaceId,
+    required String deviceId,
+  }) {
+    final wsSeq =
+        _deniedWorkspaceMinSequence['${accountId.toLowerCase()}|${workspaceId.toLowerCase()}'] ??
+        0;
+    final devSeq =
+        _deniedDeviceMinSequence['${accountId.toLowerCase()}|${workspaceId.toLowerCase()}|${deviceId.toLowerCase()}'] ??
+        0;
+    return wsSeq > devSeq ? wsSeq : devSeq;
   }
 
   /// Lưu DTO vào cache theo chính sách dọn mục hết hạn và giới hạn tối đa `_maxDeviceCacheEntries` mục.
   /// Input
   /// Param: cacheKey — khóa cache gắn account, workspace, device và cặp authzVersion.
   /// Param: snapshot — snapshot chi tiết thiết bị vừa được máy chủ xác thực.
-  void _putDeviceCacheEntry(String cacheKey, DeviceDetailSnapshot snapshot) {
+  /// Param: authorizedSequence — thứ tự request đã được máy chủ cấp phép.
+  void _putDeviceCacheEntry(
+    String cacheKey,
+    DeviceDetailSnapshot snapshot, {
+    required int authorizedSequence,
+  }) {
     final nowUtc = _now().toUtc();
     _evictExpiredDeviceCache(nowUtc);
     _deviceCache.remove(cacheKey);
@@ -2170,6 +2708,29 @@ final class AppSessionRepository {
     _deviceCache[cacheKey] = _CachedDeviceEntry(
       snapshot: snapshot,
       cachedAt: nowUtc,
+      cachedElapsedMs: _monotonicClock.elapsedMilliseconds,
+      authorizedSequence: authorizedSequence,
+    );
+  }
+
+  /// Kiểm tra xem khóa cache của thiết bị hiện có còn tồn tại và còn hạn hay không.
+  /// Input
+  /// Param: accountId — UUID người dùng.
+  /// Param: workspace — workspace hiện hành (nullable khi chuyển ngữ cảnh).
+  /// Param: deviceId — UUID thiết bị cần kiểm.
+  /// Output: true khi trong cache còn bản ghi hợp lệ.
+  bool _hasCachedDeviceEntry({
+    required String accountId,
+    required WorkspaceAccessDetail? workspace,
+    required String deviceId,
+  }) {
+    if (workspace == null) return false;
+    return _deviceCache.containsKey(
+      _deviceCacheKey(
+        accountId: accountId,
+        workspace: workspace,
+        deviceId: deviceId,
+      ),
     );
   }
 
@@ -2177,17 +2738,22 @@ final class AppSessionRepository {
   /// Input
   /// Param: accountId — UUID người dùng.
   /// Param: workspaceId — UUID workspace bị từ chối quyền.
+  /// Param: maxAuthorizedSequence — nếu có, chỉ xóa các bản ghi có thứ tự `<= maxAuthorizedSequence`.
   void _purgeWorkspaceDeviceCache({
     required String accountId,
     required String workspaceId,
+    int? maxAuthorizedSequence,
   }) {
     final prefix = '${accountId.toLowerCase()}|${workspaceId.toLowerCase()}|';
     _deviceCache.removeWhere(
       /// Input
       /// Param: key — khóa cache gộp theo account/workspace/device/version.
-      /// Param: _ — giá trị cache tương ứng.
-      /// Output: true nếu thuộc account và workspace cần xóa.
-      (key, _) => key.startsWith(prefix),
+      /// Param: entry — giá trị cache tương ứng.
+      /// Output: true nếu thuộc account/workspace cần xóa và không mới hơn `maxAuthorizedSequence`.
+      (key, entry) =>
+          key.startsWith(prefix) &&
+          (maxAuthorizedSequence == null ||
+              entry.authorizedSequence <= maxAuthorizedSequence),
     );
   }
 
@@ -2196,19 +2762,24 @@ final class AppSessionRepository {
   /// Param: accountId — UUID người dùng.
   /// Param: workspaceId — UUID workspace chứa thiết bị.
   /// Param: deviceId — UUID thiết bị cần xóa khỏi cache.
+  /// Param: maxAuthorizedSequence — nếu có, chỉ xóa các bản ghi có thứ tự `<= maxAuthorizedSequence`.
   void _purgeDeviceCacheEntry({
     required String accountId,
     required String workspaceId,
     required String deviceId,
+    int? maxAuthorizedSequence,
   }) {
     final prefix =
         '${accountId.toLowerCase()}|${workspaceId.toLowerCase()}|${deviceId.toLowerCase()}|';
     _deviceCache.removeWhere(
       /// Input
       /// Param: key — khóa cache gộp theo account/workspace/device/version.
-      /// Param: _ — giá trị cache tương ứng.
-      /// Output: true nếu khớp đúng thiết bị cần xóa.
-      (key, _) => key.startsWith(prefix),
+      /// Param: entry — giá trị cache tương ứng.
+      /// Output: true nếu khớp đúng thiết bị cần xóa và không mới hơn `maxAuthorizedSequence`.
+      (key, entry) =>
+          key.startsWith(prefix) &&
+          (maxAuthorizedSequence == null ||
+              entry.authorizedSequence <= maxAuthorizedSequence),
     );
   }
 
@@ -2286,6 +2857,9 @@ final class AppSessionRepository {
   /// Param: next — snapshot bất biến mới của chi tiết thiết bị.
   void _publishDeviceState(DeviceDetailState next) {
     if (_disposed) return;
+    if (!(next.phase == DeviceDetailPhase.ready && next.isCachedSnapshot)) {
+      _cancelDeviceCacheExpiryTimer();
+    }
     _deviceState = next;
     _deviceEvents.add(_deviceState);
   }
@@ -2337,10 +2911,19 @@ final class _CachedDeviceEntry {
   /// Input
   /// Param: snapshot — DTO thiết bị đã xác thực từ máy chủ.
   /// Param: cachedAt — mốc UTC khi lưu vào RAM.
-  const _CachedDeviceEntry({required this.snapshot, required this.cachedAt});
+  /// Param: cachedElapsedMs — mốc thời gian đơn điệu trong tiến trình lúc lưu cache.
+  /// Param: authorizedSequence — thứ tự request đã được máy chủ cấp phép cho bản ghi này.
+  const _CachedDeviceEntry({
+    required this.snapshot,
+    required this.cachedAt,
+    required this.cachedElapsedMs,
+    required this.authorizedSequence,
+  });
 
   final DeviceDetailSnapshot snapshot;
   final DateTime cachedAt;
+  final int cachedElapsedMs;
+  final int authorizedSequence;
 }
 
 /// Dùng timer của Dart cho retry production; repository có thể thay clock scheduler trong test.

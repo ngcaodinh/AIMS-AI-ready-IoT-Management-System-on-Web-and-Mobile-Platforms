@@ -28,6 +28,7 @@ final class DeviceDetailState {
   /// Param: lastPresenceRevision — revision presence mới nhất quan sát được qua WS (nếu có).
   /// Param: lastRealtimeEventAt — thời điểm nhận khung sự kiện hợp lệ gần nhất.
   /// Param: isCachedSnapshot — true khi snapshot đang hiển thị là bản lưu tạm ngoại tuyến chưa kiểm chứng lại quyền từ máy chủ.
+  /// Param: isPresenceStale — true khi đồng bộ lại sau sự kiện presence thất bại hoặc quá giới hạn vòng refetch.
   const DeviceDetailState({
     required this.contextGeneration,
     required this.phase,
@@ -38,6 +39,7 @@ final class DeviceDetailState {
     this.lastPresenceRevision,
     this.lastRealtimeEventAt,
     this.isCachedSnapshot = false,
+    this.isPresenceStale = false,
   });
 
   /// Tạo trạng thái rỗng an toàn sau khi xóa/đổi workspace hoặc đăng xuất.
@@ -51,7 +53,8 @@ final class DeviceDetailState {
       realtimePhase = RealtimeConnectionPhase.disconnected,
       lastPresenceRevision = null,
       lastRealtimeEventAt = null,
-      isCachedSnapshot = false;
+      isCachedSnapshot = false,
+      isPresenceStale = false;
 
   final int contextGeneration;
   final String? workspaceId;
@@ -62,6 +65,7 @@ final class DeviceDetailState {
   final int? lastPresenceRevision;
   final DateTime? lastRealtimeEventAt;
   final bool isCachedSnapshot;
+  final bool isPresenceStale;
 
   /// Output: tiêu đề lỗi thống nhất, không phân biệt thiết bị thiếu, khác workspace hay khác owner.
   String? get errorTitle => switch (phase) {
@@ -93,27 +97,32 @@ final class DeviceDetailState {
     _ => null,
   };
 
-  /// Tạo bản sao cập nhật chỉ trạng thái realtime mà vẫn giữ nguyên snapshot thiết bị đã xác thực.
+  /// Tạo bản sao cập nhật trạng thái realtime và có thể thay snapshot mới từ máy chủ sau invalidation.
   /// Input
   /// Param: realtimePhase — trạng thái kết nối WS mới trong cùng `contextGeneration`.
+  /// Param: detail — snapshot chi tiết thiết bị vừa refetch (nếu có).
   /// Param: lastPresenceRevision — revision presence cập nhật nếu cao hơn bản hiện tại.
   /// Param: lastRealtimeEventAt — mốc thời gian nhận event hợp lệ mới nhất.
   /// Param: isCachedSnapshot — cập nhật cờ hiển thị bản lưu tạm ngoại tuyến nếu cần.
+  /// Param: isPresenceStale — cập nhật trạng thái stale khi refetch invalidation thất bại hoặc quá ngưỡng.
   /// Output: `DeviceDetailState` mới bất biến.
   DeviceDetailState copyWithRealtime({
     required RealtimeConnectionPhase realtimePhase,
+    DeviceDetailSnapshot? detail,
     int? lastPresenceRevision,
     DateTime? lastRealtimeEventAt,
     bool? isCachedSnapshot,
+    bool? isPresenceStale,
   }) => DeviceDetailState(
     contextGeneration: contextGeneration,
     workspaceId: workspaceId,
     deviceId: deviceId,
     phase: phase,
-    detail: detail,
+    detail: detail ?? this.detail,
     realtimePhase: realtimePhase,
     lastPresenceRevision: lastPresenceRevision ?? this.lastPresenceRevision,
     lastRealtimeEventAt: lastRealtimeEventAt ?? this.lastRealtimeEventAt,
     isCachedSnapshot: isCachedSnapshot ?? this.isCachedSnapshot,
+    isPresenceStale: isPresenceStale ?? this.isPresenceStale,
   );
 }

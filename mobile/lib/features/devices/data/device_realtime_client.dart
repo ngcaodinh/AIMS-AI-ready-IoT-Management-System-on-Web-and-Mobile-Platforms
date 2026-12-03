@@ -290,8 +290,9 @@ final class WebSocketDeviceRealtimeClient implements AppDeviceRealtimeClient {
   /// Xây dựng URI `wss://.../api/v1/realtime` sạch, không query hoặc fragment để không lộ ticket.
   /// Input
   /// Param: baseUri — HTTPS origin đã xác thực ở startup.
-  /// Output: URI WebSocket thuần path `/api/v1/realtime`.
+  /// Output: URI WebSocket thuần path `/api/v1/realtime` kèm effective port (mặc định 443 nếu bỏ trống).
   static Uri _buildWsUri(Uri baseUri) {
+    final effectivePort = baseUri.hasPort ? baseUri.port : 443;
     if (baseUri.scheme != 'https' ||
         !baseUri.hasAuthority ||
         baseUri.host.isEmpty ||
@@ -299,12 +300,14 @@ final class WebSocketDeviceRealtimeClient implements AppDeviceRealtimeClient {
         baseUri.hasQuery ||
         baseUri.hasFragment ||
         (baseUri.path.isNotEmpty && baseUri.path != '/') ||
-        baseUri.port < 1 ||
-        baseUri.port > 65535) {
+        effectivePort < 1 ||
+        effectivePort > 65535) {
       throw ArgumentError('INVALID_AUTH_API_ORIGIN');
     }
+    // Đặt port tường minh vào URI wss vì Uri Dart trả port=0 cho scheme wss khi không ghi port.
     return baseUri.replace(
       scheme: 'wss',
+      port: effectivePort,
       path: '/api/v1/realtime',
       query: null,
       fragment: null,
@@ -380,9 +383,15 @@ final class _ManagedWebSocketHandle implements AppRealtimeHandle {
       client.connectionTimeout = handshakeTimeout;
       _client = client;
 
+      // Bọc HttpClient để tắt redirect trong quá trình nâng cấp WebSocket, giữ ticket tại origin gốc.
+      final guardedClient = _NoRedirectHttpClient(
+        inner: client,
+        expectedWsUri: wsUri,
+      );
+
       final socket = await WebSocket.connect(
         wsUri.toString(),
-        customClient: client,
+        customClient: guardedClient,
       ).timeout(handshakeTimeout);
       if (_closed) {
         await socket.close();
@@ -505,6 +514,209 @@ final class _ManagedWebSocketHandle implements AppRealtimeHandle {
       await _controller.close();
     }
   }
+}
+
+/// Wrapper quanh `HttpClient` để khóa nâng cấp WebSocket tại origin gốc và cấm mọi HTTP redirect.
+final class _NoRedirectHttpClient implements HttpClient {
+  /// Tạo lớp bảo vệ `HttpClient` cho quá trình nâng cấp WebSocket realtime.
+  /// Input
+  /// Param: inner — `HttpClient` nền do factory cung cấp.
+  /// Param: expectedWsUri — URI `wss://.../api/v1/realtime` gốc đã xác thực.
+  _NoRedirectHttpClient({required HttpClient inner, required Uri expectedWsUri})
+    : _inner = inner,
+      _expectedWsUri = expectedWsUri;
+
+  final HttpClient _inner;
+  final Uri _expectedWsUri;
+
+  /// Trả về effective port của URI `https`/`wss` (443 khi bỏ trống port, giữ nguyên `:0` nếu tường minh).
+  /// Input
+  /// Param: uri — URI cần lấy cổng hiệu lực.
+  /// Output: số cổng nguyên dương hoặc `0` nếu truyền `:0` tường minh.
+  int _effectivePort(Uri uri) =>
+      !uri.hasPort && (uri.scheme == 'https' || uri.scheme == 'wss')
+      ? 443
+      : uri.port;
+
+  /// Kiểm tra URI mở kết nối vẫn đúng origin/path `wss`/`https` ban đầu.
+  /// Input
+  /// Param: uri — URI `HttpClient` chuẩn bị gọi.
+  /// Errors: StateError nếu phát hiện đổi origin, cổng, query, userInfo hoặc path bất thường.
+  void _assertSameOriginUri(Uri uri) {
+    final schemeValid =
+        (uri.scheme == 'https' && _expectedWsUri.scheme == 'wss') ||
+        uri.scheme == _expectedWsUri.scheme;
+    if (!schemeValid ||
+        uri.host != _expectedWsUri.host ||
+        _effectivePort(uri) != _effectivePort(_expectedWsUri) ||
+        uri.path != _expectedWsUri.path ||
+        uri.userInfo.isNotEmpty ||
+        uri.query.isNotEmpty ||
+        uri.fragment.isNotEmpty) {
+      throw StateError('REDIRECT_OR_CROSS_ORIGIN_REJECTED');
+    }
+  }
+
+  /// Cưỡng bức tắt redirect trên request nâng cấp WebSocket trước khi gửi header.
+  /// Input
+  /// Param: request — `HttpClientRequest` vừa tạo từ client nền.
+  /// Output: chính `request` đã đặt `followRedirects = false` và `maxRedirects = 0`.
+  HttpClientRequest _hardenRequest(HttpClientRequest request) {
+    request.followRedirects = false;
+    request.maxRedirects = 0;
+    return request;
+  }
+
+  @override
+  bool get autoUncompress => _inner.autoUncompress;
+
+  @override
+  set autoUncompress(bool value) => _inner.autoUncompress = value;
+
+  @override
+  Duration? get connectionTimeout => _inner.connectionTimeout;
+
+  @override
+  set connectionTimeout(Duration? value) => _inner.connectionTimeout = value;
+
+  @override
+  Duration get idleTimeout => _inner.idleTimeout;
+
+  @override
+  set idleTimeout(Duration value) => _inner.idleTimeout = value;
+
+  @override
+  int? get maxConnectionsPerHost => _inner.maxConnectionsPerHost;
+
+  @override
+  set maxConnectionsPerHost(int? value) => _inner.maxConnectionsPerHost = value;
+
+  @override
+  String? get userAgent => _inner.userAgent;
+
+  @override
+  set userAgent(String? value) => _inner.userAgent = value;
+
+  @override
+  set authenticate(
+    Future<bool> Function(Uri url, String scheme, String? realm)? f,
+  ) => _inner.authenticate = f;
+
+  @override
+  set authenticateProxy(
+    Future<bool> Function(String host, int port, String scheme, String? realm)?
+    f,
+  ) => _inner.authenticateProxy = f;
+
+  @override
+  set badCertificateCallback(
+    bool Function(X509Certificate cert, String host, int port)? callback,
+  ) => _inner.badCertificateCallback = callback;
+
+  @override
+  set connectionFactory(
+    Future<ConnectionTask<Socket>> Function(
+      Uri url,
+      String? proxyHost,
+      int? proxyPort,
+    )?
+    f,
+  ) => _inner.connectionFactory = f;
+
+  @override
+  set findProxy(String Function(Uri url)? f) => _inner.findProxy = f;
+
+  @override
+  set keyLog(void Function(String line)? callback) => _inner.keyLog = callback;
+
+  @override
+  void addCredentials(
+    Uri url,
+    String realm,
+    HttpClientCredentials credentials,
+  ) => _inner.addCredentials(url, realm, credentials);
+
+  @override
+  void addProxyCredentials(
+    String host,
+    int port,
+    String realm,
+    HttpClientCredentials credentials,
+  ) => _inner.addProxyCredentials(host, port, realm, credentials);
+
+  @override
+  void close({bool force = false}) => _inner.close(force: force);
+
+  @override
+  Future<HttpClientRequest> open(
+    String method,
+    String host,
+    int port,
+    String path,
+  ) {
+    if (method.toUpperCase() != 'GET') {
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+    }
+    final candidate = Uri(scheme: 'https', host: host, port: port, path: path);
+    _assertSameOriginUri(candidate);
+    return _inner.open(method, host, port, path).then(_hardenRequest);
+  }
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) {
+    if (method.toUpperCase() != 'GET') {
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+    }
+    _assertSameOriginUri(url);
+    return _inner.openUrl(method, url).then(_hardenRequest);
+  }
+
+  @override
+  Future<HttpClientRequest> get(String host, int port, String path) =>
+      open('GET', host, port, path);
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => openUrl('GET', url);
+
+  @override
+  Future<HttpClientRequest> post(String host, int port, String path) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> put(String host, int port, String path) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> putUrl(Uri url) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> delete(String host, int port, String path) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> deleteUrl(Uri url) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> patch(String host, int port, String path) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> patchUrl(Uri url) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> head(String host, int port, String path) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
+
+  @override
+  Future<HttpClientRequest> headUrl(Uri url) =>
+      throw UnsupportedError('ONLY_GET_WEBSOCKET_UPGRADE_ALLOWED');
 }
 
 final _ticketHexPattern = RegExp(r'^[0-9a-f]{64}$');

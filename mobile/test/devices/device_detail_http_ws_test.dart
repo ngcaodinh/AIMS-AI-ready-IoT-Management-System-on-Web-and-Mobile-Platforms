@@ -352,6 +352,220 @@ void main() {
       expect(_LoopbackHttpOverrides(), isNotNull);
     },
   );
+
+  test('PR29-002: WebSocketDeviceRealtimeClient tu choi HTTP redirect khi upgrade, giu ticket o origin goc', () async {
+    final originServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final targetServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(originServer.close);
+    addTearDown(targetServer.close);
+
+    var originHits = 0;
+    var targetHits = 0;
+
+    originServer.listen(
+      /// Tra HTTP 302 sang origin thu hai de kiem tra client khong duoc di theo Location.
+      /// Input
+      /// Param: request — request upgrade WebSocket gui toi origin goc.
+      (request) async {
+        originHits++;
+        request.response.statusCode = HttpStatus.found;
+        request.response.headers.set(
+          HttpHeaders.locationHeader,
+          'https://127.0.0.1:${targetServer.port}/api/v1/realtime',
+        );
+        await request.response.close();
+      },
+    );
+
+    targetServer.listen(
+      /// Neu client sai quy tac redirect thi origin thu hai se nhan request va test fail ngay.
+      /// Input
+      /// Param: request — request le ra khong bao gio duoc toi server thu hai.
+      (request) async {
+        targetHits++;
+        request.response.statusCode = HttpStatus.forbidden;
+        await request.response.close();
+      },
+    );
+
+    final wsClient = WebSocketDeviceRealtimeClient(
+      Uri.parse('https://127.0.0.1:${originServer.port}'),
+      createClient: () => _PlainLoopbackClient(originServer.port),
+    );
+    final handle = wsClient.connect(
+      ticket: _ticketHex,
+      workspaceId: _workspaceId,
+      contextGeneration: 11,
+    );
+    final event = await handle.events.first;
+    expect(
+      event,
+      isA<AppRealtimeClosedEvent>().having(
+        /// Tu choi redirect khi upgrade phai dong ket noi o trang thai failed.
+        (e) => e.failed,
+        'failed',
+        isTrue,
+      ),
+    );
+    expect(originHits, 1);
+    expect(targetHits, 0);
+  });
+
+  test('omitted HTTPS port uses effective 443 while explicit port is preserved without network', () async {
+    final cases = <({String origin, int expectedPort})>[
+      (origin: 'https://api.example.com', expectedPort: 443),
+      (origin: 'https://api.example.com/', expectedPort: 443),
+      (origin: 'https://api.example.com:443', expectedPort: 443),
+      (origin: 'https://api.example.com:8443', expectedPort: 8443),
+    ];
+
+    for (final testCase in cases) {
+      final capture = _CaptureUpgradeHttpClient();
+      final client = WebSocketDeviceRealtimeClient(
+        Uri.parse(testCase.origin),
+        createClient: () => capture,
+      );
+      final handle = client.connect(
+        ticket: _ticketHex,
+        workspaceId: _workspaceId,
+        contextGeneration: 15,
+      );
+      final event = await handle.events.first;
+      expect(
+        event,
+        isA<AppRealtimeClosedEvent>().having(
+          /// Request capture không mở mạng thật nên handle phải đóng ở trạng thái failed.
+          (e) => e.failed,
+          'failed',
+          isTrue,
+        ),
+      );
+      expect(capture.capturedCalls, hasLength(1));
+      final call = capture.capturedCalls.single;
+      expect(call.method, 'GET');
+      expect(call.url.scheme, 'https');
+      expect(call.url.host, 'api.example.com');
+      expect(call.url.port, testCase.expectedPort);
+      expect(call.url.port, isPositive);
+      expect(call.url.path, '/api/v1/realtime');
+      expect(call.url.query, isEmpty);
+      expect(call.request.followRedirects, isFalse);
+      expect(call.request.maxRedirects, 0);
+    }
+
+    for (final badOrigin in [
+      'http://api.example.com',
+      'https://api.example.com:0',
+      'https://api.example.com/sub',
+      'https://api.example.com?q=1',
+      'https://user@api.example.com',
+    ]) {
+      expect(
+        () => WebSocketDeviceRealtimeClient(Uri.parse(badOrigin)),
+        throwsArgumentError,
+      );
+    }
+  });
+
+  test('WebSocketDeviceRealtimeClient completes positive and negative handshakes via guarded upgrade client', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    final capturedPaths = <String>[];
+    final receivedTickets = <String>[];
+    var rejectTicket = false;
+    final activeSockets = <WebSocket>[];
+
+    server.listen(
+      /// Xử lý upgrade WS qua loopback cho cả nhánh `AUTHENTICATED` lẫn từ chối `1008`.
+      /// Input
+      /// Param: request — request upgrade từ `WebSocketDeviceRealtimeClient`.
+      (request) async {
+        capturedPaths.add(request.uri.toString());
+        final ws = await WebSocketTransformer.upgrade(request);
+        activeSockets.add(ws);
+        ws.listen(
+          /// Kiểm tra ticket frame đầu tiên và phản hồi đúng kịch bản positive/negative.
+          /// Input
+          /// Param: message — dữ liệu frame đầu tiên từ client.
+          (message) {
+            receivedTickets.add(message.toString());
+            if (rejectTicket) {
+              unawaited(ws.close(1008, 'AUTH_INVALID'));
+              return;
+            }
+            ws.add('AUTHENTICATED');
+            ws.add(
+              jsonEncode({
+                'eventId': '00000000-0000-4000-8000-000000000401',
+                'type': 'device.presence.changed',
+                'workspaceId': _workspaceId,
+                'resourceId': _deviceId,
+                'revision': 42,
+                'occurredAt': '2026-11-27T05:15:00Z',
+                'data': {
+                  'transitionId': '00000000-0000-4000-8000-000000000402',
+                  'from': 'OFFLINE',
+                  'to': 'ONLINE',
+                  'reason': 'NORMAL',
+                  'lastSeen': '2026-11-27T05:15:00Z',
+                  'maintenanceJobId': null,
+                },
+              }),
+            );
+          },
+        );
+      },
+    );
+
+    final client = WebSocketDeviceRealtimeClient(
+      Uri.parse('https://127.0.0.1:${server.port}'),
+      createClient: () => _PlainLoopbackClient(server.port),
+    );
+
+    // Nhánh positive: AUTHENTICATED + frame presence hợp lệ qua adapter thật.
+    final handle = client.connect(
+      ticket: _ticketHex,
+      workspaceId: _workspaceId,
+      contextGeneration: 21,
+    );
+    final events = await handle.events.take(2).toList();
+    expect(events[0], isA<AppRealtimeAuthenticatedEvent>());
+    expect(
+      events[1],
+      isA<AppRealtimeFrameEvent>().having(
+        /// Kiểm tra frame presence parse đúng workspace và revision.
+        (e) => e.frame.revision,
+        'revision',
+        42,
+      ),
+    );
+    expect(capturedPaths.single, '/api/v1/realtime');
+    expect(receivedTickets.single, _ticketHex);
+    await handle.close();
+
+    // Nhánh negative: server đóng 1008 trước AUTHENTICATED -> đóng ở trạng thái failed.
+    rejectTicket = true;
+    final rejectedHandle = client.connect(
+      ticket: _ticketHex,
+      workspaceId: _workspaceId,
+      contextGeneration: 22,
+    );
+    final closedEvent = await rejectedHandle.events.first;
+    expect(
+      closedEvent,
+      isA<AppRealtimeClosedEvent>().having(
+        /// Đóng kết nối trước `AUTHENTICATED` phải đặt `failed == true`.
+        (e) => e.failed,
+        'failed',
+        isTrue,
+      ),
+    );
+
+    for (final ws in activeSockets) {
+      await ws.close();
+    }
+  });
 }
 
 /// Client HTTP chỉ dùng trong test để chuyển hướng `https://127.0.0.1` sang server loopback HTTP nội bộ.
@@ -387,6 +601,76 @@ final class _PlainLoopbackClient implements HttpClient {
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       Function.apply(_inner.noSuchMethod, [invocation]);
+}
+
+/// `HttpClient` giả không mở socket mạng, chỉ ghi lại method/URI và state chống redirect khi nâng cấp WS.
+final class _CaptureUpgradeHttpClient implements HttpClient {
+  final capturedCalls =
+      <({String method, Uri url, _CaptureUpgradeRequest request})>[];
+  String Function(Uri url)? _findProxy;
+  Duration? _connectionTimeout;
+
+  @override
+  set findProxy(String Function(Uri url)? f) => _findProxy = f;
+
+  @override
+  Duration? get connectionTimeout => _connectionTimeout;
+
+  @override
+  set connectionTimeout(Duration? value) => _connectionTimeout = value;
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async {
+    // Khẳng định proxy luôn tắt trước khi adapter mở upgrade request.
+    assert(_findProxy == null);
+    final req = _CaptureUpgradeRequest(url);
+    capturedCalls.add((method: method, url: url, request: req));
+    return req;
+  }
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+/// Request giả dùng trong test capture để kiểm tra `followRedirects`/`maxRedirects` mà không chạm socket thật.
+final class _CaptureUpgradeRequest implements HttpClientRequest {
+  _CaptureUpgradeRequest(this.uri);
+
+  @override
+  final Uri uri;
+
+  @override
+  bool followRedirects = true;
+
+  @override
+  int maxRedirects = 5;
+
+  final _headers = _CaptureHttpHeaders();
+
+  @override
+  HttpHeaders get headers => _headers;
+
+  @override
+  Future<HttpClientResponse> close() =>
+      Future.error(const SocketException('CAPTURE_ONLY_NO_NETWORK'));
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+/// Bộ header giả tối thiểu phục vụ `WebSocket.connect` gắn handshake header trong test không mở mạng.
+final class _CaptureHttpHeaders implements HttpHeaders {
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+
+  @override
+  void add(String name, Object value, {bool preserveHeaderCase = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
 }
 
 /// Client WebSocket test nối tới `ws://127.0.0.1:$port/api/v1/realtime` nhưng giữ nguyên logic first-frame của production.

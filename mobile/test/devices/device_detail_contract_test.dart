@@ -252,4 +252,80 @@ void main() {
       );
     },
   );
+
+  test('PR29-004: kiem tra do dai name, model va stream unit theo Unicode code point (runes)', () {
+    // Ky tu ngoai BMP (U+1F600): 1 code point nhung chiem 2 UTF-16 code unit trong String.length.
+    final hundredEmoji = List.filled(100, '😀').join();
+    final hundredOneEmoji = List.filled(101, '😀').join();
+    final thirtyTwoEmoji = List.filled(32, '😀').join();
+    final thirtyThreeEmoji = List.filled(33, '😀').join();
+    final sixtyFourEmoji = List.filled(64, '😀').join();
+    final sixtyFiveEmoji = List.filled(65, '😀').join();
+
+    expect(hundredEmoji.runes.length, 100);
+    expect(hundredEmoji.length, 200);
+    expect(thirtyTwoEmoji.runes.length, 32);
+    expect(thirtyTwoEmoji.length, 64);
+
+    final validBoundary = DeviceDetailSnapshot.fromJson(
+      sampleDetailPayload({
+        'name': hundredEmoji,
+        'model': sixtyFourEmoji,
+        'templateSnapshot': {
+          'id': '00000000-0000-4000-8000-000000000003',
+          'schemaVersion': 1,
+          'model': sixtyFourEmoji,
+          'streams': [
+            {
+              'key': 'temperature',
+              'type': 'NUMBER',
+              'channelKind': 'TELEMETRY',
+              'direction': 'READ',
+              'unit': thirtyTwoEmoji,
+              'min': -20,
+              'max': 100,
+            },
+          ],
+          'commands': <Object?>[],
+        },
+      }),
+    );
+    expect(validBoundary.name, hundredEmoji);
+    expect(validBoundary.templateSnapshot.streams.single.unit, thirtyTwoEmoji);
+
+    expect(
+      () => DeviceDetailSnapshot.fromJson(
+        sampleDetailPayload({'name': hundredOneEmoji}),
+      ),
+      throwsA(isA<FormatException>()),
+    );
+    expect(
+      () => DeviceDetailSnapshot.fromJson(
+        sampleDetailPayload({'model': sixtyFiveEmoji}),
+      ),
+      throwsA(isA<FormatException>()),
+    );
+    expect(
+      () => DeviceDetailSnapshot.fromJson(
+        sampleDetailPayload({
+          'templateSnapshot': {
+            'id': '00000000-0000-4000-8000-000000000003',
+            'schemaVersion': 1,
+            'model': 'SYNTHETIC-ROOM',
+            'streams': [
+              {
+                'key': 'temperature',
+                'type': 'NUMBER',
+                'channelKind': 'TELEMETRY',
+                'direction': 'READ',
+                'unit': thirtyThreeEmoji,
+              },
+            ],
+            'commands': <Object?>[],
+          },
+        }),
+      ),
+      throwsA(isA<FormatException>()),
+    );
+  });
 }

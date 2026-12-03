@@ -276,7 +276,9 @@ final class PinnedTemplateStream {
     );
     final direction = TemplateStreamDirection.fromWire(value['direction']);
     final unit = value['unit'];
-    if (unit != null && (unit is! String || unit.isEmpty || unit.length > 32)) {
+    // Đếm theo Unicode code point (runes) thay vì UTF-16 code unit để khớp ràng buộc schema 1..32 ký tự.
+    if (unit != null &&
+        (unit is! String || unit.isEmpty || unit.runes.length > 32)) {
       throw const FormatException('PROTOCOL_ERROR');
     }
     final minVal = value['min'];
@@ -370,7 +372,7 @@ final class PinnedTemplateSnapshot {
         schemaVersion != 1 ||
         model is! String ||
         model.trim().isEmpty ||
-        model.length > 64 ||
+        model.runes.length > 64 ||
         rawStreams is! List ||
         rawStreams.isEmpty ||
         rawStreams.length > 64 ||
@@ -515,10 +517,11 @@ final class DeviceDetailSnapshot {
         !_isValidSerial(serial) ||
         name is! String ||
         name.trim().isEmpty ||
-        name.length > 100 ||
+        // Đếm theo Unicode code point (runes) cho các ký tự bổ sung ngoài BMP để khớp contract 1..100 / 1..64.
+        name.runes.length > 100 ||
         model is! String ||
         model.trim().isEmpty ||
-        model.length > 64 ||
+        model.runes.length > 64 ||
         (room != null && room is! String) ||
         rawTags is! List ||
         (firmwareVersion != null && firmwareVersion is! String) ||

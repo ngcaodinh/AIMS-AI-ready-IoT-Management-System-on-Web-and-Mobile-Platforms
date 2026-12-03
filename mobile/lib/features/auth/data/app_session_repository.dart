@@ -493,9 +493,12 @@ final class AppSessionRepository {
     if (_disposed ||
         _suspended ||
         _quarantined ||
+        _logoutPending ||
+        _passwordPending ||
         token == null ||
         identity == null ||
         workspace == null ||
+        !workspace.isOperational ||
         detail == null ||
         _deviceState.phase != DeviceDetailPhase.ready ||
         _deviceState.contextGeneration != _contextGeneration) {
@@ -599,6 +602,7 @@ final class AppSessionRepository {
       case AppAuthFailureKind.sessionExpired:
         await _clearQuarantine(generation);
       case AppAuthFailureKind.passwordChangeRequired:
+        _advanceContextAndPurgeDeviceState();
         _publish(generation, AppSessionPhase.limited);
       case AppAuthFailureKind.permissionDenied ||
           AppAuthFailureKind.resourceNotFound ||
@@ -985,6 +989,9 @@ final class AppSessionRepository {
     _quarantined = true;
     _logoutRetryTimer?.cancel();
     _logoutRetryTimer = null;
+    // Thu hồi ngay sessionGeneration và đóng WS/cache trước khi ghi outbox bền vững để tránh stall hoặc lỗi write làm hở socket.
+    _sessionGeneration++;
+    _advanceContextAndPurgeDeviceState();
     try {
       await _store.writeLogoutIntent(intent);
     } catch (_) {
@@ -996,8 +1003,6 @@ final class AppSessionRepository {
     _identity = null;
     _sessionExpiresAt = null;
     _passwordPending = false;
-    _sessionGeneration++;
-    _advanceContextAndPurgeDeviceState();
     if (!await _deleteKey()) {
       _publish(generation, AppSessionPhase.storageFailure);
       return;
@@ -1510,10 +1515,13 @@ final class AppSessionRepository {
     // FEAT-TN-067 RC-WSISO-004: 401 hoặc PASSWORD_CHANGE_REQUIRED của session hiện hành vẫn thu hồi/chuyển limited kể cả từ W cũ.
     if (failure.kind == AppAuthFailureKind.sessionExpired ||
         failure.kind == AppAuthFailureKind.invalidCredentials) {
+      // Xóa ngay cache và chi tiết thiết bị đang giữ trước khi thu hồi phiên.
+      _advanceContextAndPurgeDeviceState();
       await _expireCurrentSession(sessionGeneration);
       return;
     }
     if (failure.kind == AppAuthFailureKind.passwordChangeRequired) {
+      _advanceContextAndPurgeDeviceState();
       await _requirePasswordChangeCurrentSession(sessionGeneration);
       return;
     }
@@ -1525,6 +1533,23 @@ final class AppSessionRepository {
       requestId: requestId,
     )) {
       return;
+    }
+    // Từ chối 403/404 mới phải xóa cache đã cấp quyền trước đó để không rơi về dữ liệu cũ; lỗi mạng/503 giữ phạm vi offline.
+    if (failure.kind == AppAuthFailureKind.permissionDenied) {
+      _purgeWorkspaceDeviceCache(
+        accountId: accountId,
+        workspaceId: workspaceId,
+      );
+      _realtimeAttemptCounter++;
+      unawaited(_closeRealtimeHandle());
+    } else if (failure.kind == AppAuthFailureKind.resourceNotFound) {
+      _purgeDeviceCacheEntry(
+        accountId: accountId,
+        workspaceId: workspaceId,
+        deviceId: deviceId,
+      );
+      _realtimeAttemptCounter++;
+      unawaited(_closeRealtimeHandle());
     }
     final phase = switch (failure.kind) {
       AppAuthFailureKind.resourceNotFound => DeviceDetailPhase.notFound,
@@ -1572,10 +1597,12 @@ final class AppSessionRepository {
     }
     if (failure.kind == AppAuthFailureKind.sessionExpired ||
         failure.kind == AppAuthFailureKind.invalidCredentials) {
+      _advanceContextAndPurgeDeviceState();
       await _expireCurrentSession(sessionGeneration);
       return;
     }
     if (failure.kind == AppAuthFailureKind.passwordChangeRequired) {
+      _advanceContextAndPurgeDeviceState();
       await _requirePasswordChangeCurrentSession(sessionGeneration);
       return;
     }
@@ -1587,6 +1614,37 @@ final class AppSessionRepository {
           attemptId: attemptId,
         ) ||
         _deviceState.detail == null) {
+      return;
+    }
+    // 403/404 từ bước cấp ticket realtime đồng nghĩa mất quyền/không còn tài nguyên -> xóa ngay detail & cache thay vì giữ snapshot.
+    if (failure.kind == AppAuthFailureKind.permissionDenied ||
+        failure.kind == AppAuthFailureKind.resourceNotFound) {
+      final deniedDeviceId = _deviceState.deviceId ?? _deviceState.detail!.id;
+      if (failure.kind == AppAuthFailureKind.permissionDenied) {
+        _purgeWorkspaceDeviceCache(
+          accountId: accountId,
+          workspaceId: workspaceId,
+        );
+      } else {
+        _purgeDeviceCacheEntry(
+          accountId: accountId,
+          workspaceId: workspaceId,
+          deviceId: deniedDeviceId,
+        );
+      }
+      _deviceRequestCounter++;
+      _realtimeAttemptCounter++;
+      unawaited(_closeRealtimeHandle());
+      _publishDeviceState(
+        DeviceDetailState(
+          contextGeneration: contextGeneration,
+          workspaceId: workspaceId,
+          deviceId: deniedDeviceId,
+          phase: failure.kind == AppAuthFailureKind.resourceNotFound
+              ? DeviceDetailPhase.notFound
+              : DeviceDetailPhase.permissionDenied,
+        ),
+      );
       return;
     }
     _publishDeviceState(
@@ -1680,6 +1738,45 @@ final class AppSessionRepository {
   }) =>
       '${accountId.toLowerCase()}|${workspace.id.toLowerCase()}|${deviceId.toLowerCase()}|${workspace.authzVersion}|${workspace.membershipAuthzVersion}';
 
+  /// Xóa toàn bộ bản ghi cache của một workspace (ví dụ khi 403 từ chối quyền workspace).
+  /// Input
+  /// Param: accountId — UUID người dùng.
+  /// Param: workspaceId — UUID workspace bị từ chối quyền.
+  void _purgeWorkspaceDeviceCache({
+    required String accountId,
+    required String workspaceId,
+  }) {
+    final prefix = '${accountId.toLowerCase()}|${workspaceId.toLowerCase()}|';
+    _deviceCache.removeWhere(
+      /// Input
+      /// Param: key — khóa cache gộp theo account/workspace/device/version.
+      /// Param: _ — giá trị cache tương ứng.
+      /// Output: true nếu thuộc account và workspace cần xóa.
+      (key, _) => key.startsWith(prefix),
+    );
+  }
+
+  /// Xóa bản ghi cache của đúng một thiết bị trên mọi cặp authzVersion (ví dụ khi 404).
+  /// Input
+  /// Param: accountId — UUID người dùng.
+  /// Param: workspaceId — UUID workspace chứa thiết bị.
+  /// Param: deviceId — UUID thiết bị cần xóa khỏi cache.
+  void _purgeDeviceCacheEntry({
+    required String accountId,
+    required String workspaceId,
+    required String deviceId,
+  }) {
+    final prefix =
+        '${accountId.toLowerCase()}|${workspaceId.toLowerCase()}|${deviceId.toLowerCase()}|';
+    _deviceCache.removeWhere(
+      /// Input
+      /// Param: key — khóa cache gộp theo account/workspace/device/version.
+      /// Param: _ — giá trị cache tương ứng.
+      /// Output: true nếu khớp đúng thiết bị cần xóa.
+      (key, _) => key.startsWith(prefix),
+    );
+  }
+
   /// Kiểm tra toàn bộ tuple ngữ cảnh cho lời gọi HTTP chi tiết thiết bị.
   /// Input
   /// Param: accountId — account lúc gửi request.
@@ -1699,6 +1796,8 @@ final class AppSessionRepository {
     return !_disposed &&
         !_suspended &&
         !_quarantined &&
+        !_logoutPending &&
+        !_passwordPending &&
         _token != null &&
         _identity?.$1 == accountId &&
         _sessionGeneration == sessionGeneration &&
@@ -1729,6 +1828,8 @@ final class AppSessionRepository {
     return !_disposed &&
         !_suspended &&
         !_quarantined &&
+        !_logoutPending &&
+        !_passwordPending &&
         _token != null &&
         _identity?.$1 == accountId &&
         _sessionGeneration == sessionGeneration &&

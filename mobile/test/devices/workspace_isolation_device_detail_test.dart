@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import '../../lib/features/auth/data/app_auth_api.dart';
 import '../../lib/features/auth/data/app_auth_failure.dart';
 import '../../lib/features/auth/data/app_session_repository.dart';
+import '../../lib/features/auth/data/app_session_state.dart';
 import '../../lib/features/auth/presentation/app_auth_application.dart';
 import '../../lib/features/auth/presentation/app_auth_coordinator.dart';
 import '../../lib/features/auth/presentation/login_screen.dart';
@@ -638,6 +639,205 @@ void main() {
       await tester.pump();
       expect(find.byType(LoginScreen), findsNothing);
     },
+  );
+
+  test('PR29-001: 401/403/404 moi phai xoa detail va cache truoc do, dong thoi giu pham vi transient/offline', () async {
+    final h = IsolationHarness();
+    addTearDown(h.coordinator.close);
+    await _bootstrapWorkspaceA(h);
+
+    final snap = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'Cached Pump A',
+      }),
+    );
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] = snap;
+
+    // Lan mo dau nap 200 OK vao cache va mo realtime handle.
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    expect(h.repository.deviceState.detail?.name, 'Cached Pump A');
+    final initialHandle = h.realtimeClient.handles.single;
+    initialHandle.emit(
+      AppRealtimeAuthenticatedEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+      ),
+    );
+    await _flush();
+    expect(h.deviceApi.detailCalls, hasLength(1));
+
+    // 1) Loi transient/offline o ticket chi ha realtime ve failed va GIU NGUYEN detail + cache.
+    h.deviceApi.ticketFailure = const AppAuthFailure(
+      AppAuthFailureKind.networkUnavailable,
+    );
+    await h.repository.reconnectDeviceRealtime();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    expect(h.repository.deviceState.detail?.name, 'Cached Pump A');
+    expect(
+      h.repository.deviceState.realtimePhase,
+      RealtimeConnectionPhase.failed,
+    );
+
+    // Reopen binh thuong (bypassCache: false) trong pham vi transient van doc duoc tu cache.
+    await h.repository.openDeviceDetail(_deviceA);
+    expect(h.deviceApi.detailCalls, hasLength(1));
+    expect(h.repository.deviceState.detail?.name, 'Cached Pump A');
+
+    // 2) Fresh 404 tren getDeviceDetail phai xoa cache va khong roi ve snapshot cu khi mo lai.
+    h.deviceApi.ticketFailure = null;
+    h.deviceApi.failuresByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        const AppAuthFailure(AppAuthFailureKind.resourceNotFound);
+    await h.repository.openDeviceDetail(_deviceA, bypassCache: true);
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.notFound);
+    expect(h.repository.deviceState.detail, isNull);
+    expect(initialHandle.closed, isTrue);
+
+    final callsAfter404 = h.deviceApi.detailCalls.length;
+    // Mo lai voi bypassCache: false KHONG duoc hit cache cu; phai goi server va van khong co detail.
+    await h.repository.openDeviceDetail(_deviceA);
+    expect(h.deviceApi.detailCalls.length, callsAfter404 + 1);
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.notFound);
+    expect(h.repository.deviceState.detail, isNull);
+
+    // 3) Nap lai 200 OK roi gap 403 o realtime ticket -> xoa sach detail + cache ngay lap tuc.
+    h.deviceApi.failuresByWorkspaceDevice.remove('$_workspaceA|$_deviceA');
+    await h.repository.openDeviceDetail(_deviceA, bypassCache: true);
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    expect(h.repository.deviceState.detail?.name, 'Cached Pump A');
+
+    h.deviceApi.ticketFailure = const AppAuthFailure(
+      AppAuthFailureKind.permissionDenied,
+    );
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.permissionDenied);
+    expect(h.repository.deviceState.detail, isNull);
+
+    // Cache workspace A da bi xoa sau 403 -> mo lai phai goi API chu khong fall back ve cache cu.
+    final callsAfter403 = h.deviceApi.detailCalls.length;
+    h.deviceApi.failuresByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        const AppAuthFailure(AppAuthFailureKind.permissionDenied);
+    await h.repository.openDeviceDetail(_deviceA);
+    expect(h.deviceApi.detailCalls.length, callsAfter403 + 1);
+    expect(h.repository.deviceState.detail, isNull);
+
+    // 4) Nap lai 200 OK roi gap 401 khi ticket fail -> xoa cache + thu hồi phien ngay.
+    h.deviceApi.failuresByWorkspaceDevice.remove('$_workspaceA|$_deviceA');
+    h.deviceApi.ticketFailure = null;
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    h.deviceApi.ticketFailure = const AppAuthFailure(
+      AppAuthFailureKind.sessionExpired,
+    );
+    await h.repository.reconnectDeviceRealtime();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.idle);
+    expect(h.repository.deviceState.detail, isNull);
+    expect(h.repository.state.phase, AppSessionPhase.signedOut);
+  });
+
+  test('PR29-003: logout dong socket WS va vo hieu hoa generation ngay ca khi ghi secure outbox bi treo hoac loi', () async {
+    final h = IsolationHarness();
+    addTearDown(h.coordinator.close);
+    await _bootstrapWorkspaceA(h);
+
+    final snap = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'Live Valve',
+      }),
+    );
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] = snap;
+
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+    final socketHandle = h.realtimeClient.handles.single;
+    final activeGen = h.coordinator.contextGeneration;
+    socketHandle.emit(
+      AppRealtimeAuthenticatedEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: activeGen,
+      ),
+    );
+    await _flush();
+    expect(
+      h.repository.deviceState.realtimePhase,
+      RealtimeConnectionPhase.authenticated,
+    );
+
+    // Treo va gay loi ghi secure outbox trong luc logout().
+    final gate = Completer<void>();
+    addTearDown(
+      /// Dam bao gate luon hoan tat neu test fail truoc do de dispose khong bi treo.
+      () {
+        if (!gate.isCompleted) {
+          gate.complete();
+        }
+      },
+    );
+    h.store.outboxWriteGate = gate;
+    h.store.failOutboxWrite = true;
+
+    final logoutFuture = h.repository.logout();
+    await _flush();
+
+    // Trong khi writeLogoutIntent con dang treo, socket da phai dong va generation/state da bi thu hoi.
+    expect(socketHandle.closed, isTrue);
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.idle);
+    expect(h.repository.deviceState.detail, isNull);
+    // Frame den muon sau khi bat dau logout khong duoc sua state.
+    socketHandle.emit(
+      AppRealtimeFrameEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: activeGen,
+        frame: RealtimeEventFrame(
+          eventId: '00000000-0000-4000-8000-000000000309',
+          type: 'device.presence.changed',
+          workspaceId: _workspaceA,
+          resourceId: _deviceA,
+          revision: 99,
+          occurredAt: DateTime.utc(2026, 11, 27, 5, 20),
+          connectivityTo: DeviceConnectivity.offline,
+        ),
+      ),
+    );
+    await h.repository.openDeviceDetail(_deviceA);
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.idle);
+
+    // Cho writeLogoutIntent that bai -> giu nghia vu logout ben vung (storageFailure) va recover van thu hoi duoc.
+    gate.complete();
+    await logoutFuture;
+    expect(h.repository.state.phase, AppSessionPhase.storageFailure);
+    expect(h.store.storedSession?.token, session.sessionToken);
+
+    h.store.outboxWriteGate = null;
+    h.store.failOutboxWrite = false;
+    await h.repository.recover();
+    expect(h.auth.logoutTokens, contains(session.sessionToken));
+    expect(h.repository.state.phase, AppSessionPhase.signedOut);
+  });
+}
+
+/// Khởi tạo phiên hợp lệ và chọn sẵn workspace A (ADMIN) cho các test hồi quy PR29.
+/// Input
+/// Param: h — bộ harness chứa coordinator và fake API/store.
+Future<void> _bootstrapWorkspaceA(IsolationHarness h) async {
+  await h.coordinator.initialize();
+  final optA = h.coordinator.session.workspaces.firstWhere(
+    /// Tìm workspace A trong danh sách summary đã tải.
+    /// Input
+    /// Param: w — bản ghi summary cần so ID.
+    /// Output: true nếu trùng `_workspaceA`.
+    (w) => w.id == _workspaceA,
+  );
+  await h.coordinator.selectWorkspace(
+    _toOption(optA),
+    expectedGeneration: h.coordinator.generation,
   );
 }
 

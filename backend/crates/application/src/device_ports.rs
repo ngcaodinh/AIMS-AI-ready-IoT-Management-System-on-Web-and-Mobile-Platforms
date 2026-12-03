@@ -3,7 +3,10 @@
 use crate::error::ApplicationError;
 use chrono::{DateTime, Utc};
 use iot_domain::{
-    device::{DeviceDraft, DevicePin, DeviceRecord, RegisteredDevice},
+    device::{
+        DeviceDraft, DeviceMetadataSnapshot, DevicePin, DeviceRecord, DeviceUpdatedIntent,
+        RegisteredDevice,
+    },
     identity::{ActorAccountSnapshot, AuditRecord, SessionProof, SessionSnapshot},
     template_snapshot::TemplateVersionSnapshot,
     workspace::WorkspaceSnapshot,
@@ -56,6 +59,17 @@ pub trait DeviceTransaction: Send {
         workspace_id: Uuid,
         device_id: Uuid,
     ) -> impl Future<Output = Result<Option<DeviceRecord>, ApplicationError>> + Send;
+    /**
+     * Đọc và khóa hàng device trong tenant sau khi quyền được kiểm, làm điểm tuần tự hóa CAS.
+     * Input: workspace/device UUID đã lấy từ scope và path; luôn có cả hai trong predicate.
+     * Output: projection metadata/runtime cùng pin, hoặc None cho missing/foreign.
+     * Errors: lỗi storage đã lọc; khóa chỉ giữ tới commit/rollback của unit of work.
+     */
+    fn lock_device_metadata(
+        &mut self,
+        workspace_id: Uuid,
+        device_id: Uuid,
+    ) -> impl Future<Output = Result<Option<DeviceMetadataSnapshot>, ApplicationError>> + Send;
     /**
      * Khóa User actor và owner theo UUID tăng dần trước Workspace, rồi load session hiện hành.
      * Input
@@ -159,6 +173,22 @@ pub trait DeviceTransaction: Send {
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<RegisteredDevice, ApplicationError>> + Send;
     /**
+     * Cập nhật đúng metadata columns bằng revision predicate, không chạm runtime/presence hoặc identity.
+     * Input: tenant/device/revision và toàn bộ metadata đã normalize bởi domain.
+     * Output: Ok khi đúng một hàng CAS được ghi; stale revision trả lỗi Conflict-compatible.
+     * Side effects: chỉ name/room/tags/revision/updated_at trong transaction hiện hành.
+     */
+    fn update_device_metadata(
+        &mut self,
+        workspace_id: Uuid,
+        device_id: Uuid,
+        expected_revision: i64,
+        name: &str,
+        room: Option<&str>,
+        tags: &[String],
+        updated_at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
+    /**
      * Ghi required audit typed cùng mutation để sink failure rollback toàn bộ aggregate.
      * Input
      * Param: audit — actor/scope từ principal, detail chỉ chứa ID/counter allowlist.
@@ -167,6 +197,16 @@ pub trait DeviceTransaction: Send {
     fn append_device_audit(
         &mut self,
         audit: AuditRecord,
+    ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
+    /**
+     * Ghi intent device.updated đỏ nhạy cảm trong cùng transaction với CAS và audit.
+     * Input: typed event id, tenant/device, revision, thời điểm và tên field allowlist.
+     * Output: event đã durable trong transaction; delivery/consumer lease thuộc gate riêng.
+     * Errors: lỗi DB làm rollback toàn bộ mutation khi caller không commit.
+     */
+    fn append_device_updated_intent(
+        &mut self,
+        intent: DeviceUpdatedIntent,
     ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
     /// Commit một lần trước khi phát receipt; lỗi ACK giữ `CommitUnknown`, không tự tạo device mới.
     fn commit_device(self) -> impl Future<Output = Result<(), ApplicationError>> + Send;

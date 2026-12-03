@@ -792,15 +792,21 @@ def _request(http_json, opener, backend_url, path, method, token, workspace_id,
     return http_json(opener, request, stage)
 
 
-def _device_detail_request(opener, backend_url, device_id, token, workspace_id, stage):
-    """Gửi GET detail loopback và giữ Cache-Control cạnh JSON để kiểm tra private, no-store."""
+def _device_detail_request(opener, backend_url, device_id, token, workspace_id, stage,
+                           *, patch=None, revision=None):
+    """Gửi GET detail hoặc PATCH fixture với revision, giữ cache policy cạnh JSON."""
+    headers = {
+        "Authorization": "Bearer " + token,
+        "X-Workspace-Id": str(UUID(str(workspace_id))),
+    }
+    data = None
+    if patch is not None:
+        headers["Content-Type"] = "application/json"
+        headers["If-Match"] = f'"{revision}"'
+        data = json.dumps(patch, separators=(",", ":")).encode("utf-8")
     request = urllib.request.Request(
         backend_url + "/api/v1/devices/" + str(UUID(str(device_id))),
-        headers={
-            "Authorization": "Bearer " + token,
-            "X-Workspace-Id": str(UUID(str(workspace_id))),
-        },
-        method="GET",
+        data=data, headers=headers, method="PATCH" if patch is not None else "GET",
     )
     body = b""
     try:
@@ -2300,6 +2306,47 @@ def run_device_acceptance_smoke(database, database_name, backend_url, opener,
     if nonowner_signature != unknown_signature:
         raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_DETAIL_DENIALS")
 
+    # Dùng Admin và revision đọc từ fixture của chính run để chứng minh role stock ghi CAS được.
+    patch = {"room": "Synthetic metadata room", "tags": ["stock-cas"]}
+    patch_status, patched, patch_cache = _device_detail_request(
+        first_opener, backend_url, device_id, first_token, workspace_id,
+        "WRITE_ACCEPTANCE_DEVICE_METADATA_PATCH", patch=patch, revision=detail_body["revision"],
+    )
+    expected_patch = {
+        **expected_recovery, **patch, "revision": detail_body["revision"] + 1,
+        "updatedAt": patched.get("updatedAt"),
+    }
+    if (patch_status != 200 or patch_cache != "private, no-store"
+            or not isinstance(expected_patch["updatedAt"], str)
+            or expected_patch["updatedAt"] == detail_body["updatedAt"]
+            or not _json_bytes_equal(patched, expected_patch)):
+        raise RuntimeError(f"WRITE_ACCEPTANCE_DEVICE_METADATA_PATCH_STATUS_{patch_status}")
+    read_status, readback, read_cache = _device_detail_request(
+        first_opener, backend_url, device_id, first_token, workspace_id,
+        "WRITE_ACCEPTANCE_DEVICE_METADATA_READBACK",
+    )
+    if (read_status != 200 or read_cache != "private, no-store"
+            or not _json_bytes_equal(readback, {
+                **patched, "templateSnapshot": detail_body["templateSnapshot"],
+                "snapshotAt": readback.get("snapshotAt"),
+            })
+            or not isinstance(readback.get("snapshotAt"), str)):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_METADATA_READBACK")
+    final_projection = read_projection()
+    try:
+        # PostgreSQL JSONB và DTO dùng cách ghi UTC khác nhau; so timestamp theo cùng thời điểm.
+        stored_timestamp = final_projection["devices"][0]["updatedAt"]
+        if (datetime.fromisoformat(stored_timestamp) != datetime.fromisoformat(patched["updatedAt"])
+                or not _json_bytes_equal(final_projection, {
+                    **after_race, "devices": [{
+                        **after_race["devices"][0], "revision": patched["revision"],
+                        "updatedAt": stored_timestamp,
+                    }],
+                })):
+            raise ValueError
+    except (IndexError, KeyError, TypeError, ValueError):
+        raise RuntimeError("WRITE_ACCEPTANCE_DEVICE_METADATA_PROJECTION") from None
+
     return {
         "phase": "device",
         "scopeCase": {
@@ -2328,6 +2375,8 @@ def run_device_acceptance_smoke(database, database_name, backend_url, opener,
             "sameWorkspaceNonOwnerStatus": nonowner_detail[0],
             "sameResourceNotFound": True,
         },
-        "finalDatabase": device_projection_receipt(after_race),
+        "metadataCas": {"status": patch_status, "cacheControl": patch_cache,
+                        "revisionIncremented": True, "pinnedReadback": True},
+        "finalDatabase": device_projection_receipt(final_projection),
         "observer": "independent_owner_read_only_transaction",
     }

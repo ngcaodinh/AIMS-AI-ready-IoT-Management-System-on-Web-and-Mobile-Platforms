@@ -471,7 +471,12 @@ COLUMN_OVERRIDES = {
         "failure_count": "Số lần currentPassword sai trong fixed window hiện hành, miền 0..5; count 0 đi cùng window_started_at NULL.",
         "window_started_at": "Thời điểm failure đầu tiên mở fixed window 15 phút; không trượt khi retry hoặc nhận 429, NULL khi bucket rỗng.",
     },
-    "devices": {"hardware_revision": "Revision phần cứng từ authenticated hello/status; NULL khi registry chưa có observation, không lấy từ input đăng ký. Dùng kiểm tương thích firmware, không thuộc identity cloud bất biến."},
+    "devices": {
+        "hardware_revision": "Revision phần cứng từ authenticated hello/status; NULL khi registry chưa có observation, không lấy từ input đăng ký. Dùng kiểm tương thích firmware, không thuộc identity cloud bất biến.",
+        # Giữ nguyên chú thích native của migration 0028 để đối chiếu khi dựng và restore schema.
+        "room": "Cloud metadata room label; NULL means cleared/unassigned. PATCH normalizes NFC+trim and limits to100 Unicode code points. Does not represent device presence.",
+        "tags": "Cloud metadata tags in caller-supplied order; empty array means cleared. PATCH normalizes NFC+trim, rejects normalized duplicates, and limits to10 tags of1..30 Unicode code points.",
+    },
     'audit_retention_batches': {'batch_id': 'Identity UUID không nil của intent batch, primary key không NULL/không trùng; retry cùng ID phải giữ run và batch limit gốc.', 'run_id': 'Run/cutoff mà batch tham chiếu bằng khóa ngoại; không cascade xóa result và không sao chép cutoff vào từng batch gây lặp phụ thuộc hàm.', 'batch_limit': 'Số audit tối đa một transaction được xóa, bắt buộc trong1…1000 để giới hạn lock/runtime; là một phần body identity của batch replay.', 'removed_count': 'Số audit thực đã xóa cùng commit với result, trong0…batch_limit;0 không chứng nhận run drain nếu audit đang bị transaction khác khóa.', 'completed_at': 'Thời điểm server ghi batch result đã hoàn tất; row chỉ xuất hiện sau commit DELETE cùng metadata, không dùng làm cutoff retention của audit.'},
     'audit_retention_runs': {'run_id': 'Identity UUID không nil của một run retention do coordinator cấp; primary key không NULL và không trùng, dùng giữ cutoff cố định qua restart.', 'cutoff': 'Cutoff ingestion UTC đã đóng cho run; mặc định serverNow trừ720 giờ, chỉ audit có created_at nhỏ hơn cutoff mới đủ điều kiện purge; đúng cutoff vẫn giữ.'},
     # Audit dùng ingestion timestamp riêng; created_at của bảng khác vẫn giữ mô tả chung đã review.

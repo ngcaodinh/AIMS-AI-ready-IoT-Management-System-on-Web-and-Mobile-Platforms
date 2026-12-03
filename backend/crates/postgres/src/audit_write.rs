@@ -37,6 +37,23 @@ pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String
         } => format!(
             r#", "template_version_id":"{template_version_id}","actuator_count":{actuator_count}"#
         ),
+        AuditDetail::DeviceMetadataPatched {
+            revision_before,
+            revision_after,
+            changed_fields,
+            no_op,
+            ..
+        } => {
+            // Audit metadata chỉ giữ revision, outcome và tên field allowlist; không lưu giá trị mới/cũ.
+            let diff = changed_fields
+                .iter()
+                .map(|field| format!("\"{}\"", field.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#", "revision_before":{revision_before},"revision_after":{revision_after},"noOp":{no_op},"diff":[{diff}]"#
+            )
+        }
         AuditDetail::LoginSucceeded { limited, .. } => format!(r#", "limited":{limited}"#),
         AuditDetail::PasswordChanged { .. }
         | AuditDetail::TemporaryPasswordReset { .. }

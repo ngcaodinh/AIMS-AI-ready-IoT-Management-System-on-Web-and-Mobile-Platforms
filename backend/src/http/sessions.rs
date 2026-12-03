@@ -12,6 +12,8 @@ use axum::{
     routing::{get, post},
 };
 use iot_application::auth_read::{SessionInspection, WorkspaceDetail};
+#[cfg(feature = "integrated-lab")]
+use iot_application::error::ApplicationError;
 use iot_domain::{
     identity::{ClientType, SessionProof},
     input::{validate_current_password, validate_new_password},
@@ -55,23 +57,65 @@ pub(super) async fn inspect(
     discovery: bool,
     revocation: bool,
 ) -> Result<(SessionProof, ClientType, SessionInspection), HttpError> {
+    inspect_session(state, headers, async |proof, transport| {
+        if revocation {
+            state.auth.inspect_logout(proof, transport).await
+        } else {
+            state
+                .auth
+                .inspect_session(
+                    proof,
+                    transport,
+                    discovery && proof.expected_context.is_none(),
+                )
+                .await
+        }
+        .map_err(HttpError::from)
+    })
+    .await
+}
+
+/// Resolve session cho PATCH metadata, chỉ coi mismatch từ kiểm tra Web context là 409.
+#[cfg(feature = "integrated-lab")]
+pub(super) async fn inspect_metadata_admission(
+    state: &HttpState,
+    headers: &HeaderMap,
+    lookup: impl AsyncFnOnce(&SessionProof, ClientType) -> Result<SessionInspection, ApplicationError>,
+) -> Result<(SessionProof, ClientType, SessionInspection), HttpError> {
+    inspect_session(state, headers, async |proof, transport| {
+        lookup(proof, transport)
+            .await
+            .map_err(metadata_admission_error)
+    })
+    .await
+}
+
+/// Dùng cùng credential, transport và origin guard cho mọi chế độ đọc phiên.
+async fn inspect_session(
+    state: &HttpState,
+    headers: &HeaderMap,
+    lookup: impl AsyncFnOnce(&SessionProof, ClientType) -> Result<SessionInspection, HttpError>,
+) -> Result<(SessionProof, ClientType, SessionInspection), HttpError> {
     let (token, transport) = security::credential(headers)?;
     let context = security::context(headers)?;
     if transport == ClientType::Android && context.is_some() {
         return Err(HttpError::validation(400, "/", "FORMAT"));
     }
     let proof = state.auth.session_proof(&token, context);
-    let session = if revocation {
-        state.auth.inspect_logout(&proof, transport).await?
-    } else {
-        state
-            .auth
-            .inspect_session(&proof, transport, discovery && context.is_none())
-            .await?
-    };
+    let session = lookup(&proof, transport).await?;
     // Context mismatch được core trả trước origin/CSRF; GET cùng origin không đòi Origin mà browser thường bỏ.
     security::check_read_origin(headers, &state.origin)?;
     Ok((proof, transport, session))
+}
+
+/// Ánh xạ lỗi đọc phiên PATCH, giữ 409 cho Web context và lọc conflict storage thành 503.
+#[cfg(feature = "integrated-lab")]
+fn metadata_admission_error(error: ApplicationError) -> HttpError {
+    match error {
+        ApplicationError::AuthContextMismatch => HttpError::context_mismatch(),
+        ApplicationError::Conflict => HttpError::unavailable(),
+        other => other.into(),
+    }
 }
 
 /** GET /me trả năm field cho full, còn limited chỉ error+metadata; không tự nhận login intent của client. */

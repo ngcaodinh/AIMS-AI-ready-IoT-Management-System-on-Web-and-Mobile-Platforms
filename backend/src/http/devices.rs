@@ -3,10 +3,11 @@
 use super::{
     HttpError, HttpState,
     template_wire::{self, CommandOutput, field_error},
-    templates::{api_error, exact_uuid, json_response, scope},
+    templates::{api_error, exact_uuid, json_response, metadata_patch_scope, scope},
 };
 use axum::{
     Router,
+    body::to_bytes,
     extract::{Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
@@ -15,11 +16,19 @@ use axum::{
 use chrono::{DateTime, Utc};
 use iot_application::error::ApplicationError;
 use iot_domain::{
-    device::{DeviceDraft, DeviceRecord, valid_device_serial},
+    device::{
+        DeviceDraft, DeviceMetadataPatch, DeviceMetadataValidation, DeviceRecord,
+        valid_device_serial,
+    },
     template::TemplateDraft,
     template_snapshot::TemplateVersionSnapshot,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{MapAccess, Visitor},
+};
+use serde_json::value::RawValue;
+use std::{collections::BTreeMap, fmt};
 use uuid::Uuid;
 
 /**
@@ -31,7 +40,7 @@ use uuid::Uuid;
 pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/devices", get(recover).post(register))
-        .route("/api/v1/devices/{id}", get(detail))
+        .route("/api/v1/devices/{id}", get(detail).patch(patch_metadata))
 }
 
 #[derive(Serialize)]
@@ -45,7 +54,7 @@ struct DeviceDto<'a> {
     name: &'a str,
     model: &'a str,
     room: Option<&'a str>,
-    tags: [&'a str; 0],
+    tags: Vec<&'a str>,
     lifecycle: &'a str,
     connectivity: &'a str,
     last_seen: Option<DateTime<Utc>>,
@@ -86,8 +95,8 @@ impl<'a> DeviceDto<'a> {
             serial: &device.serial_number,
             name: &device.name,
             model: &device.model,
-            room: None,
-            tags: [],
+            room: device.room.as_deref(),
+            tags: device.tags.iter().map(String::as_str).collect(),
             lifecycle: &device.lifecycle,
             connectivity: &device.connectivity,
             last_seen: device.last_seen,
@@ -341,10 +350,294 @@ async fn detail(State(state): State<HttpState>, headers: HeaderMap, request: Req
         Err(error) => error.into_response(),
     };
     // Gắn policy tại route boundary sau serialization để lỗi auth, scope và validation không bị lưu cache.
+    private_no_store(response)
+}
+
+/**
+ * Patch metadata sau khi xác thực scope/read/Admin rồi mới kiểm If-Match và body.
+ * Input: headers chưa tin cậy, request body và UUID segment; CSRF được yêu cầu như mutation.
+ * Output: DeviceDTO trực tiếp sau CAS commit, với no-store trên mọi nhánh.
+ * Errors: precedence theo contract; foreign/unassigned 404 và readable non-Admin 403 che validation.
+ */
+async fn patch_metadata(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let result: Result<Response, HttpError> = async move {
+        let scope = metadata_patch_scope(&state, &headers, async |proof, transport| {
+            state
+                .auth
+                .inspect_session_with_context_error(proof, transport, false)
+                .await
+        })
+        .await?;
+        let raw_id = request.uri().path().rsplit('/').next().unwrap_or_default();
+        let id = decode_path_segment(raw_id)?;
+        let device_id = exact_uuid(&id, "/id", 400)?;
+        state
+            .devices
+            .authorize_metadata_patch(&scope.proof, scope.workspace_id, device_id)
+            .await
+            .map_err(metadata_error)?;
+        let expected_revision = if_match_revision(&headers)?;
+        let patch = read_metadata_patch(request)
+            .await?
+            .normalize()
+            .map_err(metadata_validation_error)?;
+        let updated = state
+            .devices
+            .patch_metadata(
+                &scope.proof,
+                scope.workspace_id,
+                device_id,
+                expected_revision,
+                patch,
+                Uuid::new_v4(),
+            )
+            .await
+            .map_err(metadata_error)?;
+        Ok(json_response(
+            StatusCode::OK,
+            DeviceDto::from_record(&updated.device, updated.template.content.draft())?,
+        ))
+    }
+    .await;
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    };
+    private_no_store(response)
+}
+
+/// Áp dụng policy cache ở biên device detail/PATCH, kể cả response lỗi đã serialize.
+fn private_no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     response
+}
+
+/// Parse đúng một revision positive signed bigint có quote kép; không nhận ETag/list/wildcard.
+fn if_match_revision(headers: &HeaderMap) -> Result<i64, HttpError> {
+    let mut values = headers.get_all("if-match").iter();
+    let Some(value) = values.next() else {
+        return Err(HttpError::code(428, "PRECONDITION_REQUIRED"));
+    };
+    if values.next().is_some() {
+        return Err(HttpError::code(400, "INVALID_IF_MATCH"));
+    }
+    let value = value
+        .to_str()
+        .map_err(|_| HttpError::code(400, "INVALID_IF_MATCH"))?;
+    let bytes = value.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return Err(HttpError::code(400, "INVALID_IF_MATCH"));
+    }
+    let digits = &value[1..value.len() - 1];
+    if digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        return Err(HttpError::code(400, "INVALID_IF_MATCH"));
+    }
+    digits
+        .parse::<i64>()
+        .ok()
+        .filter(|revision| *revision > 0)
+        .ok_or_else(|| HttpError::code(400, "INVALID_IF_MATCH"))
+}
+
+// Đồng bộ với DevicePatch.x-immutable-fields; chỉ dùng tên cố định để dựng lỗi.
+const IMMUTABLE_METADATA_FIELDS: &[&str] = &[
+    "id",
+    "workspaceId",
+    "ownerId",
+    "serial",
+    "model",
+    "templateVersionId",
+    "revision",
+    "lifecycle",
+    "connectivity",
+    "lastSeen",
+    "firmwareVersion",
+    "firmwareDigest",
+    "hardwareRevision",
+    "credentialStatus",
+    "maintenance",
+    "capabilities",
+    "createdAt",
+    "updatedAt",
+];
+
+/// JSON object giữ raw fields để phân biệt omitted/null và path an toàn của key lặp đầu tiên.
+struct MetadataFields {
+    fields: BTreeMap<String, Box<RawValue>>,
+    duplicate_path: Option<&'static str>,
+}
+
+impl<'de> Deserialize<'de> for MetadataFields {
+    /// Yêu cầu object JSON; visitor ghi nhận key lặp để từ chối trước khi dùng fields.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(MetadataFieldsVisitor)
+    }
+}
+
+struct MetadataFieldsVisitor;
+
+impl<'de> Visitor<'de> for MetadataFieldsVisitor {
+    type Value = MetadataFields;
+
+    /// Lỗi parser cố định, không chứa tên/value do caller gửi.
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object with unique keys")
+    }
+
+    /// Ghi nhận key lặp đầu tiên; chỉ phản hồi path thuộc ba trường metadata được phép sửa.
+    fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<MetadataFields, M::Error> {
+        let mut fields = BTreeMap::new();
+        let mut duplicate_path = None;
+        while let Some((key, value)) = access.next_entry::<String, Box<RawValue>>()? {
+            let path = match key.as_str() {
+                "name" => "/name",
+                "room" => "/room",
+                "tags" => "/tags",
+                _ => "",
+            };
+            if fields.insert(key, value).is_some() && duplicate_path.is_none() {
+                duplicate_path = Some(path);
+            }
+        }
+        Ok(MetadataFields {
+            fields,
+            duplicate_path,
+        })
+    }
+}
+
+/**
+ * Đọc patch metadata tối đa64 KiB, từ chối key lặp/unknown và giữ null chỉ hợp lệ cho room.
+ * Input: body HTTP đã qua authorization preflight; content-type phải là application/json.
+ * Output: partial patch chưa normalize; domain kiểm NFC, length, duplicate tags sau đó.
+ * Errors: 400 JSON/key syntax, 415 content type, 413 body limit, 422 shape/type/immutable.
+ */
+async fn read_metadata_patch(request: Request) -> Result<DeviceMetadataPatch, HttpError> {
+    let content_types = request.headers().get_all("content-type");
+    let mut content_types = content_types.iter();
+    let Some(content_type) = content_types.next() else {
+        return Err(HttpError::validation(415, "", "CONTENT_TYPE"));
+    };
+    if content_types.next().is_some()
+        || !content_type
+            .to_str()
+            .ok()
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return Err(HttpError::validation(415, "", "CONTENT_TYPE"));
+    }
+    let bytes = to_bytes(request.into_body(), 65_536)
+        .await
+        .map_err(|_| HttpError::validation(413, "", "BODY_TOO_LARGE"))?;
+    let raw = serde_json::from_slice::<Box<RawValue>>(&bytes)
+        .map_err(|_| HttpError::validation(400, "", "MALFORMED_JSON"))?;
+    let MetadataFields {
+        fields,
+        duplicate_path,
+    } = serde_json::from_str(raw.get()).map_err(|_| HttpError::validation(422, "", "TYPE"))?;
+    if let Some(path) = duplicate_path {
+        return Err(HttpError::validation(400, path, "DUPLICATE_FIELD"));
+    }
+    for key in fields.keys() {
+        if !["name", "room", "tags"].contains(&key.as_str())
+            && !IMMUTABLE_METADATA_FIELDS.contains(&key.as_str())
+        {
+            return Err(field_error(422, "VALIDATION_ERROR", "", "UNKNOWN_FIELD"));
+        }
+    }
+    for &key in IMMUTABLE_METADATA_FIELDS {
+        if fields.contains_key(key) {
+            return Err(field_error(
+                422,
+                "FIELD_IMMUTABLE",
+                &format!("/{key}"),
+                "FIELD_IMMUTABLE",
+            ));
+        }
+    }
+    let name = fields
+        .get("name")
+        .map(|value| {
+            serde_json::from_str::<String>(value.get())
+                .map_err(|_| field_error(422, "VALIDATION_ERROR", "/name", "TYPE"))
+        })
+        .transpose()?;
+    let room = fields
+        .get("room")
+        .map(|value| {
+            serde_json::from_str::<Option<String>>(value.get())
+                .map_err(|_| field_error(422, "VALIDATION_ERROR", "/room", "TYPE"))
+        })
+        .transpose()?;
+    let tags = fields
+        .get("tags")
+        .map(|value| parse_metadata_tags(value.get()))
+        .transpose()?;
+    Ok(DeviceMetadataPatch { name, room, tags })
+}
+
+/// Parse array tag từng phần tử để field error có index, không phản chiếu giá trị sai.
+fn parse_metadata_tags(raw: &str) -> Result<Vec<String>, HttpError> {
+    let values = serde_json::from_str::<Vec<Box<RawValue>>>(raw)
+        .map_err(|_| field_error(422, "VALIDATION_ERROR", "/tags", "TYPE"))?;
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            serde_json::from_str::<String>(value.get()).map_err(|_| {
+                field_error(422, "VALIDATION_ERROR", &format!("/tags/{index}"), "TYPE")
+            })
+        })
+        .collect()
+}
+
+/// Ánh xạ lỗi normalize domain sang path/code metadata đã pin.
+fn metadata_validation_error(error: DeviceMetadataValidation) -> HttpError {
+    match error {
+        DeviceMetadataValidation::EmptyPatch => {
+            field_error(422, "VALIDATION_ERROR", "", "EMPTY_PATCH")
+        }
+        DeviceMetadataValidation::NameInvalid => {
+            field_error(422, "VALIDATION_ERROR", "/name", "FORMAT")
+        }
+        DeviceMetadataValidation::RoomInvalid => {
+            field_error(422, "VALIDATION_ERROR", "/room", "FORMAT")
+        }
+        DeviceMetadataValidation::TagsTooMany => {
+            field_error(422, "VALIDATION_ERROR", "/tags", "MAX_ITEMS")
+        }
+        DeviceMetadataValidation::TagInvalid(index) => {
+            field_error(422, "VALIDATION_ERROR", &format!("/tags/{index}"), "FORMAT")
+        }
+        DeviceMetadataValidation::TagDuplicate(index) => field_error(
+            422,
+            "VALIDATION_ERROR",
+            &format!("/tags/{index}"),
+            "DUPLICATE",
+        ),
+    }
+}
+
+/// Ánh xạ kết quả CAS metadata, phân biệt lifecycle, context phiên và lỗi giao dịch.
+fn metadata_error(error: ApplicationError) -> HttpError {
+    match error {
+        ApplicationError::DeviceArchived => HttpError::code(409, "DEVICE_STATE_CONFLICT"),
+        ApplicationError::AuthContextMismatch => HttpError::context_mismatch(),
+        ApplicationError::Conflict => HttpError::unavailable(),
+        ApplicationError::StaleRevision => HttpError::code(412, "VERSION_CONFLICT"),
+        ApplicationError::InvalidInput => HttpError::code(422, "VALIDATION_ERROR"),
+        other => api_error(other),
+    }
 }
 
 fn decode_path_segment(value: &str) -> Result<String, HttpError> {
@@ -382,4 +675,107 @@ fn hex_digit(value: u8) -> Option<u8> {
 
 fn invalid_device_id() -> HttpError {
     field_error(400, "VALIDATION_ERROR", "/id", "FORMAT")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ApplicationError, HeaderMap, HeaderValue, HttpState, IntoResponse, Uuid, metadata_error,
+        metadata_patch_scope, private_no_store,
+    };
+    use crate::http::security;
+    use iot_domain::identity::ClientType;
+
+    /// Kiểm lỗi lookup typed qua admission PATCH thật, dùng pool lazy để không mở kết nối.
+    #[tokio::test]
+    async fn metadata_admission_distinguishes_storage_abort_from_web_context() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://test@127.0.0.1:1/unused")
+            .unwrap();
+        let origin = "http://localhost:5173";
+        let state = HttpState::new(pool, [19; 32], origin).await.unwrap();
+        let context = Uuid::from_u128(1);
+        let token = "a".repeat(64);
+        let mut bearer = HeaderMap::new();
+        bearer.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        bearer.insert(
+            "x-workspace-id",
+            Uuid::from_u128(2).to_string().parse().unwrap(),
+        );
+        let mut web = bearer.clone();
+        web.remove("authorization");
+        web.insert("cookie", format!("iot_session={token}").parse().unwrap());
+        web.insert("origin", HeaderValue::from_static(origin));
+        web.insert("x-auth-context-id", context.to_string().parse().unwrap());
+        web.insert(
+            "x-csrf-token",
+            security::sign(&state.signing_key, b"csrf-v1:", context.as_bytes())
+                .parse()
+                .unwrap(),
+        );
+
+        for (headers, transport, expected_context, failure, status, code) in [
+            (
+                &bearer,
+                ClientType::Android,
+                None,
+                ApplicationError::Conflict,
+                503,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                &web,
+                ClientType::Web,
+                Some(context),
+                ApplicationError::Conflict,
+                503,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                &web,
+                ClientType::Web,
+                Some(context),
+                ApplicationError::AuthContextMismatch,
+                409,
+                "AUTH_CONTEXT_MISMATCH",
+            ),
+        ] {
+            let error = metadata_patch_scope(&state, headers, async |proof, actual_transport| {
+                assert_eq!(actual_transport, transport);
+                assert_eq!(proof.expected_context, expected_context);
+                Err(failure)
+            })
+            .await
+            .err()
+            .expect("session lookup failure must stop metadata admission");
+            assert_eq!((error.status, error.code), (status, code));
+            assert_eq!(error.details, serde_json::json!({}));
+            let response = private_no_store(error.into_response());
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+        }
+    }
+
+    /// Khóa mã PATCH cho lifecycle, Web context, revision và lỗi PostgreSQL đã được adapter lọc.
+    #[test]
+    fn metadata_errors_distinguish_archived_from_transaction_conflict() {
+        for (error, status, code) in [
+            (
+                ApplicationError::DeviceArchived,
+                409,
+                "DEVICE_STATE_CONFLICT",
+            ),
+            (
+                ApplicationError::AuthContextMismatch,
+                409,
+                "AUTH_CONTEXT_MISMATCH",
+            ),
+            (ApplicationError::Conflict, 503, "SERVICE_UNAVAILABLE"),
+            (ApplicationError::Unavailable, 503, "SERVICE_UNAVAILABLE"),
+            (ApplicationError::CommitUnknown, 503, "SERVICE_UNAVAILABLE"),
+            (ApplicationError::StaleRevision, 412, "VERSION_CONFLICT"),
+        ] {
+            let response = metadata_error(error);
+            assert_eq!((response.status, response.code), (status, code));
+        }
+    }
 }

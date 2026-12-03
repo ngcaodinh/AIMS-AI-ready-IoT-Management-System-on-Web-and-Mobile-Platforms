@@ -6,8 +6,8 @@
 
 | Artifact | Cách dùng |
 | --- | --- |
-| [../platform.sql](../platform.sql) | Một file psql đầy đủ 26 migration đến version 0027, target guard, ledger/checksum và transaction từng version |
-| `0001_identity.sql`…`0026_template_publication_guard.sql`, `0027_workspace_ota_quota.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
+| [../platform.sql](../platform.sql) | Một file psql đầy đủ 27 migration đến version 0028, target guard, ledger/checksum và transaction từng version |
+| `0001_identity.sql`…`0026_template_publication_guard.sql`, `0027_workspace_ota_quota.sql`, `0028_device_metadata.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
 | [schema.sql](schema.sql) | Schema-only snapshot có mục đích tiếng Việt trước từng bảng và công dụng từng cột; không chứa row/credential hoặc ledger history; chỉ dựng DB trống thay cho numbered migration |
 | [manifest.json](manifest.json) | 92 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ88 relation catalog và4 bảng enum/capability chuẩn hóa |
 
@@ -147,7 +147,7 @@ Mở chính0001–0006 và0014–0018 để đọc comment từng dòng: purpose
 - `RECOVERY_REQUIRED` không release OTA slot. Enrollment expiry không tự release guard khi chưa cleanup proof. Outbox claim/complete dùng lease generation; WebSocket ticket consume một winner và recheck quyền hiện hành.
 - History view cắt raw7 ngày, audit/execution/delivery30 ngày; đây là logical visibility, không đồng nghĩa mọi payload/operational guard đã có policy compact/purge production.
 
-`iot_runtime` chỉ có INSERT audit theo column allowlist, loại created_at; chưa có SELECT audit, UPDATE/DELETE hoặc DML nghiệp vụ khác, DDL/helper EXECUTE. Quyền còn lại cấp theo repository/procedure sau kiểm authorization backend; không cấp toàn schema. Worker retention role trong probe tách pool, có SELECT/DELETE audit và UPDATE(ID) để khóa row, immutable trigger chặn sửa ID. Đây là role kiểm thử được cleanup, chưa triển khai credential worker production. Schema owner là role migration tin cậy và phải tuân thủ retention/write protocol. FK không chứng minh current authorization; JSON object CHECK không chứng minh AST/reference bijection; nhãn VERIFIED không kiểm chữ ký firmware bằng SQL.
+`iot_runtime` có INSERT audit theo column allowlist, loại created_at; migration0028 bổ sung CAS snapshot SELECT, UPDATE chỉ name/room/tags/revision/updated_at và INSERT intent theo column allowlist trên outbox. Runtime vẫn không có SELECT audit, UPDATE/DELETE identity/runtime, DDL hoặc helper EXECUTE. Grant full detail projection thuộc FEAT-TN-010 ACL gate riêng. Worker retention role trong probe tách pool, có SELECT/DELETE audit và UPDATE(ID) để khóa row, immutable trigger chặn sửa ID. Đây là role kiểm thử được cleanup, chưa triển khai credential worker production. Schema owner là role migration tin cậy và phải tuân thủ retention/write protocol. FK không chứng minh current authorization; JSON object CHECK không chứng minh AST/reference bijection; nhãn VERIFIED không kiểm chữ ký firmware bằng SQL.
 
 ## Những gate còn lại
 
@@ -156,3 +156,17 @@ DDL đã được kiểm; không đánh đồng với hoàn thành31 task full s
 Engine hiện tại giữ cluster trong writable layer của container, network none và Unix socket `/tmp`, không publish TCP. Stop/start cùng container giữ dữ liệu; xóa container mất cluster. Chưa cấp kết nối TCP/credential cho backend Windows hoặc triển khai durable volume/backup production. Không suy DB đã tạo thành hệ thống production-ready.
 
 DB auth/restore cũ được giữ làm lịch sử, không là dependency ứng dụng. Không tự DROP database hay xóa container khi chưa có yêu cầu đúng đích.
+
+### FEAT-TN-011 CAS metadata thiết bị (0028)
+
+`0028_device_metadata.sql` là migration kế tiếp sau 0027, thêm room cloud-owned có thể clear
+và tags theo thứ tự caller gửi, cùng kiểm tra shape giới hạn ở database. Grant cho role ứng dụng
+chỉ gồm metadata snapshot trong tenant, các cột metadata/revision/time được phép sửa và các cột
+intent `device.updated` đã redacted. Migration không tạo `outbox_consumptions` hay sửa
+`device_runtime`; delivery của FEAT-TN-067 và coexistence presence của FEAT-TN-009 vẫn là gate riêng.
+
+`schema.sql`, `manifest.json` và `relations.md` được sinh từ PostgreSQL 17.11 disposable sau khi
+áp đủ 27 migration. Kiểm chứng dựng sạch, khôi phục snapshot vào database trống, so fingerprint
+và ACL, ledger restore không có hàng, và chạy lại bundle giữ nguyên ledger đều đạt. Target Rust
+mounted-router bị ignore tường minh; target kiểm CAS, rollback, audit/intent, bảo toàn heartbeat
+đã seed và các đường đọc detail hiện hành.

@@ -14,6 +14,7 @@ pub enum ApplicationError {
     PasswordChangeRequired,
     Forbidden,
     Conflict,
+    AuthContextMismatch,
     InvalidTransition,
     MemberExists,
     InvitationExists,
@@ -34,6 +35,7 @@ pub enum ApplicationError {
     InvitationRecipientMismatch,
     GlobalAccountProtected,
     StaleRevision,
+    DeviceArchived,
     LastAdminRequired,
 }
 

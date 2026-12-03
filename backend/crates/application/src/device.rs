@@ -9,14 +9,23 @@ use chrono::{DateTime, Utc};
 use iot_domain::{
     audit_write::AuditDetail,
     device::{
-        ApprovedDeviceModels, DeviceDraft, DeviceRecord, DeviceValidation, RegisteredDevice,
-        valid_device_serial,
+        ApprovedDeviceModels, DeviceDraft, DeviceMetadataField, DeviceMetadataPatch, DeviceRecord,
+        DeviceUpdatedIntent, DeviceValidation, RegisteredDevice, valid_device_serial,
     },
-    identity::{AuditRecord, SessionProof},
+    identity::{AccessFailure, AuditRecord, SessionProof},
     template::ValidatedTemplate,
     template_snapshot::TemplateVersionSnapshot,
+    workspace::WorkspaceRole,
 };
 use uuid::Uuid;
+
+/// Giữ lỗi Web context khi kiểm lại phiên PATCH dưới khóa để tách khỏi lỗi giao dịch.
+fn metadata_access_error(failure: AccessFailure) -> ApplicationError {
+    match failure {
+        AccessFailure::ContextMismatch => ApplicationError::AuthContextMismatch,
+        other => other.into(),
+    }
+}
 
 /// Kết quả đọc device cùng nội dung immutable đúng version đang được pin.
 pub struct DeviceDetailRead {
@@ -334,6 +343,174 @@ impl<S: DeviceStore, C: TemplateDigest> DeviceService<S, C> {
             .authorize_actor(&locked.account, proof, now, false)?;
         transaction.commit_device().await?;
         Ok(schema)
+    }
+
+    /**
+     * Xác nhận current Admin có thể thấy device trước khi HTTP parse If-Match/body.
+     * Input: proof, workspace và device selector chưa được tin cậy từ request.
+     * Output: Ok chỉ khi current membership là Admin và device readable trong tenant.
+     * Errors: missing/foreign/unassigned cùng ResourceNotFound; readable non-Admin là Forbidden.
+     */
+    pub async fn authorize_metadata_patch(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        device_id: Uuid,
+    ) -> Result<(), ApplicationError> {
+        let mut transaction = self.store.begin_device().await?;
+        let locked = transaction.lock_device_actor(proof, None).await?;
+        let principal = locked
+            .session
+            .authorize_actor(&locked.account, proof, locked.observed_at, false)
+            .map_err(metadata_access_error)?;
+        let admission = transaction
+            .lock_device_scope(workspace_id, principal.user_id())
+            .await?
+            .authorize(&principal, false)?;
+        let pin = transaction.device_pin(workspace_id, device_id).await?;
+        if !pin.permits_schema(&admission) {
+            return Err(ApplicationError::ResourceNotFound);
+        }
+        if admission.role != WorkspaceRole::Admin {
+            return Err(ApplicationError::Forbidden);
+        }
+        let now = transaction.device_now().await?;
+        locked
+            .session
+            .authorize_actor(&locked.account, proof, now, false)
+            .map_err(metadata_access_error)?;
+        transaction.commit_device().await
+    }
+
+    /**
+     * CAS metadata, audit redacted và intent device.updated trong một PostgreSQL transaction.
+     * Input: current session/scope, revision từ If-Match, patch đã normalize và correlation UUID.
+     * Output: Device projection đã commit cùng template snapshot đúng pin để serialize DTO.
+     * Errors: 404 scope, 403 role, stale revision trước archived conflict, validation hoặc storage.
+     * Side effects: tăng revision đúng một lần cả normalized no-op; không ghi device_runtime/presence.
+     */
+    pub async fn patch_metadata(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        device_id: Uuid,
+        expected_revision: i64,
+        patch: DeviceMetadataPatch,
+        correlation_id: Uuid,
+    ) -> Result<DeviceDetailRead, ApplicationError> {
+        let patch = patch
+            .normalize()
+            .map_err(|_| ApplicationError::InvalidInput)?;
+        let mut transaction = self.store.begin_device().await?;
+        let locked = transaction.lock_device_actor(proof, None).await?;
+        let principal = locked
+            .session
+            .authorize_actor(&locked.account, proof, locked.observed_at, false)
+            .map_err(metadata_access_error)?;
+        let admission = transaction
+            .lock_device_scope(workspace_id, principal.user_id())
+            .await?
+            .authorize(&principal, false)?;
+        let current = transaction
+            .lock_device_metadata(workspace_id, device_id)
+            .await?
+            .ok_or(ApplicationError::ResourceNotFound)?;
+        if !current.pin.permits_schema(&admission) {
+            return Err(ApplicationError::ResourceNotFound);
+        }
+        if admission.role != WorkspaceRole::Admin {
+            return Err(ApplicationError::Forbidden);
+        }
+        if current.revision != expected_revision {
+            return Err(ApplicationError::StaleRevision);
+        }
+        if current.lifecycle == "ARCHIVED" {
+            return Err(ApplicationError::DeviceArchived);
+        }
+        let revision_after = current
+            .revision
+            .checked_add(1)
+            .ok_or(ApplicationError::Unavailable)?;
+        let name = patch.name.clone().unwrap_or_else(|| current.name.clone());
+        let room = patch.room.clone().unwrap_or_else(|| current.room.clone());
+        let tags = patch.tags.clone().unwrap_or_else(|| current.tags.clone());
+        let mut changed_fields = Vec::with_capacity(3);
+        if name != current.name {
+            changed_fields.push(DeviceMetadataField::Name);
+        }
+        if room != current.room {
+            changed_fields.push(DeviceMetadataField::Room);
+        }
+        if tags != current.tags {
+            changed_fields.push(DeviceMetadataField::Tags);
+        }
+        let no_op = changed_fields.is_empty();
+        let observed_at = transaction.device_now().await?;
+        locked
+            .session
+            .authorize_actor(&locked.account, proof, observed_at, false)
+            .map_err(metadata_access_error)?;
+        let updated_at = observed_at.max(current.updated_at + chrono::Duration::microseconds(1));
+        transaction
+            .update_device_metadata(
+                workspace_id,
+                device_id,
+                expected_revision,
+                &name,
+                room.as_deref(),
+                &tags,
+                updated_at,
+            )
+            .await?;
+        let device = transaction
+            .device_detail(workspace_id, device_id)
+            .await?
+            .ok_or(ApplicationError::Unavailable)?;
+        let template = transaction
+            .pinned_schema(workspace_id, device.pin.template_version_id)
+            .await?;
+        self.verify_digest(&template)?;
+        if template.workspace_id != workspace_id
+            || template.template_version_id != device.pin.template_version_id
+        {
+            return Err(ApplicationError::Unavailable);
+        }
+        transaction
+            .append_device_audit(AuditRecord {
+                workspace_id: Some(workspace_id),
+                actor_user_id: Some(principal.user_id()),
+                session_id: Some(principal.session_id()),
+                detail: AuditDetail::DeviceMetadataPatched {
+                    device_id,
+                    revision_before: current.revision,
+                    revision_after,
+                    changed_fields: changed_fields.clone(),
+                    no_op,
+                },
+                client_type: principal.client_type(),
+                correlation_id,
+            })
+            .await?;
+        transaction
+            .append_device_updated_intent(DeviceUpdatedIntent {
+                event_id: Uuid::new_v4(),
+                workspace_id,
+                device_id,
+                revision: revision_after,
+                changed_fields,
+                occurred_at: updated_at,
+            })
+            .await?;
+        let snapshot_at = transaction.device_now().await?;
+        locked
+            .session
+            .authorize_actor(&locked.account, proof, snapshot_at, false)?;
+        transaction.commit_device().await?;
+        Ok(DeviceDetailRead {
+            device,
+            template,
+            snapshot_at,
+        })
     }
 
     /**

@@ -7,7 +7,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use iot_domain::{
-    identity::{ClientType, SessionProof},
+    identity::{AccessFailure, ClientType, SessionProof},
     workspace::WorkspaceSummary,
 };
 use std::future::Future;
@@ -75,6 +75,14 @@ pub trait AuthReadTransaction: WorkspaceTransaction {
     ) -> impl Future<Output = Result<WorkspaceDetail, ApplicationError>> + Send;
 }
 
+/// Giữ nguồn lỗi context từ domain để caller phân biệt với conflict của storage.
+fn session_access_error(failure: AccessFailure) -> ApplicationError {
+    match failure {
+        AccessFailure::ContextMismatch => ApplicationError::AuthContextMismatch,
+        other => other.into(),
+    }
+}
+
 impl<S: IdentityStore, C: IdentitySecurity> IdentityService<S, C>
 where
     S::Transaction: AuthReadTransaction,
@@ -95,6 +103,21 @@ where
         transport: ClientType,
         discovery: bool,
     ) -> Result<SessionInspection, ApplicationError> {
+        self.inspect_session_with_context_error(proof, transport, discovery)
+            .await
+            .map_err(|error| match error {
+                ApplicationError::AuthContextMismatch => ApplicationError::Conflict,
+                other => other,
+            })
+    }
+
+    /// Kiểm lại proof và transport như luồng đọc phiên, giữ lỗi context riêng cho admission PATCH metadata.
+    pub async fn inspect_session_with_context_error(
+        &self,
+        proof: &SessionProof,
+        transport: ClientType,
+        discovery: bool,
+    ) -> Result<SessionInspection, ApplicationError> {
         let mut transaction = self.store.begin().await?;
         let locked = transaction.lock_session(proof).await?;
         if !locked.session.client_type.matches_transport(transport) {
@@ -109,12 +132,10 @@ where
                 proof.expected_context
             },
         };
-        let principal = locked.session.authorize(
-            &locked.account,
-            &discovery_proof,
-            locked.observed_at,
-            true,
-        )?;
+        let principal = locked
+            .session
+            .authorize(&locked.account, &discovery_proof, locked.observed_at, true)
+            .map_err(session_access_error)?;
         let limited = locked.session.limited || locked.account.must_change_password;
         let profile = if limited {
             None
@@ -124,7 +145,8 @@ where
         let now = transaction.auth_read_now().await?;
         locked
             .session
-            .authorize(&locked.account, &discovery_proof, now, true)?;
+            .authorize(&locked.account, &discovery_proof, now, true)
+            .map_err(session_access_error)?;
         transaction.commit().await?;
         Ok(SessionInspection {
             user_id: principal.user_id(),

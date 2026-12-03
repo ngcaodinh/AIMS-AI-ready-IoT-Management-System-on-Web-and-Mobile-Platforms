@@ -42,6 +42,8 @@ struct TestInput {
     cross_workspace_admin: ActorInput,
     cas_device_id: Option<Uuid>,
     cas_foreign_device_id: Option<Uuid>,
+    #[serde(default)]
+    cas_malformed_storage: bool,
 }
 
 #[derive(Deserialize)]
@@ -574,6 +576,18 @@ async fn dashboard_owner_create_read_and_lost_response_recovery() {
 
     if let Some(device_id) = input.cas_device_id {
         verify_dashboard_cas(&router, &input, &path, device_id).await;
+    }
+    if input.cas_malformed_storage {
+        // Fixture đặt widget dạng mảng vị trí vào JSONB của dashboard thứ hai sau khi xóa dashboard đầu.
+        let (_, error) = expect_json(
+            call(&router, owner, a, Method::GET, &recovered_path, None).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no-store",
+        )
+        .await;
+        assert_eq!(error["error"]["code"], "SERVICE_UNAVAILABLE");
+        assert_eq!(error["error"]["details"], json!({}));
+        println!("DASHBOARD_022_STAGE_MALFORMED_JSONB_DENIED");
     }
 
     drop(router);

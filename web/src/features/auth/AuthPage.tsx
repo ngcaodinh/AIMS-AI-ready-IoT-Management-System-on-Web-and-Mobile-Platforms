@@ -28,6 +28,24 @@ const LazyDeviceDetailWorkbench = lazy(
   async () => ({ default: (await import('../devices/DeviceDetailWorkbench')).DeviceDetailWorkbench }),
 );
 
+/** Nạp lười màn hình Hồ sơ, Múi giờ & Audit WB-12 (FEAT-TN-041 / FEAT-TN-040). */
+const LazyProfilePreferencesPanel = lazy(
+  /** Tải module ProfilePreferencesPanel theo nhu cầu để giữ bundle ban đầu gọn nhẹ. */
+  async () => ({ default: (await import('../preferences/ProfilePreferencesPanel')).ProfilePreferencesPanel }),
+);
+
+/** Nạp lười màn hình Cài đặt & Chẩn đoán Push WB-15 (FEAT-TN-048). */
+const LazyPushSettingsDiagnosticsPanel = lazy(
+  /** Tải module PushSettingsDiagnosticsPanel sau khi đã chọn workspace hợp lệ. */
+  async () => ({ default: (await import('../push/PushSettingsDiagnosticsPanel')).PushSettingsDiagnosticsPanel }),
+);
+
+/** Nạp lười màn hình Hộp thư & Sự kiện WB-11 (FEAT-TN-037/038/046–048 parity). */
+const LazyInboxEventsPanel = lazy(
+  /** Tải module InboxEventsPanel sau khi đã chọn workspace hợp lệ. */
+  async () => ({ default: (await import('../inbox/InboxEventsPanel')).InboxEventsPanel }),
+);
+
 const ERROR_MESSAGES: Record<string, string> = {
   AUTH_INVALID: 'Thông tin đăng nhập không hợp lệ.',
   RATE_LIMITED: 'Bạn đã thử quá nhiều lần. Vui lòng đợi trước khi đăng nhập lại.',
@@ -104,7 +122,10 @@ export function AuthPage() {
   const [dark, setDark] = useState(getInitialDark);
   const [logoutSuccess, setLogoutSuccess] = useState(false);
   const [showCreateWorkspace, setShowCreateWorkspace] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<'summary' | 'templates' | 'devices' | 'deviceDetail'>('summary');
+  const [showProfileOnPicker, setShowProfileOnPicker] = useState(false);
+  const [workspaceTab, setWorkspaceTab] = useState<
+    'summary' | 'templates' | 'devices' | 'deviceDetail' | 'profile' | 'push' | 'inbox'
+  >('summary');
   const [runtimeAvailability, setRuntimeAvailability] = useState<{ templates: boolean; devices: boolean }>({
     templates: false,
     devices: false,
@@ -150,6 +171,7 @@ export function AuthPage() {
     }
     if (state.phase !== 'picker') {
       setShowCreateWorkspace(false);
+      setShowProfileOnPicker(false);
     }
   }, [state.phase]);
 
@@ -181,6 +203,7 @@ export function AuthPage() {
   // Đồng bộ theme lúc mở trực tiếp /login; token gốc áp cho cả native form control sáng/tối.
   useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; }, [dark]);
 
+  const activeDisplayTimezone = state.profilePreferences?.displayTimezone ?? 'UTC';
   const selectedWorkspaceId = state.selected?.id ?? '';
   const selectedWorkspaceRole = state.selected?.role;
   const sessionSnapshot = state.phase === 'selected' || state.phase === 'picker'
@@ -251,6 +274,7 @@ export function AuthPage() {
   useEffect(() => {
     if (state.phase !== 'picker') {
       setShowCreateWorkspace(false);
+      setShowProfileOnPicker(false);
     }
   }, [state.phase]);
 
@@ -486,6 +510,17 @@ export function AuthPage() {
                   >
                     {showCreateWorkspace ? 'Ẩn biểu mẫu tạo workspace' : 'Tạo workspace'}
                   </button>
+                  <button
+                    className="auth-secondary"
+                    type="button"
+                    aria-expanded={showProfileOnPicker}
+                    onClick={
+                      /** Mở cài đặt múi giờ cá nhân WB-12 ngay trên picker (dùng được cả khi chưa có workspace). */
+                      () => setShowProfileOnPicker((prev) => !prev)
+                    }
+                  >
+                    {showProfileOnPicker ? 'Ẩn múi giờ cá nhân' : 'Múi giờ cá nhân (WB-12)'}
+                  </button>
                 </div>
               ) : (
                 <>
@@ -530,6 +565,17 @@ export function AuthPage() {
                   >
                     {showCreateWorkspace ? 'Ẩn biểu mẫu tạo workspace' : 'Tạo workspace'}
                   </button>
+                  <button
+                    className="auth-secondary"
+                    type="button"
+                    aria-expanded={showProfileOnPicker}
+                    onClick={
+                      /** Mở cài đặt múi giờ cá nhân WB-12 ngay trên picker (RC-PREF-001). */
+                      () => setShowProfileOnPicker((prev) => !prev)
+                    }
+                  >
+                    {showProfileOnPicker ? 'Ẩn múi giờ cá nhân' : 'Múi giờ cá nhân (WB-12)'}
+                  </button>
                 </>
               )}
               {state.nextCursor && <button className="auth-secondary" type="button" disabled={state.busy || offline}
@@ -568,6 +614,31 @@ export function AuthPage() {
               }
             />
           )}
+          {state.phase === 'picker' && showProfileOnPicker && state.profile && state.profilePreferences && activeSession ? (
+            <Suspense fallback={<p className="auth-hint" role="status">Đang tải hồ sơ múi giờ WB-12…</p>}>
+              <LazyProfilePreferencesPanel
+                profile={state.profile}
+                preferences={state.profilePreferences}
+                session={activeSession}
+                offline={offline}
+                onPreferencesUpdated={
+                  /** Đồng bộ múi giờ và revision mới vào AuthCoordinator theo đúng context phiên. */
+                  (prefs, sourceContextId) => coordinator.applyProfilePreferences(prefs, sourceContextId)
+                }
+                onAuthError={
+                  /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp 401/403/409. */
+                  () => {
+                    coordinator.invalidate();
+                    void coordinator.restore();
+                  }
+                }
+                onClose={
+                  /** Đóng bảng múi giờ cá nhân mà không ảnh hưởng danh sách picker. */
+                  () => setShowProfileOnPicker(false)
+                }
+              />
+            </Suspense>
+          ) : null}
           {state.phase === 'selected' && (
             <div className="auth-success-panel">
               <p className="auth-access-status" role="status">
@@ -576,6 +647,7 @@ export function AuthPage() {
               <dl className="auth-session-summary">
                 <div><dt>Tài khoản đang sử dụng</dt><dd>{state.profile?.email}</dd></div>
                 <div><dt>Workspace hiện tại</dt><dd>{state.selected?.name}</dd></div>
+                <div><dt>Múi giờ hiển thị (WB-12)</dt><dd>{activeDisplayTimezone}</dd></div>
               </dl>
 
               {state.selected && activeSession ? (
@@ -632,6 +704,39 @@ export function AuthPage() {
                   >
                     Chi tiết thiết bị (WB-06)
                   </button>
+                  <button
+                    type="button"
+                    className={`auth-secondary ${workspaceTab === 'profile' ? 'auth-tab-active' : ''}`}
+                    aria-pressed={workspaceTab === 'profile'}
+                    onClick={
+                      /** Mở màn hình Hồ sơ, Múi giờ & Audit WB-12 (FEAT-TN-041 / 040). */
+                      () => setWorkspaceTab('profile')
+                    }
+                  >
+                    Hồ sơ &amp; Audit (WB-12)
+                  </button>
+                  <button
+                    type="button"
+                    className={`auth-secondary ${workspaceTab === 'push' ? 'auth-tab-active' : ''}`}
+                    aria-pressed={workspaceTab === 'push'}
+                    onClick={
+                      /** Mở màn hình Cài đặt & Chẩn đoán Push WB-15 (FEAT-TN-048). */
+                      () => setWorkspaceTab('push')
+                    }
+                  >
+                    Push &amp; Chẩn đoán (WB-15)
+                  </button>
+                  <button
+                    type="button"
+                    className={`auth-secondary ${workspaceTab === 'inbox' ? 'auth-tab-active' : ''}`}
+                    aria-pressed={workspaceTab === 'inbox'}
+                    onClick={
+                      /** Mở màn hình Hộp thư & Sự kiện WB-11 (đọc tách biệt ACK và push). */
+                      () => setWorkspaceTab('inbox')
+                    }
+                  >
+                    Hộp thư &amp; Sự kiện (WB-11)
+                  </button>
                 </div>
               ) : null}
 
@@ -653,6 +758,7 @@ export function AuthPage() {
                   workspaceName={state.selected.name}
                   workspaceRole={state.selected.role}
                   contextId={activeSession.contextId}
+                  displayTimezone={activeDisplayTimezone}
                   onAuthError={
                     /** Hủy quyền điều phối cũ và đối soát lại phiên khi GET /workspaces/{id} trả 401/409. */
                     () => {
@@ -693,7 +799,10 @@ export function AuthPage() {
         {state.phase === 'selected' && state.selected && activeSession
           && ((workspaceTab === 'templates' && runtimeAvailability.templates)
             || (workspaceTab === 'devices' && runtimeAvailability.devices)
-            || workspaceTab === 'deviceDetail') ? (
+            || workspaceTab === 'deviceDetail'
+            || workspaceTab === 'profile'
+            || workspaceTab === 'push'
+            || workspaceTab === 'inbox') ? (
           <div className="auth-workbench-stage">
             <Suspense fallback={<p className="auth-hint" role="status">Đang tải màn hình quản trị workspace…</p>}>
               {workspaceTab === 'templates' ? (
@@ -725,15 +834,69 @@ export function AuthPage() {
                     }
                   }
                 />
-              ) : (
+              ) : workspaceTab === 'deviceDetail' ? (
                 <LazyDeviceDetailWorkbench
                   workspaceId={state.selected.id}
                   workspaceName={state.selected.name}
                   workspaceRole={state.selected.role}
                   session={activeSession}
                   currentUserId={state.profile?.id ?? ''}
+                  displayTimezone={activeDisplayTimezone}
                   onAuthError={
                     /** Hủy quyền điều phối cũ và đối soát lại phiên khi GET /devices/{id} trả 401/409. */
+                    () => {
+                      coordinator.invalidate();
+                      void coordinator.restore();
+                    }
+                  }
+                />
+              ) : workspaceTab === 'profile' && state.profile && state.profilePreferences ? (
+                <LazyProfilePreferencesPanel
+                  profile={state.profile}
+                  preferences={state.profilePreferences}
+                  session={activeSession}
+                  workspaceId={state.selected.id}
+                  workspaceName={state.selected.name}
+                  workspaceRole={state.selected.role}
+                  offline={offline}
+                  onPreferencesUpdated={
+                    /** Cập nhật múi giờ hiển thị toàn cục trong coordinator ngay sau khi lưu thành công. */
+                    (prefs, sourceContextId) => coordinator.applyProfilePreferences(prefs, sourceContextId)
+                  }
+                  onAuthError={
+                    /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp lỗi auth/CSRF. */
+                    () => {
+                      coordinator.invalidate();
+                      void coordinator.restore();
+                    }
+                  }
+                />
+              ) : workspaceTab === 'push' ? (
+                <LazyPushSettingsDiagnosticsPanel
+                  workspaceId={state.selected.id}
+                  workspaceName={state.selected.name}
+                  workspaceRole={state.selected.role}
+                  session={activeSession}
+                  displayTimezone={activeDisplayTimezone}
+                  offline={offline}
+                  onAuthError={
+                    /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp lỗi auth/CSRF. */
+                    () => {
+                      coordinator.invalidate();
+                      void coordinator.restore();
+                    }
+                  }
+                />
+              ) : (
+                <LazyInboxEventsPanel
+                  workspaceId={state.selected.id}
+                  workspaceName={state.selected.name}
+                  currentUserId={state.profile?.id ?? ''}
+                  session={activeSession}
+                  displayTimezone={activeDisplayTimezone}
+                  offline={offline}
+                  onAuthError={
+                    /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp lỗi auth/CSRF. */
                     () => {
                       coordinator.invalidate();
                       void coordinator.restore();

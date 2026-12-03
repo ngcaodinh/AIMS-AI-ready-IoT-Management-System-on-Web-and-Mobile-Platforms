@@ -1,6 +1,6 @@
 import {
   assertAuthApiReady, AuthError, getMe, isUuid, listWorkspaces, login, mutateSession, selectWorkspace,
-  type MeResult, type Profile, type SessionMetadata, type Workspace,
+  type MeResult, type Profile, type ProfilePreferences, type SessionMetadata, type Workspace,
 } from './api.ts';
 
 type Marker = {
@@ -15,6 +15,7 @@ export interface AuthState {
   error: string;
   retryAt: number;
   profile?: Profile;
+  profilePreferences?: ProfilePreferences;
   workspaces: Workspace[];
   nextCursor: string | null;
   selected?: Workspace;
@@ -28,7 +29,7 @@ const MARKER_KEY = 'nexa-auth-intent';
 const INITIAL_STATE: AuthState = {
   phase: 'login', busy: false, error: '', retryAt: 0,
   workspaces: [], nextCursor: null, logoutPending: false,
-  profile: undefined, selected: undefined, candidate: undefined,
+  profile: undefined, profilePreferences: undefined, selected: undefined, candidate: undefined,
 };
 
 /** Điều phối auth theo intent bền vững; không lưu password, token hoặc CSRF vào storage. */
@@ -47,6 +48,29 @@ export class AuthCoordinator {
    */
   getSessionMetadata(): SessionMetadata | undefined {
     return this.session ? { ...this.session } : undefined;
+  }
+
+  /**
+   * Áp dụng cặp `displayTimezone` và `preferencesRevision` mới vào `AuthState` nếu đúng context hiện tại
+   * và revision không lùi (ngăn response cũ ghi đè revision mới hoặc rò sang phiên tài khoản khác).
+   * Input
+   * Param: preferences — dữ liệu `displayTimezone` và `preferencesRevision` vừa nhận từ `/me` hoặc `PATCH /me/preferences`.
+   * Param: expectedContextId — `contextId` của phiên đã phát request.
+   * Output: true nếu state được cập nhật, false nếu response bị bỏ qua do đổi phiên hoặc revision cũ.
+   */
+  applyProfilePreferences(preferences: ProfilePreferences, expectedContextId: string): boolean {
+    if (!this.session || this.session.contextId !== expectedContextId) {
+      return false;
+    }
+    if (this.state.phase !== 'picker' && this.state.phase !== 'selected') {
+      return false;
+    }
+    const current = this.state.profilePreferences;
+    if (current && preferences.preferencesRevision < current.preferencesRevision) {
+      return false;
+    }
+    this.update({ profilePreferences: { ...preferences } });
+    return true;
   }
 
   /**
@@ -172,7 +196,7 @@ export class AuthCoordinator {
       phase: recovery ? 'recovery' : this.state.phase, busy: false, error: failure.code,
       retryAt: failure.retryAfter ? Date.now() + failure.retryAfter * 1000 : 0,
       workspaces: [], nextCursor: null, selected: undefined,
-      profile: undefined, candidate: undefined,
+      profile: undefined, profilePreferences: undefined, candidate: undefined,
     });
   }
 
@@ -289,7 +313,7 @@ export class AuthCoordinator {
       this.update({ phase: 'limited', busy: false, candidate: undefined, error: '' });
       return;
     }
-    this.update({ profile: result.me });
+    this.update({ profile: result.me, profilePreferences: result.preferences });
     const page = await listWorkspaces(contextId);
     this.assertCurrent(intentId);
     this.update({ phase: 'picker', busy: false, workspaces: page.items, nextCursor: page.nextCursor, error: '', candidate: undefined });

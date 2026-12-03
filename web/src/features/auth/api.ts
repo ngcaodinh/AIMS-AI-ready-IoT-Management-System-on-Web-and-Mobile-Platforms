@@ -4,6 +4,11 @@ export interface Profile {
   mustChangePassword: boolean;
 }
 
+export interface ProfilePreferences {
+  displayTimezone: string;
+  preferencesRevision: number;
+}
+
 export interface Workspace {
   id: string;
   name: string;
@@ -24,7 +29,7 @@ export interface LoginResult extends SessionMetadata {
 }
 
 export type MeResult = SessionMetadata & (
-  { kind: 'full'; me: Profile } | { kind: 'limited' }
+  { kind: 'full'; me: Profile; preferences: ProfilePreferences } | { kind: 'limited' }
 );
 
 /** Lỗi an toàn cho UI; không giữ body response hoặc thông tin credential. */
@@ -209,10 +214,19 @@ export async function getMe(contextId?: string): Promise<MeResult> {
   if (!response.ok) rejectResponse(response, body);
   const me = parseProfile(body);
   if (me.mustChangePassword || !isRecord(body) || typeof body.displayTimezone !== 'string'
+    || body.displayTimezone.trim().length === 0
     || !Number.isInteger(body.preferencesRevision) || Number(body.preferencesRevision) < 1) {
     throw new AuthError('PROTOCOL_ERROR');
   }
-  return { kind: 'full', me, ...parseMetadata(response) };
+  return {
+    kind: 'full',
+    me,
+    preferences: {
+      displayTimezone: body.displayTimezone,
+      preferencesRevision: Number(body.preferencesRevision),
+    },
+    ...parseMetadata(response),
+  };
 }
 
 /** Parse summary chỉ cho workspace ACTIVE, role từ membership và revision nguyên dương. */

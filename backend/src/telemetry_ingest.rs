@@ -11,6 +11,10 @@ use iot_application::{
     template_ports::TemplateDigest,
 };
 use iot_domain::template::StreamValue;
+use iot_postgres::{IngressDecision, JournalSlot, PgIdentityStore};
+use std::num::NonZeroUsize;
+
+use crate::adapters::ingress_record::{IngressRecord, IngressTopic};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum IngestError {
@@ -25,6 +29,85 @@ pub enum StagedTelemetry {
     Replayed { message_id: uuid::Uuid },
     Conflict,
     Blocked,
+}
+
+/// ACK chỉ được trả khi DB xác nhận commit; producer MQTT và STORED delivery là hai boundary khác.
+pub enum JournalTelemetry {
+    NoTelemetryHead,
+    Unresolved,
+    Committed {
+        ack: String,
+        result: StagedTelemetry,
+    },
+}
+
+/// Param: store, digest, slot, budget — DB consumer của slot và budget record đã cấu hình.
+/// Output: quyết định telemetry head đã commit, hoặc dừng nếu prefix/authority chưa giải được.
+pub async fn consume_journal_telemetry<D: TemplateDigest>(
+    store: &PgIdentityStore,
+    digest: &D,
+    slot: &JournalSlot<'_>,
+    budget: NonZeroUsize,
+) -> Result<JournalTelemetry, IngestError> {
+    let mut tx = store.begin_device().await?;
+    let Some(head) = tx.lock_next_ingress(slot).await? else {
+        return Ok(JournalTelemetry::NoTelemetryHead);
+    };
+    let Ok(record) = IngressRecord::decode(head.record.as_bytes(), budget) else {
+        // Shape khác cần dispatcher riêng; không đoán key để ACK.
+        return Ok(JournalTelemetry::Unresolved);
+    };
+    if record.topic != IngressTopic::Telemetry {
+        return Ok(JournalTelemetry::NoTelemetryHead);
+    }
+    if record.key.broker_slot != slot.name
+        || record.key.term.get() != slot.term
+        || record.key.incarnation != slot.incarnation
+    {
+        return Ok(JournalTelemetry::Unresolved);
+    }
+    let (decision, result) = if !head.eligible {
+        (IngressDecision::StaleAuthority, StagedTelemetry::Blocked)
+    } else {
+        let Some(source) = tx
+            .journal_telemetry_source(
+                slot,
+                record.binding.workspace_id,
+                record.binding.device_id,
+                record.binding.credential_generation.get(),
+                record.received_at,
+            )
+            .await?
+        else {
+            return Ok(JournalTelemetry::Unresolved);
+        };
+        match TelemetryEnvelope::parse(&record.payload) {
+            Err(_) => (IngressDecision::InvalidPayload, StagedTelemetry::Blocked),
+            Ok(envelope) if envelope.boot_id != source.boot => {
+                (IngressDecision::Ineligible, StagedTelemetry::Blocked)
+            }
+            Ok(envelope) => match stage_telemetry(&mut tx, digest, &source, &envelope).await {
+                Ok(result @ StagedTelemetry::Inserted { .. }) => {
+                    tx.stage_journal_telemetry_activity(&source).await?;
+                    (IngressDecision::Applied, result)
+                }
+                Ok(result @ StagedTelemetry::Replayed { .. }) => {
+                    (IngressDecision::Duplicate, result)
+                }
+                Ok(result @ StagedTelemetry::Conflict) => (IngressDecision::InvalidPayload, result),
+                Ok(StagedTelemetry::Blocked) => return Ok(JournalTelemetry::Unresolved),
+                Err(IngestError::Wire(_)) => {
+                    (IngressDecision::InvalidPayload, StagedTelemetry::Blocked)
+                }
+                Err(error) => return Err(error),
+            },
+        }
+    };
+    let ack = tx
+        .stage_ingress_decision(slot, record.key.sequence.get(), decision)
+        .await?;
+    tx.commit_device().await?;
+    Ok(JournalTelemetry::Committed { ack, result })
 }
 
 impl From<ApplicationError> for IngestError {

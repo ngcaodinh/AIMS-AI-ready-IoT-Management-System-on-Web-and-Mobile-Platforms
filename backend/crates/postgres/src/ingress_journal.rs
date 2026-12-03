@@ -1,6 +1,7 @@
 //! Adapter journal v1 dùng cùng unit of work với business effects.
 
-use iot_application::error::ApplicationError;
+use chrono::{DateTime, Utc};
+use iot_application::{error::ApplicationError, telemetry_ingest::TelemetryIngress};
 use uuid::Uuid;
 
 use crate::{PgUnitOfWork, storage_error};
@@ -30,6 +31,67 @@ pub enum IngressDecision {
 }
 
 impl PgUnitOfWork {
+    /// Param: slot, workspace, device, credential_generation — binding của head đã lock và eligible.
+    /// Output: current OPEN generation và boot đã HELLO; clock của slice này không có positive proof.
+    pub async fn journal_telemetry_source(
+        &mut self,
+        slot: &JournalSlot<'_>,
+        workspace: Uuid,
+        device: Uuid,
+        credential_generation: i64,
+        received_at: DateTime<Utc>,
+    ) -> Result<Option<TelemetryIngress>, ApplicationError> {
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT a.connection_generation,r.current_boot_id
+             FROM public.ingress_device_authority a
+             JOIN public.device_runtime r USING (workspace_id,device_id)
+             JOIN public.device_boot_sessions b ON (b.workspace_id,b.device_id,b.boot_id)
+                =(r.workspace_id,r.device_id,r.current_boot_id)
+             WHERE (a.workspace_id,a.device_id,a.broker_slot,a.term,a.incarnation)=($1,$2,$3,$4,$5)
+               AND r.connection_generation=a.connection_generation AND b.connection_generation=a.connection_generation
+               AND b.credential_generation=$6 AND b.retired_at IS NULL AND r.maintenance='NONE'",
+        )
+        .bind(workspace).bind(device).bind(slot.name).bind(slot.term).bind(slot.incarnation)
+        .bind(credential_generation)
+        .fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
+        row.map(|(connection_generation, boot)| {
+            Ok(TelemetryIngress {
+                workspace,
+                device,
+                credential_generation,
+                connection_generation,
+                boot: Uuid::parse_str(&boot).map_err(|_| ApplicationError::Unavailable)?,
+                clock_synced: false,
+                received_at,
+            })
+        })
+        .transpose()
+    }
+
+    /// Param: ingress — chỉ gọi sau telemetry insert mới, khi đã giữ fence runtime/boot.
+    /// Chỉ refresh ONLINE bằng receivedAt đủ fresh; transition offline dùng writer riêng.
+    pub async fn stage_journal_telemetry_activity(
+        &mut self,
+        ingress: &TelemetryIngress,
+    ) -> Result<(), ApplicationError> {
+        sqlx::query(
+            "WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now_at)
+             UPDATE public.device_runtime r SET last_seen_at=$4 FROM instant
+             WHERE r.workspace_id=$1 AND r.device_id=$2 AND r.connection_generation=$3
+               AND r.presence_state='ONLINE' AND r.maintenance='NONE'
+               AND (r.last_seen_at IS NULL OR r.last_seen_at<$4)
+               AND $4 BETWEEN instant.now_at-interval '30 seconds' AND instant.now_at",
+        )
+        .bind(ingress.workspace)
+        .bind(ingress.device)
+        .bind(ingress.connection_generation)
+        .bind(ingress.received_at)
+        .execute(&mut *self.transaction)
+        .await
+        .map_err(storage_error)?;
+        Ok(())
+    }
+
     /// Param: slot, sequence — HELLO/heartbeat của journal head hiện hành.
     /// Output: ACK tạm sau khi stage presence, hoặc None nếu hồ sơ chưa đủ điều kiện.
     pub async fn stage_ingress_presence(

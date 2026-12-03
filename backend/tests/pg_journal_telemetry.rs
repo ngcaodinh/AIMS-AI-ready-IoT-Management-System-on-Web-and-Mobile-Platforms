@@ -1,0 +1,119 @@
+//! Consumer 012/013 trên PostgreSQL fixture có OPEN và HELLO đã kiểm.
+
+#![cfg(feature = "integrated-lab")]
+
+use std::num::NonZeroUsize;
+
+use iot_platform_backend::{
+    application::{
+        device_ports::{DeviceStore, DeviceTransaction},
+        template_ports::TemplateDigest,
+    },
+    postgres::{JournalSlot, PgIdentityStore},
+    telemetry_ingest::{JournalTelemetry, StagedTelemetry, consume_journal_telemetry},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Fixture {
+    database_port: u16,
+    consumer_password: String,
+    incarnation: Uuid,
+    message: Uuid,
+    resumed: bool,
+}
+
+#[derive(Clone)]
+struct FixtureDigest;
+impl TemplateDigest for FixtureDigest {
+    /// Param: content — bytes template canonical, giữ kiểm digest không bypass.
+    fn content_digest(&self, content: &[u8]) -> [u8; 32] {
+        Sha256::digest(content).into()
+    }
+}
+
+/// Đọc head từ journal thật: commit đúng một telemetry, duplicate không thêm và fence stale không ghi.
+#[tokio::test]
+#[ignore = "requires owned PostgreSQL journal and consumer credentials on stdin"]
+async fn resolves_ready_generation_and_settles_telemetry() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let fixture: Fixture =
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("JOURNAL_READY_FIXTURE"));
+    drop(line);
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(
+            PgConnectOptions::new_without_pgpass()
+                .host("127.0.0.1")
+                .port(fixture.database_port)
+                .username("iot_ingress_consumer_fixture")
+                .password(&fixture.consumer_password)
+                .database("iot_platform_lab")
+                .ssl_mode(PgSslMode::Disable),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("JOURNAL_READY_CONNECT"));
+    let restricted:bool=sqlx::query_scalar("SELECT NOT has_column_privilege(session_user,'public.ingress_device_authority','binding','SELECT')
+        AND NOT has_column_privilege(session_user,'public.ingress_journal','record','SELECT')
+        AND NOT has_column_privilege(session_user,'public.outbox_events','payload','SELECT')")
+        .fetch_one(&pool).await.unwrap();
+    assert!(restricted);
+    let store = PgIdentityStore::new(pool);
+    let slot = JournalSlot {
+        name: "fixture-slot",
+        term: 1,
+        incarnation: fixture.incarnation,
+    };
+    let budget = NonZeroUsize::new(4096).unwrap();
+    if fixture.resumed {
+        let JournalTelemetry::Committed {
+            ack,
+            result: StagedTelemetry::Blocked,
+        } = consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+            .await
+            .unwrap()
+        else {
+            panic!("EXPECTED_STALE_ACK");
+        };
+        let receipt: Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(receipt["reason"], "STALE_AUTHORITY");
+        assert_eq!(receipt["cursor"], "5");
+        return;
+    }
+    let mut tx = store.begin_device().await.unwrap();
+    tx.stage_ingress_lifecycle(&slot, 1).await.unwrap();
+    tx.commit_device().await.unwrap();
+    let mut tx = store.begin_device().await.unwrap();
+    assert!(tx.stage_ingress_presence(&slot, 2).await.unwrap().is_some());
+    tx.commit_device().await.unwrap();
+    for (sequence, expected) in [(3, "APPLIED"), (4, "DUPLICATE")] {
+        let JournalTelemetry::Committed { ack, result } =
+            consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+                .await
+                .unwrap()
+        else {
+            panic!("EXPECTED_COMMITTED_TELEMETRY");
+        };
+        let receipt: Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(receipt["cursor"], sequence.to_string());
+        assert_eq!(receipt["reason"], expected);
+        match (expected, result) {
+            ("APPLIED", StagedTelemetry::Inserted { message_id })
+            | ("DUPLICATE", StagedTelemetry::Replayed { message_id }) => {
+                assert_eq!(message_id, fixture.message)
+            }
+            _ => panic!("UNEXPECTED_TELEMETRY_RESULT"),
+        }
+    }
+    assert!(
+        consume_journal_telemetry(&store, &FixtureDigest, &slot, budget)
+            .await
+            .is_err()
+    );
+}

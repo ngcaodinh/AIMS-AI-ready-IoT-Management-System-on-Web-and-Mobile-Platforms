@@ -50,6 +50,11 @@ test('065 create payload validation enforces NFC/trim, 1-100 code points, <=500 
     // Chuẩn hóa NFC: chữ e + dấu sắc tổ hợp thành ký tự dựng sẵn và vẫn đếm theo Unicode code points.
     const decomposed = 'e\u0301'.repeat(100);
     assert.equal(normalizeWorkspaceName(decomposed)?.length, 100);
+    const astral = '😀'.repeat(61);
+    assert.equal(buildCreateWorkspacePayload({ name: astral, defaultTimezone: 'UTC' }).name, astral);
+    const maximumAstral = '😀'.repeat(100);
+    assert.equal(normalizeWorkspaceName(maximumAstral), maximumAstral);
+    assert.equal(normalizeWorkspaceName('😀'.repeat(101)), null);
     assert.equal(normalizeWorkspaceName('a'.repeat(101)), null);
     assert.equal(normalizeWorkspaceName('   \t  '), null);
     assert.equal(normalizeWorkspaceName('Lab\u0007'), null);
@@ -383,9 +388,49 @@ test('createWorkspaceApi wires POST /api/v1/workspaces for 201 create, idempoten
   },
 );
 
+test('065 interrupted 201 response body is classified as a retryable transport failure',
+  /** Phát 201 thật qua Response rồi ngắt stream sau khi client đã bắt đầu đọc JSON. */
+  async () => {
+    const originalFetch = globalThis.fetch;
+    const originalWindow = globalThis.window;
+    globalThis.window = { setTimeout, clearTimeout };
+    let bodyStream;
+    const bodyRead = Promise.withResolvers();
+    const response = new Response(new ReadableStream({
+      /** Giữ một đoạn JSON trong stream để client bắt đầu đọc trước khi mất kết nối. */
+      start(controller) {
+        bodyStream = controller;
+        controller.enqueue(new TextEncoder().encode('{"id":'));
+      },
+      /** Báo client đã tiêu thụ đoạn đầu để mô phỏng ngắt sau header. */
+      pull() {
+        bodyRead.resolve();
+      },
+    }), { status: 201 });
+    /** Trả header 201 ngay và để client đọc body từ stream đang mở. */
+    globalThis.fetch = async () => response;
+
+    try {
+      const request = createWorkspaceApi({
+        contextId: CONTEXT_ID,
+        csrfToken: '<synthetic-csrf>',
+        idempotencyKey: generateWorkspaceIdempotencyKey(),
+        input: { name: 'Workspace with interrupted receipt', defaultTimezone: 'UTC' },
+      });
+      await bodyRead.promise;
+      assert.equal(response.bodyUsed, true);
+      bodyStream.error(new TypeError('Connection closed mid-body'));
+      await assert.rejects(request, { code: 'NETWORK_ERROR', status: 0 });
+    } finally {
+      globalThis.fetch = originalFetch;
+      globalThis.window = originalWindow;
+    }
+  },
+);
+
 test('AuthCoordinator.selectCreatedWorkspace verifies GET /workspaces/{id}, refreshes list, and enforces generation fence',
   /** Kiểm tra coordinator đối soát GET /workspaces/{id} trước khi mở workspace mới tạo và chặn response trễ sau invalidate/đổi phiên. */
-  async () => {
+  async (t) => {
     const fixture = JSON.parse(
       readFileSync(new URL('../../contracts/fixtures/auth/workspace-scenarios.json', import.meta.url), 'utf8'),
     );
@@ -422,7 +467,9 @@ test('AuthCoordinator.selectCreatedWorkspace verifies GET /workspaces/{id}, refr
     const metaHeaders = { 'X-Auth-Context-Id': CONTEXT_ID, 'X-CSRF-Token': '<synthetic-csrf>' };
     let resolveSlowDetail;
     let phase = 'normal';
+    let listError;
 
+    /** Mô phỏng phiên đã xác nhận và cho từng ca điều khiển kết quả GET danh sách sau tạo. */
     globalThis.fetch = async (url, init = {}) => {
       if (url === '/api/v1/me' && init.credentials === 'omit') {
         return jsonResponse({ error: { code: 'SESSION_EXPIRED', message: 'Chưa đăng nhập', details: {}, correlationId: 'c1' } }, 401);
@@ -435,6 +482,8 @@ test('AuthCoordinator.selectCreatedWorkspace verifies GET /workspaces/{id}, refr
         return new Response(JSON.stringify({ ...profile, displayTimezone: 'UTC', preferencesRevision: 1 }), { status: 200, headers: metaHeaders });
       }
       if (url === '/api/v1/workspaces') {
+        if (listError?.brokenBody) return new Response('', { status: listError.status });
+        if (listError) return jsonResponse({ error: { code: listError.code } }, listError.status);
         const items = phase === 'normal'
           ? []
           : [{ id: createdDetail.id, name: createdDetail.name, status: 'ACTIVE', role: 'ADMIN', revision: 1 }];
@@ -469,6 +518,53 @@ test('AuthCoordinator.selectCreatedWorkspace verifies GET /workspaces/{id}, refr
     assert.equal(latestState.phase, 'picker');
     await coordinator.selectCreatedWorkspace(createdDetail.id, WORKSPACE_B_ID);
     assert.equal(latestState.phase, 'picker');
+
+    const authorityFailures = [
+      { status: 401, code: 'SESSION_EXPIRED' },
+      { status: 409, code: 'AUTH_CONTEXT_MISMATCH' },
+      { status: 403, code: 'PASSWORD_CHANGE_REQUIRED' },
+      { status: 401, code: 'PROTOCOL_ERROR', brokenBody: true },
+    ];
+    for (const failure of authorityFailures) {
+      await t.test(`list failure ${failure.status} ${failure.code} locks workspace access`,
+        /** GET detail 200 không được mở workspace nếu lần đọc quyền kế tiếp bị từ chối. */
+        async () => {
+          await coordinator.restore();
+          listError = failure;
+          try {
+            const callStart = calls.length;
+            assert.equal(await coordinator.selectCreatedWorkspace(createdDetail.id, CONTEXT_ID), false);
+            assert.deepEqual(calls.slice(callStart).map(
+              /** Giữ thứ tự detail trước list để bắt hồi quy fallback sai. */
+              ({ url }) => url,
+            ), [`/api/v1/workspaces/${createdDetail.id}`, '/api/v1/workspaces']);
+            assert.equal(latestState.phase, 'recovery');
+            assert.equal(latestState.error, failure.code);
+            assert.equal(latestState.selected, undefined);
+            assert.deepEqual(latestState.workspaces, []);
+            assert.equal(coordinator.getSessionMetadata(), undefined);
+          } finally {
+            listError = undefined;
+          }
+        },
+      );
+    }
+
+    await t.test('list 503 still allows selection after verified detail',
+      /** Lỗi tạm thời cho phép dùng detail hợp lệ của phiên hiện hành. */
+      async () => {
+        await coordinator.restore();
+        listError = { status: 503, code: 'SERVICE_UNAVAILABLE' };
+        try {
+          assert.equal(await coordinator.selectCreatedWorkspace(createdDetail.id, CONTEXT_ID), true);
+          assert.equal(latestState.phase, 'selected');
+          assert.equal(latestState.selected?.id, createdDetail.id);
+        } finally {
+          listError = undefined;
+        }
+      },
+    );
+    await coordinator.restore();
 
     // Generation fence: invalidate trong khi đang chờ GET /workspaces/{id} -> response về trễ không được mở selected.
     phase = 'slow';

@@ -29,8 +29,9 @@ export async function getDeviceDetailApi(
     throw new WorkspaceApiError('VALIDATION_ERROR', 400, [{ path: '/id', code: 'FORMAT' }]);
   }
 
+  const canonicalDeviceId = deviceId.toLowerCase();
   const { body } = await workspaceRequest(
-    `/devices/${encodeURIComponent(deviceId)}`,
+    `/devices/${encodeURIComponent(canonicalDeviceId)}`,
     {
       method: 'GET',
       workspaceId: ctx.workspaceId,
@@ -42,7 +43,7 @@ export async function getDeviceDetailApi(
   );
 
   const detail = parseDeviceDetailDto(body);
-  if (detail.workspaceId !== ctx.workspaceId || detail.id !== deviceId) {
+  if (detail.workspaceId !== ctx.workspaceId || detail.id !== canonicalDeviceId) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
   return detail;

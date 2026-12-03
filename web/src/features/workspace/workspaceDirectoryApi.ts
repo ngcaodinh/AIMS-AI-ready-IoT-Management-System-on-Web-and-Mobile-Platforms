@@ -85,9 +85,11 @@ async function fetchWorkspaceDirectoryJson(
       throw parseErrorEnvelope(response.status, errorBody);
     }
 
+    // Đọc stream ngoài khối parse để kết nối đứt sau header 201 vẫn là lỗi transport.
+    const responseText = await response.text();
     let body: unknown;
     try {
-      body = await response.json();
+      body = JSON.parse(responseText);
     } catch {
       throw new WorkspaceApiError('PROTOCOL_ERROR', response.status);
     }
@@ -190,5 +192,11 @@ export async function createWorkspaceApi(
   if (status !== 201) {
     throw new WorkspaceApiError('PROTOCOL_ERROR', status);
   }
-  return parseWorkspaceDetailDto(body);
+  try {
+    return parseWorkspaceDetailDto(body);
+  } catch (error) {
+    // Giữ 201 để phía gọi biết server có thể đã tạo workspace dù DTO không dùng được.
+    if (error instanceof WorkspaceApiError) throw new WorkspaceApiError(error.code, status);
+    throw error;
+  }
 }

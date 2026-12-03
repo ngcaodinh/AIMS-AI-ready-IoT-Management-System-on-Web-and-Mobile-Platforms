@@ -333,6 +333,37 @@ test('getDeviceDetailApi sends workspace-scoped GET, rejects malformed UUID and 
   },
 );
 
+test('010 canonicalizes upper-case device UUIDs without relaxing device or workspace scope',
+  /** Dùng UUID có chữ hex để kiểm tra URL chuẩn và chặn DTO có workspace hoặc thiết bị khác. */
+  async () => {
+    const fixture = loadDetailFixture();
+    const detail = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OWNER-200').response.body;
+    const canonicalId = 'abcd0000-0000-4000-8000-000000000006';
+    const enteredId = canonicalId.toUpperCase();
+    const originalFetch = globalThis.fetch;
+    const originalWindow = globalThis.window;
+    globalThis.window = { setTimeout, clearTimeout };
+    let body = { ...detail, id: canonicalId };
+    /** Kiểm URL và scope gửi đi trong cả ba lần đọc. */
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, `/api/v1/devices/${canonicalId}`);
+      assert.equal(init.headers['X-Workspace-Id'], WORKSPACE_A);
+      return jsonResponse(body, 200);
+    };
+
+    try {
+      assert.equal((await getDeviceDetailApi(CTX_A, enteredId)).id, canonicalId);
+      body = { ...body, workspaceId: WORKSPACE_B };
+      await assert.rejects(getDeviceDetailApi(CTX_A, enteredId), { code: 'PROTOCOL_ERROR' });
+      body = { ...body, workspaceId: WORKSPACE_A, id: DEVICE_ID };
+      await assert.rejects(getDeviceDetailApi(CTX_A, enteredId), { code: 'PROTOCOL_ERROR' });
+    } finally {
+      globalThis.fetch = originalFetch;
+      globalThis.window = originalWindow;
+    }
+  },
+);
+
 test('010 getDeviceDetailApi handles 200 OTA/non-owner redaction 404, 401/409 auth boundary, and controller gen-fence transitions',
   /** Kiểm tra mạch 010 đầy đủ trên fetch thật: 200 (OTA khóa điều khiển), 404 đồng nhất, lỗi 401/409 auth boundary và fence thế hệ state. */
   async () => {

@@ -247,7 +247,7 @@ export function AuthPage() {
     };
   }, [coordinator, state.phase, selectedWorkspaceId, selectedWorkspaceRole, activeSession]);
 
-  // Đóng khung tạo workspace khi rời picker để không giữ nháp hoặc Idempotency-Key cũ.
+  // Ẩn khung khi rời picker. Ý định chưa rõ vẫn dùng được sau khi đối soát đúng phiên.
   useEffect(() => {
     if (state.phase !== 'picker') {
       setShowCreateWorkspace(false);
@@ -480,7 +480,7 @@ export function AuthPage() {
                     type="button"
                     aria-expanded={showCreateWorkspace}
                     onClick={
-                      /** Mở bảng tạo workspace 065 (hiện ở trạng thái BLOCKED_DEPENDENCY chờ PR #26). */
+                      /** Ẩn hoặc mở biểu mẫu, giữ nguyên lần tạo đang chờ. */
                       () => setShowCreateWorkspace((prev) => !prev)
                     }
                   >
@@ -524,7 +524,7 @@ export function AuthPage() {
                     type="button"
                     aria-expanded={showCreateWorkspace}
                     onClick={
-                      /** Mở biểu mẫu tạo workspace 065 (đang chờ backend PR #26, không tự tạo giả). */
+                      /** Ẩn hoặc mở biểu mẫu, giữ nguyên lần tạo đang chờ. */
                       () => setShowCreateWorkspace((prev) => !prev)
                     }
                   >
@@ -532,29 +532,6 @@ export function AuthPage() {
                   </button>
                 </>
               )}
-              <WorkspaceCreatePanel
-                isOpen={showCreateWorkspace}
-                session={state.phase === 'picker' ? activeSession : undefined}
-                onWorkspaceCreated={
-                  /** Đối soát GET /workspaces/{id} qua coordinator trước khi chuyển sang workspace mới tạo. */
-                  async (created, sourceContextId) => {
-                    setShowCreateWorkspace(false);
-                    await coordinator.selectCreatedWorkspace(created.id, sourceContextId);
-                  }
-                }
-                onAuthError={
-                  /** Khóa quyền điều phối cũ và đối soát phiên khi POST /workspaces gặp lỗi xác thực hoặc CSRF. */
-                  () => {
-                    setShowCreateWorkspace(false);
-                    coordinator.invalidate();
-                    void coordinator.restore();
-                  }
-                }
-                onClose={
-                  /** Đóng khung tạo workspace mà vẫn giữ danh sách picker hiện tại. */
-                  () => setShowCreateWorkspace(false)
-                }
-              />
               {state.nextCursor && <button className="auth-secondary" type="button" disabled={state.busy || offline}
                 onClick={
                   /** Phân trang chủ động và không suy empty từ một trang chưa kết thúc. */
@@ -566,6 +543,30 @@ export function AuthPage() {
                   () => void coordinator.restore()
                 }>Tải lại danh sách</button>
             </>
+          )}
+          {/* Giữ ý định tạo qua chuyển picker và đối soát lại phiên trong cùng trang. */}
+          {state.phase !== 'login' && state.phase !== 'limited' && !state.logoutPending && (
+            <WorkspaceCreatePanel
+              isOpen={state.phase === 'picker' && showCreateWorkspace}
+              submitDisabled={state.busy || offline}
+              session={state.phase === 'picker' ? activeSession : undefined}
+              onWorkspaceCreated={
+                /** Đối soát GET /workspaces/{id} qua coordinator trước khi chuyển sang workspace mới tạo. */
+                (created, sourceContextId) => coordinator.selectCreatedWorkspace(created.id, sourceContextId)
+              }
+              onAuthError={
+                /** Khóa quyền điều phối cũ và đối soát phiên khi POST /workspaces gặp lỗi xác thực hoặc CSRF. */
+                () => {
+                  setShowCreateWorkspace(false);
+                  coordinator.invalidate();
+                  void coordinator.restore();
+                }
+              }
+              onClose={
+                /** Đóng khung tạo workspace mà vẫn giữ danh sách picker hiện tại. */
+                () => setShowCreateWorkspace(false)
+              }
+            />
           )}
           {state.phase === 'selected' && (
             <div className="auth-success-panel">

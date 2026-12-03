@@ -159,6 +159,8 @@ async function request(path: string, init: RequestInit = {}): Promise<{ response
         // Proxy có thể trả body rỗng hoặc HTML khi auth upstream dừng; caller vẫn giữ mutation ở UNKNOWN và báo dịch vụ gián đoạn.
         return { response, body: { error: { code: 'SERVICE_UNAVAILABLE' } } };
       }
+      // Header 4xx vẫn có giá trị để khóa phiên dù body lỗi hoặc truyền chưa đủ.
+      if (!response.ok) return { response, body: null };
       throw error;
     }
     return { response, body };

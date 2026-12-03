@@ -20,7 +20,7 @@ export interface DeviceDetailWorkbenchProps {
 function readInitialDeviceIdFromLocation(): string {
   if (typeof window === 'undefined') return '';
   const candidate = new URLSearchParams(window.location.search).get('deviceId')?.trim() ?? '';
-  return isContractUuid(candidate) ? candidate : '';
+  return isContractUuid(candidate) ? candidate.toLowerCase() : '';
 }
 
 /**
@@ -63,7 +63,7 @@ export function DeviceDetailWorkbench({
    */
   function handleOpenDetail(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    const normalized = deviceIdInput.trim();
+    const normalized = deviceIdInput.trim().toLowerCase();
     if (!isContractUuid(normalized)) {
       setInputError('Cần nhập đúng UUID 36 ký tự của thiết bị trong workspace hiện hành.');
       setActiveDeviceId('');

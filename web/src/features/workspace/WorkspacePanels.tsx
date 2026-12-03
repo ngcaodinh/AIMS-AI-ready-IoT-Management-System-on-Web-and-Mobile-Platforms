@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api';
 import { countCodePoints, WorkspaceApiError } from './workspaceApi';
 import {
@@ -21,7 +21,8 @@ import './workspace.css';
 export interface WorkspaceCreatePanelProps {
   isOpen: boolean;
   session?: SessionMetadata;
-  onWorkspaceCreated?: (created: WorkspaceDetailDto, contextId: string) => Promise<void> | void;
+  submitDisabled?: boolean;
+  onWorkspaceCreated: (created: WorkspaceDetailDto, contextId: string) => Promise<boolean>;
   onAuthError?: (code: string) => void;
   onClose?: () => void;
 }
@@ -158,7 +159,8 @@ function mapWorkspaceCreateError(
         keepIdempotencyKey: false,
       };
     }
-    if (error.code === 'SERVICE_UNAVAILABLE' || error.status >= 500 || error.code === 'NETWORK_ERROR') {
+    if (error.status === 201 || error.code === 'SERVICE_UNAVAILABLE'
+      || error.status >= 500 || error.code === 'NETWORK_ERROR') {
       return {
         code: error.code,
         message: 'Kết nối hoặc dịch vụ tạm gián đoạn. Giữ nguyên Idempotency-Key trong bộ nhớ để thử lại an toàn bằng tay.',
@@ -195,6 +197,7 @@ function mapWorkspaceCreateError(
 export function WorkspaceCreatePanel({
   isOpen,
   session,
+  submitDisabled,
   onWorkspaceCreated,
   onAuthError,
   onClose,
@@ -210,7 +213,7 @@ export function WorkspaceCreatePanel({
   // Giữ Idempotency-Key theo đúng cặp (contextId + payload canonical) trong RAM để retry 503/network phát lại cùng kết quả.
   const pendingIntentRef = useRef<{ key: string; canonicalJson: string; contextId: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const epochRef = useRef(0);
+  const lastContextIdRef = useRef('');
 
   const nameId = useId();
   const descId = useId();
@@ -220,15 +223,25 @@ export function WorkspaceCreatePanel({
 
   const activeContextId = session?.contextId ?? '';
 
-  /** Hủy request đang bay và xóa ý định Idempotency-Key khi đóng khung, đổi phiên hoặc unmount. */
-  useEffect(() => {
+  /** Đồng bộ quyền gửi ngay khi rời picker, giữ ý định qua lần đối soát lại cùng phiên. */
+  useLayoutEffect(() => {
+    setIsSubmitting(false);
+    if (activeContextId && activeContextId !== lastContextIdRef.current) {
+      lastContextIdRef.current = activeContextId;
+      pendingIntentRef.current = null;
+      setName('');
+      setDescription('');
+      setDefaultTimezone('Asia/Bangkok');
+      setFieldErrors({});
+      setSubmitError(null);
+      setValidationMessage('');
+    }
+    /** Ngừng đợi request khi picker mất quyền hoặc bị tháo, vì POST có thể đã được commit. */
     return () => {
-      epochRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
-      pendingIntentRef.current = null;
     };
-  }, [isOpen, activeContextId]);
+  }, [activeContextId]);
 
   if (!isOpen) return null;
 
@@ -262,7 +275,7 @@ export function WorkspaceCreatePanel({
    * Side effects: phát HTTP POST, khóa nút gửi trong lúc xử lý, xóa/xoay vòng `pendingIntentRef` theo kết quả.
    */
   async function handleSubmitCreate(): Promise<void> {
-    if (isSubmitting) return;
+    if (abortRef.current || submitDisabled) return;
     if (!session?.contextId || !session?.csrfToken) {
       setSubmitError({
         code: 'AUTH_CONTEXT_MISMATCH',
@@ -295,14 +308,10 @@ export function WorkspaceCreatePanel({
       ? currentIntent.key
       : generateWorkspaceIdempotencyKey();
 
-    pendingIntentRef.current = {
-      key: idempotencyKey,
-      canonicalJson,
-      contextId: session.contextId,
-    };
+    const intent = { key: idempotencyKey, canonicalJson, contextId: session.contextId };
+    pendingIntentRef.current = intent;
 
-    const requestEpoch = ++epochRef.current;
-    abortRef.current?.abort();
+    // Ref khóa đồng bộ lần gửi kế tiếp, kể cả trước khi React render lại nút.
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -318,14 +327,17 @@ export function WorkspaceCreatePanel({
         input: payload,
         signal: controller.signal,
       });
-      if (requestEpoch !== epochRef.current) return;
-      pendingIntentRef.current = null;
-      setIsSubmitting(false);
-      await onWorkspaceCreated?.(created, session.contextId);
+      if (abortRef.current !== controller) return;
+      const selected = await onWorkspaceCreated(created, session.contextId);
+      // Chỉ bỏ receipt khi đã mở workspace và ý định này vẫn là lần gửi mới nhất.
+      if (selected && pendingIntentRef.current === intent) {
+        pendingIntentRef.current = null;
+        setName('');
+        setDescription('');
+        setDefaultTimezone('Asia/Bangkok');
+      }
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (requestEpoch !== epochRef.current) return;
-      setIsSubmitting(false);
+      if (abortRef.current !== controller) return;
 
       if (
         error instanceof WorkspaceApiError
@@ -335,7 +347,6 @@ export function WorkspaceCreatePanel({
           || error.code === 'CSRF_INVALID'
           || error.code === 'AUTH_CONTEXT_MISMATCH')
       ) {
-        pendingIntentRef.current = null;
         onAuthError?.(error.code);
         return;
       }
@@ -349,6 +360,12 @@ export function WorkspaceCreatePanel({
         pendingIntentRef.current = null;
       }
       setSubmitError({ code: mapped.code, message: mapped.message });
+    } finally {
+      // Callback cũ không được mở khóa lần gửi mới sau khi quay lại picker.
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsSubmitting(false);
+      }
     }
   }
 
@@ -399,7 +416,6 @@ export function WorkspaceCreatePanel({
             className="ws-input"
             type="text"
             value={name}
-            maxLength={120}
             placeholder="Ví dụ: Phòng Lab IoT"
             aria-invalid={nameInvalid}
             aria-describedby={fieldErrors.name ? `${nameId}-err` : undefined}
@@ -485,7 +501,7 @@ export function WorkspaceCreatePanel({
         <button
           type="button"
           className="ws-btn ws-btn-primary"
-          disabled={isSubmitting || !session}
+          disabled={isSubmitting || submitDisabled || !session}
           aria-describedby={statusHintId}
           onClick={
             /** Phát POST /api/v1/workspaces thật với Idempotency-Key và X-CSRF-Token. */

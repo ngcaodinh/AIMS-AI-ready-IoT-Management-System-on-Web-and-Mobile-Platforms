@@ -145,6 +145,26 @@ async fn manual_expiry_preserves_one_terminal_revision_and_dispatch_winner() {
         command_state(&pool, 9501).await,
         ("EXPIRED_BEFORE_DISPATCH".into(), "FAILED".into(), 2)
     );
+    // known-not-sent-expired: completion của server độc lập với kết quả thiết bị và response replay.
+    let preserved: bool = sqlx::query_scalar(
+        "SELECT c.boolean_value AND c.dispatch_intent_at IS NULL AND c.terminal_at >= c.deadline_at
+            AND i.response_status=202 AND i.sanitized_result->>'id'=c.command_id::text
+            AND i.sanitized_result->>'state'='ADMITTED' AND i.sanitized_result->>'outcome'='PENDING'
+            AND (i.sanitized_result->>'expiresAt')::timestamptz=c.deadline_at
+            AND a.last_reported_value='false'::jsonb AND a.reported_source='TELEMETRY'
+            AND NOT EXISTS (SELECT FROM public.command_result_receipts r WHERE (r.workspace_id,r.command_id)=(c.workspace_id,c.command_id))
+            AND NOT EXISTS (SELECT FROM public.command_evidence e WHERE (e.workspace_id,e.command_id)=(c.workspace_id,c.command_id))
+            AND NOT EXISTS (SELECT FROM public.command_resolutions r WHERE (r.workspace_id,r.command_id)=(c.workspace_id,c.command_id))
+         FROM public.commands c JOIN public.workspace_idempotency_records i USING (workspace_id,command_id)
+         JOIN public.actuator_states a USING (workspace_id,device_id,stream_key)
+         WHERE c.workspace_id=$1 AND c.command_id=$2",
+    )
+    .bind(workspace)
+    .bind(command)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(preserved, "COMMAND_EXPIRY_DURABLE_READ_FACTS");
     let projected: (String, String, String) = sqlx::query_as(
         "SELECT resource_id,revision,data->>'deviceId' FROM public.read_realtime_outbox_v1(
             $1,(SELECT outbox_event_id FROM public.outbox_events WHERE workspace_id=$1 AND event_key=$2))",

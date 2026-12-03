@@ -23,6 +23,7 @@ mod password_reset;
 mod preferences;
 mod provisioning;
 mod realtime;
+pub use realtime::RealtimeOutboxRow;
 mod session;
 mod subjects;
 mod telemetry_history;

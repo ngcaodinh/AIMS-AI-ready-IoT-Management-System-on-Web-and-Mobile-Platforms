@@ -76,6 +76,7 @@ pub struct HttpState {
     #[cfg(feature = "integrated-lab")]
     device_models: Option<ApprovedDeviceModels>,
     realtime: realtime::RealtimeHub,
+    realtime_subscriptions: Arc<realtime::SubscriptionSource>,
     pub(super) signing_key: Arc<[u8; 32]>,
     pub(super) origin: Arc<str>,
 }
@@ -121,6 +122,7 @@ impl HttpState {
         // Chừa một kết nối tối đa cho login/logout và reconciler; cap realtime không vượt hai truy vấn đồng thời.
         let handshake_db_capacity =
             realtime::handshake_db_capacity(pool.options().get_max_connections());
+        let realtime_subscriptions = Arc::new(realtime::SubscriptionSource::new(pool.clone()));
         let mut store = PgIdentityStore::new(pool);
         if let Some(sink) = diagnostics {
             passwords = passwords.with_diagnostics(sink.clone());
@@ -142,6 +144,7 @@ impl HttpState {
             device_models: None,
             auth: IdentityService::new(store, crypto),
             realtime: realtime::RealtimeHub::with_handshake_db_capacity(handshake_db_capacity),
+            realtime_subscriptions,
             signing_key: Arc::new(signing_key),
             origin: Arc::from(origin),
         })

@@ -6,6 +6,7 @@ import textwrap
 
 # Mô tả grain, trách nhiệm và lý do tách bảng để người đọc hiểu luồng nghiệp vụ.
 TABLE_DESCRIPTIONS = {
+    "ingress_issuer_bindings": "Mapping issuer đã đối chiếu readback broker cho từng credential và slot; control chỉ được đọc qua routine.",
     "ingress_slots": "Prefix hiện hành và ngân sách journal theo một broker slot có lease.",
     "ingress_journal": "Bản ghi journal bất biến và quyết định consumer theo prefix.",
     "ingress_device_authority": "Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và consumer.",
@@ -461,7 +462,17 @@ COLUMN_DESCRIPTIONS = {
 
 # Override cho các tên xuất hiện nhiều nhưng khác nghĩa hoặc có TTL/NULL riêng quan trọng.
 COLUMN_OVERRIDES = {
+    "ingress_issuer_bindings": {
+        "workspace_id": "Workspace sở hữu credential được đối chiếu trong mapping issuer.",
+        "device_id": "Thiết bị được issuer xác nhận thuộc đúng workspace và credential.",
+        "credential_generation": "Generation đã readback; tham chiếu khóa đăng ký credential hiện hành.",
+        "credential_id": "ID credential v1 đối chiếu trong binding, không chứa mật khẩu.",
+        "broker_slot": "Namespace broker đã readback credential, client ID và quyền hiệu lực.",
+        "principal": "Principal đã xác thực do issuer đối chiếu với broker, gồm legacy được kiểm.",
+        "client_id": "Client ID đã readback, duy nhất trong slot và ràng buộc với principal.",
+    },
     "ingress_slots": {
+        "control_role": "Login control được chỉ định riêng cho slot, không dùng quyền producer hay consumer.",
         "broker_slot": "Tên ổn định của slot broker dùng định tuyến quyền producer và consumer.",
         "producer_role": "Login PostgreSQL producer được gắn riêng cho slot.",
         "consumer_role": "Login PostgreSQL consumer được gắn riêng cho slot.",
@@ -476,6 +487,7 @@ COLUMN_OVERRIDES = {
         "byte_limit": "Giới hạn byte attempt gốc đã cấu hình cho slot.",
     },
     "ingress_journal": {
+        "lifecycle_applied": "Kết quả áp dụng OPEN hoặc CLOSE trong transaction append; NULL với bản ghi publish.",
         "broker_slot": "Slot broker sở hữu bản ghi trong journal dùng chung.",
         "term": "Term gốc của bản ghi để phân biệt các prefix của cùng broker slot.",
         "incarnation": "Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác.",
@@ -487,6 +499,7 @@ COLUMN_OVERRIDES = {
         "reason": "Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu.",
     },
     "ingress_device_authority": {
+        "connection_generation": "Generation nội bộ cấp một lần khi OPEN; NULL với fence đóng hoặc binding cũ chưa có chứng cứ.",
         "workspace_id": "Workspace sở hữu thiết bị trong khóa tổng hợp của fence.",
         "device_id": "Thiết bị được đối chiếu authority khi đọc prefix của slot.",
         "broker_slot": "Slot được phép mang connection hiện hành.",

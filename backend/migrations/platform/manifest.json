@@ -4796,6 +4796,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Tuple authenticated binding v1; NULL đóng admission."
+        },
+        {
+          "name": "connection_generation",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Generation nội bộ cấp một lần khi OPEN; NULL với fence đóng hoặc binding cũ chưa có chứng cứ."
         }
       ],
       "indexes": [
@@ -4814,6 +4821,11 @@
           "name": "ingress_device_authority_check",
           "type": "c",
           "definition": "CHECK (((binding IS NULL) OR ((jsonb_typeof(binding) = 'object'::text) AND (NOT ((binding -> 'workspaceId'::text) IS DISTINCT FROM to_jsonb(workspace_id))) AND (NOT ((binding -> 'deviceId'::text) IS DISTINCT FROM to_jsonb(device_id))))))"
+        },
+        {
+          "name": "ingress_device_authority_connection_generation_check",
+          "type": "c",
+          "definition": "CHECK ((connection_generation > 0))"
         },
         {
           "name": "ingress_device_authority_fence_revision_check",
@@ -4842,6 +4854,140 @@
         [
           "workspace_id",
           "device_id"
+        ]
+      ]
+    },
+    {
+      "name": "ingress_issuer_bindings",
+      "columns": [
+        {
+          "name": "workspace_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Workspace sở hữu credential được đối chiếu trong mapping issuer."
+        },
+        {
+          "name": "device_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Thiết bị được issuer xác nhận thuộc đúng workspace và credential."
+        },
+        {
+          "name": "credential_generation",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Generation đã readback; tham chiếu khóa đăng ký credential hiện hành."
+        },
+        {
+          "name": "credential_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "ID credential v1 đối chiếu trong binding, không chứa mật khẩu."
+        },
+        {
+          "name": "broker_slot",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Namespace broker đã readback credential, client ID và quyền hiệu lực."
+        },
+        {
+          "name": "principal",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Principal đã xác thực do issuer đối chiếu với broker, gồm legacy được kiểm."
+        },
+        {
+          "name": "client_id",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Client ID đã readback, duy nhất trong slot và ràng buộc với principal."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ingress_issuer_bindings_broker_slot_client_id_key",
+          "definition": "CREATE UNIQUE INDEX ingress_issuer_bindings_broker_slot_client_id_key ON public.ingress_issuer_bindings USING btree (broker_slot, client_id)"
+        },
+        {
+          "name": "ingress_issuer_bindings_broker_slot_principal_key",
+          "definition": "CREATE UNIQUE INDEX ingress_issuer_bindings_broker_slot_principal_key ON public.ingress_issuer_bindings USING btree (broker_slot, principal)"
+        },
+        {
+          "name": "ingress_issuer_bindings_credential_id_key",
+          "definition": "CREATE UNIQUE INDEX ingress_issuer_bindings_credential_id_key ON public.ingress_issuer_bindings USING btree (credential_id)"
+        },
+        {
+          "name": "ingress_issuer_bindings_pkey",
+          "definition": "CREATE UNIQUE INDEX ingress_issuer_bindings_pkey ON public.ingress_issuer_bindings USING btree (workspace_id, device_id, credential_generation)"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ingress_issuer_bindings_broker_slot_client_id_key",
+          "type": "u",
+          "definition": "UNIQUE (broker_slot, client_id)"
+        },
+        {
+          "name": "ingress_issuer_bindings_broker_slot_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)"
+        },
+        {
+          "name": "ingress_issuer_bindings_broker_slot_principal_key",
+          "type": "u",
+          "definition": "UNIQUE (broker_slot, principal)"
+        },
+        {
+          "name": "ingress_issuer_bindings_client_id_check",
+          "type": "c",
+          "definition": "CHECK (((char_length(client_id) >= 1) AND (char_length(client_id) <= 128)))"
+        },
+        {
+          "name": "ingress_issuer_bindings_credential_id_key",
+          "type": "u",
+          "definition": "UNIQUE (credential_id)"
+        },
+        {
+          "name": "ingress_issuer_bindings_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (workspace_id, device_id, credential_generation)"
+        },
+        {
+          "name": "ingress_issuer_bindings_principal_check",
+          "type": "c",
+          "definition": "CHECK (((char_length(principal) >= 1) AND (char_length(principal) <= 128)))"
+        },
+        {
+          "name": "ingress_issuer_bindings_workspace_id_device_id_credential__fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES device_credentials(workspace_id, device_id, credential_generation)"
+        }
+      ],
+      "description": "Mapping issuer đã đối chiếu readback broker cho từng credential và slot; control chỉ được đọc qua routine.",
+      "grain": "một credential generation đã readback theo workspace và thiết bị",
+      "candidate_keys_under_declared_constraints": [
+        [
+          "broker_slot",
+          "client_id"
+        ],
+        [
+          "broker_slot",
+          "principal"
+        ],
+        [
+          "credential_id"
+        ],
+        [
+          "workspace_id",
+          "device_id",
+          "credential_generation"
         ]
       ]
     },
@@ -4910,6 +5056,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu."
+        },
+        {
+          "name": "lifecycle_applied",
+          "type": "boolean",
+          "default": null,
+          "nullable": "YES",
+          "description": "Kết quả áp dụng OPEN hoặc CLOSE trong transaction append; NULL với bản ghi publish."
         }
       ],
       "indexes": [
@@ -4920,9 +5073,18 @@
         {
           "name": "ingress_journal_pkey",
           "definition": "CREATE UNIQUE INDEX ingress_journal_pkey ON public.ingress_journal USING btree (broker_slot, term, incarnation, sequence)"
+        },
+        {
+          "name": "uq_ingress_open_connection",
+          "definition": "CREATE UNIQUE INDEX uq_ingress_open_connection ON public.ingress_journal USING btree ((((record -> 'binding'::text) ->> 'connectionId'::text))) WHERE (lifecycle_applied AND ((record ->> 'type'::text) = 'OPEN'::text))"
         }
       ],
       "constraints": [
+        {
+          "name": "ck_ingress_lifecycle_decision",
+          "type": "c",
+          "definition": "CHECK (\nCASE\n    WHEN (lifecycle_applied IS NULL) THEN (((record ->> 'type'::text) = 'INGRESS'::text) AND (reason IS DISTINCT FROM 'ACCEPTED_LIFECYCLE'::text))\n    WHEN lifecycle_applied THEN (((record ->> 'type'::text) = ANY (ARRAY['OPEN'::text, 'CLOSE'::text])) AND ((decision IS NULL) OR (reason = 'ACCEPTED_LIFECYCLE'::text)))\n    ELSE (((record ->> 'type'::text) = 'CLOSE'::text) AND ((decision IS NULL) OR (reason = 'STALE_AUTHORITY'::text)))\nEND)"
+        },
         {
           "name": "ingress_journal_broker_slot_fkey",
           "type": "f",
@@ -5057,6 +5219,13 @@
           "default": null,
           "nullable": "NO",
           "description": "Giới hạn byte attempt gốc đã cấu hình cho slot."
+        },
+        {
+          "name": "control_role",
+          "type": "name",
+          "default": null,
+          "nullable": "YES",
+          "description": "Login control được chỉ định riêng cho slot, không dùng quyền producer hay consumer."
         }
       ],
       "indexes": [
@@ -5069,6 +5238,10 @@
           "definition": "CREATE UNIQUE INDEX ingress_slots_consumer_role_key ON public.ingress_slots USING btree (consumer_role)"
         },
         {
+          "name": "ingress_slots_control_role_key",
+          "definition": "CREATE UNIQUE INDEX ingress_slots_control_role_key ON public.ingress_slots USING btree (control_role)"
+        },
+        {
           "name": "ingress_slots_pkey",
           "definition": "CREATE UNIQUE INDEX ingress_slots_pkey ON public.ingress_slots USING btree (broker_slot)"
         },
@@ -5078,6 +5251,11 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_ingress_distinct_control",
+          "type": "c",
+          "definition": "CHECK (((control_role <> producer_role) AND (control_role <> consumer_role)))"
+        },
         {
           "name": "ingress_slots_broker_slot_check",
           "type": "c",
@@ -5112,6 +5290,11 @@
           "name": "ingress_slots_consumer_role_key",
           "type": "u",
           "definition": "UNIQUE (consumer_role)"
+        },
+        {
+          "name": "ingress_slots_control_role_key",
+          "type": "u",
+          "definition": "UNIQUE (control_role)"
         },
         {
           "name": "ingress_slots_last_sequence_check",
@@ -12229,7 +12412,7 @@
     }
   ],
   "trigger_count": 274,
-  "function_count": 48,
+  "function_count": 51,
   "internal_tables": [
     {
       "name": "applied_migrations",
@@ -12272,13 +12455,14 @@
     }
   ],
   "database": "iot_platform_lab",
-  "table_count": 95,
+  "table_count": 96,
   "catalog_table_count": 88,
   "catalog_missing": [],
   "extra_relations": [
     "datastream_capabilities",
     "datastream_enum_values",
     "ingress_device_authority",
+    "ingress_issuer_bindings",
     "ingress_journal",
     "ingress_slots",
     "template_draft_capabilities",

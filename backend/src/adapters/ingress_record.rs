@@ -1,4 +1,4 @@
-//! Giải mã bản ghi INGRESS v1 từ kênh journal đã xác thực, trước khi đối chiếu authority hiện hành.
+//! Giải mã bản ghi v1 từ kênh journal đã xác thực, trước khi đối chiếu authority hiện hành.
 
 use std::{
     fmt,
@@ -62,6 +62,44 @@ pub struct IngressRecord {
     pub payload: Vec<u8>,
 }
 
+/// Transition do control tạo trong prefix, không phải payload của thiết bị.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum LifecycleKind {
+    Open,
+    Close,
+}
+
+/// Bản ghi lifecycle v1 giữ nguyên binding và revision ghi cùng journal.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LifecycleRecord {
+    schema_version: u64,
+    #[serde(rename = "type")]
+    pub kind: LifecycleKind,
+    #[serde(rename = "recordKey", deserialize_with = "object")]
+    pub key: IngressRecordKey,
+    #[serde(deserialize_with = "canonical_uuid")]
+    pub append_id: Uuid,
+    #[serde(deserialize_with = "object")]
+    pub binding: BrokerBinding,
+    #[serde(deserialize_with = "counter")]
+    pub fence_revision: NonZeroI64,
+}
+
+impl LifecycleRecord {
+    /// Param: bytes, max_record_bytes — object từ journal đã xác thực và giới hạn byte.
+    /// Output: OPEN hoặc CLOSE v1 đúng shape, chưa đối chiếu authority hay áp dụng.
+    pub fn decode(
+        bytes: &[u8],
+        max_record_bytes: NonZeroUsize,
+    ) -> Result<Self, IngressRecordError> {
+        let record: Self = decode_object(bytes, max_record_bytes)?;
+        validate_common(record.schema_version, &record.key, &record.binding)?;
+        Ok(record)
+    }
+}
+
 /// Lỗi hình dạng được tách khỏi quyền/lease/decision của transaction.
 #[derive(Debug, PartialEq, Eq)]
 pub enum IngressRecordError {
@@ -103,33 +141,9 @@ impl IngressRecord {
         bytes: &[u8],
         max_record_bytes: NonZeroUsize,
     ) -> Result<Self, IngressRecordError> {
-        if bytes.len() > max_record_bytes.get() {
-            return Err(IngressRecordError::RecordTooLarge);
-        }
-        let mut json = serde_json::Deserializer::from_slice(bytes);
-        let wire: IngressWire = object(&mut json).map_err(|_| IngressRecordError::InvalidRecord)?;
-        json.end().map_err(|_| IngressRecordError::InvalidRecord)?;
-        if wire.schema_version != 1 {
-            return Err(IngressRecordError::UnsupportedVersion);
-        }
+        let wire: IngressWire = decode_object(bytes, max_record_bytes)?;
+        validate_common(wire.schema_version, &wire.record_key, &wire.binding)?;
         if wire.kind != "INGRESS" || wire.qos != 1 || wire.retain {
-            return Err(IngressRecordError::InvalidRecord);
-        }
-        let slot = wire.record_key.broker_slot.as_bytes();
-        if slot.len() > 63
-            || !slot
-                .first()
-                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-            || !slot
-                .iter()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-            || [
-                wire.binding.principal.as_str(),
-                wire.binding.client_id.as_str(),
-            ]
-            .into_iter()
-            .any(|alias| !(1..=128).contains(&alias.chars().count()))
-        {
             return Err(IngressRecordError::InvalidRecord);
         }
         let prefix = format!("iot/v1/devices/{}/", wire.binding.device_id);
@@ -155,6 +169,46 @@ impl IngressRecord {
             payload,
         })
     }
+}
+
+/// Param: bytes, max_bytes — đọc đúng một JSON object, giới hạn trước khi parse.
+fn decode_object<'a, T: Deserialize<'a>>(
+    bytes: &'a [u8],
+    max_bytes: NonZeroUsize,
+) -> Result<T, IngressRecordError> {
+    if bytes.len() > max_bytes.get() {
+        return Err(IngressRecordError::RecordTooLarge);
+    }
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let result = object(&mut json).map_err(|_| IngressRecordError::InvalidRecord)?;
+    json.end().map_err(|_| IngressRecordError::InvalidRecord)?;
+    Ok(result)
+}
+
+/// Param: version, key, binding — kiểm quy tắc v1 chung cho publish và lifecycle.
+fn validate_common(
+    version: u64,
+    key: &IngressRecordKey,
+    binding: &BrokerBinding,
+) -> Result<(), IngressRecordError> {
+    if version != 1 {
+        return Err(IngressRecordError::UnsupportedVersion);
+    }
+    let slot = key.broker_slot.as_bytes();
+    if slot.len() > 63
+        || !slot
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        || !slot
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        || [binding.principal.as_str(), binding.client_id.as_str()]
+            .into_iter()
+            .any(|alias| !(1..=128).contains(&alias.chars().count()))
+    {
+        return Err(IngressRecordError::InvalidRecord);
+    }
+    Ok(())
 }
 
 /// Param: deserializer — bắt buộc JSON object, đồng thời giữ kiểm tra trường trùng của Serde.

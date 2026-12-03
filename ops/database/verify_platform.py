@@ -43,6 +43,7 @@ SOURCE_NAMES = (
     "0030_dashboard_cas.sql",
     "0031_realtime_outbox.sql",
     "0032_authenticated_ingress.sql",
+    "0033_ingress_connection_lifecycle.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (
@@ -321,6 +322,7 @@ def schema_manifest():
             "ingress_slots": "một broker slot có lease, prefix và consumer được cấp quyền",
             "ingress_journal": "một bản ghi trong prefix của broker slot, term và incarnation",
             "ingress_device_authority": "một fence hiện hành của thiết bị trong workspace",
+            "ingress_issuer_bindings": "một credential generation đã readback theo workspace và thiết bị",
         }.get(table["name"], "")).strip()
         nonnull = {column["name"] for column in table["columns"] if column["nullable"] == "NO"}
         keys = []

@@ -4,11 +4,41 @@ use super::*;
 
 /// Output: bản ghi heartbeat từ fixture hợp đồng v1.
 fn fixture() -> Value {
+    journal_fixture()[1].clone()
+}
+
+/// Output: prefix journal synthetic gồm OPEN, INGRESS và CLOSE.
+fn journal_fixture() -> Vec<Value> {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../contracts/fixtures/messaging/authenticated-ingress.v1.json"
     ))
     .unwrap();
-    fixture["replay"]["journal"][1].clone()
+    fixture["replay"]["journal"].as_array().unwrap().clone()
+}
+
+/// Giữ nguyên binding/revision trong prefix, tách OPEN/CLOSE khỏi publish.
+#[test]
+fn lifecycle_records_match_frozen_prefix() {
+    let journal = journal_fixture();
+    let limit = NonZeroUsize::new(4096).unwrap();
+    for (index, kind, revision) in [
+        (0, LifecycleKind::Open, 10),
+        (2, LifecycleKind::Close, 12),
+        (3, LifecycleKind::Open, 13),
+    ] {
+        let raw = serde_json::to_vec(&journal[index]).unwrap();
+        let record = LifecycleRecord::decode(&raw, limit).unwrap();
+        assert!(record.kind == kind);
+        assert_eq!(record.fence_revision.get(), revision);
+        assert!(IngressRecord::decode(&raw, limit).is_err());
+        let mut unexpected_boot = journal[index].clone();
+        unexpected_boot["bootId"] = json!("synthetic");
+        assert_eq!(
+            LifecycleRecord::decode(&serde_json::to_vec(&unexpected_boot).unwrap(), limit).err(),
+            Some(IngressRecordError::InvalidRecord)
+        );
+    }
+    assert!(LifecycleRecord::decode(&serde_json::to_vec(&journal[1]).unwrap(), limit).is_err());
 }
 
 /// Param: value — bản ghi fixture, giải mã với giới hạn đủ cho bản ghi gốc.

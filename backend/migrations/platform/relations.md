@@ -297,7 +297,15 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một fence hiện hành của thiết bị trong workspace.
 Khóa tối thiểu theo constraints: (workspace_id, device_id).
-Thuộc tính: workspace_id, device_id, broker_slot, term, incarnation, fence_revision, binding.
+Thuộc tính: workspace_id, device_id, broker_slot, term, incarnation, fence_revision, binding, connection_generation.
+FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## ingress_issuer_bindings
+
+Grain: một credential generation đã readback theo workspace và thiết bị.
+Khóa tối thiểu theo constraints: (broker_slot, client_id); (broker_slot, principal); (credential_id); (workspace_id, device_id, credential_generation).
+Thuộc tính: workspace_id, device_id, credential_generation, credential_id, broker_slot, principal, client_id.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -305,7 +313,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một bản ghi trong prefix của broker slot, term và incarnation.
 Khóa tối thiểu theo constraints: (broker_slot, term, incarnation, append_id); (broker_slot, term, incarnation, sequence).
-Thuộc tính: broker_slot, term, incarnation, sequence, append_id, attempt, record, decision, reason.
+Thuộc tính: broker_slot, term, incarnation, sequence, append_id, attempt, record, decision, reason, lifecycle_applied.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -313,7 +321,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một broker slot có lease, prefix và consumer được cấp quyền.
 Khóa tối thiểu theo constraints: (consumer_id); (consumer_role); (broker_slot); (producer_role).
-Thuộc tính: broker_slot, producer_role, consumer_role, consumer_id, term, incarnation, lease_until, last_sequence, consumer_cursor, used_bytes, record_limit, byte_limit.
+Thuộc tính: broker_slot, producer_role, consumer_role, consumer_id, term, incarnation, lease_until, last_sequence, consumer_cursor, used_bytes, record_limit, byte_limit, control_role.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

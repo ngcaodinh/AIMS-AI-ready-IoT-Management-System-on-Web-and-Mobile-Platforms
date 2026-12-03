@@ -30,6 +30,40 @@ pub enum IngressDecision {
 }
 
 impl PgUnitOfWork {
+    /// Param: slot, sequence — HELLO at the current journal head.
+    /// Output: ACK tạm cho nhánh same-boot UNSYNCED; None khi không đủ bằng chứng để stage.
+    pub async fn stage_same_boot_hello(
+        &mut self,
+        slot: &JournalSlot<'_>,
+        sequence: i64,
+    ) -> Result<Option<String>, ApplicationError> {
+        sqlx::query_scalar("SELECT public.stage_ingress_same_boot_hello_v1($1,$2,$3,$4)::text")
+            .bind(slot.name)
+            .bind(slot.term)
+            .bind(slot.incarnation)
+            .bind(sequence)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)
+    }
+
+    /// Param: slot, sequence — record lifecycle đã append bằng role control trong prefix hiện hành.
+    /// Output: ACK tạm lấy từ quyết định control đã lưu; chỉ được phát sau commit.
+    pub async fn stage_ingress_lifecycle(
+        &mut self,
+        slot: &JournalSlot<'_>,
+        sequence: i64,
+    ) -> Result<String, ApplicationError> {
+        sqlx::query_scalar("SELECT public.settle_ingress_lifecycle_v1($1,$2,$3,$4)::text")
+            .bind(slot.name)
+            .bind(slot.term)
+            .bind(slot.incarnation)
+            .bind(sequence)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)
+    }
+
     /// Param: slot — prefix hiện hành. Trả lỗi khi mất authority hoặc có gap, trước business effects.
     pub async fn lock_next_ingress(
         &mut self,

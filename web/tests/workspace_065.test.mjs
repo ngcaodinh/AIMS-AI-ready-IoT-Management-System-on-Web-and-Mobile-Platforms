@@ -2,15 +2,23 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
+  AuthCoordinator,
+} from '../src/features/auth/coordinator.ts';
+import {
   buildCreateWorkspacePayload,
   formatWorkspaceShortId,
+  generateWorkspaceIdempotencyKey,
   isValidIanaTimezone,
   normalizeWorkspaceDescription,
   normalizeWorkspaceName,
   parseWorkspaceDetailDto,
   WORKSPACE_065_BLOCKED_CAPABILITIES,
+  WORKSPACE_IDEMPOTENCY_KEY_PATTERN,
 } from '../src/features/workspace/workspaceContract.ts';
-import { getWorkspaceDetailApi } from '../src/features/workspace/workspaceDirectoryApi.ts';
+import {
+  createWorkspaceApi,
+  getWorkspaceDetailApi,
+} from '../src/features/workspace/workspaceDirectoryApi.ts';
 import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const CONTEXT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -242,13 +250,233 @@ test('getWorkspaceDetailApi uses real GET /api/v1/workspaces/{id} contract, vali
   },
 );
 
-test('065 create and patch capabilities are explicitly marked BLOCKED_DEPENDENCY with PR #26 reference and no mock fallback',
-  /** Xác nhận phần phụ thuộc API create/patch 065 giữ trạng thái `BLOCKED_DEPENDENCY`, không cung cấp giả lập. */
+test('065 patch capability remains BLOCKED_DEPENDENCY with no mock fallback while create idempotency keys match contract',
+  /** Xác nhận PATCH 065 vẫn giữ trạng thái `BLOCKED_DEPENDENCY` không giả lập, đồng thời Idempotency-Key đạt chuẩn ASCII 16–128 ký tự. */
   () => {
-    assert.equal(WORKSPACE_065_BLOCKED_CAPABILITIES.create.status, 'BLOCKED_DEPENDENCY');
-    assert.equal(WORKSPACE_065_BLOCKED_CAPABILITIES.create.dependencyRef, 'PR #26');
-    assert.equal(WORKSPACE_065_BLOCKED_CAPABILITIES.create.endpoint, 'POST /api/v1/workspaces');
     assert.equal(WORKSPACE_065_BLOCKED_CAPABILITIES.patch.status, 'BLOCKED_DEPENDENCY');
     assert.equal(WORKSPACE_065_BLOCKED_CAPABILITIES.patch.endpoint, 'PATCH /api/v1/workspaces/{id}');
+    const generatedKey = generateWorkspaceIdempotencyKey();
+    assert.equal(WORKSPACE_IDEMPOTENCY_KEY_PATTERN.test(generatedKey), true);
+  },
+);
+
+test('createWorkspaceApi wires POST /api/v1/workspaces for 201 create, idempotent replay, quota 409, conflict 409, and pre-merge 404/405',
+  /** Kiểm tra createWorkspaceApi gửi đúng header bắt buộc, không gắn X-Workspace-Id, xử lý 201, replay 201 và các mã lỗi 409/404/422/503. */
+  async () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL('../../contracts/fixtures/auth/workspace-scenarios.json', import.meta.url), 'utf8'),
+    );
+    const createdBody = fixture.scenarios.find((s) => s.id === 'CT-WORKSPACE-CREATE-SUCCESS').response.body;
+    const idemKey = generateWorkspaceIdempotencyKey();
+    const seen = [];
+    let attempt = 0;
+
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async (url, init) => {
+      attempt += 1;
+      seen.push({ url, init });
+      if (attempt <= 2) {
+        return jsonResponse(createdBody, 201);
+      }
+      if (attempt === 3) {
+        return jsonResponse({
+          error: {
+            code: 'WORKSPACE_LIMIT_EXCEEDED',
+            message: 'Đã đạt giới hạn 5 workspace tự tạo.',
+            details: {},
+            correlationId: 'corr_ws_quota_409',
+          },
+        }, 409);
+      }
+      if (attempt === 4) {
+        return jsonResponse({
+          error: {
+            code: 'IDEMPOTENCY_CONFLICT',
+            message: 'Idempotency-Key đã gắn với payload khác.',
+            details: {},
+            correlationId: 'corr_ws_idem_409',
+          },
+        }, 409);
+      }
+      if (attempt === 5) {
+        return jsonResponse({
+          error: {
+            code: 'RESOURCE_NOT_FOUND',
+            message: 'Không còn quyền trên workspace phát lại.',
+            details: {},
+            correlationId: 'corr_ws_replay_revoked_404',
+          },
+        }, 404);
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    // Lần 1: 201 Created, không gửi X-Workspace-Id.
+    const first = await createWorkspaceApi({
+      contextId: CONTEXT_ID,
+      csrfToken: '<synthetic-csrf>',
+      idempotencyKey: idemKey,
+      input: { name: 'Lab IoT 2', description: null, defaultTimezone: 'Asia/Bangkok' },
+    });
+    assert.equal(first.id, createdBody.id);
+    assert.equal(seen[0].url, '/api/v1/workspaces');
+    assert.equal(seen[0].init.method, 'POST');
+    assert.equal(seen[0].init.headers['X-Auth-Context-Id'], CONTEXT_ID);
+    assert.equal(seen[0].init.headers['X-CSRF-Token'], '<synthetic-csrf>');
+    assert.equal(seen[0].init.headers['Idempotency-Key'], idemKey);
+    assert.equal(seen[0].init.headers['X-Workspace-Id'], undefined);
+
+    // Lần 2: replay 201 dùng lại cùng Idempotency-Key và body chuẩn hóa.
+    const replay = await createWorkspaceApi({
+      contextId: CONTEXT_ID,
+      csrfToken: '<synthetic-csrf>',
+      idempotencyKey: idemKey,
+      input: { name: '  Lab\u0020IoT 2 ', description: '   ', defaultTimezone: 'Asia/Bangkok' },
+    });
+    assert.equal(replay.id, first.id);
+    assert.equal(seen[1].init.headers['Idempotency-Key'], idemKey);
+    assert.equal(seen[1].init.body, seen[0].init.body);
+
+    // Lần 3: 409 WORKSPACE_LIMIT_EXCEEDED (quota 5).
+    await assert.rejects(
+      () => createWorkspaceApi({
+        contextId: CONTEXT_ID,
+        csrfToken: '<synthetic-csrf>',
+        idempotencyKey: generateWorkspaceIdempotencyKey(),
+        input: { name: 'Workspace 6', defaultTimezone: 'UTC' },
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 409 && err.code === 'WORKSPACE_LIMIT_EXCEEDED',
+    );
+
+    // Lần 4: 409 IDEMPOTENCY_CONFLICT khi payload khác dùng chung khóa.
+    await assert.rejects(
+      () => createWorkspaceApi({
+        contextId: CONTEXT_ID,
+        csrfToken: '<synthetic-csrf>',
+        idempotencyKey: idemKey,
+        input: { name: 'Payload khac', defaultTimezone: 'UTC' },
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 409 && err.code === 'IDEMPOTENCY_CONFLICT',
+    );
+
+    // Lần 5: 404 RESOURCE_NOT_FOUND khi phát lại nhưng creator membership bị thu hồi.
+    await assert.rejects(
+      () => createWorkspaceApi({
+        contextId: CONTEXT_ID,
+        csrfToken: '<synthetic-csrf>',
+        idempotencyKey: idemKey,
+        input: { name: 'Lab IoT 2', defaultTimezone: 'Asia/Bangkok' },
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 404 && err.code === 'RESOURCE_NOT_FOUND',
+    );
+
+    // Lần 6: route 404 không có ErrorEnvelope trước khi PR #26 merge -> ENDPOINT_UNAVAILABLE.
+    await assert.rejects(
+      () => createWorkspaceApi({
+        contextId: CONTEXT_ID,
+        csrfToken: '<synthetic-csrf>',
+        idempotencyKey: generateWorkspaceIdempotencyKey(),
+        input: { name: 'Before merge', defaultTimezone: 'UTC' },
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 404 && err.code === 'ENDPOINT_UNAVAILABLE',
+    );
+  },
+);
+
+test('AuthCoordinator.selectCreatedWorkspace verifies GET /workspaces/{id}, refreshes list, and enforces generation fence',
+  /** Kiểm tra coordinator đối soát GET /workspaces/{id} trước khi mở workspace mới tạo và chặn response trễ sau invalidate/đổi phiên. */
+  async () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL('../../contracts/fixtures/auth/workspace-scenarios.json', import.meta.url), 'utf8'),
+    );
+    const createdDetail = fixture.scenarios.find((s) => s.id === 'CT-WORKSPACE-CREATE-SUCCESS').response.body;
+    const storage = new Map();
+    const calls = [];
+    let latestState;
+    let lockTail = Promise.resolve();
+
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.localStorage = {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: (key) => storage.delete(key),
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        locks: {
+          async request(_name, fn) {
+            const next = lockTail.then(fn);
+            lockTail = next.catch(() => undefined);
+            return next;
+          },
+        },
+      },
+    });
+
+    const profile = {
+      id: createdDetail.creatorId,
+      email: 'creator@example.test',
+      mustChangePassword: false,
+    };
+    const metaHeaders = { 'X-Auth-Context-Id': CONTEXT_ID, 'X-CSRF-Token': '<synthetic-csrf>' };
+    let resolveSlowDetail;
+    let phase = 'normal';
+
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === '/api/v1/me' && init.credentials === 'omit') {
+        return jsonResponse({ error: { code: 'SESSION_EXPIRED', message: 'Chưa đăng nhập', details: {}, correlationId: 'c1' } }, 401);
+      }
+      calls.push({ url, method: init.method ?? 'GET' });
+      if (url === '/api/v1/auth/login') {
+        return new Response(JSON.stringify({ me: profile, limited: false, expiresAt: '2026-12-31T00:00:00Z' }), { status: 200, headers: metaHeaders });
+      }
+      if (url === '/api/v1/me') {
+        return new Response(JSON.stringify({ ...profile, displayTimezone: 'UTC', preferencesRevision: 1 }), { status: 200, headers: metaHeaders });
+      }
+      if (url === '/api/v1/workspaces') {
+        const items = phase === 'normal'
+          ? []
+          : [{ id: createdDetail.id, name: createdDetail.name, status: 'ACTIVE', role: 'ADMIN', revision: 1 }];
+        return jsonResponse({ items, nextCursor: null }, 200);
+      }
+      if (url === `/api/v1/workspaces/${createdDetail.id}`) {
+        if (phase === 'slow') {
+          return await new Promise((resolve) => { resolveSlowDetail = resolve; });
+        }
+        return jsonResponse(createdDetail, 200);
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+
+    const coordinator = new AuthCoordinator((next) => { latestState = next; });
+    await coordinator.signIn('creator@example.test', 'StrongPassword123!');
+    assert.equal(latestState.phase, 'picker');
+
+    // Cho phép hoàn tất selectCreatedWorkspace: gọi GET /workspaces/{id} trước, rồi làm mới danh sách và mở selected.
+    phase = 'created';
+    await coordinator.selectCreatedWorkspace(createdDetail.id, CONTEXT_ID);
+    assert.equal(latestState.phase, 'selected');
+    assert.equal(latestState.selected?.id, createdDetail.id);
+    assert.equal(latestState.workspaces.length, 1);
+    assert.equal(
+      calls.slice(-2).map((c) => c.url).join(','),
+      `/api/v1/workspaces/${createdDetail.id},/api/v1/workspaces`,
+    );
+
+    // Chặn callback sai contextId ngay lập tức.
+    await coordinator.restore();
+    assert.equal(latestState.phase, 'picker');
+    await coordinator.selectCreatedWorkspace(createdDetail.id, WORKSPACE_B_ID);
+    assert.equal(latestState.phase, 'picker');
+
+    // Generation fence: invalidate trong khi đang chờ GET /workspaces/{id} -> response về trễ không được mở selected.
+    phase = 'slow';
+    const pendingSelect = coordinator.selectCreatedWorkspace(createdDetail.id, CONTEXT_ID);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    coordinator.invalidate();
+    resolveSlowDetail(jsonResponse(createdDetail, 200));
+    await pendingSelect;
+    assert.notEqual(latestState.phase, 'selected');
   },
 );

@@ -42,7 +42,7 @@ export interface WorkspaceDetailDto {
 }
 
 export interface BlockedDependencyDescriptor {
-  capability: 'CREATE_WORKSPACE' | 'PATCH_WORKSPACE';
+  capability: 'PATCH_WORKSPACE';
   status: 'BLOCKED_DEPENDENCY';
   endpoint: string;
   dependencyRef: string;
@@ -51,16 +51,9 @@ export interface BlockedDependencyDescriptor {
 
 // Danh sách các năng lực 065 bị chặn phụ thuộc backend trên origin/dev; tuyệt đối không dùng mock fallback.
 export const WORKSPACE_065_BLOCKED_CAPABILITIES: Record<
-  'create' | 'patch',
+  'patch',
   BlockedDependencyDescriptor
 > = {
-  create: {
-    capability: 'CREATE_WORKSPACE',
-    status: 'BLOCKED_DEPENDENCY',
-    endpoint: 'POST /api/v1/workspaces',
-    dependencyRef: 'PR #26',
-    reason: 'API tạo workspace (POST /api/v1/workspaces) đang chờ PR #26 hợp nhất vào dev; không tạo dữ liệu giả lập.',
-  },
   patch: {
     capability: 'PATCH_WORKSPACE',
     status: 'BLOCKED_DEPENDENCY',
@@ -69,6 +62,17 @@ export const WORKSPACE_065_BLOCKED_CAPABILITIES: Record<
     reason: 'API cập nhật cấu hình workspace (PATCH /api/v1/workspaces/{id}) chưa có trên origin/dev; không lưu giả lập.',
   },
 };
+
+// Biểu thức chính quy Idempotency-Key cho POST /api/v1/workspaces theo hợp đồng workspaces.v1.json (ASCII in được, dài 16-128).
+export const WORKSPACE_IDEMPOTENCY_KEY_PATTERN = /^[!-~]{16,128}$/;
+
+/**
+ * Sinh Idempotency-Key duy nhất trong RAM cho một ý định tạo workspace mới theo đúng chuẩn ASCII in được 16–128 ký tự.
+ * Output: chuỗi khóa mới hợp lệ cho header `Idempotency-Key`.
+ */
+export function generateWorkspaceIdempotencyKey(): string {
+  return `wscrt-${crypto.randomUUID()}`;
+}
 
 // Hạn mức thiết kế số workspace tối đa do một account tạo theo WF-TN-065 (chỉ để hiển thị tham chiếu, server khóa dưới DB lock).
 export const WORKSPACE_CREATOR_QUOTA_LIMIT = 5;

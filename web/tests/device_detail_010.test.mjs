@@ -332,3 +332,66 @@ test('getDeviceDetailApi sends workspace-scoped GET, rejects malformed UUID and 
     assert.equal(DEVICE_010_BLOCKED_CAPABILITIES.commandDispatch.status, 'BLOCKED_DEPENDENCY');
   },
 );
+
+test('010 getDeviceDetailApi handles 200 OTA/non-owner redaction 404, 401/409 auth boundary, and controller gen-fence transitions',
+  /** Kiểm tra mạch 010 đầy đủ trên fetch thật: 200 (OTA khóa điều khiển), 404 đồng nhất, lỗi 401/409 auth boundary và fence thế hệ state. */
+  async () => {
+    const fixture = loadDetailFixture();
+    const owner200 = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OWNER-200').response.body;
+    const ota200 = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OTA-200').response.body;
+    const missing404 = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-MISSING-404').response.body;
+
+    globalThis.window = { setTimeout, clearTimeout };
+
+    // 1) OTA 200 từ endpoint -> khóa toàn bộ lệnh dù ACTIVE + ONLINE + synced.
+    globalThis.fetch = async () => jsonResponse(ota200, 200);
+    const otaDetail = await getDeviceDetailApi(CTX_A, ota200.id);
+    assert.equal(otaDetail.maintenance, 'OTA');
+    const otaEligibility = evaluateDeviceControlEligibility(otaDetail, {
+      isSynced: true,
+      hasControlPermission: true,
+      clockEligible: true,
+    });
+    assert.equal(otaEligibility.eligible, false);
+    assert.ok(otaEligibility.reasons.includes('OTA_MAINTENANCE'));
+
+    // 2) 404 từ endpoint (missing/foreign/non-owner) -> WorkspaceApiError 404 -> applyDeviceDetailError giữ thông điệp redaction đồng nhất.
+    globalThis.fetch = async () => jsonResponse(missing404, 404);
+    let captured404;
+    try {
+      await getDeviceDetailApi(CTX_A, DEVICE_ID);
+    } catch (err) {
+      captured404 = err;
+    }
+    assert.ok(captured404 instanceof WorkspaceApiError && captured404.status === 404);
+    const state1 = beginDeviceDetailLoad(createDeviceDetailClientState(WORKSPACE_A, DEVICE_ID, 1));
+    const applied404 = applyDeviceDetailError(state1, 1, WORKSPACE_A, captured404);
+    assert.equal(applied404.applied, true);
+    assert.equal(applied404.state.status, 'error');
+    assert.equal(applied404.state.detail, null);
+
+    // 3) 401 SESSION_EXPIRED trả WorkspaceApiError đúng mã để panel gọi onAuthError khóa phiên.
+    globalThis.fetch = async () => jsonResponse({
+      error: {
+        code: 'SESSION_EXPIRED',
+        message: 'Phiên đã hết hạn.',
+        details: {},
+        correlationId: 'corr_dd_401',
+      },
+    }, 401);
+    await assert.rejects(
+      () => getDeviceDetailApi(CTX_A, DEVICE_ID),
+      (err) => err instanceof WorkspaceApiError && err.status === 401 && err.code === 'SESSION_EXPIRED',
+    );
+
+    // 4) Generation fence giữa lúc đổi workspace hoặc đổi thiết bị: response A gen 1 không được ghi vào state gen 2.
+    const parsedOwner = parseDeviceDetailDto(owner200);
+    const nextGenState = beginDeviceDetailLoad(createDeviceDetailClientState(WORKSPACE_B, DEVICE_ID, 2));
+    const rejectedStaleSuccess = applyDeviceDetailSuccess(nextGenState, 1, WORKSPACE_A, parsedOwner);
+    const rejectedStaleError = applyDeviceDetailError(nextGenState, 1, WORKSPACE_A, captured404);
+    assert.equal(rejectedStaleSuccess.applied, false);
+    assert.equal(rejectedStaleError.applied, false);
+    assert.equal(nextGenState.detail, null);
+    assert.equal(nextGenState.generation, 2);
+  },
+);

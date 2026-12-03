@@ -256,6 +256,71 @@
   background-size: 200% 100%;
 }
 
+.dd-workbench {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+
+.dd-lookup-form {
+  display: grid;
+  gap: 10px;
+}
+
+.dd-lookup-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dd-lookup-field label {
+  font-size: .82rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.dd-lookup-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dd-input {
+  flex: 1 1 280px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: .88rem;
+}
+
+.dd-input[aria-invalid="true"] {
+  border-color: var(--coral);
+}
+
+.dd-field-error {
+  margin: 0;
+  font-size: .8rem;
+  color: var(--coral);
+}
+
+.dd-inline-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+
 @media (max-width: 760px) {
   .dd-panel {
     padding: 18px;

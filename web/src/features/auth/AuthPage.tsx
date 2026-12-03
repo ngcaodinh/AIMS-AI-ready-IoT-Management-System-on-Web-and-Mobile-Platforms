@@ -22,6 +22,12 @@ const LazyDevicesPage = lazy(
   async () => ({ default: (await import('../devices/DevicesPage')).DevicesPage }),
 );
 
+/** Nạp lười workbench Chi tiết thiết bị WB-06 (FEAT-TN-010) cho cả ADMIN và USER sau khi chọn workspace. */
+const LazyDeviceDetailWorkbench = lazy(
+  /** Tải module DeviceDetailWorkbench chỉ sau khi workspace được xác minh. */
+  async () => ({ default: (await import('../devices/DeviceDetailWorkbench')).DeviceDetailWorkbench }),
+);
+
 const ERROR_MESSAGES: Record<string, string> = {
   AUTH_INVALID: 'Thông tin đăng nhập không hợp lệ.',
   RATE_LIMITED: 'Bạn đã thử quá nhiều lần. Vui lòng đợi trước khi đăng nhập lại.',
@@ -98,7 +104,7 @@ export function AuthPage() {
   const [dark, setDark] = useState(getInitialDark);
   const [logoutSuccess, setLogoutSuccess] = useState(false);
   const [showCreateWorkspace, setShowCreateWorkspace] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<'summary' | 'templates' | 'devices'>('summary');
+  const [workspaceTab, setWorkspaceTab] = useState<'summary' | 'templates' | 'devices' | 'deviceDetail'>('summary');
   const [runtimeAvailability, setRuntimeAvailability] = useState<{ templates: boolean; devices: boolean }>({
     templates: false,
     devices: false,
@@ -177,7 +183,9 @@ export function AuthPage() {
 
   const selectedWorkspaceId = state.selected?.id ?? '';
   const selectedWorkspaceRole = state.selected?.role;
-  const sessionSnapshot = state.phase === 'selected' ? coordinator.getSessionMetadata() : undefined;
+  const sessionSnapshot = state.phase === 'selected' || state.phase === 'picker'
+    ? coordinator.getSessionMetadata()
+    : undefined;
   const activeContextId = sessionSnapshot?.contextId ?? '';
   const activeCsrfToken = sessionSnapshot?.csrfToken ?? '';
   const activeSession = useMemo(
@@ -238,6 +246,18 @@ export function AuthPage() {
       controller.abort();
     };
   }, [coordinator, state.phase, selectedWorkspaceId, selectedWorkspaceRole, activeSession]);
+
+  // Đóng khung tạo workspace khi rời picker để không giữ nháp hoặc Idempotency-Key cũ.
+  useEffect(() => {
+    if (state.phase !== 'picker') {
+      setShowCreateWorkspace(false);
+    }
+  }, [state.phase]);
+
+  // Đặt lại tab workspace về Tổng quan mỗi khi chuyển workspace hoặc rời phase selected.
+  useEffect(() => {
+    setWorkspaceTab('summary');
+  }, [state.phase, selectedWorkspaceId]);
 
   // Restore qua guard thật; cleanup ngăn callback của instance đã unmount mở lại protected UI.
   useEffect(() => {
@@ -514,6 +534,22 @@ export function AuthPage() {
               )}
               <WorkspaceCreatePanel
                 isOpen={showCreateWorkspace}
+                session={state.phase === 'picker' ? activeSession : undefined}
+                onWorkspaceCreated={
+                  /** Đối soát GET /workspaces/{id} qua coordinator trước khi chuyển sang workspace mới tạo. */
+                  async (created, sourceContextId) => {
+                    setShowCreateWorkspace(false);
+                    await coordinator.selectCreatedWorkspace(created.id, sourceContextId);
+                  }
+                }
+                onAuthError={
+                  /** Khóa quyền điều phối cũ và đối soát phiên khi POST /workspaces gặp lỗi xác thực hoặc CSRF. */
+                  () => {
+                    setShowCreateWorkspace(false);
+                    coordinator.invalidate();
+                    void coordinator.restore();
+                  }
+                }
                 onClose={
                   /** Đóng khung tạo workspace mà vẫn giữ danh sách picker hiện tại. */
                   () => setShowCreateWorkspace(false)
@@ -541,8 +577,12 @@ export function AuthPage() {
                 <div><dt>Workspace hiện tại</dt><dd>{state.selected?.name}</dd></div>
               </dl>
 
-              {state.selected?.role === 'ADMIN' && activeSession && (runtimeAvailability.templates || runtimeAvailability.devices) ? (
-                <div className="auth-workbench-nav" role="navigation" aria-label="Chức năng quản trị workspace">
+              {state.selected && activeSession ? (
+                <div
+                  className="auth-workbench-nav"
+                  role="navigation"
+                  aria-label={state.selected.role === 'ADMIN' ? 'Chức năng quản trị workspace' : 'Chức năng workspace'}
+                >
                   <button
                     type="button"
                     className={`auth-secondary ${workspaceTab === 'summary' ? 'auth-tab-active' : ''}`}
@@ -554,7 +594,7 @@ export function AuthPage() {
                   >
                     Tổng quan phiên
                   </button>
-                  {runtimeAvailability.templates ? (
+                  {state.selected.role === 'ADMIN' && runtimeAvailability.templates ? (
                     <button
                       type="button"
                       className={`auth-secondary ${workspaceTab === 'templates' ? 'auth-tab-active' : ''}`}
@@ -567,7 +607,7 @@ export function AuthPage() {
                       Templates (WB-03)
                     </button>
                   ) : null}
-                  {runtimeAvailability.devices ? (
+                  {state.selected.role === 'ADMIN' && runtimeAvailability.devices ? (
                     <button
                       type="button"
                       className={`auth-secondary ${workspaceTab === 'devices' ? 'auth-tab-active' : ''}`}
@@ -580,6 +620,17 @@ export function AuthPage() {
                       Thiết bị &amp; USB (WB-04)
                     </button>
                   ) : null}
+                  <button
+                    type="button"
+                    className={`auth-secondary ${workspaceTab === 'deviceDetail' ? 'auth-tab-active' : ''}`}
+                    aria-pressed={workspaceTab === 'deviceDetail'}
+                    onClick={
+                      /** Mở màn hình tra cứu chi tiết thiết bị WB-06 (FEAT-TN-010) cho cả ADMIN và USER. */
+                      () => setWorkspaceTab('deviceDetail')
+                    }
+                  >
+                    Chi tiết thiết bị (WB-06)
+                  </button>
                 </div>
               ) : null}
 
@@ -640,7 +691,8 @@ export function AuthPage() {
         </div>
         {state.phase === 'selected' && state.selected && activeSession
           && ((workspaceTab === 'templates' && runtimeAvailability.templates)
-            || (workspaceTab === 'devices' && runtimeAvailability.devices)) ? (
+            || (workspaceTab === 'devices' && runtimeAvailability.devices)
+            || workspaceTab === 'deviceDetail') ? (
           <div className="auth-workbench-stage">
             <Suspense fallback={<p className="auth-hint" role="status">Đang tải màn hình quản trị workspace…</p>}>
               {workspaceTab === 'templates' ? (
@@ -657,14 +709,30 @@ export function AuthPage() {
                     }
                   }
                 />
-              ) : (
+              ) : workspaceTab === 'devices' ? (
                 <LazyDevicesPage
                   workspaceId={state.selected.id}
                   workspaceName={state.selected.name}
                   workspaceRole={state.selected.role}
                   session={activeSession}
+                  currentUserId={state.profile?.id ?? ''}
                   onAuthError={
                     /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp lỗi 401/409 từ API thiết bị. */
+                    () => {
+                      coordinator.invalidate();
+                      void coordinator.restore();
+                    }
+                  }
+                />
+              ) : (
+                <LazyDeviceDetailWorkbench
+                  workspaceId={state.selected.id}
+                  workspaceName={state.selected.name}
+                  workspaceRole={state.selected.role}
+                  session={activeSession}
+                  currentUserId={state.profile?.id ?? ''}
+                  onAuthError={
+                    /** Hủy quyền điều phối cũ và đối soát lại phiên khi GET /devices/{id} trả 401/409. */
                     () => {
                       coordinator.invalidate();
                       void coordinator.restore();

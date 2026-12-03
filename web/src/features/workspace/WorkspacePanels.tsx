@@ -1,9 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import type { SessionMetadata } from '../auth/api';
 import { countCodePoints, WorkspaceApiError } from './workspaceApi';
 import {
   buildCreateWorkspacePayload,
   COMMON_IANA_TIMEZONES,
   formatWorkspaceShortId,
+  generateWorkspaceIdempotencyKey,
   isValidIanaTimezone,
   normalizeWorkspaceDescription,
   normalizeWorkspaceName,
@@ -13,11 +15,14 @@ import {
   WORKSPACE_NAME_MAX_CODE_POINTS,
   type WorkspaceDetailDto,
 } from './workspaceContract';
-import { getWorkspaceDetailApi } from './workspaceDirectoryApi';
+import { createWorkspaceApi, getWorkspaceDetailApi } from './workspaceDirectoryApi';
 import './workspace.css';
 
 export interface WorkspaceCreatePanelProps {
   isOpen: boolean;
+  session?: SessionMetadata;
+  onWorkspaceCreated?: (created: WorkspaceDetailDto, contextId: string) => Promise<void> | void;
+  onAuthError?: (code: string) => void;
   onClose?: () => void;
 }
 
@@ -88,36 +93,153 @@ function mapWorkspaceDetailError(error: unknown): { code: string; message: strin
 }
 
 /**
- * Bảng tạo workspace (FEAT-TN-065 / WB-13) với kiểm tra hợp lệ chuẩn schema phía client
- * và trạng thái `BLOCKED_DEPENDENCY` rõ ràng do `POST /api/v1/workspaces` đang chờ PR #26.
+ * Chuyển lỗi `WorkspaceApiError` của trường nhập thành map lỗi gắn trực tiếp cạnh control 065.
  * Input
- * Param: props — trạng thái mở panel và callback đóng tùy chọn.
+ * Param: error — lỗi validation từ client hoặc backend `422 VALIDATION_ERROR`.
+ * Output: bảng ánh xạ lỗi theo khóa `name`, `description`, `defaultTimezone`.
+ */
+function mapCreateFieldErrors(error: WorkspaceApiError): Record<string, string> {
+  const errors: Record<string, string> = {};
+  for (const item of error.fieldErrors) {
+    if (item.path === '/name') {
+      errors.name = `Tên workspace cần 1–${WORKSPACE_NAME_MAX_CODE_POINTS} ký tự hợp lệ (không chỉ khoảng trắng hoặc ký tự điều khiển).`;
+    } else if (item.path === '/description') {
+      errors.description = `Mô tả tối đa ${WORKSPACE_DESCRIPTION_MAX_CODE_POINTS} ký tự dạng văn bản thuần.`;
+    } else if (item.path === '/defaultTimezone') {
+      errors.defaultTimezone = 'Cần chọn hoặc nhập đúng định danh múi giờ IANA hợp lệ (ví dụ Asia/Bangkok, UTC).';
+    }
+  }
+  return errors;
+}
+
+/**
+ * Chuyển lỗi API `POST /api/v1/workspaces` (065 / PR #26) thành thông báo tiếng Việt an toàn,
+ * phân biệt rõ quota 409, xung đột Idempotency-Key, route chưa gắn trước PR #26 và lỗi mạng/503 cần retry tay.
+ * Input
+ * Param: error — ngoại lệ từ `createWorkspaceApi`.
+ * Output: `{ code, message, keepIdempotencyKey }` để điều khiển giữ hay cấp mới khóa Idempotency-Key.
+ */
+function mapWorkspaceCreateError(
+  error: unknown,
+): { code: string; message: string; keepIdempotencyKey: boolean } {
+  if (error instanceof WorkspaceApiError) {
+    if (error.code === 'WORKSPACE_LIMIT_EXCEEDED') {
+      return {
+        code: error.code,
+        message: `Bạn đã đạt tối đa ${WORKSPACE_CREATOR_QUOTA_LIMIT} workspace tự tạo. Hãy chọn workspace hiện có hoặc liên hệ quản trị viên.`,
+        keepIdempotencyKey: false,
+      };
+    }
+    if (error.code === 'IDEMPOTENCY_CONFLICT') {
+      return {
+        code: error.code,
+        message: 'Khóa Idempotency-Key đã gắn với nội dung khác. Nhấn Tạo workspace để gửi lại với khóa mới.',
+        keepIdempotencyKey: false,
+      };
+    }
+    if (error.code === 'ENDPOINT_UNAVAILABLE') {
+      return {
+        code: error.code,
+        message: 'Máy chủ hiện tại chưa mở POST /api/v1/workspaces (đang chờ PR #26 hợp nhất vào dev); không tạo dữ liệu giả lập.',
+        keepIdempotencyKey: false,
+      };
+    }
+    if (error.code === 'RESOURCE_NOT_FOUND' || error.status === 404) {
+      return {
+        code: error.code,
+        message: 'Không thể hoàn tất tạo hoặc phát lại workspace do quyền thành viên không còn hiệu lực.',
+        keepIdempotencyKey: false,
+      };
+    }
+    if (error.code === 'FORBIDDEN' || error.status === 403) {
+      return {
+        code: error.code,
+        message: 'Tài khoản hoặc phiên hiện tại không được phép tạo workspace mới.',
+        keepIdempotencyKey: false,
+      };
+    }
+    if (error.code === 'SERVICE_UNAVAILABLE' || error.status >= 500 || error.code === 'NETWORK_ERROR') {
+      return {
+        code: error.code,
+        message: 'Kết nối hoặc dịch vụ tạm gián đoạn. Giữ nguyên Idempotency-Key trong bộ nhớ để thử lại an toàn bằng tay.',
+        keepIdempotencyKey: true,
+      };
+    }
+    if (error.code === 'VALIDATION_ERROR') {
+      return {
+        code: error.code,
+        message: 'Dữ liệu nhập chưa hợp lệ theo hợp đồng CreateWorkspaceRequest; hãy kiểm tra các trường được đánh dấu.',
+        keepIdempotencyKey: false,
+      };
+    }
+    return {
+      code: error.code,
+      message: `Không thể tạo workspace (${error.code}).`,
+      keepIdempotencyKey: false,
+    };
+  }
+  return {
+    code: 'NETWORK_ERROR',
+    message: 'Không thể kết nối tới dịch vụ workspace. Giữ nguyên Idempotency-Key để thử lại bằng tay.',
+    keepIdempotencyKey: true,
+  };
+}
+
+/**
+ * Bảng tạo workspace (FEAT-TN-065 / WB-13) gọi thật `POST /api/v1/workspaces` với `Idempotency-Key`
+ * bền theo ý định trong RAM (không tự retry on mount, không fallback mock).
+ * Input
+ * Param: props — trạng thái mở panel, metadata phiên (`contextId`, `csrfToken`), callback chọn workspace vừa tạo và xử lý lỗi auth.
  * Output: giao diện biểu mẫu tạo workspace hoặc `null` khi đang đóng.
  */
-export function WorkspaceCreatePanel({ isOpen, onClose }: WorkspaceCreatePanelProps) {
+export function WorkspaceCreatePanel({
+  isOpen,
+  session,
+  onWorkspaceCreated,
+  onAuthError,
+  onClose,
+}: WorkspaceCreatePanelProps) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [defaultTimezone, setDefaultTimezone] = useState('Asia/Bangkok');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [validationMessage, setValidationMessage] = useState<string>('');
+  const [submitError, setSubmitError] = useState<{ code: string; message: string } | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  // Giữ Idempotency-Key theo đúng cặp (contextId + payload canonical) trong RAM để retry 503/network phát lại cùng kết quả.
+  const pendingIntentRef = useRef<{ key: string; canonicalJson: string; contextId: string } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const epochRef = useRef(0);
 
   const nameId = useId();
   const descId = useId();
   const tzId = useId();
   const tzListId = useId();
-  const blockedId = useId();
+  const statusHintId = useId();
+
+  const activeContextId = session?.contextId ?? '';
+
+  /** Hủy request đang bay và xóa ý định Idempotency-Key khi đóng khung, đổi phiên hoặc unmount. */
+  useEffect(() => {
+    return () => {
+      epochRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      pendingIntentRef.current = null;
+    };
+  }, [isOpen, activeContextId]);
 
   if (!isOpen) return null;
 
-  const blocked = WORKSPACE_065_BLOCKED_CAPABILITIES.create;
   const normalizedDescLength = countCodePoints(description);
 
   /**
-   * Kiểm tra dữ liệu nháp tại chỗ theo đúng luật `CreateWorkspaceRequest` (không gửi request giả khi PR #26 chưa hợp nhất).
-   * Side effects: cập nhật `fieldErrors` và thông báo kiểm tra hợp lệ trong UI.
+   * Kiểm tra dữ liệu nháp tại chỗ theo đúng luật `CreateWorkspaceRequest` trước khi người dùng bấm tạo thật.
+   * Side effects: cập nhật `fieldErrors`, xóa thông báo lỗi submit cũ nếu nhập lại hợp lệ.
    */
   function handleValidateDraft(): void {
-    const errors: Record<string, string> = {};
+    setSubmitError(null);
     try {
       buildCreateWorkspacePayload({
         name,
@@ -125,21 +247,108 @@ export function WorkspaceCreatePanel({ isOpen, onClose }: WorkspaceCreatePanelPr
         defaultTimezone,
       });
       setFieldErrors({});
-      setValidationMessage('Dữ liệu nháp hợp lệ theo hợp đồng CreateWorkspaceRequest; đang chờ PR #26 để gửi tạo thật.');
+      setValidationMessage('Dữ liệu nháp đạt chuẩn hợp đồng CreateWorkspaceRequest.');
     } catch (error) {
       if (error instanceof WorkspaceApiError) {
-        for (const item of error.fieldErrors) {
-          if (item.path === '/name') {
-            errors.name = `Tên workspace cần ${1}–${WORKSPACE_NAME_MAX_CODE_POINTS} ký tự hợp lệ (không chỉ khoảng trắng hoặc ký tự điều khiển).`;
-          } else if (item.path === '/description') {
-            errors.description = `Mô tả tối đa ${WORKSPACE_DESCRIPTION_MAX_CODE_POINTS} ký tự dạng văn bản thuần.`;
-          } else if (item.path === '/defaultTimezone') {
-            errors.defaultTimezone = 'Cần chọn hoặc nhập đúng định danh múi giờ IANA hợp lệ (ví dụ Asia/Bangkok, UTC).';
-          }
-        }
+        setFieldErrors(mapCreateFieldErrors(error));
       }
-      setFieldErrors(errors);
       setValidationMessage('Biểu mẫu có trường chưa đạt chuẩn; hãy kiểm tra các mục được đánh dấu.');
+    }
+  }
+
+  /**
+   * Gửi lệnh tạo workspace thật tới `POST /api/v1/workspaces`, tái dùng `Idempotency-Key` nếu retry cùng payload sau 503/lỗi mạng
+   * và chỉ chuyển sang workspace mới sau khi điều phối đối soát `GET /workspaces/{id}` thành công.
+   * Side effects: phát HTTP POST, khóa nút gửi trong lúc xử lý, xóa/xoay vòng `pendingIntentRef` theo kết quả.
+   */
+  async function handleSubmitCreate(): Promise<void> {
+    if (isSubmitting) return;
+    if (!session?.contextId || !session?.csrfToken) {
+      setSubmitError({
+        code: 'AUTH_CONTEXT_MISMATCH',
+        message: 'Phiên xác thực chưa sẵn sàng để tạo workspace. Hãy tải lại hoặc đối soát phiên.',
+      });
+      return;
+    }
+
+    let payload;
+    try {
+      payload = buildCreateWorkspacePayload({
+        name,
+        description,
+        defaultTimezone,
+      });
+      setFieldErrors({});
+    } catch (error) {
+      if (error instanceof WorkspaceApiError) {
+        setFieldErrors(mapCreateFieldErrors(error));
+      }
+      setValidationMessage('Biểu mẫu có trường chưa đạt chuẩn; hãy kiểm tra các mục được đánh dấu.');
+      return;
+    }
+
+    const canonicalJson = JSON.stringify(payload);
+    const currentIntent = pendingIntentRef.current;
+    const idempotencyKey = currentIntent
+      && currentIntent.canonicalJson === canonicalJson
+      && currentIntent.contextId === session.contextId
+      ? currentIntent.key
+      : generateWorkspaceIdempotencyKey();
+
+    pendingIntentRef.current = {
+      key: idempotencyKey,
+      canonicalJson,
+      contextId: session.contextId,
+    };
+
+    const requestEpoch = ++epochRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsSubmitting(true);
+    setSubmitError(null);
+    setValidationMessage('');
+
+    try {
+      const created = await createWorkspaceApi({
+        contextId: session.contextId,
+        csrfToken: session.csrfToken,
+        idempotencyKey,
+        input: payload,
+        signal: controller.signal,
+      });
+      if (requestEpoch !== epochRef.current) return;
+      pendingIntentRef.current = null;
+      setIsSubmitting(false);
+      await onWorkspaceCreated?.(created, session.contextId);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (requestEpoch !== epochRef.current) return;
+      setIsSubmitting(false);
+
+      if (
+        error instanceof WorkspaceApiError
+        && (error.code === 'SESSION_EXPIRED'
+          || error.code === 'SESSION_REVOKED'
+          || error.code === 'PASSWORD_CHANGE_REQUIRED'
+          || error.code === 'CSRF_INVALID'
+          || error.code === 'AUTH_CONTEXT_MISMATCH')
+      ) {
+        pendingIntentRef.current = null;
+        onAuthError?.(error.code);
+        return;
+      }
+
+      if (error instanceof WorkspaceApiError && error.code === 'VALIDATION_ERROR') {
+        setFieldErrors(mapCreateFieldErrors(error));
+      }
+
+      const mapped = mapWorkspaceCreateError(error);
+      if (!mapped.keepIdempotencyKey) {
+        pendingIntentRef.current = null;
+      }
+      setSubmitError({ code: mapped.code, message: mapped.message });
     }
   }
 
@@ -152,15 +361,16 @@ export function WorkspaceCreatePanel({ isOpen, onClose }: WorkspaceCreatePanelPr
     <section className="ws-panel ws-create-panel" aria-labelledby={`${nameId}-heading`}>
       <div className="ws-panel-head">
         <div>
-          <span className="ws-badge ws-badge-blocked">{blocked.status} · {blocked.dependencyRef}</span>
+          <span className="ws-badge ws-badge-info">POST /api/v1/workspaces · PR #26</span>
           <h2 id={`${nameId}-heading`}>Tạo workspace mới</h2>
         </div>
         {onClose ? (
           <button
             type="button"
             className="ws-btn ws-btn-ghost"
+            disabled={isSubmitting}
             onClick={
-              /** Đóng khung xem trước biểu mẫu tạo workspace mà không làm mất danh sách picker. */
+              /** Đóng khung biểu mẫu tạo workspace mà không làm mất danh sách picker. */
               onClose
             }
           >
@@ -169,15 +379,17 @@ export function WorkspaceCreatePanel({ isOpen, onClose }: WorkspaceCreatePanelPr
         ) : null}
       </div>
 
-      <div id={blockedId} className="ws-notice ws-notice-blocked" role="status">
-        <strong>Chưa thể gửi tạo workspace thật ({blocked.endpoint}):</strong>{' '}
-        <span>{blocked.reason}</span>
-      </div>
-
-      <p className="ws-hint">
-        Hạn mức thiết kế tối đa {WORKSPACE_CREATOR_QUOTA_LIMIT} workspace do một tài khoản tạo. Các trường được kiểm tra
-        trước theo schema 065; tên trùng với workspace khác vẫn được phép vì hệ thống phân biệt bằng UUID.
+      <p id={statusHintId} className="ws-hint">
+        Hạn mức thiết kế tối đa {WORKSPACE_CREATOR_QUOTA_LIMIT} workspace do một tài khoản tạo. Mỗi lần bấm tạo dùng
+        Idempotency-Key riêng trong bộ nhớ và gửi `X-CSRF-Token` của phiên hiện tại.
       </p>
+
+      {submitError ? (
+        <div className="ws-notice ws-notice-error" role="alert">
+          <strong>Không thể tạo workspace ({submitError.code}):</strong>{' '}
+          <span>{submitError.message}</span>
+        </div>
+      ) : null}
 
       <div className="ws-form-grid">
         <div className="ws-field">
@@ -262,8 +474,9 @@ export function WorkspaceCreatePanel({ isOpen, onClose }: WorkspaceCreatePanelPr
         <button
           type="button"
           className="ws-btn ws-btn-secondary"
+          disabled={isSubmitting}
           onClick={
-            /** Cho phép kiểm thử điều kiện đầu vào theo hợp đồng 065 trước khi API PR #26 sẵn sàng. */
+            /** Cho phép kiểm thử điều kiện đầu vào theo hợp đồng 065 trước khi gửi request. */
             handleValidateDraft
           }
         >
@@ -272,10 +485,14 @@ export function WorkspaceCreatePanel({ isOpen, onClose }: WorkspaceCreatePanelPr
         <button
           type="button"
           className="ws-btn ws-btn-primary"
-          disabled
-          aria-describedby={blockedId}
+          disabled={isSubmitting || !session}
+          aria-describedby={statusHintId}
+          onClick={
+            /** Phát POST /api/v1/workspaces thật với Idempotency-Key và X-CSRF-Token. */
+            () => void handleSubmitCreate()
+          }
         >
-          Tạo workspace (chờ PR #26)
+          {isSubmitting ? 'Đang tạo workspace…' : 'Tạo workspace'}
         </button>
       </div>
     </section>

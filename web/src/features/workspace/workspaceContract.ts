@@ -113,6 +113,10 @@ const WORKSPACE_DETAIL_KEYS = new Set<string>([
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F-\u009F]/;
 // Mô tả plain text cho phép xuống dòng/tab nhưng chặn các ký tự điều khiển C0/DEL còn lại.
 const DESCRIPTION_CONTROL_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+// Hình dạng định danh IANA chuẩn dạng `Area/Location` (mỗi phân đoạn bắt đầu bằng chữ hoa để khớp `pg_timezone_names` phân biệt hoa/thường và loại offset như `+07:00`).
+const IANA_REGION_ZONE_PATTERN = /^[A-Z][A-Za-z_+-]*(?:\/[A-Z][A-Za-z0-9_+-]*)+$/;
+// Giới hạn độ dài định danh timezone khớp `WorkspaceDraft::new` phía backend.
+const WORKSPACE_TIMEZONE_MAX_LENGTH = 100;
 
 let cachedSupportedTimezones: ReadonlySet<string> | null = null;
 
@@ -179,25 +183,38 @@ export function normalizeWorkspaceDescription(
 }
 
 /**
- * Kiểm tra định danh múi giờ IANA nghiêm ngặt (không tự suy đoán từ giờ hệ điều hành/trình duyệt).
+ * Kiểm tra định danh múi giờ IANA nghiêm ngặt (không tự suy đoán từ giờ hệ điều hành/trình duyệt),
+ * chấp nhận cả tên chuẩn trong `Intl.supportedValuesOf('timeZone')` lẫn link IANA hợp lệ như `Asia/Ho_Chi_Minh`
+ * được `Intl.DateTimeFormat` phân giải về múi giờ IANA thực, đồng thời từ chối offset/viết thường/ký tự sai.
  * Input
- * Param: timeZone — chuỗi IANA người dùng chọn hoặc nhập.
- * Output: true khi chuỗi không có khoảng trắng biên và là múi giờ IANA hợp lệ.
+ * Param: timeZone — chuỗi IANA người dùng chọn hoặc backend trả về.
+ * Output: true khi chuỗi đúng hình dạng IANA phân biệt hoa/thường và được formatter/tzdb chấp nhận.
  */
 export function isValidIanaTimezone(timeZone: string): boolean {
-  if (typeof timeZone !== 'string' || timeZone.length === 0 || timeZone !== timeZone.trim()) {
+  if (
+    typeof timeZone !== 'string'
+    || timeZone.length === 0
+    || timeZone.length > WORKSPACE_TIMEZONE_MAX_LENGTH
+    || timeZone !== timeZone.trim()
+  ) {
     return false;
   }
   if (CONTROL_CHAR_PATTERN.test(timeZone)) return false;
-
-  const supported = getSupportedIanaTimezoneSet();
-  if (supported) {
-    return supported.has(timeZone);
+  if (timeZone !== 'UTC' && !IANA_REGION_ZONE_PATTERN.test(timeZone)) {
+    return false;
   }
 
+  const supported = getSupportedIanaTimezoneSet();
+  if (supported?.has(timeZone)) {
+    return true;
+  }
+
+  // Các tên link IANA (ví dụ Asia/Ho_Chi_Minh -> Asia/Saigon) vắng trong danh sách canonical của ICU
+  // nhưng được Intl.DateTimeFormat thực tế phân giải về vùng IANA hợp lệ.
   try {
     const resolved = new Intl.DateTimeFormat('en-US', { timeZone }).resolvedOptions().timeZone;
-    return typeof resolved === 'string' && resolved.length > 0;
+    if (typeof resolved !== 'string' || resolved.length === 0) return false;
+    return supported ? supported.has(resolved) : true;
   } catch {
     return false;
   }

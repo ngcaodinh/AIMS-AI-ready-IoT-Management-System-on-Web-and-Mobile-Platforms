@@ -52,7 +52,8 @@ export function DevicesPage({
   const [selectedSetupMethod, setSelectedSetupMethod] = useState<SetupMethod | null>(null);
   const [errorFocusNonce, setErrorFocusNonce] = useState<number>(0);
 
-  const generationRef = useRef<number>(0);
+  const scopeGenerationRef = useRef<number>(0);
+  const depsGenerationRef = useRef<number>(0);
   // Tách riêng controller tải phụ thuộc ban đầu với controller thao tác người dùng để tra cứu serial không hủy việc nạp dropdown.
   const depsAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
@@ -72,61 +73,92 @@ export function DevicesPage({
     return false;
   }
 
-  /** Hủy request cũ và xóa sạch mọi dữ liệu phụ thuộc khi chuyển sang workspace khác. */
+  /** Hủy toàn bộ request và xóa sạch dữ liệu thiết bị/phụ thuộc khi chuyển sang workspace, phiên hoặc vai trò khác. */
   useEffect(() => {
-    generationRef.current += 1;
+    scopeGenerationRef.current += 1;
+    depsGenerationRef.current += 1;
     depsAbortRef.current?.abort();
+    depsAbortRef.current = null;
     actionAbortRef.current?.abort();
-    const controller = new AbortController();
-    depsAbortRef.current = controller;
-    const generation = generationRef.current;
+    actionAbortRef.current = null;
 
     setPublishedVersions([]);
     setActiveMembers([]);
     setDepsLoadError('');
+    setIsSubmitting(false);
     setOutcome(null);
     setSelectedDevice(null);
     setSelectedSetupMethod(null);
+    setIsLoadingDeps(workspaceRole === 'ADMIN');
 
+    /** Hủy toàn bộ request tải phụ thuộc và thao tác khi rời workspace hoặc unmount. */
+    return () => {
+      scopeGenerationRef.current += 1;
+      depsGenerationRef.current += 1;
+      depsAbortRef.current?.abort();
+      actionAbortRef.current?.abort();
+    };
+  }, [ctx, workspaceRole]);
+
+  /** Nạp danh sách phiên bản đã công bố và thành viên ACTIVE cho scope hiện hành; retry chỉ chạy lại effect này để giữ nguyên device và polling. */
+  useEffect(() => {
     if (workspaceRole !== 'ADMIN') {
       setIsLoadingDeps(false);
-      /** Hủy toàn bộ request tải phụ thuộc và thao tác khi rời workspace hoặc unmount. */
-      return () => {
-        controller.abort();
-        actionAbortRef.current?.abort();
-      };
+      return;
     }
 
+    depsGenerationRef.current += 1;
+    depsAbortRef.current?.abort();
+    const controller = new AbortController();
+    depsAbortRef.current = controller;
+    const scopeGeneration = scopeGenerationRef.current;
+    const depsGeneration = depsGenerationRef.current;
+
     setIsLoadingDeps(true);
-    /** Nạp danh sách phiên bản đã công bố và thành viên ACTIVE trong đúng workspace hiện tại. */
+    setDepsLoadError('');
+    /** Gọi song song API lấy phiên bản đã công bố và thành viên ACTIVE trong đúng workspace hiện tại. */
     async function loadDependencies(): Promise<void> {
       try {
         const [versions, members] = await Promise.all([
           listPublishedVersionsForRegistrationApi(ctx, controller.signal),
           listActiveOwnersForRegistrationApi(ctx, controller.signal),
         ]);
-        if (generation !== generationRef.current || controller.signal.aborted) return;
+        if (
+          scopeGeneration !== scopeGenerationRef.current
+          || depsGeneration !== depsGenerationRef.current
+          || controller.signal.aborted
+        ) {
+          return;
+        }
         setPublishedVersions(versions);
         setActiveMembers(members);
         setDepsLoadError('');
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
-        if (generation !== generationRef.current) return;
+        if (
+          scopeGeneration !== scopeGenerationRef.current
+          || depsGeneration !== depsGenerationRef.current
+        ) {
+          return;
+        }
         if (forwardAuthBoundary(error)) return;
         setDepsLoadError(
           `Chưa thể tải danh sách phiên bản/chủ sở hữu (${error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR'}).`,
         );
       } finally {
-        if (generation === generationRef.current && !controller.signal.aborted) {
+        if (
+          scopeGeneration === scopeGenerationRef.current
+          && depsGeneration === depsGenerationRef.current
+          && !controller.signal.aborted
+        ) {
           setIsLoadingDeps(false);
         }
       }
     }
     void loadDependencies();
-    /** Hủy toàn bộ request tải phụ thuộc và thao tác khi đổi workspace hoặc unmount. */
+    /** Hủy request tải phụ thuộc hiện tại khi retry, đổi workspace hoặc unmount. */
     return () => {
       controller.abort();
-      actionAbortRef.current?.abort();
     };
   }, [ctx, workspaceRole, depsReloadNonce]);
 
@@ -145,7 +177,7 @@ export function DevicesPage({
   /** Gửi đăng ký thiết bị mới (`POST /api/v1/devices`) và đối soát `GET /devices?serial=` khi mất ACK 201. */
   async function handleSubmitRegister(input: DeviceCreateInput): Promise<void> {
     if (isSubmitting || (outcome?.kind === 'unknown_recovery' && outcome.status === 'PENDING')) return;
-    const generation = generationRef.current;
+    const generation = scopeGenerationRef.current;
     actionAbortRef.current?.abort();
     const controller = new AbortController();
     actionAbortRef.current = controller;
@@ -156,12 +188,12 @@ export function DevicesPage({
 
     try {
       const created = await registerDeviceApi(ctx, input, controller.signal);
-      if (generation !== generationRef.current || controller.signal.aborted) return;
+      if (generation !== scopeGenerationRef.current || controller.signal.aborted) return;
       setSelectedDevice(created);
       setOutcome({ kind: 'created', device: created });
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (generation !== generationRef.current) return;
+      if (generation !== scopeGenerationRef.current) return;
       if (forwardAuthBoundary(error)) return;
       if (error instanceof WorkspaceApiError) {
         if (error.status === 409 && error.code === 'DEVICE_EXISTS') {
@@ -191,7 +223,7 @@ export function DevicesPage({
           // Mất phản hồi 201: đối soát bằng exact serial trong workspace hiện tại (WEB-DEVICE-004).
           try {
             const page = await recoverDeviceBySerialApi(ctx, input.serial, controller.signal);
-            if (generation !== generationRef.current || controller.signal.aborted) return;
+            if (generation !== scopeGenerationRef.current || controller.signal.aborted) return;
             const found = page.items[0] ?? null;
             const status = found ? assessSerialRecoveryOutcome(input, found) : 'NOT_FOUND_IN_SCOPE';
             if (found && status === 'MATCHES_INTENT') {
@@ -208,7 +240,7 @@ export function DevicesPage({
           } catch (recoveryError) {
             // Chặn cập nhật PENDING nếu thao tác đối soát bị hủy hoặc workspace đã đổi sang ngữ cảnh khác.
             if (recoveryError instanceof DOMException && recoveryError.name === 'AbortError') return;
-            if (generation !== generationRef.current || controller.signal.aborted) return;
+            if (generation !== scopeGenerationRef.current || controller.signal.aborted) return;
             if (forwardAuthBoundary(recoveryError)) return;
             setOutcome({
               kind: 'unknown_recovery',
@@ -223,7 +255,7 @@ export function DevicesPage({
         setOutcome({ kind: 'error', message: `Đăng ký thất bại (${error.code}).` });
       }
     } finally {
-      if (generation === generationRef.current && !controller.signal.aborted) {
+      if (generation === scopeGenerationRef.current && !controller.signal.aborted) {
         setIsSubmitting(false);
       }
     }
@@ -235,7 +267,7 @@ export function DevicesPage({
     const pendingRecovery = outcome?.kind === 'unknown_recovery' && outcome.status === 'PENDING'
       ? outcome
       : null;
-    const generation = generationRef.current;
+    const generation = scopeGenerationRef.current;
     actionAbortRef.current?.abort();
     const controller = new AbortController();
     actionAbortRef.current = controller;
@@ -245,7 +277,7 @@ export function DevicesPage({
 
     try {
       const page = await recoverDeviceBySerialApi(ctx, serialQuery, controller.signal);
-      if (generation !== generationRef.current || controller.signal.aborted) return;
+      if (generation !== scopeGenerationRef.current || controller.signal.aborted) return;
       const found = page.items[0] ?? null;
       if (!found) {
         if (pendingRecovery) {
@@ -279,7 +311,7 @@ export function DevicesPage({
       setSelectedDevice(found);
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (generation !== generationRef.current) return;
+      if (generation !== scopeGenerationRef.current) return;
       if (!forwardAuthBoundary(error)) {
         if (pendingRecovery) {
           // Giữ trạng thái chưa xác định và chặn POST mới khi lookup chưa xác nhận được kết quả trong workspace.
@@ -295,7 +327,7 @@ export function DevicesPage({
         }
       }
     } finally {
-      if (generation === generationRef.current && !controller.signal.aborted) {
+      if (generation === scopeGenerationRef.current && !controller.signal.aborted) {
         setIsSubmitting(false);
       }
     }
@@ -315,6 +347,7 @@ export function DevicesPage({
   return (
     <div className="dev-workbench">
       <DeviceRegistrationPanel
+        key={`${workspaceId}:${session.contextId}`}
         publishedVersions={publishedVersions}
         activeMembers={activeMembers}
         isLoadingDeps={isLoadingDeps}

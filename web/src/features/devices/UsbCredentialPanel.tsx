@@ -61,7 +61,7 @@ export function UsbCredentialPanel({ ctx, device, setupMethod, onAuthError }: Us
       generationRef.current += 1;
       abortRef.current?.abort();
     };
-  }, [ctx.workspaceId, device?.id]);
+  }, [ctx.workspaceId, ctx.session.contextId, device?.id]);
 
   /** Đẩy lỗi auth/context mismatch về `AuthCoordinator` để khóa giao diện an toàn. */
   function handleBoundaryError(error: unknown): boolean {

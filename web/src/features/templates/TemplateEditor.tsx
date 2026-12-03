@@ -28,11 +28,9 @@ import {
   type TemplateStreamDraft,
 } from './templateMockApi';
 import { liveFieldPathToElementId } from './templateFieldPath';
+import type { StreamDefaultInputState } from './templateDraftState';
 
-export interface StreamDefaultInputState {
-  present: boolean;
-  text: string;
-}
+export type { StreamDefaultInputState };
 
 export interface UnknownCandidatePaginationState {
   hasMore: boolean;

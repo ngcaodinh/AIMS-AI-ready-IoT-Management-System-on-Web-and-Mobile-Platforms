@@ -29,6 +29,13 @@ import {
   recoverPublishBySourceRevisionApi,
 } from '../src/features/templates/templateApi.ts';
 import { liveFieldPathToElementId } from '../src/features/templates/templateFieldPath.ts';
+import {
+  buildLiveDraftPatchPayload,
+  extractStreamDefaults,
+  liveDtoToForm,
+  rebaseLocalDraftOntoServerRoot,
+  serializeDraftStateKey,
+} from '../src/features/templates/templateDraftState.ts';
 import { workspaceRequest, WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const WORKSPACE_ID = '00000000-0000-4000-8000-000000000001';
@@ -1054,5 +1061,104 @@ test('liveFieldPathToElementId maps supported API JSON Pointers to live controls
     assert.equal(liveFieldPathToElementId('/commands/0/safeValue'), 'tpl-command-0-safeValue');
     assert.equal(liveFieldPathToElementId(''), 'tpl-error-summary');
     assert.equal(liveFieldPathToElementId('/'), 'tpl-error-summary');
+  },
+);
+
+test('PR18-001: rebaseLocalDraftOntoServerRoot preserves concurrent remote stream default on 412 rename reapply and omits unchanged streams from PATCH',
+  /** Hồi quy PR18-001: khi Tab A chỉ đổi tên N0 -> N1 còn Tab B sửa stream default true -> false lên R+1, hòa giải 412 giữ N1, nhận false từ server và PATCH reapply không ghi đè streams. */
+  async () => {
+    const prevRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'N0',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: -20, max: 100 },
+        { key: 'fan', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: true },
+      ],
+      commands: [{ type: 'SET_VALUE', stream: 'fan', safeValue: false }],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // Tab A chỉ đổi tên từ N0 -> N1, giữ nguyên streams/commands từ R=1.
+    const tabAForm = { ...liveDtoToForm(prevRoot), name: 'N1' };
+    const tabADefaults = extractStreamDefaults(prevRoot);
+
+    // Tab B đổi boolean default của stream fan từ true -> false và lưu lên R=2.
+    const serverR2 = parseTemplateDto({
+      ...prevRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:01:00Z',
+      streams: [
+        { key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C', min: -20, max: 100 },
+        { key: 'fan', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+      ],
+    });
+
+    const rebased = rebaseLocalDraftOntoServerRoot(prevRoot, serverR2, tabAForm, tabADefaults);
+    assert.equal(rebased.form.name, 'N1');
+    assert.equal(rebased.form.revision, 2);
+    assert.deepEqual(rebased.streamDefaults['live-stream-1-fan'], { present: true, text: 'false' });
+    assert.notEqual(serializeDraftStateKey(rebased.form, rebased.streamDefaults), rebased.baselineKey);
+
+    const reapplyPatch = buildLiveDraftPatchPayload(serverR2, rebased.form, rebased.streamDefaults);
+    assert.deepEqual(reapplyPatch, { name: 'N1' });
+    assert.equal('streams' in reapplyPatch, false);
+
+    let capturedIfMatch = null;
+    let capturedBody = null;
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async (_url, init) => {
+      capturedIfMatch = init.headers['If-Match'] ?? init.headers['if-match'];
+      capturedBody = JSON.parse(init.body);
+      return jsonResponse({
+        ...serverR2,
+        name: 'N1',
+        revision: 3,
+        updatedAt: '2026-11-27T05:02:00Z',
+      }, 200);
+    };
+
+    const updated = await patchTemplateDraftApi(CTX, TEMPLATE_ID, rebased.form.revision, reapplyPatch);
+    assert.equal(capturedIfMatch, '"2"');
+    assert.deepEqual(capturedBody, { name: 'N1' });
+    assert.equal(updated.name, 'N1');
+    assert.equal(updated.revision, 3);
+    assert.equal(updated.streams[1].default, false);
+
+    // Chiều ngược lại và xung đột liên tiếp R2 -> R3: giữ phần local đã sửa, nhận phần remote chưa sửa.
+    const tabAStreamForm = liveDtoToForm(prevRoot);
+    const tabAStreamDefaults = {
+      ...extractStreamDefaults(prevRoot),
+      'live-stream-1-fan': { present: true, text: 'false' },
+    };
+    const serverRenamedR2 = parseTemplateDto({
+      ...prevRoot,
+      revision: 2,
+      name: 'N2',
+      updatedAt: '2026-11-27T05:01:30Z',
+    });
+    const rebasedStreamEdit = rebaseLocalDraftOntoServerRoot(prevRoot, serverRenamedR2, tabAStreamForm, tabAStreamDefaults);
+    assert.equal(rebasedStreamEdit.form.name, 'N2');
+    assert.deepEqual(rebasedStreamEdit.streamDefaults['live-stream-1-fan'], { present: true, text: 'false' });
+    const streamPatch = buildLiveDraftPatchPayload(serverRenamedR2, rebasedStreamEdit.form, rebasedStreamEdit.streamDefaults);
+    assert.equal('name' in streamPatch, false);
+    assert.equal(streamPatch.streams?.[1].default, false);
+
+    const serverCmdChangedR3 = parseTemplateDto({
+      ...serverR2,
+      revision: 3,
+      commands: [{ type: 'SET_VALUE', stream: 'fan', safeValue: true }],
+      updatedAt: '2026-11-27T05:02:30Z',
+    });
+    const rebasedSecond = rebaseLocalDraftOntoServerRoot(serverR2, serverCmdChangedR3, rebased.form, rebased.streamDefaults);
+    assert.equal(rebasedSecond.form.name, 'N1');
+    assert.equal(rebasedSecond.form.commands[0].safeValueText, 'true');
+    assert.deepEqual(buildLiveDraftPatchPayload(serverCmdChangedR3, rebasedSecond.form, rebasedSecond.streamDefaults), { name: 'N1' });
   },
 );

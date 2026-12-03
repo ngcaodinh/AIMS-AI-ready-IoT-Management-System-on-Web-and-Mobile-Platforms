@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict 2KVl8yuO10ErXDDehTDkawfWtIHrbeUjNyTgVmfylv78CKXuhTLGtV9uxCcbeGh
+\restrict WiYSeM2DEsmbvf3prn7gCvnS8ff2uITP4jaDe8rvoLCNMXlmF4sVGcR7ohf4w7q
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -9155,7 +9155,7 @@ COMMENT ON COLUMN public.global_idempotency_records.sanitized_result IS 'Kết q
 -- Bảng ingress_device_authority: Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và
 -- consumer.
 CREATE TABLE public.ingress_device_authority (
-    -- Workspace sở hữu thiết bị.
+    -- Workspace sở hữu thiết bị trong khóa tổng hợp của fence.
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
@@ -9172,7 +9172,7 @@ CREATE TABLE public.ingress_device_authority (
     -- FOREIGN KEY (workspace_id, device_id) REFERENCES devices(workspace_id, device_id)
     workspace_id uuid NOT NULL,
 
-    -- Thiết bị được gate trong slot.
+    -- Thiết bị được đối chiếu authority khi đọc prefix của slot.
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
@@ -9258,14 +9258,14 @@ COMMENT ON TABLE public.ingress_device_authority IS 'Fence hiện hành của m�
 -- Name: COLUMN ingress_device_authority.workspace_id; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.ingress_device_authority.workspace_id IS 'Workspace sở hữu thiết bị.';
+COMMENT ON COLUMN public.ingress_device_authority.workspace_id IS 'Workspace sở hữu thiết bị trong khóa tổng hợp của fence.';
 
 
 --
 -- Name: COLUMN ingress_device_authority.device_id; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.ingress_device_authority.device_id IS 'Thiết bị được gate trong slot.';
+COMMENT ON COLUMN public.ingress_device_authority.device_id IS 'Thiết bị được đối chiếu authority khi đọc prefix của slot.';
 
 
 --
@@ -9312,7 +9312,7 @@ COMMENT ON COLUMN public.ingress_device_authority.binding IS 'Tuple authenticate
  */
 -- Bảng ingress_journal: Bản ghi journal bất biến và quyết định consumer theo prefix.
 CREATE TABLE public.ingress_journal (
-    -- Slot broker sở hữu bản ghi.
+    -- Slot broker sở hữu bản ghi trong journal dùng chung.
     -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
@@ -9328,7 +9328,7 @@ CREATE TABLE public.ingress_journal (
     -- PRIMARY KEY (broker_slot, term, incarnation, sequence)
     broker_slot text NOT NULL,
 
-    -- Term gốc của bản ghi.
+    -- Term gốc của bản ghi để phân biệt các prefix của cùng broker slot.
     -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
     -- giá trị.
     -- NOT NULL: bắt buộc có giá trị.
@@ -9344,7 +9344,7 @@ CREATE TABLE public.ingress_journal (
     -- CHECK ((term > 0))
     term bigint NOT NULL,
 
-    -- Incarnation gốc của bản ghi.
+    -- Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác.
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
@@ -9403,7 +9403,7 @@ CREATE TABLE public.ingress_journal (
     -- (ARRAY['STALE_AUTHORITY'::text, 'INVALID_PAYLOAD'::text, 'INVALID_TOPIC'::text, 'INELIGIBLE'::text])))))))
     decision text,
 
-    -- Mã lý do quyết định theo v1.
+    -- Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu.
     -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
     -- vụ.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
@@ -9437,21 +9437,21 @@ COMMENT ON TABLE public.ingress_journal IS 'Bản ghi journal bất biến và q
 -- Name: COLUMN ingress_journal.broker_slot; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.ingress_journal.broker_slot IS 'Slot broker sở hữu bản ghi.';
+COMMENT ON COLUMN public.ingress_journal.broker_slot IS 'Slot broker sở hữu bản ghi trong journal dùng chung.';
 
 
 --
 -- Name: COLUMN ingress_journal.term; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.ingress_journal.term IS 'Term gốc của bản ghi.';
+COMMENT ON COLUMN public.ingress_journal.term IS 'Term gốc của bản ghi để phân biệt các prefix của cùng broker slot.';
 
 
 --
 -- Name: COLUMN ingress_journal.incarnation; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.ingress_journal.incarnation IS 'Incarnation gốc của bản ghi.';
+COMMENT ON COLUMN public.ingress_journal.incarnation IS 'Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác.';
 
 
 --
@@ -9493,7 +9493,7 @@ COMMENT ON COLUMN public.ingress_journal.decision IS 'Quyết định consumer �
 -- Name: COLUMN ingress_journal.reason; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.ingress_journal.reason IS 'Mã lý do quyết định theo v1.';
+COMMENT ON COLUMN public.ingress_journal.reason IS 'Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu.';
 
 
 --
@@ -9505,7 +9505,7 @@ COMMENT ON COLUMN public.ingress_journal.reason IS 'Mã lý do quyết định t
  */
 -- Bảng ingress_slots: Prefix hiện hành và ngân sách journal theo một broker slot có lease.
 CREATE TABLE public.ingress_slots (
-    -- Tên ổn định của slot broker.
+    -- Tên ổn định của slot broker dùng định tuyến quyền producer và consumer.
     -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
@@ -9672,7 +9672,7 @@ COMMENT ON TABLE public.ingress_slots IS 'Prefix hiện hành và ngân sách jo
 -- Name: COLUMN ingress_slots.broker_slot; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.ingress_slots.broker_slot IS 'Tên ổn định của slot broker.';
+COMMENT ON COLUMN public.ingress_slots.broker_slot IS 'Tên ổn định của slot broker dùng định tuyến quyền producer và consumer.';
 
 
 --
@@ -32909,7 +32909,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 2KVl8yuO10ErXDDehTDkawfWtIHrbeUjNyTgVmfylv78CKXuhTLGtV9uxCcbeGh
+\unrestrict WiYSeM2DEsmbvf3prn7gCvnS8ff2uITP4jaDe8rvoLCNMXlmF4sVGcR7ohf4w7q
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */

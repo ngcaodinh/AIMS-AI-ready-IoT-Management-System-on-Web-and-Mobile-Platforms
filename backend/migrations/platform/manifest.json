@@ -4753,14 +4753,14 @@
           "type": "uuid",
           "default": null,
           "nullable": "NO",
-          "description": "Workspace sở hữu thiết bị."
+          "description": "Workspace sở hữu thiết bị trong khóa tổng hợp của fence."
         },
         {
           "name": "device_id",
           "type": "uuid",
           "default": null,
           "nullable": "NO",
-          "description": "Thiết bị được gate trong slot."
+          "description": "Thiết bị được đối chiếu authority khi đọc prefix của slot."
         },
         {
           "name": "broker_slot",
@@ -4853,21 +4853,21 @@
           "type": "text",
           "default": null,
           "nullable": "NO",
-          "description": "Slot broker sở hữu bản ghi."
+          "description": "Slot broker sở hữu bản ghi trong journal dùng chung."
         },
         {
           "name": "term",
           "type": "bigint",
           "default": null,
           "nullable": "NO",
-          "description": "Term gốc của bản ghi."
+          "description": "Term gốc của bản ghi để phân biệt các prefix của cùng broker slot."
         },
         {
           "name": "incarnation",
           "type": "uuid",
           "default": null,
           "nullable": "NO",
-          "description": "Incarnation gốc của bản ghi."
+          "description": "Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác."
         },
         {
           "name": "sequence",
@@ -4909,7 +4909,7 @@
           "type": "text",
           "default": null,
           "nullable": "YES",
-          "description": "Mã lý do quyết định theo v1."
+          "description": "Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu."
         }
       ],
       "indexes": [
@@ -4979,7 +4979,7 @@
           "type": "text",
           "default": null,
           "nullable": "NO",
-          "description": "Tên ổn định của slot broker."
+          "description": "Tên ổn định của slot broker dùng định tuyến quyền producer và consumer."
         },
         {
           "name": "producer_role",

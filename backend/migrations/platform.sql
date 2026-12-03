@@ -5130,7 +5130,7 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 COMMIT;
 
 \set migration_version platform-0032-authenticated-ingress
-\set migration_checksum 857603be1f01184c75a7fb5426e1415af91b7cfeb403f872942bd2d5080f2afe
+\set migration_checksum ba2a174677c93e31b594a1450836e1d3d0e3f2517fcba45c7cc29126ae797f72
 
 /* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
  * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
@@ -5210,7 +5210,7 @@ CREATE TABLE public.ingress_device_authority (
 );
 
 COMMENT ON TABLE public.ingress_slots IS 'Prefix hiện hành và ngân sách journal theo một broker slot có lease.';
-COMMENT ON COLUMN public.ingress_slots.broker_slot IS 'Tên ổn định của slot broker.';
+COMMENT ON COLUMN public.ingress_slots.broker_slot IS 'Tên ổn định của slot broker dùng định tuyến quyền producer và consumer.';
 COMMENT ON COLUMN public.ingress_slots.producer_role IS 'Login PostgreSQL producer được gắn riêng cho slot.';
 COMMENT ON COLUMN public.ingress_slots.consumer_role IS 'Login PostgreSQL consumer được gắn riêng cho slot.';
 COMMENT ON COLUMN public.ingress_slots.consumer_id IS 'ID consumer cố định để tạo ACK v1.';
@@ -5223,18 +5223,18 @@ COMMENT ON COLUMN public.ingress_slots.used_bytes IS 'Tổng số byte attempt g
 COMMENT ON COLUMN public.ingress_slots.record_limit IS 'Giới hạn bản ghi ingress đã cấu hình cho slot.';
 COMMENT ON COLUMN public.ingress_slots.byte_limit IS 'Giới hạn byte attempt gốc đã cấu hình cho slot.';
 COMMENT ON TABLE public.ingress_journal IS 'Bản ghi journal bất biến và quyết định consumer theo prefix.';
-COMMENT ON COLUMN public.ingress_journal.broker_slot IS 'Slot broker sở hữu bản ghi.';
-COMMENT ON COLUMN public.ingress_journal.term IS 'Term gốc của bản ghi.';
-COMMENT ON COLUMN public.ingress_journal.incarnation IS 'Incarnation gốc của bản ghi.';
+COMMENT ON COLUMN public.ingress_journal.broker_slot IS 'Slot broker sở hữu bản ghi trong journal dùng chung.';
+COMMENT ON COLUMN public.ingress_journal.term IS 'Term gốc của bản ghi để phân biệt các prefix của cùng broker slot.';
+COMMENT ON COLUMN public.ingress_journal.incarnation IS 'Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác.';
 COMMENT ON COLUMN public.ingress_journal.sequence IS 'Sequence liên tục được cấp trong transaction append.';
 COMMENT ON COLUMN public.ingress_journal.append_id IS 'ID cố định của một callback attempt để đối chiếu commit không chắc chắn.';
 COMMENT ON COLUMN public.ingress_journal.attempt IS 'Bytes attempt gốc, dùng so khớp chính xác khi retry.';
 COMMENT ON COLUMN public.ingress_journal.record IS 'Record v1 có khóa do PostgreSQL cấp.';
 COMMENT ON COLUMN public.ingress_journal.decision IS 'Quyết định consumer đã stage cùng cursor và business effects.';
-COMMENT ON COLUMN public.ingress_journal.reason IS 'Mã lý do quyết định theo v1.';
+COMMENT ON COLUMN public.ingress_journal.reason IS 'Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu.';
 COMMENT ON TABLE public.ingress_device_authority IS 'Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và consumer.';
-COMMENT ON COLUMN public.ingress_device_authority.workspace_id IS 'Workspace sở hữu thiết bị.';
-COMMENT ON COLUMN public.ingress_device_authority.device_id IS 'Thiết bị được gate trong slot.';
+COMMENT ON COLUMN public.ingress_device_authority.workspace_id IS 'Workspace sở hữu thiết bị trong khóa tổng hợp của fence.';
+COMMENT ON COLUMN public.ingress_device_authority.device_id IS 'Thiết bị được đối chiếu authority khi đọc prefix của slot.';
 COMMENT ON COLUMN public.ingress_device_authority.broker_slot IS 'Slot được phép mang connection hiện hành.';
 COMMENT ON COLUMN public.ingress_device_authority.term IS 'Term của binding hoặc fence đóng đã cài.';
 COMMENT ON COLUMN public.ingress_device_authority.incarnation IS 'Broker incarnation được cài cho authority.';

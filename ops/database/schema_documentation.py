@@ -462,7 +462,7 @@ COLUMN_DESCRIPTIONS = {
 # Override cho các tên xuất hiện nhiều nhưng khác nghĩa hoặc có TTL/NULL riêng quan trọng.
 COLUMN_OVERRIDES = {
     "ingress_slots": {
-        "broker_slot": "Tên ổn định của slot broker.",
+        "broker_slot": "Tên ổn định của slot broker dùng định tuyến quyền producer và consumer.",
         "producer_role": "Login PostgreSQL producer được gắn riêng cho slot.",
         "consumer_role": "Login PostgreSQL consumer được gắn riêng cho slot.",
         "consumer_id": "ID consumer cố định để tạo ACK v1.",
@@ -476,19 +476,19 @@ COLUMN_OVERRIDES = {
         "byte_limit": "Giới hạn byte attempt gốc đã cấu hình cho slot.",
     },
     "ingress_journal": {
-        "broker_slot": "Slot broker sở hữu bản ghi.",
-        "term": "Term gốc của bản ghi.",
-        "incarnation": "Incarnation gốc của bản ghi.",
+        "broker_slot": "Slot broker sở hữu bản ghi trong journal dùng chung.",
+        "term": "Term gốc của bản ghi để phân biệt các prefix của cùng broker slot.",
+        "incarnation": "Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác.",
         "sequence": "Sequence liên tục được cấp trong transaction append.",
         "append_id": "ID cố định của một callback attempt để đối chiếu commit không chắc chắn.",
         "attempt": "Bytes attempt gốc, dùng so khớp chính xác khi retry.",
         "record": "Record v1 có khóa do PostgreSQL cấp.",
         "decision": "Quyết định consumer đã stage cùng cursor và business effects.",
-        "reason": "Mã lý do quyết định theo v1.",
+        "reason": "Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu.",
     },
     "ingress_device_authority": {
-        "workspace_id": "Workspace sở hữu thiết bị.",
-        "device_id": "Thiết bị được gate trong slot.",
+        "workspace_id": "Workspace sở hữu thiết bị trong khóa tổng hợp của fence.",
+        "device_id": "Thiết bị được đối chiếu authority khi đọc prefix của slot.",
         "broker_slot": "Slot được phép mang connection hiện hành.",
         "term": "Term của binding hoặc fence đóng đã cài.",
         "incarnation": "Broker incarnation được cài cho authority.",

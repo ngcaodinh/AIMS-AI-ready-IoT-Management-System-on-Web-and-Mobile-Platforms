@@ -20,8 +20,14 @@ class AppAuthApplication extends StatefulWidget {
   /// Nhận coordinator do composition tạo đúng một lần.
   /// Input
   /// Param: coordinator — chủ presentation lifetime, không bearer/password.
-  const AppAuthApplication({super.key, required this.coordinator});
+  const AppAuthApplication({
+    super.key,
+    required this.coordinator,
+    this.batch3Builder,
+  });
   final AppAuthCoordinator coordinator;
+  final Widget Function(AppSessionState state, VoidCallback close)?
+  batch3Builder;
 
   /// Output: host lifecycle/theming, không tái tạo repository khi rebuild.
   @override
@@ -31,6 +37,7 @@ class AppAuthApplication extends StatefulWidget {
 class _AppAuthApplicationState extends State<AppAuthApplication>
     with WidgetsBindingObserver {
   ThemeMode _themeMode = ThemeMode.system;
+  int? _batch3Epoch;
 
   /// Output: một coordinator duy nhất được composition truyền vào lifetime hiện tại.
   AppAuthCoordinator get _coordinator => widget.coordinator;
@@ -77,6 +84,9 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
       _coordinator.suspend();
     }
   }
+
+  /// Đóng giao diện mở rộng Batch 3 để quay lại trang tóm tắt phiên hiện tại.
+  void _closeBatch3() => setState(() => _batch3Epoch = null);
 
   /// Đổi sáng/tối trong RAM theo Nexa, không thay session hoặc giữ cấu hình account.
   void _toggleTheme() => setState(
@@ -213,56 +223,79 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
               () => _coordinator.openPassword(expectedGeneration: epoch),
           onToggleTheme: _toggleTheme,
         ),
-        AppAuthPage.summary => AuthStatusScreen(
-          key: const ValueKey('session-summary'),
-          title: 'Đã kết nối workspace',
-          description: 'Phiên và quyền truy cập workspace đã được xác minh.',
-          onToggleTheme: _toggleTheme,
-          details: [
-            _buildSessionSummaryCard(
-              context,
-              email: state.profile!.email,
-              workspaceName: _workspaceName(state.selectedWorkspace!.name),
-              isAdmin: state.selectedWorkspace!.role == 'ADMIN',
-            ),
-            const SizedBox(height: 16),
-            _DeviceUuidLookupCard(
-              key: ValueKey(
-                'device-lookup:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
-              ),
-              onOpenDevice:
-                  /// Mở màn chi tiết thiết bị theo UUID trong đúng ngữ cảnh `epoch` hiện tại.
-                  /// Input
-                  /// Param: deviceId — UUID 36 ký tự người dùng nhập.
-                  (deviceId) => _coordinator.openDeviceDetail(
-                    deviceId,
-                    expectedGeneration: epoch,
-                  ),
-            ),
-          ],
-          actions: [
-            for (final option in _switchableWorkspaces(state))
-              _action(
-                'summary-switch-${option.id}',
-                'Chuyển sang ${option.name}',
-                () => _coordinator.selectWorkspace(
-                  option,
-                  expectedGeneration: epoch,
+        AppAuthPage.summary =>
+          (_batch3Epoch == epoch && widget.batch3Builder != null)
+              ? widget.batch3Builder!(state, _closeBatch3)
+              : AuthStatusScreen(
+                  key: const ValueKey('session-summary'),
+                  title: 'Đã kết nối workspace',
+                  description:
+                      'Phiên và quyền truy cập workspace đã được xác minh.',
+                  onToggleTheme: _toggleTheme,
+                  details: [
+                    _buildSessionSummaryCard(
+                      context,
+                      email: state.profile!.email,
+                      workspaceName: _workspaceName(
+                        state.selectedWorkspace!.name,
+                      ),
+                      isAdmin: state.selectedWorkspace!.role == 'ADMIN',
+                    ),
+                    const SizedBox(height: 16),
+                    _DeviceUuidLookupCard(
+                      key: ValueKey(
+                        'device-lookup:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
+                      ),
+                      onOpenDevice:
+                          /// Mở màn chi tiết thiết bị theo UUID trong đúng ngữ cảnh `epoch` hiện tại.
+                          /// Input
+                          /// Param: deviceId — UUID 36 ký tự người dùng nhập.
+                          (deviceId) => _coordinator.openDeviceDetail(
+                            deviceId,
+                            expectedGeneration: epoch,
+                          ),
+                    ),
+                  ],
+                  actions: [
+                    for (final option in _switchableWorkspaces(state))
+                      _action(
+                        'summary-switch-${option.id}',
+                        'Chuyển sang ${option.name}',
+                        () => _coordinator.selectWorkspace(
+                          option,
+                          expectedGeneration: epoch,
+                        ),
+                      ),
+                    _action('session-back', 'Đổi workspace', refresh),
+                    if (widget.batch3Builder != null)
+                      FilledButton.tonal(
+                        key: const ValueKey('session-batch3'),
+                        onPressed: () {
+                          if (_coordinator.generation != epoch) return;
+                          setState(() => _batch3Epoch = epoch);
+                        },
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          shape: const StadiumBorder(),
+                        ),
+                        child: const Text('Cài đặt, Hộp thư & Push'),
+                      ),
+                    OutlinedButton(
+                      key: const ValueKey('session-password'),
+                      onPressed:
+                          /// Mở form riêng; không gửi mutation từ nút navigation.
+                          () => _coordinator.openPassword(
+                            expectedGeneration: epoch,
+                          ),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
+                      child: const Text('Đổi mật khẩu'),
+                    ),
+                    if (_coordinator.canLogout)
+                      _action('session-logout', 'Đăng xuất', logout),
+                  ],
                 ),
-              ),
-            _action('session-back', 'Đổi workspace', refresh),
-            OutlinedButton(
-              key: const ValueKey('session-password'),
-              onPressed:
-                  /// Mở form riêng; không gửi mutation từ nút navigation.
-                  () => _coordinator.openPassword(expectedGeneration: epoch),
-              style: OutlinedButton.styleFrom(minimumSize: const Size(48, 48)),
-              child: const Text('Đổi mật khẩu'),
-            ),
-            if (_coordinator.canLogout)
-              _action('session-logout', 'Đăng xuất', logout),
-          ],
-        ),
         AppAuthPage.deviceDetail => DeviceDetailScreen(
           key: ValueKey(
             'device-detail:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',

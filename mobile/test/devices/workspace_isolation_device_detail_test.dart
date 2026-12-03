@@ -697,7 +697,8 @@ void main() {
       ),
     );
     await _flush();
-    expect(h.deviceApi.detailCalls, hasLength(1));
+    // PR29-FE-014: sau AUTHENTICATED ACK tren WS phai refetch scoped detail de dong khoang tre GET -> subscribe.
+    expect(h.deviceApi.detailCalls, hasLength(2));
 
     // 1) Loi transient/offline o ticket chi ha realtime ve failed va GIU NGUYEN detail + cache.
     h.deviceApi.ticketFailure = const AppAuthFailure(
@@ -713,7 +714,7 @@ void main() {
 
     // Reopen voi bypassCache: false khi mang gian doan van cho phep roi ve ban luu tam co gan nhan offline.
     final callsBeforeTransientReopen = h.deviceApi.detailCalls.length;
-    expect(callsBeforeTransientReopen, 2);
+    expect(callsBeforeTransientReopen, 3);
     h.deviceApi.failuresByWorkspaceDevice['$_workspaceA|$_deviceA'] =
         const AppAuthFailure(AppAuthFailureKind.networkUnavailable);
     await h.repository.openDeviceDetail(_deviceA);
@@ -2136,13 +2137,34 @@ void main() {
         isNull,
       );
 
-      // 4) Gop toi da <=3 vong khi su kien lien tuc den trong luc fetch, va switch workspace giua fetch loai ket qua tre.
+      // Khoi phuc trang thai dong bo truoc khi kiem tra burst gop vong.
       h.deviceApi.failuresByWorkspaceDevice.remove('$_workspaceA|$_deviceA');
+      h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+          onlineSnap;
+      await tester.runAsync(
+        () => h.coordinator.openDeviceDetail(
+          _deviceA,
+          expectedGeneration: h.coordinator.generation,
+          bypassCache: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final wsBurst = h.realtimeClient.handles.last;
+      wsBurst.emit(
+        AppRealtimeAuthenticatedEvent(
+          workspaceId: _workspaceA,
+          contextGeneration: h.coordinator.contextGeneration,
+        ),
+      );
+      await tester.runAsync(_flush);
+      await tester.pumpAndSettle();
+
+      // 4) Gop toi da <=3 vong khi su kien lien tuc den trong luc fetch, va switch workspace giua fetch loai ket qua tre.
       var roundCalls = 0;
       h.deviceApi.detailHandler = (_, _, _) async {
         roundCalls++;
         final nextRev = 7 + roundCalls;
-        wsHandle.emit(
+        wsBurst.emit(
           AppRealtimeFrameEvent(
             workspaceId: _workspaceA,
             contextGeneration: h.coordinator.contextGeneration,
@@ -2161,7 +2183,7 @@ void main() {
         await _flush();
         return onlineSnap;
       };
-      wsHandle.emit(
+      wsBurst.emit(
         AppRealtimeFrameEvent(
           workspaceId: _workspaceA,
           contextGeneration: h.coordinator.contextGeneration,
@@ -2183,6 +2205,26 @@ void main() {
       expect(roundCalls, 3);
       expect(h.repository.deviceState.isPresenceStale, isTrue);
 
+      // Khoi phuc lai truoc khi thu switch workspace luc mot refetch tre dang cho.
+      h.deviceApi.detailHandler = null;
+      await tester.runAsync(
+        () => h.coordinator.openDeviceDetail(
+          _deviceA,
+          expectedGeneration: h.coordinator.generation,
+          bypassCache: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final wsSwitch = h.realtimeClient.handles.last;
+      wsSwitch.emit(
+        AppRealtimeAuthenticatedEvent(
+          workspaceId: _workspaceA,
+          contextGeneration: h.coordinator.contextGeneration,
+        ),
+      );
+      await tester.runAsync(_flush);
+      await tester.pumpAndSettle();
+
       // Switch sang workspace B khi mot refetch tre dang cho -> ket qua tre khong lam lech workspace B.
       final lateGate = Completer<DeviceDetailSnapshot>();
       addTearDown(
@@ -2194,7 +2236,7 @@ void main() {
         },
       );
       h.deviceApi.detailHandler = (_, _, _) => lateGate.future;
-      wsHandle.emit(
+      wsSwitch.emit(
         AppRealtimeFrameEvent(
           workspaceId: _workspaceA,
           contextGeneration: h.coordinator.contextGeneration,
@@ -2221,6 +2263,468 @@ void main() {
       await tester.pump();
     },
   );
+
+  test('PR29-FE-013: 403/404 den khi reconnect GET dang pending phai che ngay detail LIVE cu, van giu ban 200 hop le moi hon', () async {
+    final h = IsolationHarness();
+    addTearDown(h.coordinator.close);
+    await _bootstrapWorkspaceA(h);
+
+    final initialSnap = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'Live Authorized Pump',
+      }),
+    );
+    final newerSnap = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'Newer Legit Pump',
+      }),
+    );
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        initialSnap;
+
+    // 1) Dang hien thi detail LIVE (`isCachedSnapshot == false`).
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    expect(h.repository.deviceState.isCachedSnapshot, isFalse);
+    expect(h.repository.deviceState.detail?.name, 'Live Authorized Pump');
+
+    // Bat dau reconnect #1 (se bi 404) va reconnect #2 dang pending (`_deviceRequestCounter` da nhay).
+    final deniedReconnectGate = Completer<DeviceDetailSnapshot>();
+    final pendingReconnectGate = Completer<DeviceDetailSnapshot>();
+    addTearDown(
+      /// Hoan tat hai gate reconnect neu test ket thuc som.
+      () {
+        if (!deniedReconnectGate.isCompleted) {
+          deniedReconnectGate.completeError(
+            const AppAuthFailure(AppAuthFailureKind.networkUnavailable),
+          );
+        }
+        if (!pendingReconnectGate.isCompleted) {
+          pendingReconnectGate.completeError(
+            const AppAuthFailure(AppAuthFailureKind.networkUnavailable),
+          );
+        }
+      },
+    );
+    var callStage = 0;
+    h.deviceApi.detailHandler = (_, _, _) {
+      callStage++;
+      if (callStage == 1) return deniedReconnectGate.future;
+      if (callStage == 2) return pendingReconnectGate.future;
+      return Future.value(newerSnap);
+    };
+
+    final reconnect1 = h.repository.reconnectDeviceRealtime();
+    final reconnect2 = h.repository.reconnectDeviceRealtime();
+    await _flush();
+
+    // 404 cua reconnect #1 ve trong luc reconnect #2 van pending -> PHAI che ngay live detail + xoa cache!
+    deniedReconnectGate.completeError(
+      const AppAuthFailure(AppAuthFailureKind.resourceNotFound),
+    );
+    await reconnect1;
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.notFound);
+    expect(h.repository.deviceState.detail, isNull);
+
+    // Cho reconnect #2 fails offline -> khong duoc roi ve cache da xoa.
+    pendingReconnectGate.completeError(
+      const AppAuthFailure(AppAuthFailureKind.networkUnavailable),
+    );
+    await reconnect2;
+    await _flush();
+    expect(
+      h.repository.deviceState.phase,
+      DeviceDetailPhase.networkUnavailable,
+    );
+    expect(h.repository.deviceState.detail, isNull);
+
+    // 2) Kich ban nguoc: reconnect #2 tra 200 OK moi hon TRUOC khi 403/404 cu den muon -> GIU ban 200 OK moi.
+    h.deviceApi.detailHandler = null;
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        initialSnap;
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+
+    final lateDenialGate = Completer<DeviceDetailSnapshot>();
+    final fastLegitGate = Completer<DeviceDetailSnapshot>();
+    addTearDown(
+      /// Hoan tat gate neu test ket thuc som.
+      () {
+        if (!lateDenialGate.isCompleted) {
+          lateDenialGate.completeError(
+            const AppAuthFailure(AppAuthFailureKind.networkUnavailable),
+          );
+        }
+        if (!fastLegitGate.isCompleted) {
+          fastLegitGate.completeError(
+            const AppAuthFailure(AppAuthFailureKind.networkUnavailable),
+          );
+        }
+      },
+    );
+    var stage2 = 0;
+    h.deviceApi.detailHandler = (_, _, _) {
+      stage2++;
+      if (stage2 == 1) return lateDenialGate.future;
+      if (stage2 == 2) return fastLegitGate.future;
+      return Future.value(newerSnap);
+    };
+
+    final olderReconnect = h.repository.reconnectDeviceRealtime();
+    final newerReconnect = h.repository.reconnectDeviceRealtime();
+    await _flush();
+
+    fastLegitGate.complete(newerSnap);
+    await newerReconnect;
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    expect(h.repository.deviceState.detail?.name, 'Newer Legit Pump');
+
+    lateDenialGate.completeError(
+      const AppAuthFailure(AppAuthFailureKind.permissionDenied),
+    );
+    await olderReconnect;
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    expect(h.repository.deviceState.detail?.name, 'Newer Legit Pump');
+  });
+
+  test('PR29-FE-014: sau AUTHENTICATED WS goi scoped detail GET de hoi tu gap dau tien va huy neu doi context', () async {
+    final h = IsolationHarness();
+    addTearDown(h.coordinator.close);
+    await _bootstrapWorkspaceA(h);
+
+    final initialOnline = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'Gap Sensor',
+        'connectivity': 'ONLINE',
+        'revision': 1,
+        'lastSeen': '2026-11-27T05:09:58Z',
+      }),
+    );
+    final convergedOffline = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'Gap Sensor',
+        'connectivity': 'OFFLINE',
+        'revision': 1,
+        'lastSeen': '2026-11-27T05:10:02Z',
+      }),
+    );
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        initialOnline;
+
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+    expect(
+      h.repository.deviceState.detail?.connectivity,
+      DeviceConnectivity.online,
+    );
+
+    // Server doi sang OFFLINE trong khoang gap giua GET dau va WS AUTHENTICATED ACK.
+    final callsBeforeAck = h.deviceApi.detailCalls.length;
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        convergedOffline;
+    final ws1 = h.realtimeClient.handles.single;
+    ws1.emit(
+      AppRealtimeAuthenticatedEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+      ),
+    );
+    await _flush();
+
+    expect(h.deviceApi.detailCalls.length, callsBeforeAck + 1);
+    expect(
+      h.repository.deviceState.realtimePhase,
+      RealtimeConnectionPhase.authenticated,
+    );
+    expect(h.repository.deviceState.isPresenceStale, isFalse);
+    expect(
+      h.repository.deviceState.detail?.connectivity,
+      DeviceConnectivity.offline,
+    );
+    expect(
+      h.repository.deviceState.detail?.lastSeen,
+      DateTime.utc(2026, 11, 27, 5, 10, 2),
+    );
+
+    // Neu user switch workspace trong luc ACK refetch dang cho -> ket qua muon bi bo qua an toan.
+    final ackGate = Completer<DeviceDetailSnapshot>();
+    addTearDown(
+      /// Hoan tat ackGate neu test ket thuc som.
+      () {
+        if (!ackGate.isCompleted) {
+          ackGate.complete(initialOnline);
+        }
+      },
+    );
+    h.deviceApi.detailHandler = (callIdx, _, _) {
+      if (callIdx <= callsBeforeAck + 1) {
+        return Future.value(initialOnline);
+      }
+      return ackGate.future;
+    };
+    await h.repository.openDeviceDetail(_deviceA, bypassCache: true);
+    await _flush();
+    final ws2 = h.realtimeClient.handles.last;
+    ws2.emit(
+      AppRealtimeAuthenticatedEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+      ),
+    );
+    await _flush();
+
+    await h.repository.selectWorkspace(_workspaceB);
+    ackGate.complete(convergedOffline);
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.idle);
+    expect(h.repository.deviceState.detail, isNull);
+  });
+
+  test('PR29-FE-015: sau loi/qua gioi han vong invalidation dat lich retry co tre, hoi tu khi stream yen va huy sach khi doi context/tai khoan', () async {
+    final h = IsolationHarness(deterministicTimers: true);
+    addTearDown(h.coordinator.close);
+    await _bootstrapWorkspaceA(h);
+
+    final onlineSnap = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'Backoff Sensor',
+        'connectivity': 'ONLINE',
+        'lastSeen': '2026-11-27T05:10:00Z',
+      }),
+    );
+    final recoveredOffline = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'Backoff Sensor',
+        'connectivity': 'OFFLINE',
+        'lastSeen': '2026-11-27T05:12:00Z',
+      }),
+    );
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        onlineSnap;
+
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+    final ws1 = h.realtimeClient.handles.single;
+    ws1.emit(
+      AppRealtimeAuthenticatedEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+      ),
+    );
+    await _flush();
+
+    // 1) Burst >3 vong khien danh dau stale + len lich retry tre 1s -> khi stream im va server khoe, retry hoi tu.
+    var burstRound = 0;
+    h.deviceApi.detailHandler = (_, _, _) async {
+      burstRound++;
+      if (burstRound <= 3) {
+        ws1.emit(
+          AppRealtimeFrameEvent(
+            workspaceId: _workspaceA,
+            contextGeneration: h.coordinator.contextGeneration,
+            frame: RealtimeEventFrame(
+              eventId: '00000000-0000-4000-8000-00000000070$burstRound',
+              type: 'device.presence.changed',
+              workspaceId: _workspaceA,
+              resourceId: _deviceA,
+              revision: 1 + burstRound,
+              occurredAt: DateTime.utc(2026, 11, 27, 5, 11, burstRound),
+              connectivityTo: DeviceConnectivity.offline,
+            ),
+          ),
+        );
+        await _flush();
+        return onlineSnap;
+      }
+      return recoveredOffline;
+    };
+
+    ws1.emit(
+      AppRealtimeFrameEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+        frame: RealtimeEventFrame(
+          eventId: '00000000-0000-4000-8000-000000000700',
+          type: 'device.presence.changed',
+          workspaceId: _workspaceA,
+          resourceId: _deviceA,
+          revision: 1,
+          occurredAt: DateTime.utc(2026, 11, 27, 5, 11, 0),
+          connectivityTo: DeviceConnectivity.offline,
+        ),
+      ),
+    );
+    for (var i = 0; i < 8; i++) {
+      await _flush();
+    }
+    expect(burstRound, 3);
+    expect(h.repository.deviceState.isPresenceStale, isTrue);
+    expect(h.timers.activeCount, 1);
+
+    // Trong luc cho backoff, event moi chi bump invalidation ma khong busy-loop goi them GET ngay.
+    ws1.emit(
+      AppRealtimeFrameEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+        frame: RealtimeEventFrame(
+          eventId: '00000000-0000-4000-8000-000000000709',
+          type: 'device.presence.changed',
+          workspaceId: _workspaceA,
+          resourceId: _deviceA,
+          revision: 9,
+          occurredAt: DateTime.utc(2026, 11, 27, 5, 11, 9),
+          connectivityTo: DeviceConnectivity.offline,
+        ),
+      ),
+    );
+    await _flush();
+    expect(burstRound, 3);
+
+    // Sau 1s stream yen -> retry co tre hoi tu va xoa co stale.
+    h.currentTime = h.currentTime.add(const Duration(seconds: 1));
+    h.timers.fireDue();
+    await _flush();
+    await _flush();
+    expect(burstRound, 4);
+    expect(h.repository.deviceState.isPresenceStale, isFalse);
+    expect(
+      h.repository.deviceState.detail?.connectivity,
+      DeviceConnectivity.offline,
+    );
+    expect(h.timers.activeCount, 0);
+
+    // 2) Gioi han cung toi da 3 lan backoff khi loi lien tuc (1s, 2s, 4s), khong lap vo han.
+    h.deviceApi.detailHandler = null;
+    h.deviceApi.failuresByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        const AppAuthFailure(AppAuthFailureKind.unavailable);
+    ws1.emit(
+      AppRealtimeFrameEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+        frame: RealtimeEventFrame(
+          eventId: '00000000-0000-4000-8000-000000000710',
+          type: 'device.presence.changed',
+          workspaceId: _workspaceA,
+          resourceId: _deviceA,
+          revision: 10,
+          occurredAt: DateTime.utc(2026, 11, 27, 5, 12, 10),
+          connectivityTo: DeviceConnectivity.online,
+        ),
+      ),
+    );
+    await _flush();
+    expect(h.repository.deviceState.isPresenceStale, isTrue);
+    expect(h.timers.activeCount, 1);
+
+    final callsAtBackoffStart = h.deviceApi.detailCalls.length;
+    for (final seconds in [1, 2, 4]) {
+      h.currentTime = h.currentTime.add(Duration(seconds: seconds));
+      h.timers.fireDue();
+      await _flush();
+    }
+    expect(h.deviceApi.detailCalls.length, callsAtBackoffStart + 3);
+    expect(h.timers.activeCount, 0);
+
+    // 3) Huy sach timer backoff khi switch workspace / dong man / doi tai khoan -> khong cap nhat state moi.
+    h.deviceApi.failuresByWorkspaceDevice.remove('$_workspaceA|$_deviceA');
+    await h.repository.openDeviceDetail(_deviceA, bypassCache: true);
+    await _flush();
+    final ws2 = h.realtimeClient.handles.last;
+    ws2.emit(
+      AppRealtimeAuthenticatedEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+      ),
+    );
+    await _flush();
+    h.deviceApi.failuresByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        const AppAuthFailure(AppAuthFailureKind.networkUnavailable);
+    ws2.emit(
+      AppRealtimeFrameEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+        frame: RealtimeEventFrame(
+          eventId: '00000000-0000-4000-8000-000000000720',
+          type: 'device.presence.changed',
+          workspaceId: _workspaceA,
+          resourceId: _deviceA,
+          revision: 20,
+          occurredAt: DateTime.utc(2026, 11, 27, 5, 13, 0),
+          connectivityTo: DeviceConnectivity.online,
+        ),
+      ),
+    );
+    await _flush();
+    expect(h.timers.activeCount, 1);
+
+    await h.repository.selectWorkspace(_workspaceB);
+    expect(h.timers.activeCount, 0);
+
+    // Tai lai trong W_B va doi tai khoan (logout -> login) -> timer cu cung bi huy sach.
+    h.deviceApi.failuresByWorkspaceDevice.remove('$_workspaceB|$_deviceB');
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceB|$_deviceB'] =
+        DeviceDetailSnapshot.fromJson(
+          contract.sampleDetailPayload({
+            'id': _deviceB,
+            'workspaceId': _workspaceB,
+            'name': 'User B Device',
+          }),
+        );
+    await h.repository.openDeviceDetail(_deviceB);
+    await _flush();
+    final wsB = h.realtimeClient.handles.last;
+    wsB.emit(
+      AppRealtimeAuthenticatedEvent(
+        workspaceId: _workspaceB,
+        contextGeneration: h.coordinator.contextGeneration,
+      ),
+    );
+    await _flush();
+    h.deviceApi.failuresByWorkspaceDevice['$_workspaceB|$_deviceB'] =
+        const AppAuthFailure(AppAuthFailureKind.networkUnavailable);
+    wsB.emit(
+      AppRealtimeFrameEvent(
+        workspaceId: _workspaceB,
+        contextGeneration: h.coordinator.contextGeneration,
+        frame: RealtimeEventFrame(
+          eventId: '00000000-0000-4000-8000-000000000721',
+          type: 'device.presence.changed',
+          workspaceId: _workspaceB,
+          resourceId: _deviceB,
+          revision: 21,
+          occurredAt: DateTime.utc(2026, 11, 27, 5, 13, 5),
+          connectivityTo: DeviceConnectivity.offline,
+        ),
+      ),
+    );
+    await _flush();
+    expect(h.timers.activeCount, 1);
+
+    await h.repository.logout();
+    expect(h.timers.activeCount, 0);
+    final callsAfterLogout = h.deviceApi.detailCalls.length;
+    h.currentTime = h.currentTime.add(const Duration(seconds: 10));
+    h.timers.fireDue();
+    await _flush();
+    expect(h.deviceApi.detailCalls.length, callsAfterLogout);
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.idle);
+  });
 }
 
 /// Khởi tạo phiên hợp lệ và chọn sẵn workspace A (ADMIN) cho các test hồi quy PR29.

@@ -380,6 +380,13 @@ class DeviceDetailContractTests(unittest.TestCase):
             "productionActivation": False,
         }
         self.assertEqual(patch_operation["x-runtime-scope"], scope)
+        description = patch_operation["description"]
+        self.assertIn(
+            f'Mounted only by the {scope["feature"]} router with migration {scope["migrationNumber"]}.',
+            description,
+        )
+        self.assertNotIn("contract-only", description.lower())
+        self.assertNotIn("route publication is blocked", description.lower())
         self.assertEqual({key: status[key] for key in scope}, scope)
         self.assertIs(status["runtimeEvidence"], True)
         self.assertEqual(status["atomicityGate"], "VERIFIED_INTEGRATED_LAB_ONLY")

@@ -125,7 +125,7 @@
           "Device detail"
         ],
         "summary": "Compare-and-swap editable device metadata",
-        "description": "Contract-only FEAT-TN-011 G1 operation. The workspace Admin may patch name, room, and tags with the current DeviceDTO.revision in If-Match. Auth/session/CSRF, active workspace membership, scoped read visibility, and Admin write authorization precede header/body validation; stale revision (412) precedes archived-state conflict (409). A valid nonempty patch always advances revision once, including a normalized no-op. Success is the direct shared FEAT-TN-007 DeviceDTO; it does not include an ETag. Runtime route publication is blocked until atomic audit plus durable outbox intent is proven.",
+        "description": "Mounted only by the integrated-lab router with migration 0028. The workspace Admin may patch name, room, and tags with the current DeviceDTO.revision in If-Match. Auth/session/CSRF, active workspace membership, scoped read visibility, and Admin write authorization precede header/body validation. Stale revision (412) precedes archived-state conflict (409). A valid nonempty patch always advances revision once, including a normalized no-op. The metadata update, audit record, and durable outbox intent commit in one transaction. Success returns the shared FEAT-TN-007 DeviceDTO without an ETag.",
         "security": [
           {
             "WebSession": []

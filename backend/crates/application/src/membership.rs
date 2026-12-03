@@ -340,7 +340,7 @@ where
  * Param: admission — workspace/user cùng các generation và authorization version do DB xác minh.
  * Output: chuỗi ổn định trong scope hiện tại, không phải chữ ký hay capability độc lập.
  */
-fn admission_fingerprint(admission: &WorkspaceAdmission) -> String {
+pub(crate) fn admission_fingerprint(admission: &WorkspaceAdmission) -> String {
     format!(
         "{}:{}:{}:{}:{}",
         admission.workspace_id,

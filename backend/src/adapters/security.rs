@@ -6,7 +6,9 @@ use hmac::{Hmac, Mac};
 use iot_application::auth_diagnostics::{
     AuthDiagnostics, AuthTimingOutcome, AuthTimingSpan, AuthTimingStage,
 };
-use iot_application::{error::ApplicationError, ports::IdentitySecurity};
+use iot_application::{
+    error::ApplicationError, invitation_ports::WorkspaceInvitationSecurity, ports::IdentitySecurity,
+};
 use iot_domain::identity::SecretString;
 use rand::{RngCore, rngs::OsRng};
 use sha2::{Digest, Sha256};
@@ -31,6 +33,20 @@ pub fn generate_token() -> SecretString {
             })
             .collect(),
     )
+}
+
+/**
+ * Sinh entropy từ OS và mã hóa canonical base64url cho hai đường phát lời mời.
+ * Output: 32 byte gốc cùng chuỗi che Debug cho các profile digest khác nhau.
+ * # Errors
+ * Unavailable khi OS không cấp được entropy.
+ */
+fn generate_invitation_token() -> Result<([u8; 32], SecretString), ApplicationError> {
+    let mut bytes = [0_u8; 32];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| ApplicationError::Unavailable)?;
+    Ok((bytes, SecretString::new(URL_SAFE_NO_PAD.encode(bytes))))
 }
 
 /// Password hasher dùng hai slot; permit sống trong blocking task kể cả caller bị cancel.
@@ -275,16 +291,15 @@ impl IdentitySecurity for CryptoService {
         (token, digest)
     }
     /**
-     * Sinh invitation token độc lập dạng base64url 43 ký tự mà vẫn giữ đủ entropy256 bit.
-     * Output: token đã che trong `SecretString` và SHA-256 digest cho storage; chưa được phát trước commit.
+     * Sinh token 003 dạng base64url và giữ digest của wire string cho đường hiện có.
+     * Output: token che Debug cùng digest 003, chưa được phát trước commit.
+     * # Errors
+     * Unavailable khi OS không cấp được entropy.
      */
     fn issue_member_invitation_token(&self) -> Result<(SecretString, [u8; 32]), ApplicationError> {
-        let mut bytes = [0_u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        // 32 byte thành43 ký tự base64url không padding, khớp schema invitation mà không đổi token phiên hex.
-        let token = URL_SAFE_NO_PAD.encode(bytes);
-        let digest = self.token_digest(&token);
-        Ok((SecretString::new(token), digest))
+        let (_, token) = generate_invitation_token()?;
+        let digest = self.token_digest(token.expose());
+        Ok((token, digest))
     }
     /// Băm capability entropy cao để lookup, không coi digest là chứng cứ session còn quyền.
     fn token_digest(&self, token: &str) -> [u8; 32] {
@@ -293,6 +308,21 @@ impl IdentitySecurity for CryptoService {
     /// Hash canonical request bytes để body guard độc lập JSON key order/HTTP formatting.
     fn request_digest(&self, payload: &[u8]) -> [u8; 32] {
         Sha256::digest(payload).into()
+    }
+}
+
+impl WorkspaceInvitationSecurity for CryptoService {
+    /**
+     * Sinh token 066 cùng SHA-256 của byte gốc để tách khỏi token phiên và profile 003.
+     * Output: token base64url che Debug và digest dành cho storage.
+     * # Errors
+     * Unavailable khi OS không cấp được entropy.
+     */
+    fn issue_workspace_invitation_token(
+        &self,
+    ) -> Result<(SecretString, [u8; 32]), ApplicationError> {
+        let (bytes, token) = generate_invitation_token()?;
+        Ok((token, Sha256::digest(bytes).into()))
     }
 }
 

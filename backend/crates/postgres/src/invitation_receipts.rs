@@ -31,10 +31,28 @@ impl PgUnitOfWork {
         // Các câu SQL là literal cố định theo enum; toàn bộ identity/digest/time đều bind.
         let (inserted, row) = match scope {
             InvitationReceiptScope::Create(workspace_id) => {
-                sqlx::query("DELETE FROM workspace_idempotency_records WHERE workspace_id=$1 AND user_id=$2 AND route_key='INVITATION_CREATE_V1' AND key_digest=$3 AND expires_at<=$4")
-                    .bind(workspace_id).bind(actor_id).bind(key_digest.as_slice()).bind(now).execute(&mut *self.transaction).await.map_err(storage_error)?;
-                let count=sqlx::query("INSERT INTO workspace_idempotency_records(workspace_id,idempotency_record_id,user_id,route_key,key_digest,request_digest,admitted_at,expires_at,state) VALUES($1,$2,$3,'INVITATION_CREATE_V1',$4,$5,$6,$6+interval '24 hours','IN_PROGRESS') ON CONFLICT DO NOTHING")
-                    .bind(workspace_id).bind(Uuid::new_v4()).bind(actor_id).bind(key_digest.as_slice()).bind(request_digest.as_slice()).bind(now).execute(&mut *self.transaction).await.map_err(storage_error)?.rows_affected();
+                // Chỉ tái sử dụng receipt đã hết 24 giờ theo clock lấy sau khóa; giữ nguyên
+                // receipt còn hạn và scope của route khác trên bảng dùng chung.
+                let count = sqlx::query(
+                    "INSERT INTO public.workspace_idempotency_records AS receipt
+                        (workspace_id,idempotency_record_id,user_id,route_key,key_digest,
+                         request_digest,admitted_at,expires_at,state)
+                     VALUES($1,$2,$3,'INVITATION_CREATE_V1',$4,$5,$6,$6+interval '24 hours','IN_PROGRESS')
+                     ON CONFLICT (workspace_id,user_id,route_key,key_digest) WHERE user_id IS NOT NULL
+                     DO UPDATE SET request_digest=$5,admitted_at=$6,expires_at=$6+interval '24 hours',
+                                   state='IN_PROGRESS',response_status=NULL,sanitized_result=NULL
+                     WHERE receipt.expires_at <= $6",
+                )
+                .bind(workspace_id)
+                .bind(Uuid::new_v4())
+                .bind(actor_id)
+                .bind(key_digest.as_slice())
+                .bind(request_digest.as_slice())
+                .bind(now)
+                .execute(&mut *self.transaction)
+                .await
+                .map_err(storage_error)?
+                .rows_affected();
                 let row = if count == 0 {
                     Some(sqlx::query("SELECT request_digest,state,response_status,sanitized_result->>'workspaceId' AS workspace_id,sanitized_result->>'invitationId' AS invitation_id,sanitized_result->>'grantGeneration' AS grant_generation FROM workspace_idempotency_records WHERE workspace_id=$1 AND user_id=$2 AND route_key='INVITATION_CREATE_V1' AND key_digest=$3 FOR UPDATE")
                     .bind(workspace_id).bind(actor_id).bind(key_digest.as_slice()).fetch_one(&mut *self.transaction).await.map_err(storage_error)?)

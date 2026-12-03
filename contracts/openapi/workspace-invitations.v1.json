@@ -1,0 +1,959 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Nexa IoT workspace invitation and membership contract",
+    "version": "0.1.0",
+    "description": "FEAT-TN-066 M1 contract companion. The invitation operations are additive. The existing scoped member routes and their FEAT-TN-003 aliases retain the members.v1 wire. Web cookie requests need the matching auth context and mutations require same-origin plus bound CSRF. App bearer requests omit these Web headers. Both modes require a full session. Workspace paths determine scope and an optional workspace header must match. Body authority fields are rejected. This draft describes intended behavior for static contract verification.",
+    "x-contract-status": "DRAFT_G1"
+  },
+  "security": [
+    {
+      "WebSession": []
+    },
+    {
+      "AppBearer": []
+    }
+  ],
+  "x-source-decisions": {
+    "OQ-WSMEM-001": "FEAT-TN-066 §§8.2, 8.4, 22. Use the FEAT-TN-003 MembershipDTO and request schemas. /users/{id} uses membershipStatus, scoped PATCH uses status. Reject both spellings or unknown fields. Preserve REMOVED history and reject edits or reactivation by PATCH. Recheck current actor and target under a shared Workspace fence. When User locks are needed, acquire them in userId order before Workspace, then Membership/Invitation in stable order. Count eligible Admins using current ACTIVE ADMIN membership and ACTIVE, fully activated account. A valid no-op or alias-only PATCH advances revision while retaining authzVersion. An actual role/status change advances both and fences lost rights. A stale no-op fails CAS.",
+    "OQ-WSMEM-002": "FEAT-TN-066 §8.3 and §22 qualify BA/handoff WF-TN-066 E2. After current checks, only a matching unexpired receipt for the same ACTIVE membership grant permits used-token replay. Use current membership fields and original acceptedAt. Preserve monotonic grant generations per FEAT-TN-057 §8.5. Bind issuer grant and issuer authzVersion plus target admission epoch on issue. Removal increments the target epoch and invalidates pending links in the workspace fence. Demote/promote or rejoin cannot revive a stale invite or old grant. Accept consumes and inserts or rejoins with audit and receipt atomically. Store receipt digests, never the raw token or token-bearing URL. Use a stable 24-hour receipt namespace scoped by actor and canonical action, plus workspace for create. Compare invitation identity or digest as accept fingerprint rather than as part of the key namespace.",
+    "OQ-WSMEM-003": "FEAT-TN-066 §§8.3, 8.6, 22. Generate 32 bytes by CSPRNG and encode as unpadded base64url. Store SHA-256 of the decoded bytes only. Clock expiry is inclusive at now >= expiresAt. Only the first committed 201 includes the token. Apply no-store and redact the accept path segment before proxy, server, tracing, client, crash reporting and evidence persistence. Never include token/digest in list, receipts, errors or audit. Link previews have no consume action.",
+    "OQ-WSMEM-004": "FEAT-TN-066 §8.5 and §22. Membership changes fence current W1 authority immediately and write durable cleanup intent. W1 pending effects require final authority recheck. Dispatched results and recovery continue to reconcile. W2 and the global session remain available, and ownership/history and valid ingestion survive removal. A successful mutation does not establish physical socket closure. API key uses the current permissible intersection and old grants stay ended. Client refresh is session/context-generation gated. Web administers membership and Android supports explicit acceptance and current-rights refresh."
+  },
+  "x-upstream-member-aliases": {
+    "list": {
+      "$ref": "./members.v1.json#/paths/~1api~1v1~1users"
+    },
+    "patch": {
+      "$ref": "./members.v1.json#/paths/~1api~1v1~1users~1{id}"
+    },
+    "createExistingAccount": "FEAT-TN-003 POST /api/v1/users retains the existing 202 invitation projection and request header rules. It shares the issue policy with 066 and does not inherit the dedicated 066 key or replay wire."
+  },
+  "x-open-gates": {
+    "001-003-transport": "Verify provider/router and Web/App decoder mappings against the 001 and 003 envelopes, including limited-session, auth context and CSRF checks. The 066-local envelope reuses shared fields. Verify implementation of the FEAT-TN-018 key profile and FEAT-TN-022 CAS error ordering on the dedicated routes.",
+    "003-066-provider": "At C baseline 762d0d4d the 003 member router registers list/PATCH and /users, while the dedicated 066 routes are absent. The application accept path currently expects 64 hex characters and returns a workspace ID. The 003 issue adapter emits base64url. The 066 application issue projection is narrower than the draft. Current domain revoke checks USED before CAS and rejects expired invitations. Align wire, digest, metadata/default filter, replay authorization, competing token-error precedence and revoke branches with §8 before provider verification.",
+    "001-003-004-065-066-068-locks": "Verify shared User to Workspace lock order, account reset/activation/disable races, last-eligible-Admin count, accept/revoke/expiry races and atomic audit/receipt with PoC evidence.",
+    "057-066-grants": "Verify immutable grant generation and rejoin, issuer and target epochs, duplicate pending race, and current-permission key intersection. Rejoin must not revive old grants or receipts.",
+    "065-068-lifecycle": "Token-derived acceptance must reject a non-ACTIVE workspace before receipt replay. WORKSPACE_UNAVAILABLE follows the plan/handoff lifecycle admission contract. Router precedence, 003 versus 066 denial alignment and the 068 lifecycle integration remain open.",
+    "067-downstream-effects": "Verify W1/W2 WAIT, WebSocket, key, webhook, push, enrollment, device ingestion and dispatched command/OTA reconciliation. Run URL redaction canary across all persistence layers. Runtime and AT-WF-066-01 through AT-WF-066-03 evidence remains outstanding."
+  },
+  "paths": {
+    "/api/v1/workspaces/{id}/invitations": {
+      "post": {
+        "operationId": "createWorkspaceInvitation",
+        "summary": "Create an email-bound invitation",
+        "description": "An ACTIVE Admin of the ACTIVE workspace creates a PENDING invitation with explicit role and a database-clock expiry of 24 hours. Recipient account existence, activation and password change are immaterial to issue. Creation neither grants membership nor creates or activates an account. An existing ACTIVE or SUSPENDED membership conflicts. A new key with an effective pending invitation for this workspace and normalized email conflicts without changing role or expiry. Current Admin authorization precedes receipt lookup. An eligible same-key replay takes precedence over pending-invitation validation, returns metadata even after expiry or revocation, and never extends expiry or reveals the token. A changed request fingerprint for the same key conflicts. If the first response is lost, explicitly revoke and reissue with a new key.",
+        "parameters": [
+          {"$ref": "./members.v1.json#/components/parameters/WorkspacePathId"},
+          {"$ref": "./members.v1.json#/components/parameters/OptionalWorkspaceHeader"},
+          {"$ref": "./auth.v1.json#/components/parameters/AuthContext"},
+          {"$ref": "./auth.v1.json#/components/parameters/CsrfToken"},
+          {"$ref": "#/components/parameters/IdempotencyKey"}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InvitationCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authorized replay with metadata only.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "./members.v1.json#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitationCreateReplay"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Committed creation with the one-time token for manual sharing.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "./members.v1.json#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitationCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/SessionInvalid"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/CreateConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Validation"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-error-codes": {
+          "400": [
+            "VALIDATION_ERROR",
+            "IDEMPOTENCY_KEY_REQUIRED",
+            "IDEMPOTENCY_KEY_INVALID"
+          ],
+          "401": [
+            "AUTH_INVALID",
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED"
+          ],
+          "403": [
+            "FORBIDDEN",
+            "PASSWORD_CHANGE_REQUIRED",
+            "CSRF_INVALID",
+            "WORKSPACE_MISMATCH"
+          ],
+          "404": [
+            "RESOURCE_NOT_FOUND"
+          ],
+          "409": [
+            "AUTH_CONTEXT_MISMATCH",
+            "IDEMPOTENCY_CONFLICT",
+            "INVITATION_EXISTS",
+            "MEMBER_EXISTS"
+          ],
+          "413": [
+            "VALIDATION_ERROR"
+          ],
+          "415": [
+            "VALIDATION_ERROR"
+          ],
+          "422": [
+            "VALIDATION_ERROR"
+          ],
+          "503": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        }
+      },
+      "get": {
+        "operationId": "listWorkspaceInvitations",
+        "summary": "List invitation metadata",
+        "description": "An ACTIVE Admin of the ACTIVE workspace sees invitation metadata only. The signed opaque cursor binds the current actor, workspace, filter and sort. Recheck authorization on every page. An absent status selects PENDING.",
+        "parameters": [
+          {"$ref": "./members.v1.json#/components/parameters/WorkspacePathId"},
+          {"$ref": "./members.v1.json#/components/parameters/OptionalWorkspaceHeader"},
+          {"$ref": "./auth.v1.json#/components/parameters/AuthContext"},
+          {"$ref": "#/components/parameters/InvitationStatusFilter"},
+          {"$ref": "./members.v1.json#/components/parameters/Cursor"},
+          {"$ref": "./members.v1.json#/components/parameters/Limit"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of workspace-scoped metadata.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "./members.v1.json#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitationPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ListBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/SessionInvalid"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/AuthContextConflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Validation"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-error-codes": {
+          "400": [
+            "VALIDATION_ERROR",
+            "CURSOR_INVALID"
+          ],
+          "401": [
+            "AUTH_INVALID",
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED"
+          ],
+          "403": [
+            "FORBIDDEN",
+            "PASSWORD_CHANGE_REQUIRED",
+            "CSRF_INVALID",
+            "WORKSPACE_MISMATCH"
+          ],
+          "404": [
+            "RESOURCE_NOT_FOUND"
+          ],
+          "409": [
+            "AUTH_CONTEXT_MISMATCH"
+          ],
+          "422": [
+            "VALIDATION_ERROR"
+          ],
+          "503": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        }
+      }
+    },
+    "/api/v1/workspaces/{id}/invitations/{invitationId}": {
+      "delete": {
+        "operationId": "revokeWorkspaceInvitation",
+        "summary": "Revoke an invitation with its current revision",
+        "description": "An ACTIVE Admin of the ACTIVE workspace revokes only an invitation in that workspace. After transport checks, verify current session, mutation protections, workspace and invitation visibility and authority before processing If-Match. A denied or hidden resource keeps its scoped 403 or 404. For a visible invitation, a missing header returns 428 PRECONDITION_REQUIRED and a malformed header returns 400 INVALID_IF_MATCH. Recheck authority under the fence and compare the supplied revision before testing invitation state. A stale revision returns 412 VERSION_CONFLICT even for USED. With the current revision, USED returns 409 INVALID_TRANSITION without changing the invitation, revision or membership. REVOKED is a no-op, and an unused EXPIRED invitation can be marked revoked. A revoke never changes membership. No request body.",
+        "parameters": [
+          {"$ref": "./members.v1.json#/components/parameters/WorkspacePathId"},
+          {"$ref": "#/components/parameters/InvitationPathId"},
+          {"$ref": "./members.v1.json#/components/parameters/OptionalWorkspaceHeader"},
+          {"$ref": "./auth.v1.json#/components/parameters/AuthContext"},
+          {"$ref": "./auth.v1.json#/components/parameters/CsrfToken"},
+          {"$ref": "#/components/parameters/InvitationIfMatch"}
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked or already revoked with the current revision. Zero response bytes.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "./members.v1.json#/components/headers/NoStore"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/SessionInvalid"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/RevokeConflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/StaleRevision"
+          },
+          "428": {
+            "$ref": "#/components/responses/MissingRevision"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-error-codes": {
+          "400": [
+            "VALIDATION_ERROR",
+            "INVALID_IF_MATCH"
+          ],
+          "401": [
+            "AUTH_INVALID",
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED"
+          ],
+          "403": [
+            "FORBIDDEN",
+            "PASSWORD_CHANGE_REQUIRED",
+            "CSRF_INVALID",
+            "WORKSPACE_MISMATCH"
+          ],
+          "404": [
+            "RESOURCE_NOT_FOUND"
+          ],
+          "409": [
+            "AUTH_CONTEXT_MISMATCH",
+            "INVALID_TRANSITION"
+          ],
+          "412": [
+            "VERSION_CONFLICT"
+          ],
+          "428": [
+            "PRECONDITION_REQUIRED"
+          ],
+          "503": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        }
+      }
+    },
+    "/api/v1/workspace-invitations/{token}/accept": {
+      "post": {
+        "operationId": "acceptWorkspaceInvitation",
+        "summary": "Accept as the authenticated recipient",
+        "description": "Full session and ACTIVE account required. The token resolves the workspace. Ignore the selected-workspace header as an authority input, including a stale selection. No request body and no GET acceptance. The active account email must equal the normalized recipient email. A usable token for another recipient returns 403 without consuming it. Invalid format, unknown, expired, revoked or used token returns 410, except for authorized same-key replay. ACTIVE or SUSPENDED membership conflicts on a fresh accept. An eligible new invitation may rejoin a REMOVED tombstone with monotonic revision, authzVersion and a new grant. Check current account, email, workspace lifecycle and membership before replay. A matching receipt returns the current ACTIVE same-grant membership and original acceptedAt. A different or removed grant returns 410, a suspended membership returns 403. A new key or an expired receipt cannot reuse a consumed token. A different invitation fingerprint for the same key conflicts.",
+        "parameters": [
+          {"$ref": "#/components/parameters/InvitationTokenPath"},
+          {"$ref": "./auth.v1.json#/components/parameters/AuthContext"},
+          {"$ref": "./auth.v1.json#/components/parameters/CsrfToken"},
+          {"$ref": "#/components/parameters/IdempotencyKey"}
+        ],
+        "responses": {
+          "200": {
+            "description": "First acceptance or eligible replay. The membership fields reflect current authority and acceptedAt is the original commit timestamp.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "./members.v1.json#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitationAccepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/SessionInvalid"
+          },
+          "403": {
+            "$ref": "#/components/responses/AcceptForbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/AcceptConflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/InvitationUnavailable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-error-codes": {
+          "400": [
+            "VALIDATION_ERROR",
+            "IDEMPOTENCY_KEY_REQUIRED",
+            "IDEMPOTENCY_KEY_INVALID"
+          ],
+          "401": [
+            "AUTH_INVALID",
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED"
+          ],
+          "403": [
+            "FORBIDDEN",
+            "PASSWORD_CHANGE_REQUIRED",
+            "CSRF_INVALID",
+            "INVITATION_RECIPIENT_MISMATCH"
+          ],
+          "409": [
+            "AUTH_CONTEXT_MISMATCH",
+            "IDEMPOTENCY_CONFLICT",
+            "MEMBER_EXISTS",
+            "WORKSPACE_UNAVAILABLE"
+          ],
+          "410": [
+            "INVITATION_UNAVAILABLE"
+          ],
+          "503": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        },
+        "x-redact-path-parameters": [
+          "token"
+        ]
+      }
+    },
+    "/api/v1/workspaces/{id}/members": {
+      "$ref": "./members.v1.json#/paths/~1api~1v1~1workspaces~1{id}~1members"
+    },
+    "/api/v1/workspaces/{id}/members/{userId}": {
+      "$ref": "./members.v1.json#/paths/~1api~1v1~1workspaces~1{id}~1members~1{userId}"
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "WebSession": {
+        "$ref": "./auth.v1.json#/components/securitySchemes/WebSession"
+      },
+      "AppBearer": {
+        "$ref": "./auth.v1.json#/components/securitySchemes/AppBearer"
+      }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[\\x21-\\x7E]+(?![\\s\\S])"
+        },
+        "description": "FEAT-TN-018 §8.3. Exactly one field line with 16–128 printable ASCII bytes 0x21–0x7E. Whitespace, control bytes, non-ASCII and repeated field lines are invalid. Preserve the value without trimming or joining fields. Missing returns 400 IDEMPOTENCY_KEY_REQUIRED. A present invalid value returns 400 IDEMPOTENCY_KEY_INVALID. Keep the key private and stable for the 24-hour receipt window."
+      },
+      "InvitationIfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[\\t ]*\"(?:[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-7])\"[\\t ]*(?![\\s\\S])"
+        },
+        "description": "One strong ETag field with a quoted canonical decimal from 1 through 9223372036854775807 (positive signed bigint for this header). HTTP space or tab may surround the quoted value. Repeated fields, weak tags, wildcards, lists, signs, leading zeroes and overflow return 400 INVALID_IF_MATCH. Missing returns 428 PRECONDITION_REQUIRED. A syntactically valid stale revision returns 412 VERSION_CONFLICT."
+      },
+      "InvitationPathId": {
+        "name": "invitationId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "InvitationTokenPath": {
+        "name": "token",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Sensitive path segment. Valid tokens use the InvitationToken encoding. Malformed or unknown values reach the invitation capability check and map to 410 instead of schema validation 422."
+      },
+      "InvitationStatusFilter": {
+        "name": "status",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "$ref": "#/components/schemas/InvitationStatus",
+          "default": "PENDING"
+        }
+      }
+    },
+    "schemas": {
+      "InvitationStatus": {
+        "type": "string",
+        "enum": [
+          "PENDING",
+          "USED",
+          "REVOKED",
+          "EXPIRED"
+        ]
+      },
+      "InvitationToken": {
+        "type": "string",
+        "minLength": 43,
+        "maxLength": 43,
+        "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+        "description": "Canonical unpadded base64url encoding of exactly 32 bytes. A live token is disclosed only after the first committed create."
+      },
+      "InvitationCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "email",
+          "role"
+        ],
+        "properties": {
+          "email": {
+            "$ref": "./auth.v1.json#/components/schemas/LoginRequest/properties/email"
+          },
+          "role": {
+            "$ref": "./members.v1.json#/components/schemas/WorkspaceRole"
+          }
+        },
+        "description": "Use the 001/003 email policy with ASCII edge whitespace trim and ASCII lowercase. Role is explicit."
+      },
+      "InvitationDTO": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "workspaceId",
+          "email",
+          "role",
+          "status",
+          "expiresAt",
+          "usedAt",
+          "revokedAt",
+          "revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 254
+          },
+          "role": {
+            "$ref": "./members.v1.json#/components/schemas/WorkspaceRole"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InvitationStatus"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "usedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "revokedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "description": "Admin metadata only. Status precedence is USED, REVOKED, EXPIRED, then PENDING. Crossing expiresAt alone does not change revision."
+      },
+      "InvitationCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "invitation",
+          "invitationToken"
+        ],
+        "properties": {
+          "invitation": {
+            "$ref": "#/components/schemas/InvitationDTO"
+          },
+          "invitationToken": {
+            "$ref": "#/components/schemas/InvitationToken"
+          }
+        }
+      },
+      "InvitationCreateReplay": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "invitation",
+          "secretAvailable"
+        ],
+        "properties": {
+          "invitation": {
+            "$ref": "#/components/schemas/InvitationDTO"
+          },
+          "secretAvailable": {
+            "type": "boolean",
+            "const": false
+          }
+        }
+      },
+      "InvitationPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/InvitationDTO"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          }
+        }
+      },
+      "InvitationAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "membership",
+          "acceptedAt"
+        ],
+        "properties": {
+          "membership": {
+            "$ref": "./members.v1.json#/components/schemas/MembershipDTO",
+            "properties": {
+              "status": {
+                "const": "ACTIVE"
+              }
+            }
+          },
+          "acceptedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "description": "The wrapper carries the original acceptance timestamp without widening the shared MembershipDTO. The nested membership has status ACTIVE and represents the recipient's current grant."
+      },
+      "InvitationErrorEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "message",
+              "details",
+              "correlationId"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Use the operation's status-to-code mapping."
+              },
+              "message": {
+                "$ref": "./auth.v1.json#/components/schemas/ErrorEnvelope/properties/error/properties/message"
+              },
+              "details": {
+                "$ref": "./auth.v1.json#/components/schemas/ErrorEnvelope/properties/error/properties/details"
+              },
+              "correlationId": {
+                "$ref": "./auth.v1.json#/components/schemas/ErrorEnvelope/properties/error/properties/correlationId"
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Malformed transport uses VALIDATION_ERROR. A missing or invalid Idempotency-Key uses IDEMPOTENCY_KEY_REQUIRED or IDEMPOTENCY_KEY_INVALID on create and accept. Malformed If-Match uses INVALID_IF_MATCH on revoke. The envelope omits submitted values.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "ListBadRequest": {
+        "description": "Malformed transport or invalid cursor. A cursor never grants access.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "SessionInvalid": {
+        "description": "A full, valid session is required. API keys do not grant access.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Current authorization, password-change or Web mutation protections failed. A path/header workspace mismatch uses WORKSPACE_MISMATCH for workspace-scoped operations.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "AcceptForbidden": {
+        "description": "Current session or membership does not permit acceptance, or the usable invitation belongs to a different email. Recipient mismatch does not consume it.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "The resource is absent or outside the authorized workspace.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "AuthContextConflict": {
+        "description": "The Web auth context does not match the authenticated session.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "CreateConflict": {
+        "description": "Web auth context mismatch, same key with a different fingerprint, an effective pending invitation, or an existing ACTIVE or SUSPENDED membership.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "RevokeConflict": {
+        "description": "AUTH_CONTEXT_MISMATCH for a mismatched Web auth context. TN066-G1-02 (#281) selects the shared INVALID_TRANSITION code for an authorized Admin revoking a USED invitation with the current revision. That response carries the request correlation ID, empty details and no invitation or membership data.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "./members.v1.json#/components/schemas/MemberErrorEnvelope",
+              "properties": {
+                "error": {
+                  "oneOf": [
+                    {
+                      "properties": {
+                        "code": {"const": "AUTH_CONTEXT_MISMATCH"}
+                      }
+                    },
+                    {
+                      "properties": {
+                        "code": {"const": "INVALID_TRANSITION"},
+                        "message": {"const": "Không thể thu hồi lời mời đã được sử dụng."},
+                        "details": {"type": "object", "additionalProperties": false},
+                        "correlationId": {"description": "The correlation ID of this request."}
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "AcceptConflict": {
+        "description": "Web auth context mismatch, same key with a different invitation fingerprint, an existing ACTIVE or SUSPENDED membership, or non-ACTIVE workspace admission under FEAT-TN-068.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "InvitationUnavailable": {
+        "description": "The invitation capability cannot be used. Do not expose the token, digest, or cause-specific details.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "StaleRevision": {
+        "description": "If-Match does not equal the invitation revision. No mutation.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "MissingRevision": {
+        "description": "If-Match is required. No mutation.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "BodyTooLarge": {
+        "description": "The JSON request exceeds the shared 64 KiB body limit.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "The nonempty create body is not application/json.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Validation": {
+        "description": "The request does not meet the declared schema or input rules.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "The dependency or commit outcome is uncertain. No token is replayed.",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "./members.v1.json#/components/headers/NoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InvitationErrorEnvelope"
+            }
+          }
+        }
+      }
+    }
+  }
+}

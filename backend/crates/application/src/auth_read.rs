@@ -76,7 +76,7 @@ pub trait AuthReadTransaction: WorkspaceTransaction {
 }
 
 /// Giữ nguồn lỗi context từ domain để caller phân biệt với conflict của storage.
-fn session_access_error(failure: AccessFailure) -> ApplicationError {
+pub(crate) fn session_access_error(failure: AccessFailure) -> ApplicationError {
     match failure {
         AccessFailure::ContextMismatch => ApplicationError::AuthContextMismatch,
         other => other.into(),
@@ -111,7 +111,7 @@ where
             })
     }
 
-    /// Kiểm lại proof và transport như luồng đọc phiên, giữ lỗi context riêng cho admission PATCH metadata.
+    /// Kiểm lại proof và transport như luồng đọc phiên, giữ lỗi context riêng cho admission metadata của workspace.
     pub async fn inspect_session_with_context_error(
         &self,
         proof: &SessionProof,

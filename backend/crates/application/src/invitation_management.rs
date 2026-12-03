@@ -1,9 +1,11 @@
 //! Admin quản trị metadata/revoke; token/digest không đi qua response và CAS không đổi truth đã dùng.
 
 use crate::{
+    auth_read::session_access_error,
     error::ApplicationError,
     identity::IdentityService,
-    invitation_ports::InvitationTransaction,
+    invitation_ports::{InvitationMutationError, InvitationRevision, InvitationTransaction},
+    membership::admission_fingerprint,
     ports::{IdentitySecurity, IdentityStore, IdentityTransaction, WorkspaceTransaction},
 };
 use chrono::{DateTime, Utc};
@@ -34,7 +36,7 @@ pub trait InvitationManagementTransaction: InvitationTransaction {
         workspace_id: Uuid,
         invitation_id: Uuid,
     ) -> impl Future<Output = Result<InvitationMetadata, ApplicationError>> + Send;
-    /// CAS pending revoke, để trigger tăng revision; trả revision engine xác nhận, không tự SET version.
+    /// CAS revoke lời mời không có terminal timestamp; revision do trigger xác nhận.
     fn revoke_invitation_row(
         &mut self,
         workspace_id: Uuid,
@@ -45,13 +47,12 @@ pub trait InvitationManagementTransaction: InvitationTransaction {
 }
 
 impl From<RevokeFailure> for ApplicationError {
-    /// Giữ Used409, CAS stale và capability unavailable riêng để transport ánh xạ theo route.
+    /// Giữ USED và stale thành lỗi riêng; lỗi clock hoặc schema chưa hỗ trợ phải fail closed.
     fn from(failure: RevokeFailure) -> Self {
         match failure {
-            RevokeFailure::Used => Self::Conflict,
+            RevokeFailure::Used => Self::InvalidTransition,
             RevokeFailure::StaleRevision => Self::StaleRevision,
-            RevokeFailure::Unavailable => Self::InvitationUnavailable,
-            RevokeFailure::RevisionExhausted => Self::Unavailable,
+            RevokeFailure::Unavailable | RevokeFailure::RevisionExhausted => Self::Unavailable,
         }
     }
 }
@@ -65,7 +66,7 @@ where
      * Input
      * Param: proof — full session/context cần resolve và authorize dưới User fence.
      * Param: `workspace_id` — selector tenant phải ACTIVE và actor là current Admin.
-     * Param: status — filter trạng thái hữu hạn, expiry tính bằng server clock.
+     * Param: status — filter trạng thái hữu hạn, mặc định PENDING; expiry tính bằng server clock.
      * Param: cursor — issued-at/ID keyset nội bộ; HTTP phải ký/bind selector trước khi truyền vào.
      * Param: limit —1…100 row, overfetch1 để biết có trang sau.
      * Output: trang metadata/trạng thái và continuation nội bộ, không raw token/digest.
@@ -85,20 +86,27 @@ where
         }
         let mut transaction = self.store.begin().await?;
         let locked = transaction.lock_session(proof).await?;
-        let principal =
-            locked
-                .session
-                .authorize(&locked.account, proof, locked.observed_at, false)?;
-        transaction
+        let principal = locked
+            .session
+            .authorize(&locked.account, proof, locked.observed_at, false)
+            .map_err(session_access_error)?;
+        let admission = transaction
             .lock_workspace(workspace_id, principal.user_id())
             .await?
             .authorize(&principal, true)?;
         let now = transaction.invitation_now().await?;
         locked
             .session
-            .authorize(&locked.account, proof, now, false)?;
+            .authorize(&locked.account, proof, now, false)
+            .map_err(session_access_error)?;
         let mut rows = transaction
-            .list_invitation_metadata(workspace_id, status, cursor, limit + 1, now)
+            .list_invitation_metadata(
+                workspace_id,
+                Some(status.unwrap_or(InvitationStatus::Pending)),
+                cursor,
+                limit + 1,
+                now,
+            )
             .await?;
         let next_cursor =
             if rows.len() > usize::try_from(limit).map_err(|_| ApplicationError::InvalidInput)? {
@@ -121,6 +129,7 @@ where
         Ok(InvitationPage {
             entries,
             next_cursor,
+            authority_fingerprint: admission_fingerprint(&admission),
         })
     }
 
@@ -163,7 +172,7 @@ where
     }
 
     /**
-     * Thu hồi pending invitation bằng CAS, required audit và native version cùng commit.
+     * Thu hồi lời mời chưa dùng bằng CAS, required audit và native version cùng commit.
      * Input
      * Param: proof — full current Admin, không dùng quyền issuer đã chụp lúc tạo.
      * Param: `workspace_id` — tenant ACTIVE của invitation đích.
@@ -172,7 +181,7 @@ where
      * Param: `correlation_id` — UUID audit không mang email/token.
      * Output: hoàn thành sau commit; current revoked là no-op không audit mới.
      * # Errors
-     * Lời mời đã dùng, stale revision, expired/unavailable, authority hoặc storage/unknown commit.
+     * USED cùng revision, stale, terminal expiry đã ghi, authority hoặc storage/unknown commit.
      */
     pub async fn revoke_invitation(
         &self,
@@ -182,6 +191,37 @@ where
         expected_revision: i64,
         correlation_id: Uuid,
     ) -> Result<(), ApplicationError> {
+        self.revoke_workspace_invitation(
+            proof,
+            workspace_id,
+            invitation_id,
+            InvitationRevision::Supplied(expected_revision),
+            correlation_id,
+        )
+        .await
+        .map_err(Into::into)
+    }
+
+    /**
+     * Kiểm authority và visibility dưới fence rồi mới phân loại If-Match và CAS.
+     * Input
+     * Param: proof — full session Admin phải được đọc lại trong transaction.
+     * Param: `workspace_id` — tenant trên path, chưa cấp quyền.
+     * Param: `invitation_id` — ID lời mời phải thuộc tenant hiện hành.
+     * Param: revision — header đã phân loại, chỉ công bố lỗi sau visibility.
+     * Param: `correlation_id` — ID request không chứa dữ liệu nhạy cảm.
+     * Output: no-op hoặc revoke cùng audit đã commit.
+     * # Errors
+     * Từ chối scope, precondition thiếu/sai, stale, USED hoặc storage.
+     */
+    pub async fn revoke_workspace_invitation(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        invitation_id: Uuid,
+        revision: InvitationRevision,
+        correlation_id: Uuid,
+    ) -> Result<(), InvitationMutationError> {
         let mut transaction = self.store.begin().await?;
         let locked = transaction.lock_session(proof).await?;
         let principal =
@@ -199,13 +239,21 @@ where
         locked
             .session
             .authorize(&locked.account, proof, now, false)?;
-        if let RevokeDecision::Revoke { next_revision } = metadata.revoke(expected_revision, now)? {
+        let expected_revision = match revision {
+            InvitationRevision::Missing => return Err(InvitationMutationError::MissingRevision),
+            InvitationRevision::Invalid => return Err(InvitationMutationError::InvalidRevision),
+            InvitationRevision::Supplied(revision) => revision,
+        };
+        if let RevokeDecision::Revoke { next_revision } = metadata
+            .revoke(expected_revision, now)
+            .map_err(ApplicationError::from)?
+        {
             if transaction
                 .revoke_invitation_row(workspace_id, invitation_id, metadata.revision, now)
                 .await?
                 != next_revision
             {
-                return Err(ApplicationError::Unavailable);
+                return Err(ApplicationError::Unavailable.into());
             }
             transaction
                 .append_audit(AuditRecord {
@@ -222,6 +270,7 @@ where
                 })
                 .await?;
         }
-        transaction.commit().await
+        transaction.commit().await?;
+        Ok(())
     }
 }

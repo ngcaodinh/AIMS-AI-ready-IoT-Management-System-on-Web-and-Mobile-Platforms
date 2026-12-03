@@ -4,7 +4,8 @@ use crate::{
     error::ApplicationError,
     identity::IdentityService,
     invitation_ports::{
-        InvitationClaim, InvitationReceipt, InvitationReceiptScope, InvitationTransaction,
+        InvitationClaim, InvitationMutationError, InvitationReceipt, InvitationReceiptScope,
+        InvitationTransaction, WorkspaceInvitationSecurity,
     },
     ports::{IdentitySecurity, IdentityStore, IdentityTransaction, WorkspaceTransaction},
 };
@@ -12,11 +13,12 @@ use chrono::Duration;
 use iot_domain::audit_write::AuditDetail;
 use iot_domain::{
     idempotency::IdempotencyKey,
-    identity::{AuditRecord, SessionProof},
+    identity::{AuditRecord, SecretString, SessionProof},
     input::normalize_email,
     invitation::{
         InvitationFailure, InvitationSnapshot, IssuedInvitation, invitation_request_bytes,
     },
+    invitation_management::{InvitationView, WorkspaceInvitationIssue},
     workspace::WorkspaceRole,
 };
 use uuid::Uuid;
@@ -26,7 +28,7 @@ where
     S::Transaction: InvitationTransaction,
 {
     /**
-     * Tạo lời mời email-bound24h và receipt cùng audit; không gửi email tự động.
+     * Giữ đường phát lời mời hex cho probe và accept nội bộ trước M3.
      * Input
      * Param: proof — full session của Admin hiện hành; context Web phải khớp.
      * Param: `workspace_id` — selector cần kiểm quyền, không tự cấp authority.
@@ -34,7 +36,7 @@ where
      * Param: role — role workspace hữu hạn dự định cấp khi accept.
      * Param: key — intent key bắt buộc; replay cùng body chỉ trả metadata.
      * Param: `correlation_id` — định danh audit không secret.
-     * Output: lời mời sau commit; token None khi replay, lỗi không tiết lộ credential.
+     * Output: projection cũ sau commit; replay giữ token None.
      * # Errors
      * Validation, current authority, conflict hoặc storage đã lọc; commit chưa rõ không trả token.
      */
@@ -47,6 +49,85 @@ where
         key: &IdempotencyKey,
         correlation_id: Uuid,
     ) -> Result<IssuedInvitation, ApplicationError> {
+        let result = self
+            .issue_invitation(
+                proof,
+                workspace_id,
+                (email, role),
+                key,
+                correlation_id,
+                // Probe cũ cần capability hex cho accept nội bộ trước M3.
+                |security| Ok(security.issue_token()),
+            )
+            .await?;
+        let metadata = result.invitation.metadata;
+        Ok(IssuedInvitation {
+            invitation_id: metadata.invitation_id,
+            workspace_id: metadata.workspace_id,
+            expires_at: metadata.expires_at,
+            token: result.token,
+        })
+    }
+
+    /**
+     * Tạo lời mời 066 với metadata đầy đủ, token base64url chỉ có ở lần tạo commit đầu.
+     * Input
+     * Param: proof — session Admin cần kiểm quyền lại trong transaction.
+     * Param: `workspace_id` — workspace do route đã phân giải, vẫn cần current authority.
+     * Param: email — người nhận chuẩn hóa theo policy 001/003, có thể chưa có account.
+     * Param: role — role dự kiến cấp khi người nhận accept.
+     * Param: key — intent key ổn định, chỉ digest được đưa vào receipt.
+     * Param: `correlation_id` — định danh audit không chứa dữ liệu nhạy cảm.
+     * Output: metadata hiện tại và raw token duy nhất sau thành công; replay không token.
+     * # Errors
+     * Validation, current authority, member/pending/intent conflict hoặc lỗi storage.
+     */
+    pub async fn create_workspace_invitation(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        email: &str,
+        role: WorkspaceRole,
+        key: &IdempotencyKey,
+        correlation_id: Uuid,
+    ) -> Result<WorkspaceInvitationIssue, InvitationMutationError>
+    where
+        C: WorkspaceInvitationSecurity,
+    {
+        self.issue_invitation(
+            proof,
+            workspace_id,
+            (email, role),
+            key,
+            correlation_id,
+            C::issue_workspace_invitation_token,
+        )
+        .await
+    }
+
+    /**
+     * Dùng chung current authority, receipt, email fence và audit cho hai đường phát lời mời.
+     * Input
+     * Param: proof — session actor cần resolve lại sau khi lấy khóa.
+     * Param: `workspace_id` — parent authority và namespace receipt.
+     * Param: recipient — email gốc và role để chuẩn hóa và fingerprint đúng ý định.
+     * Param: key — key của ý định, chỉ lưu digest.
+     * Param: `correlation_id` — định danh audit của request.
+     * Param: `issue_token` — profile crypto được gọi sau khi loại retry và duplicate.
+     * Output: metadata từ storage, phát token sau commit đầu và chỉ metadata khi replay.
+     * # Errors
+     * Conflict hoặc lỗi bất kỳ bước nào dừng trước khi phát token.
+     */
+    async fn issue_invitation(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        recipient: (&str, WorkspaceRole),
+        key: &IdempotencyKey,
+        correlation_id: Uuid,
+        issue_token: fn(&C) -> Result<(SecretString, [u8; 32]), ApplicationError>,
+    ) -> Result<WorkspaceInvitationIssue, InvitationMutationError> {
+        let (email, role) = recipient;
         let email_normalized =
             normalize_email(email).map_err(|_| ApplicationError::InvalidInput)?;
         let mut transaction = self.store.begin().await?;
@@ -78,24 +159,28 @@ where
                 result,
             } => {
                 if stored != request_digest {
-                    return Err(ApplicationError::Conflict);
+                    return Err(InvitationMutationError::IdempotencyConflict);
                 }
                 let result = result.ok_or(ApplicationError::Conflict)?;
                 if result.workspace_id != workspace_id {
-                    return Err(ApplicationError::Unavailable);
+                    return Err(ApplicationError::Unavailable.into());
                 }
                 let metadata = transaction
                     .invitation_metadata(workspace_id, result.invitation_id)
                     .await?;
+                let status = metadata.status(now);
                 transaction.commit().await?;
-                return Ok(metadata.issued(None));
+                return Ok(WorkspaceInvitationIssue {
+                    invitation: InvitationView { metadata, status },
+                    token: None,
+                });
             }
         }
         let email_digest = self.security.bucket_digest(&email_normalized)?;
         let generation = transaction
             .prepare_invitation(workspace_id, &email_normalized, email_digest, now)
             .await?;
-        let (token, token_digest) = self.security.issue_token();
+        let (token, token_digest) = issue_token(&self.security)?;
         let invitation = InvitationSnapshot {
             workspace_id,
             invitation_id: Uuid::new_v4(),
@@ -137,8 +222,16 @@ where
                 },
             )
             .await?;
+        let metadata = transaction
+            .invitation_metadata(workspace_id, invitation.invitation_id)
+            .await?;
+        let status = metadata.status(now);
+        // Nếu commit mất ACK, token tự hủy khỏi kết quả và receipt chỉ giữ identity.
         transaction.commit().await?;
-        Ok(invitation.issued(Some(token)))
+        Ok(WorkspaceInvitationIssue {
+            invitation: InvitationView { metadata, status },
+            token: Some(token),
+        })
     }
 
     /**

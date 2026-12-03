@@ -128,7 +128,7 @@ class LifecycleLab:
                 tool, "-h", "127.0.0.1", "-V", "mqttv311", "-q", "1",
                 "-u", identity, *options]
 
-    # Gửi commands đến API Dynamic Security và yêu cầu phản hồi thành công theo đúng thứ tự.
+    # Gửi commands qua kênh quản trị; trả phản hồi đã ghép đúng thứ tự để kiểm tra readback.
     def control(self, *commands):
         result = subprocess.run(
             self.mqtt_command("mosquitto_rr", ADMIN, "-W", "5", "-t", CONTROL,
@@ -144,7 +144,7 @@ class LifecycleLab:
             if [response["command"] for response in responses] == expected and all(
                 "error" not in response for response in responses
             ):
-                return
+                return responses
         except (KeyError, TypeError, ValueError):
             pass  # Báo lỗi đã lược dữ liệu vì phản hồi quản trị có thể chứa dữ liệu nhạy cảm.
         raise RuntimeError(f"Dynamic Security response rejected: {expected}")

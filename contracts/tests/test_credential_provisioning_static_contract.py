@@ -97,6 +97,35 @@ class CredentialProvisioningStaticContractTests(unittest.TestCase):
                 leaked = dict(replay, operation=dict(operation, **{field: "invalid-fixture-field"}))
                 self.assertFalse(matches_schema(leaked, metadata_schema, SCHEMA_PATH))
 
+    def test_uncertain_create_or_claim_commit_returns_only_error(self):
+        """Kh?a wire IT-CRED-010: create/claim ch?a r? commit th? kh?ng tr? bundle hay operation suy ?o?n."""
+        uncertain = self.fixture["credentialCommitUncertain"]
+        response = uncertain["response"]
+        body = response["body"]
+        self.assertEqual(response["status"], 503)
+        self.assertEqual(response["headers"]["Cache-Control"], "no-store")
+        self.assertEqual(uncertain["operations"], ["createDeviceCredential", "claimDeviceCredential"])
+        for operation_id in uncertain["operations"]:
+            with self.subTest(operation=operation_id):
+                self.assert_wire_response(operation_id, response["status"], body)
+        self.assertEqual(set(body), {"error"})
+        self.assertEqual(body["error"]["code"], "SERVICE_UNAVAILABLE")
+        self.assertEqual(body["error"]["details"], {})
+
+    def test_known_claim_operation_reconciles_to_metadata_after_confirmed_commit(self):
+        """Ch? d?ng GET theo operation ID ?? bi?t; n?u ?? CLAIMED th? kh?ng ph?t l?i secret."""
+        uncertain = self.fixture["credentialCommitUncertain"]
+        claim = self.fixture["claim"]
+        receipt = claim["sameKeyReplay"]
+        metadata = receipt["body"]
+        self.assert_wire_response("getProvisioningOperation", receipt["status"], metadata)
+        self.assertEqual(uncertain["knownClaimOperationId"], metadata["operation"]["operationId"])
+        self.assertEqual(set(metadata), {"kind", "operation"})
+        self.assertEqual(metadata["kind"], "STATUS")
+        # Nh?nh GET ?? x?c nh?n CLAIMED ch? ph?c h?i metadata, kh?ng ph?t l?i secret.
+        self.assertEqual(metadata["operation"]["deliveryStatus"], "CLAIMED")
+        self.assertIs(metadata["operation"]["secretAvailable"], False)
+
     def test_generation_bindings_and_legacy_wire_compatibility(self):
         """Kiểm alias theo generation, reconnect cùng boot và wire legacy có mapping hợp lệ."""
         identity = self.fixture["identity"]

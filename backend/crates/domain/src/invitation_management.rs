@@ -1,6 +1,6 @@
 //! Metadata lời mời chỉ dành cho current Admin; không chứa bearer token hoặc digest.
 
-use crate::workspace::WorkspaceRole;
+use crate::{identity::SecretString, workspace::WorkspaceRole};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -36,6 +36,12 @@ pub struct InvitationCursor {
 pub struct InvitationView {
     pub metadata: InvitationMetadata,
     pub status: InvitationStatus,
+}
+
+/// Metadata issue sau commit; chỉ lần tạo mới mang capability, replay chỉ có metadata.
+pub struct WorkspaceInvitationIssue {
+    pub invitation: InvitationView,
+    pub token: Option<SecretString>,
 }
 
 /// Trang bounded; cursor chỉ là continuation nội bộ và không tự chứng minh workspace/filter hoặc quyền.
@@ -78,11 +84,11 @@ impl InvitationMetadata {
     }
 
     /**
-     * Admit revoke bằng CAS và terminal truth; used phải Conflict dù caller mang revision cũ.
+     * Áp dụng CAS trước trạng thái để caller có revision cũ luôn nhận stale.
      * Input
      * Param: `expected_revision` — If-Match dương phải khớp row dưới lock.
-     * Param: now — admission clock sau khóa, dùng cả expiry/future-issue guard.
-     * Output: no-op nếu đã revoked đúng revision hoặc revision tiếp theo cho pending.
+     * Param: now — clock DB sau khóa để từ chối thời điểm trước khi phát hành.
+     * Output: no-op cho REVOKED hoặc revision kế tiếp cho lời mời chưa dùng.
      * # Errors
      * Used/stale/unavailable/overflow; không thay account, credential, grant hoặc audit.
      */
@@ -91,16 +97,18 @@ impl InvitationMetadata {
         expected_revision: i64,
         now: DateTime<Utc>,
     ) -> Result<RevokeDecision, RevokeFailure> {
-        if self.used_at.is_some() {
-            return Err(RevokeFailure::Used);
-        }
         if expected_revision <= 0 || expected_revision != self.revision {
             return Err(RevokeFailure::StaleRevision);
+        }
+        if self.used_at.is_some() {
+            return Err(RevokeFailure::Used);
         }
         if self.revoked_at.is_some() {
             return Ok(RevokeDecision::Noop);
         }
-        if self.expired_at.is_some() || now >= self.expires_at || now < self.issued_at {
+        // Schema 0016 chỉ cho một terminal timestamp, trigger 0011 giữ dấu hết hạn đã ghi.
+        // Deadline tự vượt qua không ghi expired_at nên vẫn có thể revoke bằng CAS.
+        if self.expired_at.is_some() || now < self.issued_at {
             return Err(RevokeFailure::Unavailable);
         }
         Ok(RevokeDecision::Revoke {

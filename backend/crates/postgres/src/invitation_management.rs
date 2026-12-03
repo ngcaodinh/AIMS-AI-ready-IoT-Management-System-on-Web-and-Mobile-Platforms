@@ -18,7 +18,9 @@ use uuid::Uuid;
  * Param: row — các cột allowlist từ tenant đã current-authorize, không raw token/digest.
  * Output: metadata thuần; Errors: storage/unknown role fail closed.
  */
-fn metadata(row: &PgRow) -> Result<InvitationMetadata, ApplicationError> {
+pub(super) fn decode_invitation_metadata(
+    row: &PgRow,
+) -> Result<InvitationMetadata, ApplicationError> {
     let role = match row
         .try_get::<String, _>("role")
         .map_err(storage_error)?
@@ -69,7 +71,7 @@ impl InvitationManagementTransaction for PgUnitOfWork {
         });
         // Tenant/filter/keyset/limit/clock đều bind; CASE ưu tiên terminal truth trước expiry theo clock.
         sqlx::query("SELECT workspace_id,invitation_id,email_normalized,role,issued_at,expires_at,used_at,revoked_at,expired_at,revision FROM workspace_invitations WHERE workspace_id=$1 AND ($2::timestamptz IS NULL OR (issued_at,invitation_id)<($2,$3::uuid)) AND ($4::text IS NULL OR CASE WHEN used_at IS NOT NULL THEN 'USED' WHEN revoked_at IS NOT NULL THEN 'REVOKED' WHEN expired_at IS NOT NULL OR expires_at<=$5 THEN 'EXPIRED' ELSE 'PENDING' END=$4) ORDER BY issued_at DESC,invitation_id DESC LIMIT $6")
-            .bind(workspace_id).bind(cursor.map(|value|value.issued_at)).bind(cursor.map(|value|value.invitation_id)).bind(status).bind(now).bind(limit).fetch_all(&mut *self.transaction).await.map_err(storage_error)?.iter().map(metadata).collect()
+            .bind(workspace_id).bind(cursor.map(|value|value.issued_at)).bind(cursor.map(|value|value.invitation_id)).bind(status).bind(now).bind(limit).fetch_all(&mut *self.transaction).await.map_err(storage_error)?.iter().map(decode_invitation_metadata).collect()
     }
 
     /**
@@ -77,7 +79,7 @@ impl InvitationManagementTransaction for PgUnitOfWork {
      * Input
      * Param: `workspace_id` — tenant đã khóa/current Admin authorize.
      * Param: `invitation_id` — identity metadata do caller chọn trong tenant đó.
-     * Output: row metadata hoặc unavailable; caller phải lấy clock/authorize expiry sau lock wait.
+     * Output: row metadata hoặc not found; caller phải lấy clock mới sau lock wait.
      */
     async fn lock_invitation_metadata(
         &mut self,
@@ -85,12 +87,12 @@ impl InvitationManagementTransaction for PgUnitOfWork {
         invitation_id: Uuid,
     ) -> Result<InvitationMetadata, ApplicationError> {
         // Workspace fence serialize accept/create/member effects; row lock cũng bảo vệ CAS với native writer.
-        let row=sqlx::query("SELECT workspace_id,invitation_id,email_normalized,role,issued_at,expires_at,used_at,revoked_at,expired_at,revision FROM workspace_invitations WHERE workspace_id=$1 AND invitation_id=$2 FOR UPDATE").bind(workspace_id).bind(invitation_id).fetch_optional(&mut *self.transaction).await.map_err(storage_error)?.ok_or(ApplicationError::InvitationUnavailable)?;
-        metadata(&row)
+        let row=sqlx::query("SELECT workspace_id,invitation_id,email_normalized,role,issued_at,expires_at,used_at,revoked_at,expired_at,revision FROM workspace_invitations WHERE workspace_id=$1 AND invitation_id=$2 FOR UPDATE").bind(workspace_id).bind(invitation_id).fetch_optional(&mut *self.transaction).await.map_err(storage_error)?.ok_or(ApplicationError::ResourceNotFound)?;
+        decode_invitation_metadata(&row)
     }
 
     /**
-     * CAS revoke pending còn hạn; native trigger tự tăng revision, không cho application tự ghi version.
+     * CAS revoke chưa có terminal timestamp, kể cả quá deadline; trigger tự tăng revision.
      * Input
      * Param: `workspace_id` — tenant đã khóa và current-authorize.
      * Param: `invitation_id` — row đã đọc dưới lock, không raw capability.
@@ -105,7 +107,7 @@ impl InvitationManagementTransaction for PgUnitOfWork {
         expected_revision: i64,
         now: DateTime<Utc>,
     ) -> Result<i64, ApplicationError> {
-        // Predicate bảo vệ lại scope/revision/lifetime ngay tại UPDATE, mọi value đều bind.
-        sqlx::query_scalar("UPDATE workspace_invitations SET revoked_at=$4 WHERE workspace_id=$1 AND invitation_id=$2 AND revision=$3 AND used_at IS NULL AND revoked_at IS NULL AND expired_at IS NULL AND issued_at<=$4 AND expires_at>$4 RETURNING revision").bind(workspace_id).bind(invitation_id).bind(expected_revision).bind(now).fetch_optional(&mut *self.transaction).await.map_err(storage_error)?.ok_or(ApplicationError::StaleRevision)
+        // Scope, revision và terminal truth vẫn phải khớp; expires_at chỉ chặn consume.
+        sqlx::query_scalar("UPDATE workspace_invitations SET revoked_at=$4 WHERE workspace_id=$1 AND invitation_id=$2 AND revision=$3 AND used_at IS NULL AND revoked_at IS NULL AND expired_at IS NULL AND issued_at<=$4 RETURNING revision").bind(workspace_id).bind(invitation_id).bind(expected_revision).bind(now).fetch_optional(&mut *self.transaction).await.map_err(storage_error)?.ok_or(ApplicationError::StaleRevision)
     }
 }

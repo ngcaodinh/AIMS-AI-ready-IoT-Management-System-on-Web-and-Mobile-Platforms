@@ -34,7 +34,7 @@ pub trait InvitationManagementTransaction: InvitationTransaction {
         workspace_id: Uuid,
         invitation_id: Uuid,
     ) -> impl Future<Output = Result<InvitationMetadata, ApplicationError>> + Send;
-    /// CAS pending revoke, để trigger tăng revision; trả revision engine xác nhận, không tự SET version.
+    /// CAS revoke lời mời không có terminal timestamp; revision do trigger xác nhận.
     fn revoke_invitation_row(
         &mut self,
         workspace_id: Uuid,
@@ -45,13 +45,12 @@ pub trait InvitationManagementTransaction: InvitationTransaction {
 }
 
 impl From<RevokeFailure> for ApplicationError {
-    /// Giữ Used409, CAS stale và capability unavailable riêng để transport ánh xạ theo route.
+    /// Giữ USED và stale thành lỗi riêng; lỗi clock hoặc schema chưa hỗ trợ phải fail closed.
     fn from(failure: RevokeFailure) -> Self {
         match failure {
-            RevokeFailure::Used => Self::Conflict,
+            RevokeFailure::Used => Self::InvalidTransition,
             RevokeFailure::StaleRevision => Self::StaleRevision,
-            RevokeFailure::Unavailable => Self::InvitationUnavailable,
-            RevokeFailure::RevisionExhausted => Self::Unavailable,
+            RevokeFailure::Unavailable | RevokeFailure::RevisionExhausted => Self::Unavailable,
         }
     }
 }
@@ -65,7 +64,7 @@ where
      * Input
      * Param: proof — full session/context cần resolve và authorize dưới User fence.
      * Param: `workspace_id` — selector tenant phải ACTIVE và actor là current Admin.
-     * Param: status — filter trạng thái hữu hạn, expiry tính bằng server clock.
+     * Param: status — filter trạng thái hữu hạn, mặc định PENDING; expiry tính bằng server clock.
      * Param: cursor — issued-at/ID keyset nội bộ; HTTP phải ký/bind selector trước khi truyền vào.
      * Param: limit —1…100 row, overfetch1 để biết có trang sau.
      * Output: trang metadata/trạng thái và continuation nội bộ, không raw token/digest.
@@ -98,7 +97,13 @@ where
             .session
             .authorize(&locked.account, proof, now, false)?;
         let mut rows = transaction
-            .list_invitation_metadata(workspace_id, status, cursor, limit + 1, now)
+            .list_invitation_metadata(
+                workspace_id,
+                Some(status.unwrap_or(InvitationStatus::Pending)),
+                cursor,
+                limit + 1,
+                now,
+            )
             .await?;
         let next_cursor =
             if rows.len() > usize::try_from(limit).map_err(|_| ApplicationError::InvalidInput)? {
@@ -163,7 +168,7 @@ where
     }
 
     /**
-     * Thu hồi pending invitation bằng CAS, required audit và native version cùng commit.
+     * Thu hồi lời mời chưa dùng bằng CAS, required audit và native version cùng commit.
      * Input
      * Param: proof — full current Admin, không dùng quyền issuer đã chụp lúc tạo.
      * Param: `workspace_id` — tenant ACTIVE của invitation đích.
@@ -172,7 +177,7 @@ where
      * Param: `correlation_id` — UUID audit không mang email/token.
      * Output: hoàn thành sau commit; current revoked là no-op không audit mới.
      * # Errors
-     * Lời mời đã dùng, stale revision, expired/unavailable, authority hoặc storage/unknown commit.
+     * USED cùng revision, stale, terminal expiry đã ghi, authority hoặc storage/unknown commit.
      */
     pub async fn revoke_invitation(
         &self,

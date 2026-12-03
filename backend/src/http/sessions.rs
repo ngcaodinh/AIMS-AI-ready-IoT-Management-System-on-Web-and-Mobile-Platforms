@@ -15,6 +15,7 @@ use iot_application::auth_read::{SessionInspection, WorkspaceDetail};
 #[cfg(feature = "integrated-lab")]
 use iot_application::error::ApplicationError;
 use iot_domain::{
+    idempotency::IdempotencyKey,
     identity::{ClientType, SessionProof},
     input::{validate_current_password, validate_new_password},
     workspace::{WorkspaceRole, WorkspaceSummary},
@@ -27,7 +28,7 @@ use uuid::Uuid;
 pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/me", get(me))
-        .route("/api/v1/workspaces", get(workspaces))
+        .route("/api/v1/workspaces", get(workspaces).post(create_workspace))
         .route("/api/v1/workspaces/{id}", get(workspace))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/password", post(change_password))
@@ -365,6 +366,76 @@ async fn workspaces(
     let items: Vec<Value> = page.items.iter().map(summary_json).collect();
     let mut response = Json(json!({"items":items,"nextCursor":next})).into_response();
     no_store(&mut response);
+    Ok(response)
+}
+
+/**
+ * Tạo workspace trên route global, dùng full session/CSRF hiện hành và giữ toàn bộ seed trong use case.
+ * Input
+ * Param: state — service auth/workspace đã ghép với PostgreSQL; không nhận authority từ body.
+ * Param: headers — credential/context/CSRF và intent key chưa tin cậy, không dùng Workspace header làm scope.
+ * Param: request — JSON strict gồm name, description tùy chọn và defaultTimezone.
+ * Output: 201 cùng detail workspace hiện hành sau khi aggregate, seed, receipt và audit đã commit.
+ * Errors: 400/413/415/422 cho input, 401/403 cho session, 409 cho quota/idempotency và 503 cho storage.
+ */
+async fn create_workspace(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response, HttpError> {
+    let (proof, transport, session) = inspect(&state, &headers, false, false).await?;
+    if session.limited {
+        return Err(HttpError::code(403, "PASSWORD_CHANGE_REQUIRED"));
+    }
+    check_mutation(&state, &headers, transport, &session)?;
+
+    let fields = read_json(request).await?;
+    allowed_fields(&fields, &["name", "description", "defaultTimezone"])?;
+    let name = string_field(&fields, "name", "/name")?;
+    let timezone = string_field(&fields, "defaultTimezone", "/defaultTimezone")?;
+    let description = match fields.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err(HttpError::validation(422, "/description", "TYPE")),
+    };
+    let key_value = security::single_header(&headers, "idempotency-key")?
+        .ok_or_else(|| HttpError::validation(400, "/headers/Idempotency-Key", "REQUIRED"))?;
+    if !(16..=128).contains(&key_value.len())
+        || !key_value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+    {
+        return Err(HttpError::validation(
+            400,
+            "/headers/Idempotency-Key",
+            "FORMAT",
+        ));
+    }
+    let key = IdempotencyKey::new(key_value)
+        .ok_or_else(|| HttpError::validation(400, "/headers/Idempotency-Key", "FORMAT"))?;
+
+    let correlation_id = Uuid::new_v4();
+    let created = state
+        .auth
+        .create_workspace_with_response_snapshot(
+            &proof,
+            name,
+            description,
+            timezone,
+            &key,
+            correlation_id,
+        )
+        .await
+        .map_err(|error| HttpError::from(error).correlated(correlation_id))?;
+    let current_detail = state
+        .auth
+        .workspace_detail(&proof, created.workspace_id)
+        .await
+        .map_err(|error| HttpError::from(error).correlated(correlation_id))?;
+    let response_detail = created.original_detail.as_ref().unwrap_or(&current_detail);
+    let mut response = (StatusCode::CREATED, Json(detail_json(response_detail))).into_response();
+    no_store(&mut response);
+    if transport == ClientType::Web {
+        session_headers(&state, &mut response, session.context_id)?;
+    }
     Ok(response)
 }
 

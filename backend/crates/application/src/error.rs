@@ -15,6 +15,8 @@ pub enum ApplicationError {
     Forbidden,
     Conflict,
     AuthContextMismatch,
+    IdempotencyConflict,
+    WorkspaceQuotaExceeded,
     InvalidTransition,
     MemberExists,
     InvitationExists,

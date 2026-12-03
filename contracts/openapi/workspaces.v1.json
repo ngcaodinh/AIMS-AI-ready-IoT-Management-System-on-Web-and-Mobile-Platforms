@@ -1,0 +1,322 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AIMS Workspace API",
+    "version": "1.0.0",
+    "description": "Scoped FEAT-TN-065 create and active detail contract. WorkspaceDetail and shared errors reference the current auth.v1 wire models.",
+    "x-contract-status": "DRAFT_G1"
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Workspaces"
+    }
+  ],
+  "paths": {
+    "/api/v1/workspaces": {
+      "post": {
+        "tags": [
+          "Workspaces"
+        ],
+        "operationId": "createWorkspace",
+        "summary": "Create a workspace for the authenticated full account",
+        "description": "Global route; X-Workspace-Id is not required or accepted as create authority. The current account must have an active full session. The service canonicalizes the name with NFC and trim before enforcing 1–100 Unicode code points, rejects blank/control text, and normalizes an omitted or empty description to null. Timezone validation uses the pinned backend IANA tzdb. Idempotency is scoped to account, route, and key for 24 hours. A canonical replay rechecks current access to its result; changed input conflicts, and removed creator membership does not restore access. Workspace, ADMIN membership, quota counters, default notification preference, receipt, and audit commit atomically.",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "AppBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AuthContext"
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Printable ASCII intent key, 16–128 characters; retain the same key for a retry of the same intent.",
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128,
+              "pattern": "^[\\x20-\\x7E]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "New ACTIVE workspace and caller's ACTIVE ADMIN membership as the current WorkspaceDetail DTO.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "./auth.v1.json#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "./auth.v1.json#/components/responses/SessionInvalid"
+          },
+          "403": {
+            "$ref": "./auth.v1.json#/components/responses/AccessDenied"
+          },
+          "404": {
+            "$ref": "./auth.v1.json#/components/responses/ResourceNotFound"
+          },
+          "409": {
+            "$ref": "./auth.v1.json#/components/responses/WorkspaceOrAuthContextConflict"
+          },
+          "413": {
+            "$ref": "./auth.v1.json#/components/responses/ValidationError"
+          },
+          "415": {
+            "$ref": "./auth.v1.json#/components/responses/ValidationError"
+          },
+          "422": {
+            "$ref": "./auth.v1.json#/components/responses/ValidationError"
+          },
+          "503": {
+            "$ref": "./auth.v1.json#/components/responses/ServiceUnavailable"
+          }
+        },
+        "x-error-codes": {
+          "400": [
+            "VALIDATION_ERROR"
+          ],
+          "401": [
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED"
+          ],
+          "403": [
+            "PASSWORD_CHANGE_REQUIRED",
+            "CSRF_INVALID",
+            "FORBIDDEN"
+          ],
+          "404": [
+            "RESOURCE_NOT_FOUND"
+          ],
+          "409": [
+            "AUTH_CONTEXT_MISMATCH",
+            "IDEMPOTENCY_CONFLICT",
+            "WORKSPACE_LIMIT_EXCEEDED"
+          ],
+          "413": [
+            "VALIDATION_ERROR"
+          ],
+          "415": [
+            "VALIDATION_ERROR"
+          ],
+          "422": [
+            "VALIDATION_ERROR"
+          ],
+          "503": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        }
+      }
+    },
+    "/api/v1/workspaces/{id}": {
+      "get": {
+        "tags": [
+          "Workspaces"
+        ],
+        "operationId": "getWorkspaceDetail",
+        "summary": "Read the caller's active workspace detail",
+        "description": "The path id is the authority. If X-Workspace-Id is present it must equal the path id. Normal selection requires both an ACTIVE workspace and an ACTIVE membership for the current account; foreign workspaces and missing membership share RESOURCE_NOT_FOUND. The returned WorkspaceDetail keeps workspace and membership revision/authz versions separate. Creator identity alone does not grant access.",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "AppBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AuthContext"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-Workspace-Id",
+            "in": "header",
+            "required": false,
+            "description": "Optional consistency check only; it cannot override the path id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current active workspace and membership detail for the caller.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "./auth.v1.json#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "./auth.v1.json#/components/responses/SessionInvalid"
+          },
+          "403": {
+            "$ref": "./auth.v1.json#/components/responses/AccessDenied"
+          },
+          "404": {
+            "$ref": "./auth.v1.json#/components/responses/ResourceNotFound"
+          },
+          "409": {
+            "$ref": "./auth.v1.json#/components/responses/AuthContextMismatch"
+          },
+          "503": {
+            "$ref": "./auth.v1.json#/components/responses/ServiceUnavailable"
+          }
+        },
+        "x-error-codes": {
+          "400": [
+            "VALIDATION_ERROR"
+          ],
+          "401": [
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED"
+          ],
+          "403": [
+            "PASSWORD_CHANGE_REQUIRED",
+            "FORBIDDEN"
+          ],
+          "404": [
+            "RESOURCE_NOT_FOUND"
+          ],
+          "409": [
+            "AUTH_CONTEXT_MISMATCH"
+          ],
+          "503": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "WebSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "iot_session",
+        "description": "WEB only; HttpOnly Secure SameSite=Lax."
+      },
+      "AppBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque"
+      }
+    },
+    "parameters": {
+      "AuthContext": {
+        "name": "X-Auth-Context-Id",
+        "in": "header",
+        "required": false,
+        "description": "Required for protected Web cookie requests; App bearer clients do not send it.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "CsrfToken": {
+        "name": "X-CSRF-Token",
+        "in": "header",
+        "required": false,
+        "description": "Required for Web cookie mutations; bound to the authenticated session.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "schemas": {
+      "WorkspaceCreateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "defaultTimezone"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Server applies NFC and trim before validating the 1–100 Unicode code point limit, blank values, and control characters."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 500,
+            "description": "Plain text only; omitted or empty input is normalized to null."
+          },
+          "defaultTimezone": {
+            "type": "string",
+            "minLength": 1,
+            "description": "IANA timezone validated against the pinned backend tzdb; no device timezone fallback."
+          }
+        }
+      },
+      "WorkspaceDetail": {
+        "$ref": "./auth.v1.json#/components/schemas/WorkspaceDetail"
+      }
+    }
+  }
+}

@@ -1,0 +1,363 @@
+{
+  "contractVersion": "1.0.0",
+  "fixtureKind": "synthetic-contract-example",
+  "scope": "FEAT-TN-065-A create and active detail only",
+  "syntheticOnly": true,
+  "scenarios": [
+    {
+      "id": "CT-WSCRT-DETAIL-ACTIVE-USER",
+      "operationId": "getWorkspaceDetail",
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/workspaces/11111111-1111-4111-8111-111111111111",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "name": "Sensor Lab",
+          "description": null,
+          "defaultTimezone": "Asia/Bangkok",
+          "status": "ACTIVE",
+          "revision": 1,
+          "role": "USER",
+          "creatorId": "22222222-2222-4222-8222-222222222222",
+          "membershipStatus": "ACTIVE",
+          "authzVersion": 3,
+          "membershipRevision": 2,
+          "membershipAuthzVersion": 5,
+          "createdAt": "2026-01-15T09:30:00Z",
+          "archivedAt": null
+        }
+      },
+      "assertions": [
+        "workspace-and-membership-active",
+        "caller-membership-role-is-user",
+        "workspace-and-membership-epochs-remain-distinct"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-CREATE-201",
+      "operationId": "createWorkspace",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/workspaces",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>",
+          "Idempotency-Key": "workspace-create-0001"
+        },
+        "body": {
+          "name": "Field Lab",
+          "defaultTimezone": "Asia/Bangkok"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "id": "33333333-3333-4333-8333-333333333333",
+          "name": "Field Lab",
+          "description": null,
+          "defaultTimezone": "Asia/Bangkok",
+          "status": "ACTIVE",
+          "revision": 1,
+          "role": "ADMIN",
+          "creatorId": "44444444-4444-4444-8444-444444444444",
+          "membershipStatus": "ACTIVE",
+          "authzVersion": 1,
+          "membershipRevision": 1,
+          "membershipAuthzVersion": 1,
+          "createdAt": "2026-01-15T09:30:00Z",
+          "archivedAt": null
+        }
+      },
+      "assertions": [
+        "created-active-workspace",
+        "exactly-one-active-admin-membership",
+        "quota-and-preference-seeds-are-atomic",
+        "receipt-and-audit-commit-with-workspace"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-CREATE-REPLAY",
+      "operationId": "createWorkspace",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/workspaces",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>",
+          "Idempotency-Key": "workspace-create-0001"
+        },
+        "body": {
+          "defaultTimezone": "Asia/Bangkok",
+          "name": "Field Lab"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "id": "33333333-3333-4333-8333-333333333333",
+          "name": "Field Lab",
+          "description": null,
+          "defaultTimezone": "Asia/Bangkok",
+          "status": "ACTIVE",
+          "revision": 1,
+          "role": "ADMIN",
+          "creatorId": "44444444-4444-4444-8444-444444444444",
+          "membershipStatus": "ACTIVE",
+          "authzVersion": 1,
+          "membershipRevision": 1,
+          "membershipAuthzVersion": 1,
+          "createdAt": "2026-01-15T09:30:00Z",
+          "archivedAt": null
+        }
+      },
+      "assertions": [
+        "canonical-body-replay-returns-original-receipt",
+        "current-read-access-is-rechecked-before-replay",
+        "replay-does-not-consume-quota-again"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-CREATE-IDEMPOTENCY-CONFLICT",
+      "operationId": "createWorkspace",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/workspaces",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>",
+          "Idempotency-Key": "workspace-create-0001"
+        },
+        "body": {
+          "name": "Different Intent",
+          "defaultTimezone": "Asia/Bangkok"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "IDEMPOTENCY_CONFLICT",
+            "message": "Khóa yêu cầu đã được dùng cho dữ liệu khác.",
+            "details": {},
+            "correlationId": "corr-ws-065-409-01"
+          }
+        }
+      },
+      "assertions": [
+        "same-key-different-canonical-body-conflicts",
+        "no-new-workspace-is-created"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-CREATE-QUOTA-CONFLICT",
+      "operationId": "createWorkspace",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/workspaces",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>",
+          "Idempotency-Key": "workspace-create-0002"
+        },
+        "body": {
+          "name": "Sixth Workspace",
+          "defaultTimezone": "Asia/Bangkok"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "WORKSPACE_LIMIT_EXCEEDED",
+            "message": "Đã đạt giới hạn workspace.",
+            "details": {},
+            "correlationId": "corr-ws-065-409-02"
+          }
+        }
+      },
+      "assertions": [
+        "quota-final-slot-is-serialized",
+        "quota-conflict-does-not-create-workspace-or-seeds"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-CREATE-SCOPE-INJECTION",
+      "operationId": "createWorkspace",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/workspaces",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>",
+          "Idempotency-Key": "workspace-create-0003"
+        },
+        "body": {
+          "name": "Injected Workspace",
+          "defaultTimezone": "Asia/Bangkok",
+          "workspaceId": "55555555-5555-4555-8555-555555555555"
+        }
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Dữ liệu yêu cầu không hợp lệ.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "",
+                  "code": "UNKNOWN_FIELD"
+                }
+              ]
+            },
+            "correlationId": "corr-ws-065-422-01"
+          }
+        }
+      },
+      "assertions": [
+        "create-body-rejects-authority-fields",
+        "invalid-input-has-no-mutation"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-CREATE-REPLAY-REVOKED",
+      "operationId": "createWorkspace",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/workspaces",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>",
+          "Idempotency-Key": "workspace-create-0001"
+        },
+        "body": {
+          "name": "Field Lab",
+          "defaultTimezone": "Asia/Bangkok"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Không tìm thấy tài nguyên.",
+            "details": {},
+            "correlationId": "corr-ws-065-404-01"
+          }
+        }
+      },
+      "assertions": [
+        "creator-membership-revoked-denies-replay-result",
+        "receipt-does-not-resurrect-membership-or-workspace-access"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-DETAIL-FOREIGN",
+      "operationId": "getWorkspaceDetail",
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/workspaces/66666666-6666-4666-8666-666666666666",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Không tìm thấy tài nguyên.",
+            "details": {},
+            "correlationId": "corr-ws-065-404-02"
+          }
+        }
+      },
+      "assertions": [
+        "foreign-workspace-does-not-disclose-existence"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-DETAIL-NO-MEMBERSHIP",
+      "operationId": "getWorkspaceDetail",
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/workspaces/66666666-6666-4666-8666-666666666666",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Không tìm thấy tài nguyên.",
+            "details": {},
+            "correlationId": "corr-ws-065-404-03"
+          }
+        }
+      },
+      "assertions": [
+        "missing-membership-has-same-public-not-found-shape"
+      ]
+    },
+    {
+      "id": "CT-WSCRT-DETAIL-HEADER-MISMATCH",
+      "operationId": "getWorkspaceDetail",
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/workspaces/77777777-7777-4777-8777-777777777777",
+        "headers": {
+          "Authorization": "Bearer <synthetic-token>",
+          "X-Workspace-Id": "88888888-8888-4888-8888-888888888888"
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Workspace được yêu cầu không khớp đường dẫn.",
+            "details": {},
+            "correlationId": "corr-ws-065-403-01"
+          }
+        }
+      },
+      "assertions": [
+        "path-id-remains-authority",
+        "mismatching-optional-header-is-forbidden"
+      ]
+    }
+  ]
+}

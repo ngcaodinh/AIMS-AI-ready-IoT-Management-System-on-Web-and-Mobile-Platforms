@@ -1,6 +1,7 @@
 //! Scope tenant và validation workspace không phụ thuộc storage/framework.
 
 use crate::identity::{AccessFailure, Principal};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 /// Vai trò workspace hữu hạn; không có global role suy ra từ account.
@@ -19,15 +20,19 @@ pub struct WorkspaceDraft {
 
 impl WorkspaceDraft {
     /**
-     * Chặn tên rỗng/ngoài cận và mô tả quá dài trước khi mở transaction mutation.
+     * Chuẩn hóa tên và chặn input ngoài hợp đồng trước khi mở transaction mutation.
      * Input
-     * Param: name — tên cần trim và kiểm1–100 Unicode scalar theo contract.
-     * Param: description — mô tả tùy chọn tối đa500 scalar.
+     * Param: name — tên cần NFC, trim, kiểm1–100 Unicode scalar và loại control character.
+     * Param: description — mô tả plain text tùy chọn tối đa500 scalar; empty được chuẩn hóa thành None.
      * Param: timezone — tên timezone cần adapter kiểm tồn tại, không SQL interpolation.
      * Output: draft có shape hợp lệ hoặc None; không nhận creator/role từ request.
      */
     pub fn new(name: &str, description: Option<&str>, timezone: &str) -> Option<Self> {
-        let name = name.trim();
+        let normalized_name: String = name.nfc().collect();
+        if normalized_name.chars().any(char::is_control) {
+            return None;
+        }
+        let name = normalized_name.trim();
         if !(1..=100).contains(&name.chars().count())
             || description.is_some_and(|text| text.chars().count() > 500)
             || timezone.is_empty()
@@ -37,9 +42,34 @@ impl WorkspaceDraft {
         }
         Some(Self {
             name: name.to_owned(),
-            description: description.map(str::to_owned),
+            description: description
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
             timezone: timezone.to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkspaceDraft;
+
+    /// Xác minh create chuẩn hóa NFC/trim và gom description rỗng thành null.
+    #[test]
+    fn workspace_draft_normalizes_name_and_empty_description() {
+        let draft = WorkspaceDraft::new(" Cafe\u{301} ", Some(""), "Asia/Bangkok")
+            .expect("normalized workspace input is valid");
+
+        assert_eq!(draft.name, "Café");
+        assert_eq!(draft.description, None);
+    }
+
+    /// Từ chối whitespace-only và control character dù các chuỗi nằm trong giới hạn độ dài.
+    #[test]
+    fn workspace_draft_rejects_blank_and_control_names() {
+        assert!(WorkspaceDraft::new(" \t ", None, "Asia/Bangkok").is_none());
+        assert!(WorkspaceDraft::new("Lab\nOne", None, "Asia/Bangkok").is_none());
+        assert!(WorkspaceDraft::new("\nLab", None, "Asia/Bangkok").is_none());
     }
 }
 

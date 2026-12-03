@@ -27,10 +27,10 @@ impl IdempotencyKey {
 /**
  * Encode semantic request theo length-prefix để None/rỗng hoặc field chứa delimiter không nhập nhằng.
  * Input
- * Param: name — giá trị tên gốc trong request, trước trim; đổi nội dung phải conflict khi dùng lại key.
- * Param: description — None khác Some chuỗi rỗng, không tự normalize body.
- * Param: timezone — giá trị timezone gốc, không bị đưa vào SQL interpolation.
- * Output: canonical byte sequence version1 dùng hash request, không chứa credential.
+ * Param: name — tên NFC/trim đã qua domain validation; đổi nội dung sau chuẩn hóa phải conflict khi dùng lại key.
+ * Param: description — mô tả đã canonical hóa; omitted, null và chuỗi rỗng cùng là None.
+ * Param: timezone — timezone đã validate, không bị đưa vào SQL interpolation.
+ * Output: byte sequence version1 có length-prefix để hash request, không chứa credential.
  */
 #[must_use]
 pub fn workspace_request_bytes(name: &str, description: Option<&str>, timezone: &str) -> Vec<u8> {

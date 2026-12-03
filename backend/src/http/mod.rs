@@ -220,6 +220,8 @@ impl From<ApplicationError> for HttpError {
             ApplicationError::SessionRevoked => Self::session_revoked(),
             ApplicationError::PasswordChangeRequired => Self::code(403, "PASSWORD_CHANGE_REQUIRED"),
             ApplicationError::Conflict => Self::context_mismatch(),
+            ApplicationError::IdempotencyConflict => Self::code(409, "IDEMPOTENCY_CONFLICT"),
+            ApplicationError::WorkspaceQuotaExceeded => Self::code(409, "WORKSPACE_LIMIT_EXCEEDED"),
             // Tách lỗi rejoin để không làm mất mã auth-context mismatch của phiên Web.
             ApplicationError::InvalidTransition => Self::code(409, "INVALID_TRANSITION"),
             // Route FEAT066 cũ vẫn nhận mã conflict tổng quát; FEAT003 mới ánh xạ riêng ở handler.

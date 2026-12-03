@@ -26,7 +26,7 @@ struct Fixture {
     database_port: u16,
     database_password: String,
     signing_key: [u8; 32],
-    tokens: [String; 5],
+    tokens: [String; 6],
 }
 
 /// Param: key — phần đuôi UUID của graph dùng một lần.
@@ -106,7 +106,8 @@ async fn normal_router_reads_scoped_command_ledger() {
             .await
             .unwrap(),
     );
-    let [admin, owner, other, foreign, revoked] = fixture.tokens.map(SecretString::new);
+    let [admin, owner, other, foreign, revoked, removed_admin] =
+        fixture.tokens.map(SecretString::new);
     let expired = get(&router, owner.expose(), Some(101), 9701, StatusCode::OK).await;
     let contract: Value =
         serde_json::from_str(include_str!("../../contracts/fixtures/api/command.v1.json")).unwrap();
@@ -213,4 +214,23 @@ async fn normal_router_reads_scoped_command_ledger() {
         .await["error"]["code"],
         "FORBIDDEN"
     );
+    let archived = get(&router, foreign.expose(), Some(103), 9705, StatusCode::OK).await;
+    assert_eq!(archived["workspaceId"], id(103).to_string());
+    assert_eq!(archived["deviceId"], id(341).to_string());
+    assert_eq!(archived["state"], "EXPIRED_BEFORE_DISPATCH");
+    assert_eq!(archived["revision"], 2);
+    assert_eq!(archived["outcome"], "FAILED");
+    for denied in [&other, &admin, &removed_admin] {
+        assert_eq!(
+            get(
+                &router,
+                denied.expose(),
+                Some(103),
+                9705,
+                StatusCode::FORBIDDEN
+            )
+            .await["error"]["code"],
+            "FORBIDDEN"
+        );
+    }
 }

@@ -1,5 +1,5 @@
 {
-  "contractVersion": "0.1.0",
+  "contractVersion": "0.2.0",
   "fixtureKind": "synthetic-contract-example",
   "compatibility": {
     "baseRegistrationScenario": "CT-DEVICE-REGISTERED",
@@ -9,7 +9,7 @@
       "Detail retains every FEAT-TN-007 Device field and its type.",
       "The only detail additions are the exact immutable templateSnapshot and server-generated snapshotAt.",
       "The template snapshot id equals Device.templateVersionId and its commands equal Device.capabilities.",
-      "Latest telemetry, presenceVersion, clockStatus, metadata mutation, and UI behavior are outside this slice."
+      "FEAT-TN-011 G1 freezes metadata PATCH semantics and device.updated invalidation; latest telemetry, presenceVersion, clockStatus, and UI behavior remain outside this contract slice."
     ]
   },
   "scenarios": [
@@ -373,5 +373,1082 @@
         }
       }
     }
-  ]
+  ],
+  "contractPins": {
+    "deviceDto": "../schemas/device/template-device-provisioning.v1.json#/$defs/Device",
+    "deviceDetailReadOperationId": "getDeviceDetail",
+    "deviceDetailAddsOnly": [
+      "templateSnapshot",
+      "snapshotAt"
+    ],
+    "pinnedTemplateVersionId": "00000000-0000-4000-8000-000000000003",
+    "websocketEnvelope": "FEAT-TN-067: eventId,type,workspaceId,resourceId,revision,occurredAt,data",
+    "metadataRevisionSource": "DeviceDTO.revision",
+    "presenceRevisionOwner": "FEAT-TN-009 presenceVersion; not advanced by metadata PATCH",
+    "websocketEnvelopeShape": "contracts/schemas/device/device-presence-event.v1.json#/$defs/WsDevicePresenceChangedEvent (shared FEAT-TN-067 field envelope only; device.updated revision remains Device.revision)"
+  },
+  "metadataContractStatus": {
+    "implementation": "CONTRACT_ONLY_NOT_IMPLEMENTED",
+    "atomicityGate": "BLOCKED_UNTIL_METADATA_REVISION_AUDIT_AND_DURABLE_OUTBOX_INTENT_ARE_PROVEN_ATOMIC",
+    "migrationNumber": null,
+    "runtimeEvidence": false,
+    "scopedDeviceUpdatedDelivery067": "NOT_RUN_FEAT_TN_067_SCOPED_DELIVERY",
+    "presenceCoexistenceFullDetail009": "NOT_RUN_FEAT_TN_009_PRESENCE_COEXISTENCE_FULL_DETAIL_PROOF"
+  },
+  "metadataScenarios": [
+    {
+      "id": "CT-META-ADMIN-PATCH-200",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "name": "Living room fan",
+          "room": "Living room",
+          "tags": [
+            "fan",
+            "living"
+          ]
+        }
+      },
+      "expectedRequestValid": true,
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "id": "00000000-0000-4000-8000-000000000006",
+          "workspaceId": "00000000-0000-4000-8000-000000000001",
+          "ownerId": "00000000-0000-4000-8000-000000000005",
+          "templateVersionId": "00000000-0000-4000-8000-000000000003",
+          "serial": "synthetic-room-001",
+          "name": "Living room fan",
+          "model": "SYNTHETIC-ROOM",
+          "room": "Living room",
+          "tags": [
+            "fan",
+            "living"
+          ],
+          "lifecycle": "REGISTERED",
+          "connectivity": "UNKNOWN",
+          "lastSeen": null,
+          "firmwareVersion": null,
+          "firmwareDigest": null,
+          "hardwareRevision": null,
+          "credentialStatus": "PROVISIONING",
+          "maintenance": "NONE",
+          "capabilities": [
+            {
+              "type": "SET_VALUE",
+              "stream": "fan",
+              "safeValue": false
+            }
+          ],
+          "revision": 2,
+          "createdAt": "2026-11-27T05:00:00Z",
+          "updatedAt": "2026-11-27T05:05:00Z"
+        }
+      },
+      "expectedSemantics": {
+        "revisionDelta": 1,
+        "responseShape": "DIRECT_DEVICE_DTO",
+        "noOp": false
+      }
+    },
+    {
+      "id": "CT-META-NORMALIZED-NOOP-200",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "name": "  Room device  "
+        }
+      },
+      "expectedRequestValid": true,
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "id": "00000000-0000-4000-8000-000000000006",
+          "workspaceId": "00000000-0000-4000-8000-000000000001",
+          "ownerId": "00000000-0000-4000-8000-000000000005",
+          "templateVersionId": "00000000-0000-4000-8000-000000000003",
+          "serial": "synthetic-room-001",
+          "name": "Room device",
+          "model": "SYNTHETIC-ROOM",
+          "room": null,
+          "tags": [],
+          "lifecycle": "REGISTERED",
+          "connectivity": "UNKNOWN",
+          "lastSeen": null,
+          "firmwareVersion": null,
+          "firmwareDigest": null,
+          "hardwareRevision": null,
+          "credentialStatus": "PROVISIONING",
+          "maintenance": "NONE",
+          "capabilities": [
+            {
+              "type": "SET_VALUE",
+              "stream": "fan",
+              "safeValue": false
+            }
+          ],
+          "revision": 2,
+          "createdAt": "2026-11-27T05:00:00Z",
+          "updatedAt": "2026-11-27T05:06:00Z"
+        }
+      },
+      "expectedSemantics": {
+        "revisionDelta": 1,
+        "updatedAtChanges": true,
+        "auditNoOp": true,
+        "auditChangedFields": [],
+        "outboxChangedFields": [],
+        "noOp": true
+      }
+    },
+    {
+      "id": "CT-META-AUTH-INVALID-401",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "session": "INVALID",
+        "role": "ADMIN"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "not-an-if-match"
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 401,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "AUTH_INVALID",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000200"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-WORKSPACE-MISSING-400",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "WORKSPACE_REQUIRED",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000214"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-MISSING-IF-MATCH-428",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001"
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 428,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "PRECONDITION_REQUIRED",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000201"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-MALFORMED-IF-MATCH-400",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "W/\"1\""
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "INVALID_IF_MATCH",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000202"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-STALE-ARCHIVED-412",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "ARCHIVED",
+        "deviceVisibility": "SCOPED_READABLE",
+        "deviceRevision": 2
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 412,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VERSION_CONFLICT",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000203"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-CURRENT-ARCHIVED-409",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "ARCHIVED",
+        "deviceVisibility": "SCOPED_READABLE",
+        "deviceRevision": 2
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"2\""
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 409,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "DEVICE_STATE_CONFLICT",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000204"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-READABLE-NONADMIN-403",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "USER",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE",
+        "deviceRevision": 1
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "not-an-if-match"
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 403,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000205"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-HIDDEN-404",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "requestWorkspaceId": "00000000-0000-4000-8000-000000000001",
+        "deviceWorkspaceId": "00000000-0000-4000-8000-000000000002",
+        "deviceId": "00000000-0000-4000-8000-000000000007",
+        "deviceVisibility": "FOREIGN_WORKSPACE",
+        "deviceLifecycle": "REGISTERED"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000007"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "not-an-if-match"
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000206"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-EMPTY-PATCH-422",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {}
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 422,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "",
+                  "code": "EMPTY_PATCH"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000207"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-IMMUTABLE-WORKSPACE-SAME-VALUE-422",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "workspaceId": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 422,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "FIELD_IMMUTABLE",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "/workspaceId",
+                  "code": "FIELD_IMMUTABLE"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000208"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-IMMUTABLE-OWNER-SAME-VALUE-422",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "ownerId": "00000000-0000-4000-8000-000000000005"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 422,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "FIELD_IMMUTABLE",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "/ownerId",
+                  "code": "FIELD_IMMUTABLE"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000215"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-UNKNOWN-FIELD-422",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "unexpected": "redacted"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 422,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "",
+                  "code": "UNKNOWN_FIELD"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000209"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-MALFORMED-JSON-400",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "syntheticRawBody": "{"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "",
+                  "code": "MALFORMED_JSON"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000210"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-DUPLICATE-JSON-KEY-400",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "syntheticDuplicateKeys": [
+            "name"
+          ]
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "/name",
+                  "code": "DUPLICATE_FIELD"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000211"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-BODY-TOO-LARGE-413",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "syntheticBodyBytes": 65537
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 413,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "",
+                  "code": "BODY_TOO_LARGE"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000212"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-NON-JSON-415",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"1\""
+        },
+        "body": {
+          "syntheticContentType": "text/plain"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 415,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Synthetic contract error.",
+            "details": {
+              "fieldErrors": [
+                {
+                  "path": "",
+                  "code": "CONTENT_TYPE"
+                }
+              ]
+            },
+            "correlationId": "00000000-0000-4000-8000-000000000213"
+          }
+        }
+      }
+    },
+    {
+      "id": "CT-META-IF-MATCH-BIGINT-OVERFLOW-400",
+      "operationId": "patchDeviceMetadata",
+      "context": {
+        "actorId": "00000000-0000-4000-8000-000000000005",
+        "membership": "ACTIVE",
+        "role": "ADMIN",
+        "deviceLifecycle": "REGISTERED",
+        "deviceRevision": 9223372036854775807,
+        "deviceVisibility": "SCOPED_READABLE"
+      },
+      "request": {
+        "path": {
+          "id": "00000000-0000-4000-8000-000000000006"
+        },
+        "headers": {
+          "X-Workspace-Id": "00000000-0000-4000-8000-000000000001",
+          "If-Match": "\"9223372036854775808\""
+        },
+        "body": {
+          "name": "Valid name"
+        }
+      },
+      "expectedRequestValid": false,
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "private, no-store"
+        },
+        "body": {
+          "error": {
+            "code": "INVALID_IF_MATCH",
+            "message": "Synthetic contract error.",
+            "details": {},
+            "correlationId": "00000000-0000-4000-8000-000000000216"
+          }
+        }
+      }
+    }
+  ],
+  "normalizationCases": [
+    {
+      "id": "CT-META-NORMALIZE-NAME-NFC-TRIM",
+      "field": "name",
+      "input": "  Café fan  ",
+      "normalized": "Café fan",
+      "valid": true
+    },
+    {
+      "id": "CT-META-NORMALIZE-ROOM-EMPTY-CLEAR",
+      "field": "room",
+      "input": " \t ",
+      "normalized": null,
+      "valid": true
+    },
+    {
+      "id": "CT-META-NORMALIZE-TAGS-ORDERED-CASE-SENSITIVE",
+      "field": "tags",
+      "input": [
+        " fan ",
+        "Fan",
+        "café"
+      ],
+      "normalized": [
+        "fan",
+        "Fan",
+        "café"
+      ],
+      "valid": true
+    },
+    {
+      "id": "CT-META-ROOM-NULL-CLEAR",
+      "field": "room",
+      "input": null,
+      "normalized": null,
+      "valid": true
+    },
+    {
+      "id": "CT-META-TAGS-EMPTY-CLEAR",
+      "field": "tags",
+      "input": [],
+      "normalized": [],
+      "valid": true
+    },
+    {
+      "id": "CT-META-TAGS-NORMALIZED-DUPLICATE-REJECT",
+      "field": "tags",
+      "input": [
+        "fan",
+        " fan "
+      ],
+      "valid": false,
+      "status": 422,
+      "errorCode": "VALIDATION_ERROR",
+      "fieldError": {
+        "path": "/tags/1",
+        "code": "DUPLICATE"
+      }
+    },
+    {
+      "id": "CT-META-TAGS-NULL-REJECT",
+      "field": "tags",
+      "input": null,
+      "valid": false,
+      "status": 422,
+      "errorCode": "VALIDATION_ERROR",
+      "fieldError": {
+        "path": "/tags",
+        "code": "TYPE"
+      }
+    }
+  ],
+  "deviceUpdatedProducerConsumerLog": {
+    "logKind": "SYNTHETIC_CONTRACT_PRODUCER_CONSUMER_TRACE",
+    "runtimeEvidence": false,
+    "producer": {
+      "atomicCommitWrites": [
+        "device-metadata-and-revision",
+        "updatedAt",
+        "append-only-redacted-audit",
+        "durable-outbox-intent"
+      ],
+      "atomicityRequired": true,
+      "durableOutboxIntent": {
+        "outboxEventId": "00000000-0000-4000-8000-000000000301",
+        "eventType": "device.updated",
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "payloadSchemaVersion": 1,
+        "payload": {
+          "deviceId": "00000000-0000-4000-8000-000000000006",
+          "revision": 2,
+          "data": {
+            "resourceType": "DEVICE",
+            "changeKind": "UPDATED",
+            "changedFields": [
+              "name",
+              "room",
+              "tags"
+            ]
+          }
+        },
+        "createdAt": "2026-11-27T05:05:00Z"
+      },
+      "redaction": {
+        "metadataValuesIncluded": false,
+        "deviceDtoIncluded": false,
+        "excludedPayloadProperties": [
+          "name",
+          "room",
+          "tags",
+          "ownerId",
+          "credentialStatus",
+          "capabilities"
+        ],
+        "changedFieldsContainsNamesOnly": true
+      },
+      "noOpContract": {
+        "revisionDelta": 1,
+        "updatedAtChanges": true,
+        "auditNoOp": true,
+        "auditChangedFields": [],
+        "outboxChangedFields": [],
+        "scenarioId": "CT-META-NORMALIZED-NOOP-200"
+      },
+      "scenarioId": "CT-META-ADMIN-PATCH-200",
+      "noOpDurableOutboxIntent": {
+        "outboxEventId": "00000000-0000-4000-8000-000000000302",
+        "eventType": "device.updated",
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "payloadSchemaVersion": 1,
+        "payload": {
+          "deviceId": "00000000-0000-4000-8000-000000000006",
+          "revision": 2,
+          "data": {
+            "resourceType": "DEVICE",
+            "changeKind": "UPDATED",
+            "changedFields": []
+          }
+        },
+        "createdAt": "2026-11-27T05:06:00Z"
+      }
+    },
+    "adapter": {
+      "eventIdFrom": "outboxEventId",
+      "typeFrom": "eventType",
+      "workspaceIdFrom": "outbox workspaceId",
+      "resourceIdFrom": "payload.deviceId",
+      "revisionFrom": "payload.revision (metadata Device.revision)",
+      "occurredAtFrom": "outbox createdAt",
+      "dataFrom": "payload.data",
+      "websocketEnvelope": {
+        "eventId": "00000000-0000-4000-8000-000000000301",
+        "type": "device.updated",
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "resourceId": "00000000-0000-4000-8000-000000000006",
+        "revision": 2,
+        "occurredAt": "2026-11-27T05:05:00Z",
+        "data": {
+          "resourceType": "DEVICE",
+          "changeKind": "UPDATED",
+          "changedFields": [
+            "name",
+            "room",
+            "tags"
+          ]
+        }
+      }
+    },
+    "consumer": {
+      "requiredScopeCheck": "Reauthorize current workspace/device subscription before outbound delivery.",
+      "action": "Invalidate and refetch scoped FEAT-TN-010 detail; never merge event fields into presence or telemetry.",
+      "revisionDomain": "Device.revision",
+      "presenceVersionIndependent": true,
+      "revisionCases": [
+        {
+          "case": "newer-metadata-revision",
+          "currentRevision": 1,
+          "eventRevision": 2,
+          "decision": "INVALIDATE_AND_REFETCH"
+        },
+        {
+          "case": "older-metadata-revision",
+          "currentRevision": 2,
+          "eventRevision": 1,
+          "decision": "IGNORE_STALE"
+        },
+        {
+          "case": "duplicate-event-id-and-revision",
+          "currentRevision": 2,
+          "eventRevision": 2,
+          "decision": "IGNORE_DUPLICATE"
+        }
+      ],
+      "scopedDeviceUpdatedDelivery067": "NOT_RUN",
+      "presenceCoexistenceFullDetail009": "NOT_RUN_FEAT_TN_009_PRESENCE_COEXISTENCE_FULL_DETAIL_PROOF"
+    }
+  },
+  "getCompatibilityPins": {
+    "sourceCommit": "5edc960ac20e3fd00d50c656ce97e4518cf12f09",
+    "canonicalJsonSha256": {
+      "operation.get": "754aacfe05dba4bd5577157226f6a9ce304d3fa0a6a3d1a02de2aa7ff2aa3e34",
+      "parameters.DeviceId": "c6e88e7b9f8648b1239969054ad295fcf59968bd7476546b3e77959e6e681874",
+      "parameters.WorkspaceContext": "08a6dcd67e979a95ecc0d806cbb8dc4c1292f6bf7016fdcefda34b5ba09dbfd9",
+      "schemas.DeviceDetailDTO": "0020c447b02cf3d25f4dca7ac9586b1b6092ed13454646aededa68716248fc46",
+      "schemas.DeviceFieldError": "d6045de8a96e69549a9e00a2793ff8f3d6d19123635a72afb7f99b17fbe7e782",
+      "schemas.DeviceErrorEnvelope": "81942319d05d9e72518b2cc659350a19903bb16ae09db6b7aff50398cce1da2e",
+      "responses.BadRequest": "f12deb7a1320b86557665a418f65b5982e48188d0c6b41224d073ff96443586a",
+      "responses.Unauthorized": "07aeddb9427401f13592a4bd60e884ba74e315f709e80d41a6348b13032878ce",
+      "responses.Forbidden": "95cfe3cf8a7b973a60488493b744b203962e9f18dee9d7039dc53d45bcefbe7a",
+      "responses.NotFound": "11edd8ded17d12448964daf5ae03e3b90ad530466f76a36a7217e89b50dc00c0",
+      "responses.ContextMismatch": "ec602bc9a08ffe6103d0d306c232afe8fa6d7d43e849dea2e6a95ad6292b37e0",
+      "responses.InvalidPinnedTemplate": "fdf01d3c4898a71483ef3d818a7b07f171c5f47e6c4e6619863a0f46f21c502e",
+      "responses.ServiceUnavailable": "6dfe98561ffafd0f4654f6d0a19348a2a99dffda22fa5bd7c6c59a45b4ab4bfe"
+    }
+  }
 }

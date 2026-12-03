@@ -2,6 +2,8 @@
 
 use crate::workspace::{WorkspaceAdmission, WorkspaceRole};
 use chrono::{DateTime, Utc};
+use std::collections::BTreeSet;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 /// Lỗi hữu hạn không mang serial, metadata hoặc identity của tenant khác.
@@ -11,6 +13,121 @@ pub enum DeviceValidation {
     NameInvalid,
     ModelUnsupported,
     ModelMismatch,
+}
+
+/// Trường metadata được phép ghi, giữ đúng thứ tự canonical dùng trong audit và outbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceMetadataField {
+    Name,
+    Room,
+    Tags,
+}
+
+impl DeviceMetadataField {
+    /// Trả tên trường allowlist mà không lấy chuỗi tùy ý từ request.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Room => "room",
+            Self::Tags => "tags",
+        }
+    }
+}
+
+/// Lỗi metadata ổn định để HTTP dựng path/code mà không phản chiếu giá trị đầu vào.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceMetadataValidation {
+    EmptyPatch,
+    NameInvalid,
+    RoomInvalid,
+    TagsTooMany,
+    TagInvalid(usize),
+    TagDuplicate(usize),
+}
+
+/// Patch partial trước normalize; None của room bên trong Some biểu thị clear tường minh.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceMetadataPatch {
+    pub name: Option<String>,
+    pub room: Option<Option<String>>,
+    pub tags: Option<Vec<String>>,
+}
+
+impl DeviceMetadataPatch {
+    /**
+     * Chuẩn hóa NFC/trim và kiểm length theo Unicode code point, giữ nguyên thứ tự tag.
+     * Input: giá trị partial đã parse; room Some(None) hoặc chuỗi rỗng có nghĩa clear.
+     * Output: patch canonical để so sánh và lưu; tag trùng sau normalize bị từ chối.
+     * Errors: EmptyPatch hoặc field lỗi hữu hạn, không giữ lại raw value.
+     */
+    pub fn normalize(mut self) -> Result<Self, DeviceMetadataValidation> {
+        if self.name.is_none() && self.room.is_none() && self.tags.is_none() {
+            return Err(DeviceMetadataValidation::EmptyPatch);
+        }
+        if let Some(name) = self.name.take() {
+            let normalized = normalize_metadata_text(&name);
+            if !(1..=100).contains(&normalized.chars().count()) {
+                return Err(DeviceMetadataValidation::NameInvalid);
+            }
+            self.name = Some(normalized);
+        }
+        if let Some(room) = self.room.take() {
+            let normalized = room.map(|value| normalize_metadata_text(&value));
+            if normalized
+                .as_ref()
+                .is_some_and(|value| value.chars().count() > 100)
+            {
+                return Err(DeviceMetadataValidation::RoomInvalid);
+            }
+            self.room = Some(normalized.filter(|value| !value.is_empty()));
+        }
+        if let Some(tags) = self.tags.take() {
+            if tags.len() > 10 {
+                return Err(DeviceMetadataValidation::TagsTooMany);
+            }
+            let mut seen = BTreeSet::new();
+            let mut normalized_tags = Vec::with_capacity(tags.len());
+            for (index, tag) in tags.into_iter().enumerate() {
+                let normalized = normalize_metadata_text(&tag);
+                if !(1..=30).contains(&normalized.chars().count()) {
+                    return Err(DeviceMetadataValidation::TagInvalid(index));
+                }
+                if !seen.insert(normalized.clone()) {
+                    return Err(DeviceMetadataValidation::TagDuplicate(index));
+                }
+                normalized_tags.push(normalized);
+            }
+            self.tags = Some(normalized_tags);
+        }
+        Ok(self)
+    }
+}
+
+/// Intent đầu ra đỏ nhạy cảm; chỉ mang identity, revision và tên field allowlist.
+pub struct DeviceUpdatedIntent {
+    pub event_id: Uuid,
+    pub workspace_id: Uuid,
+    pub device_id: Uuid,
+    pub revision: i64,
+    pub changed_fields: Vec<DeviceMetadataField>,
+    pub occurred_at: DateTime<Utc>,
+}
+
+/// Snapshot row tối thiểu được khóa cho CAS, không kéo runtime/credential vào quyền ghi metadata.
+pub struct DeviceMetadataSnapshot {
+    pub pin: DevicePin,
+    pub name: String,
+    pub room: Option<String>,
+    pub tags: Vec<String>,
+    pub lifecycle: String,
+    pub revision: i64,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Chuẩn hóa khoảng trắng ngoài biên rồi NFC; không đổi hoa/thường hoặc sắp xếp tags.
+fn normalize_metadata_text(value: &str) -> String {
+    value.trim().nfc().collect()
 }
 
 /// Model đã qua bootstrap `PoC`, truyền tường minh từ composition; không có default cho phép tất cả.
@@ -133,6 +250,8 @@ pub struct DeviceRecord {
     pub pin: DevicePin,
     pub serial_number: String,
     pub name: String,
+    pub room: Option<String>,
+    pub tags: Vec<String>,
     pub model: String,
     pub lifecycle: String,
     pub connectivity: String,
@@ -154,6 +273,8 @@ impl From<RegisteredDevice> for DeviceRecord {
             pin: device.pin,
             serial_number: device.serial_number,
             name: device.name,
+            room: None,
+            tags: Vec::new(),
             model: device.model,
             lifecycle: "REGISTERED".to_owned(),
             connectivity: "UNKNOWN".to_owned(),

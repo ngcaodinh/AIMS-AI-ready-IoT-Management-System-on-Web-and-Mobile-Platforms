@@ -2,9 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Nexa IoT device detail and metadata contract",
-    "version": "0.1.0",
-    "description": "Scoped FEAT-TN-010 core read contract. The response reuses the FEAT-TN-007 Device DTO and adds only the immutable template snapshot selected by templateVersionId and a server read time. Latest telemetry, presenceVersion, clockStatus, metadata mutation, and UI behavior remain outside this slice.",
-    "x-contract-status": "CORE_READ_G1"
+    "version": "0.2.0",
+    "description": "Scoped FEAT-TN-010 core read contract plus the FEAT-TN-011 G1 metadata mutation contract. GET retains the FEAT-TN-007 Device DTO and immutable pinned template snapshot. PATCH is a contract checkpoint only; runtime remains gated on a proven atomic metadata, audit, and durable outbox intent transaction. Latest telemetry, presenceVersion, clockStatus, and UI behavior remain outside this slice.",
+    "x-contract-status": "G1_CONTRACT_ONLY_RUNTIME_BLOCKED_ATOMIC_AUDIT_OUTBOX"
   },
   "servers": [
     {
@@ -118,6 +118,155 @@
           ]
         },
         "x-authorization": "ADMIN in the resolved workspace, or USER whose id equals the device ownerId."
+      },
+      "patch": {
+        "operationId": "patchDeviceMetadata",
+        "tags": [
+          "Device detail"
+        ],
+        "summary": "Compare-and-swap editable device metadata",
+        "description": "Contract-only FEAT-TN-011 G1 operation. The workspace Admin may patch name, room, and tags with the current DeviceDTO.revision in If-Match. Auth/session/CSRF, active workspace membership, scoped read visibility, and Admin write authorization precede header/body validation; stale revision (412) precedes archived-state conflict (409). A valid nonempty patch always advances revision once, including a normalized no-op. Success is the direct shared FEAT-TN-007 DeviceDTO; it does not include an ETag. Runtime route publication is blocked until atomic audit plus durable outbox intent is proven.",
+        "security": [
+          {
+            "WebSession": []
+          },
+          {
+            "AppBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceContext"
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/CsrfToken"
+          },
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DevicePatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The directly returned FEAT-TN-007 Device DTO after one metadata revision increment.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Marks protected data as private and forbids storing the response in any cache.",
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/MutationBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/MutationUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/MutationForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/MutationNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/MutationConflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/VersionConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidMetadataPatch"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/MutationServiceUnavailable"
+          }
+        },
+        "x-error-codes": {
+          "400": [
+            "WORKSPACE_REQUIRED",
+            "INVALID_IF_MATCH",
+            "VALIDATION_ERROR"
+          ],
+          "401": [
+            "AUTH_INVALID",
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED"
+          ],
+          "403": [
+            "CSRF_INVALID",
+            "PASSWORD_CHANGE_REQUIRED",
+            "FORBIDDEN"
+          ],
+          "404": [
+            "RESOURCE_NOT_FOUND"
+          ],
+          "409": [
+            "AUTH_CONTEXT_MISMATCH",
+            "DEVICE_STATE_CONFLICT"
+          ],
+          "412": [
+            "VERSION_CONFLICT"
+          ],
+          "413": [
+            "VALIDATION_ERROR"
+          ],
+          "415": [
+            "VALIDATION_ERROR"
+          ],
+          "422": [
+            "FIELD_IMMUTABLE",
+            "VALIDATION_ERROR"
+          ],
+          "428": [
+            "PRECONDITION_REQUIRED"
+          ],
+          "503": [
+            "SERVICE_UNAVAILABLE"
+          ]
+        },
+        "x-authorization": "ADMIN in the resolved ACTIVE workspace after current scoped read visibility; GET owner access does not grant PATCH.",
+        "x-validation-precedence": [
+          "session-and-current-account",
+          "web-csrf-and-auth-context",
+          "active-workspace-and-membership",
+          "scoped-device-read-visibility",
+          "workspace-admin-write-role",
+          "if-match-and-body-validation",
+          "compare-and-swap-revision",
+          "archived-state"
+        ],
+        "x-implementation-status": "CONTRACT_ONLY_NOT_IMPLEMENTED",
+        "x-runtime-gate": "Atomic metadata, revision, updatedAt, append-only audit, and durable redacted outbox intent must be proven before route publication."
       }
     }
   },
@@ -139,6 +288,21 @@
         "description": "Resolved workspace context. The server validates current membership and does not trust workspaceId from a body.",
         "schema": {
           "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+        }
+      },
+      "IfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "required": true,
+        "description": "Exactly one quoted positive signed 64-bit bigint revision from 1 through 9223372036854775807, such as \"7\". Missing is 428; unquoted, weak, wildcard, list, zero, negative, overflow, or malformed is 400 INVALID_IF_MATCH.",
+        "schema": {
+          "type": "string",
+          "pattern": "^\"(?:[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6][0-9]{0}|9223372036854775807)\"(?![\\s\\S])",
+          "x-parsed-integer": "positive signed 64-bit bigint",
+          "x-minimum": 1,
+          "x-maximum": 9223372036854775807,
+          "minLength": 3,
+          "maxLength": 21
         }
       }
     },
@@ -265,6 +429,204 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/DeviceErrorEnvelope"
+            }
+          }
+        }
+      },
+      "MutationBadRequest": {
+        "description": "Required workspace context, malformed If-Match, or malformed/duplicate-key JSON; WORKSPACE_REQUIRED, INVALID_IF_MATCH, or VALIDATION_ERROR.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "MutationConflict": {
+        "description": "AUTH_CONTEXT_MISMATCH or current-revision DEVICE_STATE_CONFLICT when the device is ARCHIVED.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "VersionConflict": {
+        "description": "The scoped device revision differs from If-Match; no mutation, audit success, or event intent is committed.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "JSON request body exceeds 64 KiB; VALIDATION_ERROR/BODY_TOO_LARGE.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "Request is not application/json; VALIDATION_ERROR/CONTENT_TYPE.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "InvalidMetadataPatch": {
+        "description": "Empty patch, invalid normalized value, or unknown field returns VALIDATION_ERROR; known immutable fields return top-level FIELD_IMMUTABLE. The whole request is rejected.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "PreconditionRequired": {
+        "description": "If-Match is missing; PRECONDITION_REQUIRED.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "MutationUnauthorized": {
+        "description": "FEAT-TN-011 mutation response. Session is invalid, expired, or revoked.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "MutationForbidden": {
+        "description": "FEAT-TN-011 mutation response. The request origin, current session, or workspace policy rejects this request.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "MutationNotFound": {
+        "description": "FEAT-TN-011 mutation response. Nonexistent, foreign-workspace, or non-owner device; no device identity is disclosed.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
+            }
+          }
+        }
+      },
+      "MutationServiceUnavailable": {
+        "description": "FEAT-TN-011 mutation response. A required storage or serialization dependency is unavailable.",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "private, no-store"
+            },
+            "description": "Marks protected data as private and forbids storing the response in any cache."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DeviceMutationErrorEnvelope"
             }
           }
         }
@@ -475,6 +837,319 @@
                     "type": "array",
                     "items": {
                       "$ref": "#/components/schemas/DeviceFieldError"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              "correlationId": {
+                "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "details",
+              "correlationId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "DeviceUpdatedData": {
+        "type": "object",
+        "description": "Redacted invalidation data; it carries field names only, never metadata values or a DeviceDTO.",
+        "properties": {
+          "resourceType": {
+            "type": "string",
+            "const": "DEVICE"
+          },
+          "changeKind": {
+            "type": "string",
+            "const": "UPDATED"
+          },
+          "changedFields": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "name",
+                "room",
+                "tags"
+              ]
+            },
+            "uniqueItems": true,
+            "maxItems": 3,
+            "description": "May be empty for a valid normalized no-op; lists only changed metadata field names."
+          }
+        },
+        "required": [
+          "resourceType",
+          "changeKind",
+          "changedFields"
+        ],
+        "additionalProperties": false
+      },
+      "DeviceUpdatedOutboxIntent": {
+        "type": "object",
+        "description": "Internal durable outbox row projection for a redacted device.updated intent; not an HTTP response.",
+        "properties": {
+          "outboxEventId": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+          },
+          "eventType": {
+            "type": "string",
+            "const": "device.updated"
+          },
+          "workspaceId": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+          },
+          "payloadSchemaVersion": {
+            "type": "integer",
+            "const": 1
+          },
+          "payload": {
+            "type": "object",
+            "properties": {
+              "deviceId": {
+                "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9223372036854775807,
+                "description": "Metadata Device.revision, independent of FEAT-TN-009 presenceVersion."
+              },
+              "data": {
+                "$ref": "#/components/schemas/DeviceUpdatedData"
+              }
+            },
+            "required": [
+              "deviceId",
+              "revision",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          "createdAt": {
+            "$ref": "../schemas/device/device-presence-event.v1.json#/$defs/UtcTimestamp",
+            "description": "Outbox row transaction timestamp mapped to the shared occurredAt envelope field."
+          }
+        },
+        "required": [
+          "outboxEventId",
+          "eventType",
+          "workspaceId",
+          "payloadSchemaVersion",
+          "createdAt",
+          "payload"
+        ],
+        "additionalProperties": false,
+        "x-redacted-fields": [
+          "name",
+          "room",
+          "tags",
+          "ownerId",
+          "credentialStatus",
+          "capabilities"
+        ],
+        "x-adapter-mapping": {
+          "outboxEventId": "eventId",
+          "eventType": "type",
+          "workspaceId": "workspaceId",
+          "createdAt": "occurredAt",
+          "payload.deviceId": "resourceId",
+          "payload.revision": "revision",
+          "payload.data": "data"
+        }
+      },
+      "DeviceUpdatedEvent": {
+        "type": "object",
+        "description": "Approved FEAT-TN-067 WebSocket v1 envelope for metadata invalidation/refetch.",
+        "properties": {
+          "eventId": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+          },
+          "type": {
+            "type": "string",
+            "const": "device.updated"
+          },
+          "workspaceId": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+          },
+          "resourceId": {
+            "$ref": "../schemas/device/template-device-provisioning.v1.json#/$defs/Uuid"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9223372036854775807,
+            "description": "Metadata Device.revision; this is not presenceVersion."
+          },
+          "occurredAt": {
+            "$ref": "../schemas/device/device-presence-event.v1.json#/$defs/UtcTimestamp"
+          },
+          "data": {
+            "$ref": "#/components/schemas/DeviceUpdatedData"
+          }
+        },
+        "required": [
+          "eventId",
+          "type",
+          "workspaceId",
+          "resourceId",
+          "revision",
+          "occurredAt",
+          "data"
+        ],
+        "additionalProperties": false,
+        "x-envelope-source": "FEAT-TN-067 shared realtime envelope",
+        "x-consumer-action": "Reauthorize current scope, then invalidate/refetch FEAT-TN-010 detail; do not merge event into presence or telemetry state."
+      },
+      "DevicePatch": {
+        "type": "object",
+        "description": "Partial metadata patch. Omitted properties remain unchanged. NFC normalization and trim occur before the documented Unicode code-point limits; unknown and immutable properties reject the entire request.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "NFC then trim; reject null or blank; normalized value is 1?100 Unicode code points.",
+            "x-normalization": "NFC_THEN_TRIM",
+            "x-normalized-min-code-points": 1,
+            "x-normalized-max-code-points": 100
+          },
+          "room": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Omitted keeps current value; null or a string normalizing to empty clears to null; otherwise max 100 Unicode code points.",
+            "x-normalization": "NFC_THEN_TRIM",
+            "x-normalized-max-code-points": 100,
+            "x-empty-normalized-value": "CLEAR_TO_NULL"
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 10,
+            "description": "Ordered replacement; [] clears. Items are NFC then trimmed, 1?30 Unicode code points; case-sensitive duplicates after normalization are rejected.",
+            "items": {
+              "type": "string",
+              "x-normalization": "NFC_THEN_TRIM",
+              "x-normalized-min-code-points": 1,
+              "x-normalized-max-code-points": 30
+            },
+            "x-duplicate-policy": "REJECT_AFTER_NFC_TRIM_CASE_SENSITIVE",
+            "x-order-significant": true
+          }
+        },
+        "minProperties": 1,
+        "additionalProperties": false,
+        "x-empty-object-error": "422 VALIDATION_ERROR/EMPTY_PATCH",
+        "x-immutable-fields": [
+          "id",
+          "workspaceId",
+          "ownerId",
+          "serial",
+          "model",
+          "templateVersionId",
+          "revision",
+          "lifecycle",
+          "connectivity",
+          "lastSeen",
+          "firmwareVersion",
+          "firmwareDigest",
+          "hardwareRevision",
+          "credentialStatus",
+          "maintenance",
+          "capabilities",
+          "createdAt",
+          "updatedAt"
+        ],
+        "x-immutable-field-error": "422 top-level FIELD_IMMUTABLE; details.fieldErrors identifies the immutable path.",
+        "x-unknown-field-error": "422 VALIDATION_ERROR/UNKNOWN_FIELD",
+        "x-body-limit-bytes": 65536,
+        "x-malformed-json-error": "400 VALIDATION_ERROR/MALFORMED_JSON",
+        "x-duplicate-json-key-error": "400 VALIDATION_ERROR/DUPLICATE_FIELD",
+        "x-non-json-error": "415 VALIDATION_ERROR/CONTENT_TYPE"
+      },
+      "DeviceMutationFieldError": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 0,
+            "description": "RFC 6901 JSON Pointer; the empty string points to the request object itself."
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "REQUIRED",
+              "FORMAT",
+              "DUPLICATE",
+              "INVALID_BOUNDS",
+              "INCOMPATIBLE",
+              "INVALID_VALUE",
+              "TYPE",
+              "LENGTH",
+              "EMPTY_PATCH",
+              "FIELD_IMMUTABLE",
+              "UNKNOWN_FIELD",
+              "MALFORMED_JSON",
+              "DUPLICATE_FIELD",
+              "BODY_TOO_LARGE",
+              "CONTENT_TYPE"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "DeviceMutationErrorEnvelope": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "WORKSPACE_REQUIRED",
+                  "VALIDATION_ERROR",
+                  "AUTH_INVALID",
+                  "SESSION_EXPIRED",
+                  "SESSION_REVOKED",
+                  "AUTH_CONTEXT_MISMATCH",
+                  "PASSWORD_CHANGE_REQUIRED",
+                  "CSRF_INVALID",
+                  "FORBIDDEN",
+                  "RESOURCE_NOT_FOUND",
+                  "STREAM_INVALID",
+                  "SERVICE_UNAVAILABLE",
+                  "INVALID_IF_MATCH",
+                  "PRECONDITION_REQUIRED",
+                  "VERSION_CONFLICT",
+                  "DEVICE_STATE_CONFLICT",
+                  "FIELD_IMMUTABLE"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Public Vietnamese message; it must not distinguish a missing device from a foreign or non-owner device."
+              },
+              "details": {
+                "type": "object",
+                "properties": {
+                  "fieldErrors": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/DeviceMutationFieldError"
                     }
                   }
                 },

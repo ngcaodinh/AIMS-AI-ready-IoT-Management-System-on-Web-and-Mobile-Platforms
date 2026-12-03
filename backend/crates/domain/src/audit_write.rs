@@ -1,6 +1,7 @@
 //! Manifest audit cho use case đã build; kiểu hữu hạn không nhận secret hoặc free text.
 
 use crate::{
+    device::DeviceMetadataField,
     membership::{MembershipSnapshot, MembershipStatus},
     workspace::WorkspaceRole,
 };
@@ -74,6 +75,13 @@ pub enum AuditDetail {
         device_id: Uuid,
         template_version_id: Uuid,
         actuator_count: u64,
+    },
+    DeviceMetadataPatched {
+        device_id: Uuid,
+        revision_before: i64,
+        revision_after: i64,
+        changed_fields: Vec<DeviceMetadataField>,
+        no_op: bool,
     },
     LoginFailed,
     LoginSucceeded {
@@ -156,6 +164,7 @@ impl AuditDetail {
     pub const fn event_type(&self) -> &'static str {
         match self {
             Self::DeviceRegistered { .. } => "DEVICE_REGISTERED",
+            Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
             Self::LoginFailed => "LOGIN_FAILED",
             Self::LoginSucceeded { .. } => "LOGIN_SUCCEEDED",
             Self::Logout { .. } => "LOGOUT",
@@ -195,6 +204,7 @@ impl AuditDetail {
     pub const fn reason_code(&self) -> &'static str {
         match self {
             Self::DeviceRegistered { .. } => "DEVICE_REGISTRY_CREATED",
+            Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
             Self::LoginFailed | Self::PasswordChangeFailed { .. } => "INVALID_CREDENTIALS",
             Self::LoginSucceeded { .. } => "CREDENTIALS_VERIFIED",
             Self::Logout { .. } => "SELF_LOGOUT",
@@ -221,7 +231,8 @@ impl AuditDetail {
     #[must_use]
     pub const fn resource(&self) -> Option<(&'static str, Uuid)> {
         match self {
-            Self::DeviceRegistered { device_id, .. } => Some(("DEVICE", *device_id)),
+            Self::DeviceRegistered { device_id, .. }
+            | Self::DeviceMetadataPatched { device_id, .. } => Some(("DEVICE", *device_id)),
             Self::LoginFailed => None,
             Self::LoginSucceeded { session_id, .. } | Self::Logout { session_id } => {
                 Some(("SESSION", *session_id))
@@ -256,6 +267,7 @@ impl AuditDetail {
             self,
             Self::WorkspaceCreated { .. }
                 | Self::DeviceRegistered { .. }
+                | Self::DeviceMetadataPatched { .. }
                 | Self::InvitationCreated { .. }
                 | Self::InvitationAccepted { .. }
                 | Self::InvitationRevoked { .. }

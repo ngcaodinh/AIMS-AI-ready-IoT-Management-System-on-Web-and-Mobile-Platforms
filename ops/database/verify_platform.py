@@ -38,6 +38,7 @@ SOURCE_NAMES = (
     "0025_template_source_revision.sql",
     TEMPLATE_GUARD_MIGRATION_NAME,
     "0027_workspace_ota_quota.sql",
+    "0028_device_metadata.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (

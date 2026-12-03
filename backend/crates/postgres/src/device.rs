@@ -1,4 +1,4 @@
-﻿//! PostgreSQL registry `UoW`; SQL bind scope/key, không network hoặc auto-grant writer.
+//! PostgreSQL registry `UoW`; SQL bind scope/key, không network hoặc auto-grant writer.
 
 use crate::{PgIdentityStore, PgUnitOfWork, commit_error, storage_error};
 use chrono::{DateTime, Utc};
@@ -8,7 +8,10 @@ use iot_application::{
     ports::{IdentityTransaction, WorkspaceTransaction},
 };
 use iot_domain::{
-    device::{DeviceDraft, DevicePin, DeviceRecord, RegisteredDevice},
+    device::{
+        DeviceDraft, DeviceMetadataSnapshot, DevicePin, DeviceRecord, DeviceUpdatedIntent,
+        RegisteredDevice,
+    },
     identity::{AuditRecord, SessionProof},
     template_snapshot::TemplateVersionSnapshot,
     workspace::WorkspaceSnapshot,
@@ -54,7 +57,7 @@ impl DeviceTransaction for PgUnitOfWork {
     ) -> Result<Option<DeviceRecord>, ApplicationError> {
         // Bind serial và scope tenant; projection loại verifier, escrow, principal broker và ciphertext.
         let row = sqlx::query(
-            "SELECT d.device_id,d.owner_user_id,d.template_version_id,d.serial_number,d.name,d.model,d.lifecycle_status,
+            "SELECT d.device_id,d.owner_user_id,d.template_version_id,d.serial_number,d.name,d.room,d.tags,d.model,d.lifecycle_status,
              d.hardware_revision,d.firmware_version,encode(d.firmware_digest,'hex') AS firmware_digest,
              d.revision,d.created_at,d.updated_at,coalesce(r.presence_state,'UNKNOWN') AS connectivity,
              r.last_seen_at,coalesce(r.maintenance,'NONE') AS maintenance,
@@ -81,6 +84,8 @@ impl DeviceTransaction for PgUnitOfWork {
                 },
                 serial_number: row.try_get("serial_number")?,
                 name: row.try_get("name")?,
+                room: row.try_get("room")?,
+                tags: row.try_get("tags")?,
                 model: row.try_get("model")?,
                 lifecycle: row.try_get("lifecycle_status")?,
                 connectivity: row.try_get("connectivity")?,
@@ -118,7 +123,7 @@ impl DeviceTransaction for PgUnitOfWork {
         device_id: Uuid,
     ) -> Result<Option<DeviceRecord>, ApplicationError> {
         let row = sqlx::query(
-            "SELECT d.device_id,d.owner_user_id,d.template_version_id,d.serial_number,d.name,d.model,d.lifecycle_status,
+            "SELECT d.device_id,d.owner_user_id,d.template_version_id,d.serial_number,d.name,d.room,d.tags,d.model,d.lifecycle_status,
              d.hardware_revision,d.firmware_version,encode(d.firmware_digest,'hex') AS firmware_digest,
              d.revision,d.created_at,d.updated_at,coalesce(r.presence_state,'UNKNOWN') AS connectivity,
              r.last_seen_at,coalesce(r.maintenance,'NONE') AS maintenance,
@@ -145,6 +150,8 @@ impl DeviceTransaction for PgUnitOfWork {
                 },
                 serial_number: row.try_get("serial_number")?,
                 name: row.try_get("name")?,
+                room: row.try_get("room")?,
+                tags: row.try_get("tags")?,
                 model: row.try_get("model")?,
                 lifecycle: row.try_get("lifecycle_status")?,
                 connectivity: row.try_get("connectivity")?,
@@ -156,6 +163,47 @@ impl DeviceTransaction for PgUnitOfWork {
                 maintenance: row.try_get("maintenance")?,
                 revision: row.try_get("revision")?,
                 created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        })
+        .transpose()
+        .map_err(storage_error)
+    }
+
+    /**
+     * Khóa projection metadata bằng identity tenant-scoped trước khi so revision/cập nhật.
+     * Input: workspace và UUID device; cả hai được bind và giữ trong predicate.
+     * Output: metadata snapshot cùng pin hoặc None; không đọc runtime/credential material.
+     * Side effects: chỉ giữ row lock trên devices tới khi transaction kết thúc.
+     */
+    async fn lock_device_metadata(
+        &mut self,
+        workspace_id: Uuid,
+        device_id: Uuid,
+    ) -> Result<Option<DeviceMetadataSnapshot>, ApplicationError> {
+        let row = sqlx::query(
+            "SELECT d.device_id,d.owner_user_id,d.template_version_id,d.name,d.room,d.tags,d.lifecycle_status,d.revision,d.updated_at
+             FROM devices d
+             WHERE d.workspace_id=$1 AND d.device_id=$2 FOR UPDATE OF d",
+        )
+        .bind(workspace_id)
+        .bind(device_id)
+        .fetch_optional(&mut *self.transaction)
+        .await
+        .map_err(storage_error)?;
+        row.map(|row| {
+            Ok(DeviceMetadataSnapshot {
+                pin: DevicePin {
+                    workspace_id,
+                    device_id: row.try_get("device_id")?,
+                    owner_user_id: row.try_get("owner_user_id")?,
+                    template_version_id: row.try_get("template_version_id")?,
+                },
+                name: row.try_get("name")?,
+                room: row.try_get("room")?,
+                tags: row.try_get("tags")?,
+                lifecycle: row.try_get("lifecycle_status")?,
+                revision: row.try_get("revision")?,
                 updated_at: row.try_get("updated_at")?,
             })
         })
@@ -343,6 +391,41 @@ impl DeviceTransaction for PgUnitOfWork {
         })
     }
     /**
+     * Ghi metadata với CAS revision trong predicate, giới hạn UPDATE vào năm cột đã duyệt.
+     * Input: scope/device/revision và giá trị đã canonical; timestamp do database clock lấy sau lock.
+     * Output: Ok khi đúng một row revision cũ được cập nhật.
+     * Errors: StaleRevision nếu CAS không còn khớp; storage nếu SQL/ACL thất bại.
+     */
+    async fn update_device_metadata(
+        &mut self,
+        workspace_id: Uuid,
+        device_id: Uuid,
+        expected_revision: i64,
+        name: &str,
+        room: Option<&str>,
+        tags: &[String],
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), ApplicationError> {
+        let result = sqlx::query(
+            "UPDATE devices SET name=$4,room=$5,tags=$6,revision=revision+1,updated_at=$7
+             WHERE workspace_id=$1 AND device_id=$2 AND revision=$3",
+        )
+        .bind(workspace_id)
+        .bind(device_id)
+        .bind(expected_revision)
+        .bind(name)
+        .bind(room)
+        .bind(tags)
+        .bind(updated_at)
+        .execute(&mut *self.transaction)
+        .await
+        .map_err(storage_error)?;
+        if result.rows_affected() != 1 {
+            return Err(ApplicationError::StaleRevision);
+        }
+        Ok(())
+    }
+    /**
      * Delegate required typed audit cùng physical transaction để sink lỗi làm rollback registry.
      * Input
      * Param: audit — actor/scope đã authorize cùng detail UUID/counter allowlist.
@@ -351,9 +434,57 @@ impl DeviceTransaction for PgUnitOfWork {
     async fn append_device_audit(&mut self, audit: AuditRecord) -> Result<(), ApplicationError> {
         IdentityTransaction::append_audit(self, audit).await
     }
+    /**
+     * Chèn event intent device.updated schema v1 cùng UoW; không tạo consumer/delivery record.
+     * Input: event typed chỉ gồm IDs, revision, timestamp và changed field names allowlist.
+     * Output: durable outbox row trước commit; lỗi unique key phải rollback metadata/audit.
+     */
+    async fn append_device_updated_intent(
+        &mut self,
+        intent: DeviceUpdatedIntent,
+    ) -> Result<(), ApplicationError> {
+        let changed_fields = intent
+            .changed_fields
+            .iter()
+            .map(|field| field.as_str().to_owned())
+            .collect::<Vec<_>>();
+        let event_key = format!("device.updated:{}:{}", intent.device_id, intent.revision);
+        sqlx::query(
+            "INSERT INTO outbox_events(outbox_event_id,workspace_id,event_key,event_type,
+                 payload_schema_version,payload,created_at)
+             VALUES($1,$2,$3,'device.updated',1,
+                 jsonb_build_object('deviceId',$4::uuid::text,'revision',$5::bigint,
+                     'data',jsonb_build_object('resourceType','DEVICE','changeKind','UPDATED',
+                         'changedFields',$6::text[])),
+                 $7)",
+        )
+        .bind(intent.event_id)
+        .bind(intent.workspace_id)
+        .bind(event_key)
+        .bind(intent.device_id)
+        .bind(intent.revision)
+        .bind(changed_fields)
+        .bind(intent.occurred_at)
+        .execute(&mut *self.transaction)
+        .await
+        .map_err(device_updated_intent_error)?;
+        Ok(())
+    }
     /// Chỉ phát receipt sau commit; lỗi transport giữ `CommitUnknown` và không tự retry INSERT.
     async fn commit_device(self) -> Result<(), ApplicationError> {
         self.transaction.commit().await.map_err(commit_error)
+    }
+}
+
+/// Trả lỗi dependency khi key intent nội bộ va chạm; caller rollback toàn bộ CAS.
+fn device_updated_intent_error(error: sqlx::Error) -> ApplicationError {
+    if error.as_database_error().is_some_and(|database| {
+        database.code().as_deref() == Some("23505")
+            && database.constraint() == Some("uq_outbox_workspace_key")
+    }) {
+        ApplicationError::Unavailable
+    } else {
+        storage_error(error)
     }
 }
 

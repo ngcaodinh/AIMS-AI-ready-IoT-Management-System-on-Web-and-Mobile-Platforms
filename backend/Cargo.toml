@@ -37,6 +37,10 @@ name = "http_auth"
 required-features = ["http-server"]
 
 [[test]]
+name = "http_workspace_create"
+required-features = ["http-server"]
+
+[[test]]
 name = "http_templates_device_reads"
 required-features = ["integrated-lab"]
 

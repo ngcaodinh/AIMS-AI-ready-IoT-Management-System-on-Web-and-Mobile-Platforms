@@ -51,6 +51,18 @@ impl WorkspaceTransaction for PgUnitOfWork {
         .execute(&mut *self.transaction)
         .await
         .map_err(storage_error)?;
+        // Seed quota và preference cùng aggregate; defaults của quota giữ counter/revision ở 0/1.
+        sqlx::query("INSERT INTO workspace_runtime_quotas(workspace_id) VALUES($1)")
+            .bind(workspace_id)
+            .execute(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?;
+        sqlx::query("INSERT INTO workspace_notification_preferences(workspace_id,user_id,enabled,minimum_severity) VALUES($1,$2,false,'INFO')")
+            .bind(workspace_id)
+            .bind(creator_id)
+            .execute(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?;
         Ok(())
     }
 

@@ -118,13 +118,14 @@ fn complete_auth_stage<T>(
  */
 fn storage_error(error: sqlx::Error) -> ApplicationError {
     if let sqlx::Error::Database(database) = error {
+        if database.constraint() == Some("ck_workspace_creator_quota") {
+            return ApplicationError::WorkspaceQuotaExceeded;
+        }
         if matches!(
             database.code().as_deref(),
             Some("23505" | "40001" | "40P01")
-        ) || matches!(
-            database.constraint(),
-            Some("ck_workspace_creator_quota" | "ck_workspaces_capable_admin")
-        ) {
+        ) || matches!(database.constraint(), Some("ck_workspaces_capable_admin"))
+        {
             return ApplicationError::Conflict;
         }
     }

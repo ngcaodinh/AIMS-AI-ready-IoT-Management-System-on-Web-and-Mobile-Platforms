@@ -1067,14 +1067,15 @@ async fn workspace_checks(
     }
     let left_key = request_key();
     let right_key = request_key();
-    // Hai instance cùng admission khi đã có4 tenant; User fence và quota phải cho đúng một winner.
+    // Hai instance cùng admission khi đã có 4 workspace; quota phải cho đúng một bên tạo thành công.
     let (left, right) = tokio::join!(
         first.create_workspace(proof, "Quota A", None, "UTC", &left_key, config.run_id),
         second.create_workspace(proof, "Quota B", None, "UTC", &right_key, config.run_id)
     );
     if !matches!(
         (left, right),
-        (Ok(_), Err(ApplicationError::Conflict)) | (Err(ApplicationError::Conflict), Ok(_))
+        (Ok(_), Err(ApplicationError::WorkspaceQuotaExceeded))
+            | (Err(ApplicationError::WorkspaceQuotaExceeded), Ok(_))
     ) || first.list_workspaces(proof, None, 100).await?.len() != 5
     {
         return Err(ApplicationError::Conflict);
@@ -1120,7 +1121,7 @@ async fn idempotency_checks(
         service
             .create_workspace(proof, "Different body", None, "UTC", key, config.run_id)
             .await,
-        Err(ApplicationError::Conflict)
+        Err(ApplicationError::IdempotencyConflict)
     ) {
         return Err(ApplicationError::Conflict);
     }

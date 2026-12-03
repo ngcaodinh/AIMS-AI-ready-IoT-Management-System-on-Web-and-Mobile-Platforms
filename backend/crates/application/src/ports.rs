@@ -1,6 +1,6 @@
 //! Port thuộc application: mô tả atomic workflow, không trả PgPool/PgRow hoặc `SQLx` Transaction.
 
-use crate::error::ApplicationError;
+use crate::{auth_read::WorkspaceDetail, error::ApplicationError};
 use chrono::{DateTime, Utc};
 use iot_domain::{
     identity::{
@@ -265,6 +265,7 @@ pub enum WorkspaceCreationClaim {
     Existing {
         request_digest: [u8; 32],
         workspace_id: Option<Uuid>,
+        original_detail: Option<WorkspaceDetail>,
     },
 }
 
@@ -278,11 +279,12 @@ pub trait WorkspaceCreationTransaction: WorkspaceTransaction {
         request_digest: [u8; 32],
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<WorkspaceCreationClaim, ApplicationError>> + Send;
-    /// Chốt minimal sanitized result chỉ workspaceId, không credential/raw response tùy ý.
+    /// Lưu snapshot detail version 1 cùng receipt và aggregate; DTO chỉ chứa projection đã allowlist.
     fn complete_workspace_creation(
         &mut self,
         user_id: Uuid,
         key_digest: [u8; 32],
         workspace_id: Uuid,
+        original_detail: &WorkspaceDetail,
     ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
 }

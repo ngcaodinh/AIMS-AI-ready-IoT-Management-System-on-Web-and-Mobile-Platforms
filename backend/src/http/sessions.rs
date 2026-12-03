@@ -11,10 +11,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use iot_application::auth_read::{SessionInspection, WorkspaceDetail};
-#[cfg(feature = "integrated-lab")]
-use iot_application::error::ApplicationError;
+use iot_application::{
+    auth_read::{SessionInspection, WorkspaceDetail},
+    error::ApplicationError,
+    workspace::WorkspaceCreationResponse,
+};
 use iot_domain::{
+    idempotency::IdempotencyKey,
     identity::{ClientType, SessionProof},
     input::{validate_current_password, validate_new_password},
     workspace::{WorkspaceRole, WorkspaceSummary},
@@ -27,7 +30,7 @@ use uuid::Uuid;
 pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/me", get(me))
-        .route("/api/v1/workspaces", get(workspaces))
+        .route("/api/v1/workspaces", get(workspaces).post(create_workspace))
         .route("/api/v1/workspaces/{id}", get(workspace))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/password", post(change_password))
@@ -85,7 +88,7 @@ pub(super) async fn inspect_metadata_admission(
     inspect_session(state, headers, async |proof, transport| {
         lookup(proof, transport)
             .await
-            .map_err(metadata_admission_error)
+            .map_err(session_admission_error)
     })
     .await
 }
@@ -108,9 +111,8 @@ async fn inspect_session(
     Ok((proof, transport, session))
 }
 
-/// Ánh xạ lỗi đọc phiên PATCH, giữ 409 cho Web context và lọc conflict storage thành 503.
-#[cfg(feature = "integrated-lab")]
-fn metadata_admission_error(error: ApplicationError) -> HttpError {
+/// Giữ 409 cho lỗi Web context có kiểu và lọc conflict storage thành 503 tại admission.
+fn session_admission_error(error: ApplicationError) -> HttpError {
     match error {
         ApplicationError::AuthContextMismatch => HttpError::context_mismatch(),
         ApplicationError::Conflict => HttpError::unavailable(),
@@ -368,6 +370,125 @@ async fn workspaces(
     Ok(response)
 }
 
+/**
+ * Tạo workspace trên route global, dùng full session/CSRF hiện hành và giữ toàn bộ seed trong use case.
+ * Input
+ * Param: state — service auth/workspace đã ghép với PostgreSQL; không nhận authority từ body.
+ * Param: headers — credential/context/CSRF và intent key chưa tin cậy, không dùng Workspace header làm scope.
+ * Param: request — JSON strict gồm name, description tùy chọn và defaultTimezone.
+ * Output: 201 với snapshot lúc tạo, sau commit và sau khi kiểm quyền đọc hiện tại.
+ * Receipt cũ chỉ có ID trả 503 sau kiểm quyền đọc.
+ * Errors: 400/413/415/422 cho input, 401/403 cho session, 409 cho Web context/quota/idempotency và 503 cho storage.
+ */
+async fn create_workspace(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response, HttpError> {
+    let (proof, transport, session) =
+        inspect_session(&state, &headers, async |proof, transport| {
+            state
+                .auth
+                .inspect_session_with_context_error(proof, transport, false)
+                .await
+                .map_err(session_admission_error)
+        })
+        .await?;
+    if session.limited {
+        return Err(HttpError::code(403, "PASSWORD_CHANGE_REQUIRED"));
+    }
+    check_mutation(&state, &headers, transport, &session)?;
+
+    let fields = read_json(request).await?;
+    allowed_fields(&fields, &["name", "description", "defaultTimezone"])?;
+    let name = string_field(&fields, "name", "/name")?;
+    let timezone = string_field(&fields, "defaultTimezone", "/defaultTimezone")?;
+    let description = match fields.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err(HttpError::validation(422, "/description", "TYPE")),
+    };
+    let key_value = security::single_header(&headers, "idempotency-key")?
+        .ok_or_else(|| HttpError::validation(400, "/headers/Idempotency-Key", "REQUIRED"))?;
+    if !(16..=128).contains(&key_value.len())
+        || !key_value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+    {
+        return Err(HttpError::validation(
+            400,
+            "/headers/Idempotency-Key",
+            "FORMAT",
+        ));
+    }
+    let key = IdempotencyKey::new(key_value)
+        .ok_or_else(|| HttpError::validation(400, "/headers/Idempotency-Key", "FORMAT"))?;
+
+    let correlation_id = Uuid::new_v4();
+    let created = state
+        .auth
+        .create_workspace_with_response_snapshot(
+            &proof,
+            name,
+            description,
+            timezone,
+            &key,
+            correlation_id,
+        )
+        .await;
+    let mut response = finish_workspace_creation(created, correlation_id, async |workspace_id| {
+        state.auth.workspace_detail(&proof, workspace_id).await
+    })
+    .await?;
+    if transport == ClientType::Web {
+        session_headers(&state, &mut response, session.context_id)?;
+    }
+    Ok(response)
+}
+
+/**
+ * Hoàn tất POST sau mutation và kiểm quyền đọc hiện tại, giữ correlation của cùng request.
+ * Param: created — kết quả tạo/replay; nếu lỗi thì không gọi đọc.
+ * Param: correlation_id — ID audit và lỗi của request.
+ * Param: read_current — kiểm quyền đọc kết quả đã commit, không dựng snapshot mới.
+ * Output: snapshot gốc hoặc lỗi đã lọc. Sau commit không dùng 409 ngụ ý chưa có side effect.
+ */
+async fn finish_workspace_creation(
+    created: Result<WorkspaceCreationResponse, ApplicationError>,
+    correlation_id: Uuid,
+    read_current: impl AsyncFnOnce(Uuid) -> Result<WorkspaceDetail, ApplicationError>,
+) -> Result<Response, HttpError> {
+    let created =
+        created.map_err(|error| session_admission_error(error).correlated(correlation_id))?;
+    read_current(created.workspace_id).await.map_err(|error| {
+        // Kiểm quyền đọc vẫn chặn snapshot khi phiên đã đổi, nhưng mutation có thể đã commit.
+        let filtered = match error {
+            ApplicationError::Conflict | ApplicationError::AuthContextMismatch => {
+                HttpError::unavailable()
+            }
+            other => other.into(),
+        };
+        filtered.correlated(correlation_id)
+    })?;
+    workspace_creation_response(created.original_detail.as_ref())
+        .map_err(|error| error.correlated(correlation_id))
+}
+
+/**
+ * Dựng phản hồi POST từ snapshot admission sau khi caller đã kiểm quyền đọc hiện tại.
+ * Input
+ * Param: original_detail — snapshot an toàn đã lưu cùng receipt, nếu có.
+ * Output
+ * Trả 201/no-store với snapshot gốc, hoặc 503 nếu receipt cũ không có snapshot.
+ */
+fn workspace_creation_response(
+    original_detail: Option<&WorkspaceDetail>,
+) -> Result<Response, HttpError> {
+    // Receipt cũ chỉ có ID không đủ để dựng lại body gốc. Giữ receipt và để client phục hồi qua GET.
+    let detail = original_detail.ok_or_else(HttpError::unavailable)?;
+    let mut response = (StatusCode::CREATED, Json(detail_json(detail))).into_response();
+    no_store(&mut response);
+    Ok(response)
+}
+
 /** Recheck membership trước detail; selector UUID không tự cấp quyền, body trả đầy đủ contract065. */
 async fn workspace(
     State(state): State<HttpState>,
@@ -418,6 +539,156 @@ mod tests {
     use super::{Cursor, decode_cursor, mutation_success, page_query};
     use crate::http::{HttpState, security};
     use iot_domain::identity::ClientType;
+
+    /** Kiểm receipt cũ thiếu snapshot trả lỗi phục hồi và không tạo body admission mới. */
+    #[test]
+    fn workspace_create_without_original_snapshot_is_unavailable() {
+        use axum::{http::StatusCode, response::IntoResponse};
+
+        let Err(error) = super::workspace_creation_response(None) else {
+            panic!("an ID-only receipt cannot reproduce the original admission");
+        };
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+
+    /// Dựng fixture snapshot revision 1 để đối chiếu các phản hồi POST.
+    fn workspace_snapshot() -> super::WorkspaceDetail {
+        super::WorkspaceDetail {
+            summary: super::WorkspaceSummary {
+                workspace_id: uuid::Uuid::from_u128(1),
+                name: "Original name".to_owned(),
+                role: super::WorkspaceRole::Admin,
+                revision: 1,
+            },
+            description: None,
+            default_timezone: "UTC".to_owned(),
+            creator_id: uuid::Uuid::from_u128(2),
+            authorization_version: 1,
+            membership_revision: 1,
+            membership_authorization_version: 1,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            archived_at: None,
+        }
+    }
+
+    /** Kiểm response POST dùng projection của snapshot gốc và cấm cache. */
+    #[tokio::test]
+    async fn workspace_create_response_uses_original_snapshot() {
+        use axum::{body::to_bytes, http::StatusCode};
+
+        let detail = workspace_snapshot();
+        let response = super::workspace_creation_response(Some(&detail)).unwrap_or_else(|_| {
+            panic!("the original workspace snapshot must produce a creation response")
+        });
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["name"], "Original name");
+        assert_eq!(body["role"], "ADMIN");
+        assert_eq!(body["id"], detail.summary.workspace_id.to_string());
+    }
+
+    /// Đối chiếu status, no-store, mã lỗi và correlation của response đã lọc.
+    async fn assert_workspace_post_error(
+        result: Result<axum::response::Response, super::HttpError>,
+        status: super::StatusCode,
+        code: &str,
+        correlation_id: uuid::Uuid,
+    ) {
+        use axum::{body::to_bytes, response::IntoResponse};
+
+        let Err(error) = result else {
+            panic!("the failed workspace request must not emit a receipt");
+        };
+        let response = error.into_response();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["correlationId"], correlation_id.to_string());
+    }
+
+    /// Phân biệt storage với ba lỗi 409 trước commit và không bắt đầu đọc kết quả khi create lỗi.
+    #[tokio::test]
+    async fn workspace_create_filters_commit_conflict_without_reading() {
+        use super::{ApplicationError, StatusCode, finish_workspace_creation};
+
+        let correlation_id = uuid::Uuid::from_u128(3);
+        for (error, status, code) in [
+            (
+                ApplicationError::Conflict,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                ApplicationError::AuthContextMismatch,
+                StatusCode::CONFLICT,
+                "AUTH_CONTEXT_MISMATCH",
+            ),
+            (
+                ApplicationError::WorkspaceQuotaExceeded,
+                StatusCode::CONFLICT,
+                "WORKSPACE_LIMIT_EXCEEDED",
+            ),
+            (
+                ApplicationError::IdempotencyConflict,
+                StatusCode::CONFLICT,
+                "IDEMPOTENCY_CONFLICT",
+            ),
+        ] {
+            let result = finish_workspace_creation(Err(error), correlation_id, async |_| {
+                panic!("current detail must not be read for a failed create");
+            })
+            .await;
+            assert_workspace_post_error(result, status, code, correlation_id).await;
+        }
+    }
+
+    /// Sau commit, conflict của lần đọc không được phát snapshot hoặc ngụ ý mutation chưa xảy ra.
+    #[tokio::test]
+    async fn workspace_create_filters_conflict_in_current_read_after_commit() {
+        use super::{
+            ApplicationError, StatusCode, WorkspaceCreationResponse, finish_workspace_creation,
+        };
+
+        let workspace_id = workspace_snapshot().summary.workspace_id;
+        let correlation_id = uuid::Uuid::from_u128(4);
+        for (error, status, code) in [
+            (
+                ApplicationError::Conflict,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                ApplicationError::AuthContextMismatch,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                ApplicationError::Forbidden,
+                StatusCode::NOT_FOUND,
+                "RESOURCE_NOT_FOUND",
+            ),
+        ] {
+            let result = finish_workspace_creation(
+                Ok(WorkspaceCreationResponse {
+                    workspace_id,
+                    original_detail: Some(workspace_snapshot()),
+                }),
+                correlation_id,
+                async |id| {
+                    assert_eq!(id, workspace_id);
+                    Err(error)
+                },
+            )
+            .await;
+            assert_workspace_post_error(result, status, code, correlation_id).await;
+        }
+    }
 
     /** Đối chiếu Set-Cookie từ response builder logout thật với OpenAPI để bắt lệch wire contract. */
     #[test]

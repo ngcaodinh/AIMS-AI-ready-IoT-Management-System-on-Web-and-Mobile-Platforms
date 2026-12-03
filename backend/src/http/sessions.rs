@@ -425,17 +425,34 @@ async fn create_workspace(
         )
         .await
         .map_err(|error| HttpError::from(error).correlated(correlation_id))?;
-    let current_detail = state
+    // Quyền đọc kiểm tra theo dữ liệu hiện tại, nhưng body POST lấy từ receipt lúc tạo.
+    state
         .auth
         .workspace_detail(&proof, created.workspace_id)
         .await
         .map_err(|error| HttpError::from(error).correlated(correlation_id))?;
-    let response_detail = created.original_detail.as_ref().unwrap_or(&current_detail);
-    let mut response = (StatusCode::CREATED, Json(detail_json(response_detail))).into_response();
-    no_store(&mut response);
+    let mut response = workspace_creation_response(created.original_detail.as_ref())
+        .map_err(|error| error.correlated(correlation_id))?;
     if transport == ClientType::Web {
         session_headers(&state, &mut response, session.context_id)?;
     }
+    Ok(response)
+}
+
+/**
+ * Dựng phản hồi POST từ snapshot admission sau khi caller đã kiểm quyền đọc hiện tại.
+ * Input
+ * Param: original_detail — snapshot an toàn đã lưu cùng receipt, nếu có.
+ * Output
+ * Trả 201/no-store với snapshot gốc, hoặc 503 nếu receipt cũ không có snapshot.
+ */
+fn workspace_creation_response(
+    original_detail: Option<&WorkspaceDetail>,
+) -> Result<Response, HttpError> {
+    // Receipt cũ chỉ có ID không đủ để dựng lại body gốc. Giữ receipt và để client phục hồi qua GET.
+    let detail = original_detail.ok_or_else(HttpError::unavailable)?;
+    let mut response = (StatusCode::CREATED, Json(detail_json(detail))).into_response();
+    no_store(&mut response);
     Ok(response)
 }
 
@@ -489,6 +506,52 @@ mod tests {
     use super::{Cursor, decode_cursor, mutation_success, page_query};
     use crate::http::{HttpState, security};
     use iot_domain::identity::ClientType;
+
+    /** Kiểm receipt cũ thiếu snapshot trả lỗi phục hồi và không tạo body admission mới. */
+    #[test]
+    fn workspace_create_without_original_snapshot_is_unavailable() {
+        use axum::{http::StatusCode, response::IntoResponse};
+
+        let Err(error) = super::workspace_creation_response(None) else {
+            panic!("an ID-only receipt cannot reproduce the original admission");
+        };
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+
+    /** Kiểm response POST dùng projection của snapshot gốc và cấm cache. */
+    #[tokio::test]
+    async fn workspace_create_response_uses_original_snapshot() {
+        use axum::{body::to_bytes, http::StatusCode};
+
+        let detail = super::WorkspaceDetail {
+            summary: super::WorkspaceSummary {
+                workspace_id: uuid::Uuid::from_u128(1),
+                name: "Original name".to_owned(),
+                role: super::WorkspaceRole::Admin,
+                revision: 1,
+            },
+            description: None,
+            default_timezone: "UTC".to_owned(),
+            creator_id: uuid::Uuid::from_u128(2),
+            authorization_version: 1,
+            membership_revision: 1,
+            membership_authorization_version: 1,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            archived_at: None,
+        };
+        let response = super::workspace_creation_response(Some(&detail)).unwrap_or_else(|_| {
+            panic!("the original workspace snapshot must produce a creation response")
+        });
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["name"], "Original name");
+        assert_eq!(body["role"], "ADMIN");
+        assert_eq!(body["id"], detail.summary.workspace_id.to_string());
+    }
 
     /** Đối chiếu Set-Cookie từ response builder logout thật với OpenAPI để bắt lệch wire contract. */
     #[test]

@@ -18,6 +18,8 @@ mod invitation_management;
 mod invitation_receipts;
 mod member_creation;
 mod member_creation_receipts;
+mod manual_override;
+pub use manual_override::ManualOverrideScope;
 mod membership;
 mod membership_effects;
 mod observability;

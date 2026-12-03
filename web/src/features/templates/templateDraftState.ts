@@ -258,32 +258,64 @@ export function extractStreamDefaults(dto: LiveTemplateDto): Record<string, Stre
  * Param: defaults — bảng trạng thái `{ present, text }` theo `localId`.
  * Output: chuỗi chuẩn phản ánh nguyên trạng các kênh hiện có.
  */
+/**
+ * Tuần tự hóa một datastream kèm trạng thái `default` theo chuẩn canonical wire để so sánh thay đổi từng kênh.
+ * Input
+ * Param: stream — dữ liệu kênh trên form.
+ * Param: entry — trạng thái `{ present, text }` của giá trị mặc định scalar nếu có.
+ * Output: chuỗi chuẩn đại diện một dòng stream (giữ nguyên chuỗi `STRING`/`ENUM`).
+ */
+function serializeSingleStreamState(
+  stream: TemplateStreamDraft,
+  entry: StreamDefaultInputState | undefined,
+): string {
+  const isNumeric = stream.type === 'NUMBER';
+  const trimScalarDefault = stream.type === 'NUMBER' || stream.type === 'BOOLEAN';
+  return JSON.stringify({
+    key: stream.key.trim(),
+    type: stream.type,
+    channelKind: stream.channelKind,
+    direction: stream.direction,
+    unit: isNumeric ? stream.unit.trim() : stream.unit,
+    minText: isNumeric ? stream.minText.trim() : stream.minText,
+    maxText: isNumeric ? stream.maxText.trim() : stream.maxText,
+    enumValues: stream.enumValues,
+    defaultPresent: entry?.present ?? false,
+    defaultText: trimScalarDefault ? (entry?.text ?? '').trim() : (entry?.text ?? ''),
+  });
+}
+
+/**
+ * Tuần tự hóa trạng thái các kênh và giá trị `default` thô (kể cả cờ `present`) để phát hiện thay đổi phần `streams` khi lưu PATCH.
+ * Input
+ * Param: streams — mảng datastream trên form.
+ * Param: defaults — bảng trạng thái `{ present, text }` theo `localId`.
+ * Output: chuỗi chuẩn phản ánh nguyên trạng các kênh hiện có.
+ */
 export function serializeStreamsState(
   streams: readonly TemplateStreamDraft[],
   defaults: Readonly<Record<string, StreamDefaultInputState>>,
 ): string {
   return JSON.stringify(
     streams.map(
-      /** Gom toàn bộ thuộc tính cấu hình kênh đã chuẩn hóa khoảng trắng biên theo wire contract; giữ nguyên `STRING`/`ENUM`. */
-      (stream) => {
-        const entry = defaults[stream.localId];
-        const isNumeric = stream.type === 'NUMBER';
-        const trimScalarDefault = stream.type === 'NUMBER' || stream.type === 'BOOLEAN';
-        return {
-          key: stream.key.trim(),
-          type: stream.type,
-          channelKind: stream.channelKind,
-          direction: stream.direction,
-          unit: isNumeric ? stream.unit.trim() : stream.unit,
-          minText: isNumeric ? stream.minText.trim() : stream.minText,
-          maxText: isNumeric ? stream.maxText.trim() : stream.maxText,
-          enumValues: stream.enumValues,
-          defaultPresent: entry?.present ?? false,
-          defaultText: trimScalarDefault ? (entry?.text ?? '').trim() : (entry?.text ?? ''),
-        };
-      },
+      /** Gom từng kênh đã chuẩn hóa khoảng trắng biên theo wire contract; giữ nguyên `STRING`/`ENUM`. */
+      (stream) => serializeSingleStreamState(stream, defaults[stream.localId]),
     ),
   );
+}
+
+/**
+ * Tuần tự hóa một capability `SET_VALUE` theo chuẩn canonical để so sánh thay đổi từng dòng lệnh.
+ * Input
+ * Param: cmd — dữ liệu capability `SET_VALUE` trên form.
+ * Output: chuỗi chuẩn đại diện một dòng capability.
+ */
+function serializeSingleCommandState(cmd: TemplateCommandDraft): string {
+  return JSON.stringify({
+    type: cmd.type,
+    stream: cmd.stream.trim(),
+    safeValueText: cmd.safeValueText,
+  });
 }
 
 /**
@@ -296,11 +328,7 @@ export function serializeCommandsState(commands: readonly TemplateCommandDraft[]
   return JSON.stringify(
     commands.map(
       /** Giữ nguyên khóa kênh đích đã trim và giá trị `safeValueText` để so sánh thay đổi. */
-      (cmd) => ({
-        type: cmd.type,
-        stream: cmd.stream.trim(),
-        safeValueText: cmd.safeValueText,
-      }),
+      (cmd) => serializeSingleCommandState(cmd),
     ),
   );
 }
@@ -368,10 +396,270 @@ export function serializeDraftStateKey(
   });
 }
 
+interface MergeRowAdapter<T> {
+  getLocalId: (row: T) => string;
+  getKey: (row: T) => string;
+  isEqual: (a: T, b: T) => boolean;
+}
+
+/**
+ * Hòa giải mảng phần tử theo từng dòng/ý định ổn định giữa `prevRows` (revision cơ sở), `serverRows` (revision mới nhất)
+ * và `localRows` (chỉnh sửa cục bộ): dòng không bị người dùng chạm tới luôn lấy từ `serverRows`,
+ * dòng bị sửa/thêm cục bộ được giữ nguyên, và dòng bị xóa cục bộ không bị khôi phục lại từ `serverRows`.
+ * Input
+ * Param: prevRows — danh sách dòng ở revision cơ sở trước khi nhấn lưu.
+ * Param: serverRows — danh sách dòng mới nhất từ máy chủ sau 412.
+ * Param: localRows — danh sách dòng đang có trên form cục bộ.
+ * Param: adapter — bộ đọc `localId`, khóa nghiệp vụ và hàm so sánh bằng nhau giữa hai dòng.
+ * Output: danh sách dòng đã hòa giải theo thứ tự `serverRows` kèm các dòng thêm/sửa ngoài `serverRows`.
+ */
+function mergeKeyedDraftRows<T>(
+  prevRows: readonly T[],
+  serverRows: readonly T[],
+  localRows: readonly T[],
+  adapter: MergeRowAdapter<T>,
+): T[] {
+  const prevById = new Map<string, number>();
+  prevRows.forEach(
+    /** Lập chỉ mục dòng gốc theo `localId` để bám đúng dòng ngay cả khi người dùng đổi khóa kênh đích. */
+    (row, idx) => {
+      prevById.set(adapter.getLocalId(row), idx);
+    },
+  );
+
+  const matchedLocalByPrev = new Array<number | null>(prevRows.length).fill(null);
+  const localMatchedToPrev = new Array<boolean>(localRows.length).fill(false);
+
+  // Khớp ưu tiên theo `localId` ổn định; nếu không có `localId` trùng mới fallback theo khóa nghiệp vụ chưa dùng.
+  localRows.forEach(
+    /** Gắn từng dòng cục bộ với dòng gốc tương ứng nếu có cùng `localId`. */
+    (localRow, localIdx) => {
+      const prevIdx = prevById.get(adapter.getLocalId(localRow));
+      if (prevIdx !== undefined && matchedLocalByPrev[prevIdx] === null) {
+        matchedLocalByPrev[prevIdx] = localIdx;
+        localMatchedToPrev[localIdx] = true;
+      }
+    },
+  );
+
+  localRows.forEach(
+    /** Fallback khớp theo khóa nghiệp vụ cho trường hợp object không giữ `localId` gốc. */
+    (localRow, localIdx) => {
+      if (localMatchedToPrev[localIdx]) return;
+      const localKey = adapter.getKey(localRow);
+      const fallbackPrevIdx = prevRows.findIndex(
+        (prevRow, prevIdx) =>
+          matchedLocalByPrev[prevIdx] === null && adapter.getKey(prevRow) === localKey,
+      );
+      if (fallbackPrevIdx !== -1) {
+        matchedLocalByPrev[fallbackPrevIdx] = localIdx;
+        localMatchedToPrev[localIdx] = true;
+      }
+    },
+  );
+
+  const isModifiedPrev = prevRows.map(
+    /** Xác định dòng gốc nào thực sự bị người dùng sửa đổi so với baseline trước 412. */
+    (prevRow, prevIdx) => {
+      const localIdx = matchedLocalByPrev[prevIdx];
+      return localIdx !== null && !adapter.isEqual(localRows[localIdx], prevRow);
+    },
+  );
+
+  // Gom các dòng mới thêm cục bộ hoặc dòng sửa đổi khóa đích để ưu tiên khi server cũng thêm trùng khóa.
+  const localIntentByKey = new Map<string, number[]>();
+  const recordLocalIntent = (key: string, localIdx: number): void => {
+    if (!key) return;
+    const queue = localIntentByKey.get(key);
+    if (queue) queue.push(localIdx);
+    else localIntentByKey.set(key, [localIdx]);
+  };
+
+  prevRows.forEach(
+    /** Ghi nhận dòng bị đổi sang khóa mới để không tạo thêm bản sao khi hòa giải với server. */
+    (prevRow, prevIdx) => {
+      const localIdx = matchedLocalByPrev[prevIdx];
+      if (localIdx !== null && isModifiedPrev[prevIdx]) {
+        const nextKey = adapter.getKey(localRows[localIdx]);
+        if (nextKey !== adapter.getKey(prevRow)) {
+          recordLocalIntent(nextKey, localIdx);
+        }
+      }
+    },
+  );
+  localRows.forEach(
+    /** Ghi nhận mọi dòng mới thêm cục bộ theo khóa đích. */
+    (localRow, localIdx) => {
+      if (!localMatchedToPrev[localIdx]) {
+        recordLocalIntent(adapter.getKey(localRow), localIdx);
+      }
+    },
+  );
+
+  const visitedPrev = new Array<boolean>(prevRows.length).fill(false);
+  const emittedLocal = new Array<boolean>(localRows.length).fill(false);
+  const merged: T[] = [];
+
+  for (const serverRow of serverRows) {
+    const serverKey = adapter.getKey(serverRow);
+    const prevIdx = prevRows.findIndex(
+      (prevRow, idx) => !visitedPrev[idx] && adapter.getKey(prevRow) === serverKey,
+    );
+
+    if (prevIdx !== -1) {
+      visitedPrev[prevIdx] = true;
+      const localIdx = matchedLocalByPrev[prevIdx];
+      if (localIdx === null) {
+        // Người dùng đã chủ động xóa dòng này ở cục bộ nên không khôi phục lại từ `serverRows`.
+        continue;
+      }
+      if (isModifiedPrev[prevIdx]) {
+        if (!emittedLocal[localIdx]) {
+          merged.push(localRows[localIdx]);
+          emittedLocal[localIdx] = true;
+        }
+      } else {
+        // Dòng không bị người dùng chỉnh sửa: giữ nguyên định nghĩa/giá trị mới nhất từ máy chủ.
+        merged.push(serverRow);
+      }
+      continue;
+    }
+
+    const intentQueue = localIntentByKey.get(serverKey);
+    const conflictingLocalIdx = intentQueue?.find((idx) => !emittedLocal[idx]);
+    if (conflictingLocalIdx !== undefined) {
+      merged.push(localRows[conflictingLocalIdx]);
+      emittedLocal[conflictingLocalIdx] = true;
+    } else {
+      merged.push(serverRow);
+    }
+  }
+
+  // Bảo toàn theo thứ tự cục bộ các dòng đã sửa (khi server vừa xóa dòng đó) hoặc dòng mới thêm cục bộ.
+  localRows.forEach(
+    /** Đưa các chỉnh sửa/bổ sung cục bộ còn lại vào cuối danh sách mà không ghi đè dòng untouched từ server. */
+    (localRow, localIdx) => {
+      if (emittedLocal[localIdx]) return;
+      if (!localMatchedToPrev[localIdx]) {
+        merged.push(localRow);
+        emittedLocal[localIdx] = true;
+        return;
+      }
+      const prevIdx = matchedLocalByPrev.findIndex((idx) => idx === localIdx);
+      if (prevIdx !== -1 && isModifiedPrev[prevIdx]) {
+        merged.push(localRow);
+        emittedLocal[localIdx] = true;
+      }
+    },
+  );
+
+  return merged;
+}
+
+/**
+ * Hòa giải từng dòng `streams[]` cùng bảng `streamDefaults` theo khóa kênh/ý định ổn định.
+ * Input
+ * Param: prevStreams — danh sách stream ở revision cơ sở.
+ * Param: prevDefaults — bảng `default` ở revision cơ sở.
+ * Param: serverStreams — danh sách stream ở revision mới nhất trên máy chủ.
+ * Param: serverDefaults — bảng `default` ở revision mới nhất trên máy chủ.
+ * Param: localStreams — danh sách stream cục bộ.
+ * Param: localDefaults — bảng `default` cục bộ.
+ * Output: cặp `{ streams, streamDefaults }` đã hòa giải và không trùng `localId`.
+ */
+function mergeStreamsForRebase(
+  prevStreams: readonly TemplateStreamDraft[],
+  prevDefaults: Readonly<Record<string, StreamDefaultInputState>>,
+  serverStreams: readonly TemplateStreamDraft[],
+  serverDefaults: Readonly<Record<string, StreamDefaultInputState>>,
+  localStreams: readonly TemplateStreamDraft[],
+  localDefaults: Readonly<Record<string, StreamDefaultInputState>>,
+): {
+  streams: TemplateStreamDraft[];
+  streamDefaults: Record<string, StreamDefaultInputState>;
+} {
+  type StreamPair = { stream: TemplateStreamDraft; defaultEntry: StreamDefaultInputState };
+  /** Ghép mỗi stream với trạng thái `default` tương ứng để so sánh và giữ nguyên đồng bộ khi merge. */
+  const toPairs = (
+    streams: readonly TemplateStreamDraft[],
+    defaults: Readonly<Record<string, StreamDefaultInputState>>,
+  ): StreamPair[] => streams.map((stream) => ({
+    stream,
+    defaultEntry: defaults[stream.localId] ?? { present: false, text: '' },
+  }));
+
+  const mergedPairs = mergeKeyedDraftRows(
+    toPairs(prevStreams, prevDefaults),
+    toPairs(serverStreams, serverDefaults),
+    toPairs(localStreams, localDefaults),
+    {
+      getLocalId: (pair) => pair.stream.localId,
+      getKey: (pair) => pair.stream.key.trim(),
+      isEqual: (a, b) =>
+        serializeSingleStreamState(a.stream, a.defaultEntry)
+        === serializeSingleStreamState(b.stream, b.defaultEntry),
+    },
+  );
+
+  const usedIds = new Set<string>();
+  const nextStreams: TemplateStreamDraft[] = [];
+  const nextDefaults: Record<string, StreamDefaultInputState> = {};
+  mergedPairs.forEach(
+    /** Bảo đảm `localId` duy nhất cho React key và ánh xạ `streamDefaults` sau khi ghép từ hai nguồn. */
+    (pair, idx) => {
+      let localId = pair.stream.localId;
+      if (usedIds.has(localId)) {
+        localId = `live-stream-rebased-${idx}-${pair.stream.key.trim() || 'stream'}`;
+      }
+      usedIds.add(localId);
+      nextStreams.push(localId === pair.stream.localId ? pair.stream : { ...pair.stream, localId });
+      if (pair.defaultEntry.present) {
+        nextDefaults[localId] = pair.defaultEntry;
+      }
+    },
+  );
+
+  return { streams: nextStreams, streamDefaults: nextDefaults };
+}
+
+/**
+ * Hòa giải từng dòng `commands[]` theo khóa kênh đích/ý định ổn định để không mang giá trị `safeValue`
+ * cũ của một command không sửa áp sang kiểu stream mới đã thay đổi trên máy chủ.
+ * Input
+ * Param: prevCommands — danh sách capability ở revision cơ sở.
+ * Param: serverCommands — danh sách capability ở revision mới nhất trên máy chủ.
+ * Param: localCommands — danh sách capability cục bộ.
+ * Output: mảng `TemplateCommandDraft[]` đã hòa giải và không trùng `localId`.
+ */
+function mergeCommandsForRebase(
+  prevCommands: readonly TemplateCommandDraft[],
+  serverCommands: readonly TemplateCommandDraft[],
+  localCommands: readonly TemplateCommandDraft[],
+): TemplateCommandDraft[] {
+  const merged = mergeKeyedDraftRows(prevCommands, serverCommands, localCommands, {
+    getLocalId: (cmd) => cmd.localId,
+    getKey: (cmd) => cmd.stream.trim(),
+    isEqual: (a, b) => serializeSingleCommandState(a) === serializeSingleCommandState(b),
+  });
+
+  const usedIds = new Set<string>();
+  return merged.map(
+    /** Bảo đảm `localId` duy nhất cho React key khi gộp dòng giữ lại từ server và dòng cục bộ. */
+    (cmd, idx) => {
+      let localId = cmd.localId;
+      if (usedIds.has(localId)) {
+        localId = `live-cmd-rebased-${idx}-${cmd.stream.trim() || 'cmd'}`;
+      }
+      usedIds.add(localId);
+      return localId === cmd.localId ? cmd : { ...cmd, localId };
+    },
+  );
+}
+
 /**
  * Hòa giải thay đổi cục bộ của người dùng lên bản nháp `conflictRoot` mới nhất sau 412 VERSION_CONFLICT:
- * giữ từng phần (`name`, `model`, `streams` kèm `streamDefaults`, `commands`) thực sự bị người dùng sửa so với `prevRoot`
- * sau chuẩn hóa canonical, và cập nhật các phần không sửa theo `conflictRoot` để không ghi đè thay đổi hợp lệ của tab khác.
+ * giữ từng phần (`name`, `model`, và từng dòng trong `streams`/`streamDefaults`, `commands`) thực sự bị người dùng sửa
+ * so với `prevRoot` sau chuẩn hóa canonical, và giữ nguyên phần/dòng không sửa từ `conflictRoot` để không ghi đè thay đổi hợp lệ của tab khác.
  * Input
  * Param: prevRoot — bản ghi template tại revision cơ sở trước khi nhấn lưu.
  * Param: conflictRoot — bản ghi `DRAFT` mới nhất vừa tải lại từ máy chủ sau lỗi 412.
@@ -408,22 +696,29 @@ export function rebaseLocalDraftOntoServerRoot(
   const nameChanged =
     localForm.name.normalize('NFC').trim() !== prevRoot.name.normalize('NFC').trim();
   const modelChanged = localForm.model.trim() !== prevRoot.model.trim();
-  const streamsChanged =
-    serializeStreamsState(localForm.streams, localDefaults)
-    !== serializeStreamsState(prevForm.streams, prevDefaults);
-  const commandsChanged =
-    serializeCommandsState(localForm.commands)
-    !== serializeCommandsState(prevForm.commands);
+  const mergedStreams = mergeStreamsForRebase(
+    prevForm.streams,
+    prevDefaults,
+    serverForm.streams,
+    serverDefaults,
+    localForm.streams,
+    localDefaults,
+  );
+  const mergedCommands = mergeCommandsForRebase(
+    prevForm.commands,
+    serverForm.commands,
+    localForm.commands,
+  );
 
   return {
     form: {
       ...serverForm,
       name: nameChanged ? localForm.name : serverForm.name,
       model: modelChanged ? localForm.model : serverForm.model,
-      streams: streamsChanged ? localForm.streams : serverForm.streams,
-      commands: commandsChanged ? localForm.commands : serverForm.commands,
+      streams: mergedStreams.streams,
+      commands: mergedCommands,
     },
-    streamDefaults: streamsChanged ? { ...localDefaults } : serverDefaults,
+    streamDefaults: mergedStreams.streamDefaults,
     baselineKey,
   };
 }

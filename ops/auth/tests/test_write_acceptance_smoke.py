@@ -1584,7 +1584,12 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "auditEvents": [audit_row],
         }
         db_results = []
-        for projection in (empty_projection, empty_projection, empty_projection, final_projection):
+        patched_projection = {
+            **final_projection,
+            "devices": [{**device_row, "revision": 2, "updatedAt": "2026-12-01T00:00:02+00:00"}],
+        }
+        for projection in (empty_projection, empty_projection, empty_projection,
+                           final_projection, patched_projection):
             db_results.append(SimpleNamespace(
                 returncode=0,
                 stdout=json.dumps({
@@ -1690,6 +1695,8 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             def read(self, _limit):
                 return json.dumps(self.value).encode("utf-8")
 
+        patched_detail = None
+
         def detail_open(request, timeout):
             """Mô phỏng riêng transport helper; luồng provider thật chạy qua disposable lab."""
             self.assertEqual(timeout, 15)
@@ -1698,7 +1705,19 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             if (requested_id == str(device_id)
                     and request_headers["x-workspace-id"] == str(workspace_id)
                     and request_headers["authorization"] == "Bearer synthetic-token-one"):
-                return DetailResponse(200, detail_dto)
+                nonlocal patched_detail
+                if request.method == "PATCH":
+                    self.assertEqual(request_headers["if-match"], '"1"')
+                    self.assertEqual(json.loads(request.data),
+                                     {"room": "Synthetic metadata room", "tags": ["stock-cas"]})
+                    patched = {
+                        **detail_dto, **json.loads(request.data), "revision": 2,
+                        "updatedAt": "2026-12-01T00:00:02Z",
+                    }
+                    patched_detail = patched
+                    return DetailResponse(200, {key: value for key, value in patched.items()
+                                                if key in smoke.DEVICE_DETAIL_BASE_FIELDS})
+                return DetailResponse(200, patched_detail or detail_dto)
             return DetailResponse(404, {
                 "error": {
                     "code": "RESOURCE_NOT_FOUND",
@@ -1774,7 +1793,11 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
         self.assertEqual(receipt["detailDenials"]["foreignStatus"], 404)
         self.assertEqual(receipt["detailDenials"]["sameWorkspaceNonOwnerStatus"], 404)
         self.assertTrue(receipt["detailDenials"]["sameResourceNotFound"])
-        self.assertEqual(database.docker.call_count, 4)
+        self.assertEqual(receipt["metadataCas"], {
+            "status": 200, "cacheControl": "private, no-store",
+            "revisionIncremented": True, "pinnedReadback": True,
+        })
+        self.assertEqual(database.docker.call_count, 5)
         self.assertEqual(database.sql.call_count, 2)
         self.assertIn(
             "AND NOT account.must_change_password",
@@ -1786,7 +1809,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
         self.assertEqual(login.call_args_list[2].args[4], str(nonowner_id))
         self.assertEqual(race_count[0], 2)
         self.assertEqual(len(http_client.call_args_list), 4)
-        self.assertEqual(first_client.open.call_count, 3)
+        self.assertEqual(first_client.open.call_count, 5)
         nonowner_client.open.assert_called_once()
         self.assertIn("'USER',1", database.sql.call_args_list[1].args[0])
         self.assertNotRegex(database.sql.call_args_list[1].args[0], r"(?i)\b(devices|device_runtime|actuators)\b")

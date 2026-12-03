@@ -143,6 +143,7 @@ COLUMN_PRIVILEGES = {
                            'room', 'tags'),
         'INSERT': _columns('device_id', 'workspace_id', 'serial_number', 'template_version_id',
                            'owner_user_id', 'name', 'model', 'lifecycle_status', 'created_at', 'updated_at'),
+        'UPDATE': _columns('name', 'room', 'tags', 'revision', 'updated_at'),
     },
     'device_runtime': {
         'SELECT': _columns('workspace_id', 'device_id', 'presence_state', 'last_seen_at', 'maintenance'),

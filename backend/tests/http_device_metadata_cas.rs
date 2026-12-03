@@ -1156,5 +1156,65 @@ async fn device_metadata_cas_http_transaction_contract() {
         );
     }
     println!("DEVICE_METADATA_CAS_STAGE_NUL_AND_MAX_ITEMS_ZERO_DELTA");
+    for (body, status, error, field_path, field_code) in [
+        (
+            json!({"revision": after_no_op.revision}).to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "FIELD_IMMUTABLE",
+            "/revision",
+            "FIELD_IMMUTABLE",
+        ),
+        (
+            json!({"firmwareVersion": null}).to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "FIELD_IMMUTABLE",
+            "/firmwareVersion",
+            "FIELD_IMMUTABLE",
+        ),
+        (
+            r#"{"name":"First","name":"Second"}"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "VALIDATION_ERROR",
+            "/name",
+            "DUPLICATE_FIELD",
+        ),
+        (
+            r#"{"room":null,"room":"Room"}"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "VALIDATION_ERROR",
+            "/room",
+            "DUPLICATE_FIELD",
+        ),
+        (
+            r#"{"tags":[],"tags":["tag"]}"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "VALIDATION_ERROR",
+            "/tags",
+            "DUPLICATE_FIELD",
+        ),
+    ] {
+        let rejected = call(
+            &router,
+            token.expose(),
+            input.workspace_id,
+            "PATCH",
+            &path,
+            Some(&current),
+            Some(body),
+        )
+        .await;
+        assert_eq!(rejected.status, status, "{field_path}");
+        assert!(rejected.private_no_store);
+        assert_eq!(rejected.body["error"]["code"], error);
+        assert_eq!(
+            rejected.body["error"]["details"]["fieldErrors"],
+            json!([{"path": field_path, "code": field_code}]),
+        );
+        assert_eq!(
+            atomic_snapshot(&observer, input.workspace_id, input.device_id).await,
+            before_rejection,
+        );
+    }
+    println!("DEVICE_METADATA_CAS_STAGE_IMMUTABLE_AND_DUPLICATE_FIELDS_ZERO_DELTA");
     println!("DEVICE_METADATA_CAS_STAGE_COMPLETE");
 }

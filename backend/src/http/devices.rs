@@ -442,11 +442,36 @@ fn if_match_revision(headers: &HeaderMap) -> Result<i64, HttpError> {
         .ok_or_else(|| HttpError::code(400, "INVALID_IF_MATCH"))
 }
 
-/// JSON object strict với raw fields để bắt duplicate key và giữ rõ omitted/null.
-struct MetadataFields(BTreeMap<String, Box<RawValue>>);
+// Đồng bộ với DevicePatch.x-immutable-fields; chỉ dùng tên cố định để dựng lỗi.
+const IMMUTABLE_METADATA_FIELDS: &[&str] = &[
+    "id",
+    "workspaceId",
+    "ownerId",
+    "serial",
+    "model",
+    "templateVersionId",
+    "revision",
+    "lifecycle",
+    "connectivity",
+    "lastSeen",
+    "firmwareVersion",
+    "firmwareDigest",
+    "hardwareRevision",
+    "credentialStatus",
+    "maintenance",
+    "capabilities",
+    "createdAt",
+    "updatedAt",
+];
+
+/// JSON object giữ raw fields để phân biệt omitted/null và path an toàn của key lặp đầu tiên.
+struct MetadataFields {
+    fields: BTreeMap<String, Box<RawValue>>,
+    duplicate_path: Option<&'static str>,
+}
 
 impl<'de> Deserialize<'de> for MetadataFields {
-    /// Yêu cầu object JSON; visitor không overwrite duplicate key như parser thông thường.
+    /// Yêu cầu object JSON; visitor ghi nhận key lặp để từ chối trước khi dùng fields.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(MetadataFieldsVisitor)
     }
@@ -462,15 +487,25 @@ impl<'de> Visitor<'de> for MetadataFieldsVisitor {
         formatter.write_str("a JSON object with unique keys")
     }
 
-    /// Lưu raw value để room null khác omitted và duplicate key không bị mất.
+    /// Ghi nhận key lặp đầu tiên; chỉ phản hồi path thuộc ba trường metadata được phép sửa.
     fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<MetadataFields, M::Error> {
         let mut fields = BTreeMap::new();
-        while let Some((key, value)) = access.next_entry()? {
-            if fields.insert(key, value).is_some() {
-                return Err(serde::de::Error::custom("duplicate field"));
+        let mut duplicate_path = None;
+        while let Some((key, value)) = access.next_entry::<String, Box<RawValue>>()? {
+            let path = match key.as_str() {
+                "name" => "/name",
+                "room" => "/room",
+                "tags" => "/tags",
+                _ => "",
+            };
+            if fields.insert(key, value).is_some() && duplicate_path.is_none() {
+                duplicate_path = Some(path);
             }
         }
-        Ok(MetadataFields(fields))
+        Ok(MetadataFields {
+            fields,
+            duplicate_path,
+        })
     }
 }
 
@@ -500,20 +535,22 @@ async fn read_metadata_patch(request: Request) -> Result<DeviceMetadataPatch, Ht
         .map_err(|_| HttpError::validation(413, "", "BODY_TOO_LARGE"))?;
     let raw = serde_json::from_slice::<Box<RawValue>>(&bytes)
         .map_err(|_| HttpError::validation(400, "", "MALFORMED_JSON"))?;
-    let fields = serde_json::from_str::<MetadataFields>(raw.get()).map_err(|error| {
-        if error.to_string().starts_with("duplicate field") {
-            HttpError::validation(400, "", "DUPLICATE_FIELD")
-        } else {
-            HttpError::validation(422, "", "TYPE")
-        }
-    })?;
-    for key in fields.0.keys() {
-        if !["name", "room", "tags", "ownerId", "workspaceId"].contains(&key.as_str()) {
+    let MetadataFields {
+        fields,
+        duplicate_path,
+    } = serde_json::from_str(raw.get()).map_err(|_| HttpError::validation(422, "", "TYPE"))?;
+    if let Some(path) = duplicate_path {
+        return Err(HttpError::validation(400, path, "DUPLICATE_FIELD"));
+    }
+    for key in fields.keys() {
+        if !["name", "room", "tags"].contains(&key.as_str())
+            && !IMMUTABLE_METADATA_FIELDS.contains(&key.as_str())
+        {
             return Err(field_error(422, "VALIDATION_ERROR", "", "UNKNOWN_FIELD"));
         }
     }
-    for key in ["ownerId", "workspaceId"] {
-        if fields.0.contains_key(key) {
+    for &key in IMMUTABLE_METADATA_FIELDS {
+        if fields.contains_key(key) {
             return Err(field_error(
                 422,
                 "FIELD_IMMUTABLE",
@@ -523,7 +560,6 @@ async fn read_metadata_patch(request: Request) -> Result<DeviceMetadataPatch, Ht
         }
     }
     let name = fields
-        .0
         .get("name")
         .map(|value| {
             serde_json::from_str::<String>(value.get())
@@ -531,7 +567,6 @@ async fn read_metadata_patch(request: Request) -> Result<DeviceMetadataPatch, Ht
         })
         .transpose()?;
     let room = fields
-        .0
         .get("room")
         .map(|value| {
             serde_json::from_str::<Option<String>>(value.get())
@@ -539,7 +574,6 @@ async fn read_metadata_patch(request: Request) -> Result<DeviceMetadataPatch, Ht
         })
         .transpose()?;
     let tags = fields
-        .0
         .get("tags")
         .map(|value| parse_metadata_tags(value.get()))
         .transpose()?;

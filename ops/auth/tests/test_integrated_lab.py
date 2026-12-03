@@ -110,8 +110,8 @@ class IntegratedAclTests(unittest.TestCase):
             for statement in statements
         ))
 
-    def test_overlay_does_not_grant_devices_update_secrets_or_extra_routines(self):
-        """Overlay không cấp devices UPDATE, secret columns hoặc routine ngoài scope."""
+    def test_overlay_limits_device_update_to_metadata_cas_columns(self):
+        """Overlay chỉ cấp cột CAS đã duyệt; giữ nguyên giới hạn secret và routine."""
         statement = integrated.integrated_grants_sql()
         self.assertIn('GRANT SELECT (workspace_id, device_id, credential_generation, credential_state) '
                       'ON TABLE public.device_credentials TO iot_repository_probe;', statement)
@@ -120,6 +120,12 @@ class IntegratedAclTests(unittest.TestCase):
                       'ON TABLE public.provisioning_operations TO iot_repository_probe;', statement)
         self.assertIn('GRANT DELETE ON TABLE public.template_draft_streams TO iot_repository_probe;', statement)
         self.assertNotIn('UPDATE ON TABLE public.devices', statement)
+        self.assertEqual(
+            [line for line in statement.splitlines() if 'ON TABLE public.devices ' in line
+             and line.startswith('GRANT UPDATE')],
+            ['GRANT UPDATE (name, room, tags, revision, updated_at) '
+             'ON TABLE public.devices TO iot_repository_probe;'],
+        )
         self.assertNotIn('secret_ciphertext', statement)
         self.assertNotIn('encryption_key_reference', statement)
         self.assertNotIn('verifier_digest', statement)

@@ -11,7 +11,14 @@ import {
   type CommandDto,
 } from '../commands/commandContract.ts';
 import { getCommandApi, submitDeviceCommandApi } from '../commands/commandApi.ts';
-import { connectWorkspaceRealtime } from '../workspace/realtimeClient.ts';
+import {
+  createCoalescedPostAckSync,
+  createWorkspaceRealtimeController,
+  type CoalescedPostAckSyncRunner,
+  type RealtimeResourceRef,
+  type WorkspaceRealtimeController,
+  type WorkspaceRealtimeStatus,
+} from '../workspace/realtimeClient.ts';
 import { isContractUuid, WorkspaceApiError } from '../workspace/workspaceApi.ts';
 import {
   DASHBOARD_GRID_COLUMNS,
@@ -165,11 +172,28 @@ export function DashboardWorkbench({
   const [newGaugeMax, setNewGaugeMax] = useState<string>('100');
 
   const [timeZone, setTimeZone] = useState<string>('Asia/Bangkok');
-  const [wsStatus, setWsStatus] = useState<'connecting' | 'authenticated' | 'disconnected'>('disconnected');
+  const [wsStatus, setWsStatus] = useState<WorkspaceRealtimeStatus>('disconnected');
+  const [realtimeSyncReady, setRealtimeSyncReady] = useState<boolean>(false);
+  const [realtimeNotice, setRealtimeNotice] = useState<string | null>(null);
+  const [telemetryRefreshNonce, setTelemetryRefreshNonce] = useState<number>(0);
+  const [trackedCommandIds, setTrackedCommandIds] = useState<string[]>([]);
   const [submittingCommand, setSubmittingCommand] = useState<boolean>(false);
   const [actionStatus, setActionStatus] = useState<string | null>(null);
 
   const contextGenRef = useRef<number>(0);
+  const realtimeControllerRef = useRef<WorkspaceRealtimeController | null>(null);
+  const coalescedSyncRef = useRef<CoalescedPostAckSyncRunner | null>(null);
+  const savedDashboardRef = useRef<DashboardDto | null>(null);
+  savedDashboardRef.current = savedDashboard;
+  const draftDirtyRef = useRef<boolean>(false);
+  draftDirtyRef.current = draftDirty;
+  const devicesRuntimeRef = useRef<Record<string, BoundDeviceRuntimeState>>({});
+  devicesRuntimeRef.current = devicesRuntime;
+  const trackedCommandIdsRef = useRef<string[]>([]);
+  trackedCommandIdsRef.current = trackedCommandIds;
+  const presenceRevisionRef = useRef<Record<string, number>>({});
+  const deviceRevisionRef = useRef<Record<string, number>>({});
+  const commandRevisionRef = useRef<Record<string, number>>({});
 
   // Reset hoàn toàn toàn bộ state dashboard + thiết bị khi đổi workspace để chặn rò rỉ chéo workspace.
   useEffect(() => {
@@ -188,6 +212,13 @@ export function DashboardWorkbench({
     setConflictActive(false);
     setConfirmDeleteOpen(false);
     setDevicesRuntime({});
+    setTrackedCommandIds([]);
+    setWsStatus('disconnected');
+    setRealtimeSyncReady(false);
+    setRealtimeNotice(null);
+    presenceRevisionRef.current = {};
+    deviceRevisionRef.current = {};
+    commandRevisionRef.current = {};
     setCatalogNotice(null);
     setActionStatus(null);
   }, [workspaceId]);
@@ -309,6 +340,12 @@ export function DashboardWorkbench({
           latestCommandsByStream: prev[deviceId]?.latestCommandsByStream ?? new Map(),
         },
       }));
+      if (detail.revision) {
+        deviceRevisionRef.current[deviceId] = Math.max(
+          deviceRevisionRef.current[deviceId] ?? 0,
+          detail.revision,
+        );
+      }
       setNewWidgetDeviceId((prev) => prev || detail.id);
     } catch (error) {
       if (contextGenRef.current !== expectedGen) return;
@@ -391,41 +428,302 @@ export function DashboardWorkbench({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, workspaceId]);
 
-  // Đăng ký WebSocket cho dashboard đang mở và các thiết bị liên kết.
+  /**
+   * Làm mới riêng các giá trị telemetry RAW mới nhất của một thiết bị gắn widget khi nhận `telemetry.stored`.
+   * Input
+   * Param: deviceId — UUID thiết bị vừa phát sinh bản ghi telemetry.
+   * Param: expectedGen — thế hệ context hiện tại để hủy kết quả cũ nếu vừa chuyển workspace.
+   * Side effects: cập nhật `latestValues`/`latestTimestamps` cho thiết bị và kích hoạt refresh widget CHART.
+   */
+  async function refreshBoundDeviceTelemetry(deviceId: string, expectedGen: number): Promise<void> {
+    const detail = devicesRuntimeRef.current[deviceId]?.device;
+    if (!detail) return;
+    const latestValues = new Map<string, TelemetryScalarValue | null>();
+    const latestTimestamps = new Map<string, { utc: string; timeBasis: 'DEVICE' | 'SERVER' }>();
+    const { from, to } = computePresetUtcRange('24h');
+    await Promise.all(
+      detail.templateSnapshot.streams.slice(0, 6).map(async (stream) => {
+        try {
+          const history = await getTelemetryHistoryApi(
+            { workspaceId, session },
+            detail.id,
+            { from, to, stream: stream.key, resolution: 'RAW', limit: 20 },
+            undefined,
+            stream.type,
+          );
+          if (history.resolution === 'RAW' && history.items.length > 0) {
+            const latestPoint = history.items[history.items.length - 1];
+            latestValues.set(stream.key, latestPoint.value);
+            latestTimestamps.set(stream.key, {
+              utc: latestPoint.effectiveAt,
+              timeBasis: latestPoint.timeBasis,
+            });
+          }
+        } catch {
+          // Bỏ qua nếu endpoint telemetry lịch sử lỗi tạm thời.
+        }
+      }),
+    );
+    if (contextGenRef.current !== expectedGen) return;
+    setDevicesRuntime((prev) => {
+      const current = prev[deviceId];
+      if (!current?.device) return prev;
+      return {
+        ...prev,
+        [deviceId]: {
+          ...current,
+          latestValues,
+          latestTimestamps,
+        },
+      };
+    });
+    setTelemetryRefreshNonce((prev) => prev + 1);
+  }
+
+  /**
+   * Đồng bộ lại toàn bộ GET hậu `subscribe.ack` cho dashboard đang mở, các thiết bị gắn widget và các lệnh theo dõi.
+   * Input
+   * Param: dashboardId — UUID dashboard đang đăng ký WS.
+   * Param: expectedGen — `contextGeneration` chống rò dữ liệu khi chuyển workspace.
+   * Side effects: refetch detail, từng thiết bị bound, command tracking và kích hoạt làm mới CHART.
+   */
+  async function runDashboardPostAckSync(dashboardId: string, expectedGen: number): Promise<void> {
+    const latestDashboard = await getDashboardApi({ workspaceId, session }, dashboardId);
+    if (contextGenRef.current !== expectedGen) return;
+    setSavedDashboard(latestDashboard);
+    setItems((prev) =>
+      prev.map((item) =>
+        item.id === latestDashboard.id
+          ? {
+              ...item,
+              name: latestDashboard.name,
+              revision: latestDashboard.revision,
+              updatedAt: latestDashboard.updatedAt,
+            }
+          : item,
+      ),
+    );
+    if (!draftDirtyRef.current) {
+      setDraftName(latestDashboard.name);
+      setDraftWidgets(latestDashboard.widgets);
+      setConflictActive(false);
+    }
+
+    const uniqueDeviceIds = Array.from(new Set(latestDashboard.widgets.map((w) => w.binding.deviceId)));
+    await Promise.all(uniqueDeviceIds.map((devId) => loadBoundDevice(devId, expectedGen)));
+    if (contextGenRef.current !== expectedGen) return;
+
+    await Promise.all(
+      trackedCommandIdsRef.current.map(async (cmdId) => {
+        try {
+          const cmdDto = await getCommandApi({ workspaceId, session }, cmdId);
+          if (contextGenRef.current !== expectedGen) return;
+          commandRevisionRef.current[cmdDto.id] = Math.max(
+            commandRevisionRef.current[cmdDto.id] ?? 0,
+            cmdDto.revision,
+          );
+          setDevicesRuntime((prev) => {
+            const current = prev[cmdDto.deviceId];
+            if (!current) return prev;
+            const nextCmdMap = new Map(current.latestCommandsByStream);
+            nextCmdMap.set(
+              cmdDto.actuatorKey,
+              mergeCommandRevision(nextCmdMap.get(cmdDto.actuatorKey) ?? null, cmdDto),
+            );
+            return {
+              ...prev,
+              [cmdDto.deviceId]: {
+                ...current,
+                latestCommandsByStream: nextCmdMap,
+              },
+            };
+          });
+        } catch {
+          // Không chặn vòng đồng bộ chung nếu một lệnh đã hết quyền hoặc không tồn tại.
+        }
+      }),
+    );
+
+    if (contextGenRef.current === expectedGen) {
+      setTelemetryRefreshNonce((prev) => prev + 1);
+    }
+  }
+
+  const activeDashboardId = savedDashboard?.id ?? null;
+  const boundDeviceSignature = useMemo(() => {
+    /** Tạo chữ ký ổn định từ tập UUID thiết bị gắn widget để cập nhật diff WS khi layout thay đổi. */
+    if (!savedDashboard) return '';
+    return Array.from(new Set(savedDashboard.widgets.map((w) => w.binding.deviceId.toLowerCase())))
+      .sort()
+      .join(',');
+  }, [savedDashboard]);
+
+  const realtimeResources = useMemo((): RealtimeResourceRef[] => {
+    /** Gom tài nguyên WS gồm `DASHBOARD`, các `DEVICE` gắn widget và các `COMMAND` đang theo dõi. */
+    if (!activeDashboardId) return [];
+    const deviceIds = boundDeviceSignature ? boundDeviceSignature.split(',') : [];
+    return [
+      { resourceType: 'DASHBOARD', resourceId: activeDashboardId },
+      ...deviceIds.map((id) => ({ resourceType: 'DEVICE' as const, resourceId: id })),
+      ...trackedCommandIds.map((id) => ({ resourceType: 'COMMAND' as const, resourceId: id })),
+    ];
+  }, [activeDashboardId, boundDeviceSignature, trackedCommandIds]);
+
+  // Cập nhật diff subscribe/unsubscribe trên socket hiện tại khi widget thêm thiết bị mới hoặc có lệnh mới.
   useEffect(() => {
-    if (!savedDashboard) {
+    realtimeControllerRef.current?.setResources(realtimeResources);
+  }, [realtimeResources]);
+
+  // Đăng ký WebSocket `subscribe` / `subscribe.ack` cho dashboard đang mở; không ngắt socket chỉ vì revision đổi.
+  useEffect(() => {
+    if (!activeDashboardId) {
       setWsStatus('disconnected');
+      setRealtimeSyncReady(false);
+      realtimeControllerRef.current = null;
+      coalescedSyncRef.current?.dispose();
+      coalescedSyncRef.current = null;
       return;
     }
-    const expectedGen = contextGenRef.current;
-    const deviceIds = Array.from(new Set(savedDashboard.widgets.map((w) => w.binding.deviceId)));
-    const resources = [
-      { resourceType: 'dashboard' as const, resourceId: savedDashboard.id },
-      ...deviceIds.map((id) => ({ resourceType: 'device' as const, resourceId: id })),
-    ];
 
-    const disconnect = connectWorkspaceRealtime({
+    const expectedGen = contextGenRef.current;
+    setRealtimeSyncReady(false);
+    setRealtimeNotice(null);
+
+    const syncRunner = createCoalescedPostAckSync(
+      async () => {
+        if (contextGenRef.current !== expectedGen) return;
+        try {
+          await runDashboardPostAckSync(activeDashboardId, expectedGen);
+        } catch (error) {
+          if (
+            contextGenRef.current === expectedGen
+            && error instanceof WorkspaceApiError
+            && [401, 409].includes(error.status)
+            && SESSION_INVALID_CODES.has(error.code)
+          ) {
+            onSessionExpired?.();
+          }
+        }
+      },
+      (phase) => {
+        if (contextGenRef.current !== expectedGen) return;
+        setRealtimeSyncReady(phase === 'ready');
+      },
+    );
+    coalescedSyncRef.current = syncRunner;
+
+    const controller = createWorkspaceRealtimeController({
       workspaceId,
       session,
-      resources,
+      resources: realtimeResources,
       onStatusChange: (status) => {
-        if (contextGenRef.current === expectedGen) {
-          setWsStatus(status);
+        if (contextGenRef.current !== expectedGen) return;
+        setWsStatus(status);
+        if (status !== 'authenticated') {
+          setRealtimeSyncReady(false);
         }
+      },
+      onSubscribed: ({ resources, isInitialForSocket }) => {
+        if (contextGenRef.current !== expectedGen) return;
+        setRealtimeNotice(null);
+        if (isInitialForSocket) {
+          syncRunner.requestSync();
+          return;
+        }
+        // Khi mới subscribe thêm `COMMAND` hoặc `DEVICE` hậu ACK, refetch ngay đúng tài nguyên mới.
+        for (const ref of resources) {
+          if (ref.resourceType === 'DEVICE') {
+            void loadBoundDevice(ref.resourceId, expectedGen);
+          } else if (ref.resourceType === 'COMMAND') {
+            void getCommandApi({ workspaceId, session }, ref.resourceId)
+              .then((cmdDto) => {
+                if (contextGenRef.current !== expectedGen) return;
+                commandRevisionRef.current[cmdDto.id] = Math.max(
+                  commandRevisionRef.current[cmdDto.id] ?? 0,
+                  cmdDto.revision,
+                );
+                setDevicesRuntime((prev) => {
+                  const current = prev[cmdDto.deviceId];
+                  if (!current) return prev;
+                  const nextCmdMap = new Map(current.latestCommandsByStream);
+                  nextCmdMap.set(
+                    cmdDto.actuatorKey,
+                    mergeCommandRevision(nextCmdMap.get(cmdDto.actuatorKey) ?? null, cmdDto),
+                  );
+                  return {
+                    ...prev,
+                    [cmdDto.deviceId]: {
+                      ...current,
+                      latestCommandsByStream: nextCmdMap,
+                    },
+                  };
+                });
+              })
+              .catch(() => {
+                // Bỏ qua lỗi refetch tạm thời của từng command.
+              });
+          }
+        }
+      },
+      onSubscriptionError: (frame) => {
+        if (contextGenRef.current !== expectedGen) return;
+        setRealtimeSyncReady(false);
+        setRealtimeNotice(
+          `Đăng ký WebSocket dashboard bị từ chối (${frame.code}${frame.requestId ? `, req ${frame.requestId}` : ''}).`,
+        );
+      },
+      onPolicyClose: ({ code, reason }) => {
+        if (contextGenRef.current !== expectedGen) return;
+        syncRunner.dispose();
+        setRealtimeSyncReady(false);
+        // Mã 1008: xóa cache cục bộ trong RAM và đối soát lại quyền truy cập dashboard qua HTTP.
+        setSavedDashboard(null);
+        setDevicesRuntime({});
+        setTrackedCommandIds([]);
+        setRealtimeNotice(`Kết nối WS đóng theo chính sách/xác thực (${String(code)}: ${reason}).`);
+        void loadDashboardDetail(activeDashboardId, false);
       },
       onEvent: (event) => {
         if (contextGenRef.current !== expectedGen) return;
-        if (event.kind === 'dashboard' && event.event.resourceId === savedDashboard.id) {
-          if (event.event.revision > savedDashboard.revision) {
-            void loadDashboardDetail(savedDashboard.id, draftDirty);
-            if (draftDirty) {
+        syncRunner.notifyInvalidation();
+
+        if (event.kind === 'dashboard' && event.event.resourceId === activeDashboardId) {
+          const activeRev = savedDashboardRef.current?.revision ?? 0;
+          if (event.event.revision < activeRev) {
+            return;
+          }
+          if (event.event.data.changeKind === 'DELETED') {
+            // Khi server báo DELETED kèm revision dương, gỡ ngay dashboard đang mở và danh sách owner.
+            syncRunner.dispose();
+            setRealtimeSyncReady(false);
+            setSavedDashboard(null);
+            setDraftDirty(false);
+            setDraftWidgets([]);
+            setConflictActive(false);
+            setSelectedId(null);
+            setItems((prev) => prev.filter((item) => item.id !== activeDashboardId));
+            setActionStatus(
+              `Dashboard ${activeDashboardId} đã bị xóa (config.updated DELETED rev ${event.event.revision}).`,
+            );
+            return;
+          }
+          if (event.event.revision > activeRev) {
+            const preserveDraft = draftDirtyRef.current;
+            void loadDashboardDetail(activeDashboardId, preserveDraft);
+            if (preserveDraft) {
               setConflictActive(true);
             }
           }
           return;
         }
+
         if (event.kind === 'presence') {
           const presence = event.event;
+          const prevRev = presenceRevisionRef.current[presence.resourceId] ?? 0;
+          if (presence.revision <= prevRev) {
+            return;
+          }
+          presenceRevisionRef.current[presence.resourceId] = presence.revision;
           setDevicesRuntime((prev) => {
             const current = prev[presence.resourceId];
             if (!current?.device) return prev;
@@ -463,8 +761,34 @@ export function DashboardWorkbench({
             });
           return;
         }
+
+        if (event.kind === 'device_updated') {
+          const prevDevRev = deviceRevisionRef.current[event.event.resourceId] ?? 0;
+          if (event.event.revision <= prevDevRev) {
+            return;
+          }
+          deviceRevisionRef.current[event.event.resourceId] = event.event.revision;
+          if (devicesRuntimeRef.current[event.event.resourceId]) {
+            void loadBoundDevice(event.event.resourceId, expectedGen);
+          }
+          return;
+        }
+
+        if (event.kind === 'telemetry') {
+          // `telemetry.stored` mang `revision: null` (khử trùng theo `eventId`); luôn refetch telemetry thiết bị tương ứng.
+          if (devicesRuntimeRef.current[event.event.resourceId]) {
+            void refreshBoundDeviceTelemetry(event.event.resourceId, expectedGen);
+          }
+          return;
+        }
+
         if (event.kind === 'command') {
           const cmdEvent = event.event;
+          const prevCmdRev = commandRevisionRef.current[cmdEvent.resourceId] ?? 0;
+          if (cmdEvent.revision <= prevCmdRev) {
+            return;
+          }
+          commandRevisionRef.current[cmdEvent.resourceId] = cmdEvent.revision;
           void getCommandApi({ workspaceId, session }, cmdEvent.resourceId)
             .then((cmdDto) => {
               if (contextGenRef.current !== expectedGen) return;
@@ -491,10 +815,18 @@ export function DashboardWorkbench({
         }
       },
     });
+    realtimeControllerRef.current = controller;
 
-    return () => disconnect();
+    return () => {
+      syncRunner.dispose();
+      coalescedSyncRef.current = null;
+      controller.close();
+      if (realtimeControllerRef.current === controller) {
+        realtimeControllerRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceId, session, savedDashboard?.id, savedDashboard?.revision, draftDirty]);
+  }, [workspaceId, session, activeDashboardId, onSessionExpired]);
 
   const loadedDeviceSources = useMemo(() => {
     /** Tạo map capability thiết bị đã tải để kiểm tra trước cấu hình widget trong builder. */
@@ -911,6 +1243,11 @@ export function DashboardWorkbench({
       );
       if (contextGenRef.current !== expectedGen) return;
 
+      commandRevisionRef.current[cmdDto.id] = Math.max(
+        commandRevisionRef.current[cmdDto.id] ?? 0,
+        cmdDto.revision,
+      );
+      setTrackedCommandIds((prev) => (prev.includes(cmdDto.id) ? prev : [...prev, cmdDto.id]));
       setDevicesRuntime((prev) => {
         const current = prev[deviceId];
         if (!current) return prev;
@@ -961,14 +1298,25 @@ export function DashboardWorkbench({
           </div>
           <div className="dev-badge-row">
             <span className={`dev-badge ${
-              wsStatus === 'authenticated'
+              realtimeSyncReady
                 ? 'dev-badge-ok'
-                : wsStatus === 'connecting'
+                : wsStatus === 'connecting' || wsStatus === 'subscribing' || wsStatus === 'reconnecting' || wsStatus === 'authenticated'
                   ? 'dev-badge-warn'
                   : 'dev-badge-neutral'
             }`}>
-              WS: {wsStatus}
+              WS: {realtimeSyncReady ? 'ready' : wsStatus}
             </span>
+            {activeDashboardId && wsStatus === 'disconnected' && (
+              <button
+                type="button"
+                className="dev-btn"
+                onClick={() => {
+                  realtimeControllerRef.current?.reconnectNow();
+                }}
+              >
+                Kết nối lại WS
+              </button>
+            )}
             <label className="op-field">
               <span>Múi giờ</span>
               <select value={timeZone} onChange={(e) => setTimeZone(e.target.value)}>
@@ -979,6 +1327,12 @@ export function DashboardWorkbench({
             </label>
           </div>
         </div>
+
+        {realtimeNotice && (
+          <div className="dev-notice dev-notice-warning" role="status">
+            {realtimeNotice}
+          </div>
+        )}
 
         <div className="op-filter-grid">
           <label className="op-field">
@@ -1460,6 +1814,8 @@ export function DashboardWorkbench({
                         timeZone={timeZone}
                         isMobileLayout={previewMode === 'mobile'}
                         submittingCommand={submittingCommand}
+                        realtimeSyncReady={realtimeSyncReady}
+                        telemetryRefreshNonce={telemetryRefreshNonce}
                         onExecuteWidgetCommand={handleExecuteWidgetCommand}
                       />
                     ))}

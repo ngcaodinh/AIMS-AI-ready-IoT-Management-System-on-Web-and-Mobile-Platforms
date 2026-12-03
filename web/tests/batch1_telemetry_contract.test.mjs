@@ -29,14 +29,23 @@ const CTX = {
   },
 };
 
-/** Nạp trực tiếp fixture telemetry v0.1.2 từ commit contract đã pin trong git, không sao chép schema. */
+const PINNED_CONTRACT_COMMIT = '9e298ae46ed136fa93ed57bdd02098f31c7524c1';
+
+/** Nạp trực tiếp fixture telemetry v0.1.2 từ tag donor hoặc commit contract đã pin trong git. */
 function loadPinnedTelemetryFixture() {
-  const raw = execFileSync(
-    'git',
-    ['show', 'refs/donor/batch1-contract-v0.1.2:contracts/fixtures/api/telemetry.v1.json'],
-    { encoding: 'utf8' },
-  );
-  return JSON.parse(raw);
+  for (const rev of ['refs/donor/batch1-contract-v0.1.2', PINNED_CONTRACT_COMMIT]) {
+    try {
+      const raw = execFileSync(
+        'git',
+        ['show', `${rev}:contracts/fixtures/api/telemetry.v1.json`],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      return JSON.parse(raw);
+    } catch {
+      // Thử tiếp commit SHA pin khi worktree chưa có local ref donor.
+    }
+  }
+  throw new Error('CANNOT_LOAD_PINNED_TELEMETRY_FIXTURE');
 }
 
 test('contract 0.1.2 telemetry examples: TelemetryHistory, RawPoint, Query and CsvCoverageHeaders match pin verbatim',

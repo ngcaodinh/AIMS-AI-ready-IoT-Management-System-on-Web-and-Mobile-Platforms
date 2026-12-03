@@ -24,6 +24,7 @@ interface TelemetryHistoryPanelProps {
   session: SessionMetadata;
   device: DeviceDetailDto;
   timeZone: string;
+  externalRefreshNonce?: number;
   onTimeZoneChange: (nextTimeZone: string) => void;
   onSessionExpired?: () => void;
 }
@@ -88,6 +89,7 @@ export function TelemetryHistoryPanel({
   session,
   device,
   timeZone,
+  externalRefreshNonce = 0,
   onTimeZoneChange,
   onSessionExpired,
 }: TelemetryHistoryPanelProps) {
@@ -227,6 +229,7 @@ export function TelemetryHistoryPanel({
     effectiveResolution,
     aggregate,
     reloadNonce,
+    externalRefreshNonce,
     onSessionExpired,
   ]);
 

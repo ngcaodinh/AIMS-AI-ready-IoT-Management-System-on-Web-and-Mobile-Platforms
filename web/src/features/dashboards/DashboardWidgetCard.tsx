@@ -42,6 +42,8 @@ interface DashboardWidgetCardProps {
   timeZone: string;
   isMobileLayout: boolean;
   submittingCommand: boolean;
+  realtimeSyncReady?: boolean;
+  telemetryRefreshNonce?: number;
   onExecuteWidgetCommand: (
     deviceId: string,
     stream: StreamOutputDto,
@@ -147,6 +149,8 @@ export function DashboardWidgetCard({
   timeZone,
   isMobileLayout,
   submittingCommand,
+  realtimeSyncReady = true,
+  telemetryRefreshNonce = 0,
   onExecuteWidgetCommand,
 }: DashboardWidgetCardProps) {
   const [chartHistory, setChartHistory] = useState<TelemetryHistoryDto | null>(null);
@@ -235,7 +239,7 @@ export function DashboardWidgetCard({
       active = false;
       controller.abort();
     };
-  }, [workspaceId, session, widget, bindingCheck]);
+  }, [workspaceId, session, widget, bindingCheck, telemetryRefreshNonce]);
 
   const cardStyle = isMobileLayout
     ? undefined
@@ -259,6 +263,14 @@ export function DashboardWidgetCard({
     () => evaluateDeviceControlEligibility(device, deviceRuntime?.clockStatus),
     [device, deviceRuntime?.clockStatus],
   );
+  const canDispatchControl = eligibility.eligible && realtimeSyncReady;
+
+  // Đóng hộp thoại xác nhận BUTTON nếu cổng đồng bộ realtime bị khóa lại (mất kết nối / đang refetch hậu ACK).
+  useEffect(() => {
+    if (!canDispatchControl && buttonConfirmSnapshot) {
+      setButtonConfirmSnapshot(null);
+    }
+  }, [canDispatchControl, buttonConfirmSnapshot]);
 
   // Vẽ SVG gọn cho widget CHART (cũng ngắt nét qua điểm null hoặc bucket gap).
   const miniChartSvg = useMemo(() => {
@@ -440,7 +452,7 @@ export function DashboardWidgetCard({
             <button
               type="button"
               className="dev-btn dev-btn-primary"
-              disabled={!eligibility.eligible || submittingCommand}
+              disabled={!canDispatchControl || submittingCommand}
               onClick={() => {
                 void onExecuteWidgetCommand(widget.binding.deviceId, stream, true);
               }}
@@ -450,7 +462,7 @@ export function DashboardWidgetCard({
             <button
               type="button"
               className="dev-btn"
-              disabled={!eligibility.eligible || submittingCommand}
+              disabled={!canDispatchControl || submittingCommand}
               onClick={() => {
                 void onExecuteWidgetCommand(widget.binding.deviceId, stream, false);
               }}
@@ -458,7 +470,10 @@ export function DashboardWidgetCard({
               TẮT (false)
             </button>
           </div>
-          {!eligibility.eligible && (
+          {!realtimeSyncReady && (
+            <p className="op-hint-line">Chờ WebSocket subscribe.ack &amp; đồng bộ hậu ACK trước khi điều khiển.</p>
+          )}
+          {realtimeSyncReady && !eligibility.eligible && (
             <p className="op-hint-line">{eligibility.reasons[0]}</p>
           )}
         </div>
@@ -473,7 +488,7 @@ export function DashboardWidgetCard({
           <button
             type="button"
             className="dev-btn dev-btn-primary"
-            disabled={!eligibility.eligible || submittingCommand}
+            disabled={!canDispatchControl || submittingCommand}
             onClick={() => {
               setButtonConfirmSnapshot({
                 widgetId: widget.id,
@@ -488,7 +503,10 @@ export function DashboardWidgetCard({
           >
             Thực thi nút nhấn ({String(widget.config.value)})
           </button>
-          {!eligibility.eligible && (
+          {!realtimeSyncReady && (
+            <p className="op-hint-line">Chờ WebSocket subscribe.ack &amp; đồng bộ hậu ACK trước khi điều khiển.</p>
+          )}
+          {realtimeSyncReady && !eligibility.eligible && (
             <p className="op-hint-line">{eligibility.reasons[0]}</p>
           )}
         </div>

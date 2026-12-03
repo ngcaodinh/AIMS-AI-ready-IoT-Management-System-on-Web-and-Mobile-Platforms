@@ -34,14 +34,23 @@ const CTX = {
   },
 };
 
-/** Nạp trực tiếp fixture dashboard v0.1.2 từ commit contract đã pin trong git. */
+const PINNED_CONTRACT_COMMIT = '9e298ae46ed136fa93ed57bdd02098f31c7524c1';
+
+/** Nạp trực tiếp fixture dashboard v0.1.2 từ tag donor hoặc commit contract đã pin trong git. */
 function loadPinnedDashboardFixture() {
-  const raw = execFileSync(
-    'git',
-    ['show', 'refs/donor/batch1-contract-v0.1.2:contracts/fixtures/api/dashboard.v1.json'],
-    { encoding: 'utf8' },
-  );
-  return JSON.parse(raw);
+  for (const rev of ['refs/donor/batch1-contract-v0.1.2', PINNED_CONTRACT_COMMIT]) {
+    try {
+      const raw = execFileSync(
+        'git',
+        ['show', `${rev}:contracts/fixtures/api/dashboard.v1.json`],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      return JSON.parse(raw);
+    } catch {
+      // Thử tiếp commit SHA pin khi worktree chưa có local ref donor.
+    }
+  }
+  throw new Error('CANNOT_LOAD_PINNED_DASHBOARD_FIXTURE');
 }
 
 test('contract 0.1.2 dashboard examples: DashboardDTO, Widget, ListItem, ListEnvelope, Create, Patch and mobileOrder match pin',
@@ -216,24 +225,33 @@ test('020 CRUD APIs enforce If-Match on PATCH/DELETE and reject cross-workspace 
 
     const foreignDashboardFrame = JSON.stringify({
       eventId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-      type: 'dashboard.config.updated',
+      type: 'config.updated',
       workspaceId: FOREIGN_WORKSPACE,
       resourceId: sampleDto.id,
       revision: 3,
       occurredAt: '2026-12-03T10:01:00Z',
+      data: {
+        resourceType: 'DASHBOARD',
+        changeKind: 'UPDATED',
+      },
     });
     assert.equal(parseRealtimeInvalidationFrame(foreignDashboardFrame, WORKSPACE_ID), null);
 
     const matchingDashboardFrame = JSON.stringify({
       eventId: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1',
-      type: 'dashboard.config.updated',
+      type: 'config.updated',
       workspaceId: WORKSPACE_ID,
       resourceId: sampleDto.id,
       revision: 3,
       occurredAt: '2026-12-03T10:01:00Z',
+      data: {
+        resourceType: 'DASHBOARD',
+        changeKind: 'UPDATED',
+      },
     });
     const acceptedEvent = parseRealtimeInvalidationFrame(matchingDashboardFrame, WORKSPACE_ID);
     assert.equal(acceptedEvent?.kind, 'dashboard');
     assert.equal(acceptedEvent?.event.revision, 3);
+    assert.equal(acceptedEvent?.event.data.changeKind, 'UPDATED');
   },
 );

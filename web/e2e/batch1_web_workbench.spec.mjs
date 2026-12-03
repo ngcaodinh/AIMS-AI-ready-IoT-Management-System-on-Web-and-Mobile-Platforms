@@ -115,11 +115,53 @@ function makeSixWidgetDashboard(workspaceId, revision = 1, name = 'Dashboard V�
   };
 }
 
-/** Thiết lập route giả lập Auth/Workspace A (ADMIN) + Workspace B (USER) trên Playwright page. */
-async function setupAuthRoutes(page, apiHandler) {
+/** Thiết lập route giả lập Auth/Workspace A (ADMIN) + Workspace B (USER) và kênh WS realtime trên Playwright page. */
+async function setupAuthRoutes(page, apiHandler, wsOptions = {}) {
   let loggedIn = false;
+  let ticketCounter = 0;
+  let latestTicket = '';
+  const capturedWsTickets = [];
+  const capturedWsFrames = [];
+  const activeWsRoutes = [];
+
   await page.route('https://fonts.googleapis.com/**', (route) => route.fulfill({ status: 200, contentType: 'text/css', body: '' }));
   await page.route('https://fonts.gstatic.com/**', (route) => route.abort());
+  await page.routeWebSocket('**/api/v1/realtime', (ws) => {
+    activeWsRoutes.push(ws);
+    let authed = false;
+    ws.onMessage((message) => {
+      if (typeof message !== 'string') return;
+      if (!authed) {
+        capturedWsTickets.push(message);
+        if (/^[0-9a-f]{64}$/.test(message) && message === latestTicket) {
+          authed = true;
+          ws.send('AUTHENTICATED');
+        } else {
+          ws.close({ code: 1008, reason: 'INVALID_TICKET' });
+        }
+        return;
+      }
+      capturedWsFrames.push(JSON.parse(message));
+      const frame = JSON.parse(message);
+      if (wsOptions.onClientFrame) {
+        const handled = wsOptions.onClientFrame(ws, frame);
+        if (handled === true) return;
+      }
+      if (frame.type === 'subscribe') {
+        ws.send(JSON.stringify({
+          type: 'subscribe.ack',
+          requestId: frame.requestId,
+          resources: frame.resources,
+        }));
+      } else if (frame.type === 'unsubscribe') {
+        ws.send(JSON.stringify({
+          type: 'unsubscribe.ack',
+          requestId: frame.requestId,
+          resources: frame.resources,
+        }));
+      }
+    });
+  });
   await page.route('**/api/v1/**', async (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -241,11 +283,13 @@ async function setupAuthRoutes(page, apiHandler) {
     }
 
     if (pathname === '/api/v1/realtime/tickets' && req.method() === 'POST') {
+      ticketCounter += 1;
+      latestTicket = ticketCounter.toString(16).padStart(64, 'a');
       return route.fulfill({
         status: 201,
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({
-          ticket: 'ticket-mock-123456',
+          ticket: latestTicket,
           expiresAt: new Date(Date.now() + 30_000).toISOString(),
         }),
       });
@@ -262,6 +306,12 @@ async function setupAuthRoutes(page, apiHandler) {
       body: JSON.stringify({ error: { code: 'RESOURCE_NOT_FOUND', message: 'Not mocked' } }),
     });
   });
+
+  return {
+    capturedWsTickets,
+    capturedWsFrames,
+    getActiveSockets: () => activeWsRoutes,
+  };
 }
 
 /** Đăng nhập qua biểu mẫu chuẩn và chọn đúng nút workspace trên AuthPage. */
@@ -748,5 +798,165 @@ test('020 + 067 mock regression: USER role opens 6-widget dashboard, checks GAUG
     await page.getByRole('button', { name: 'Chuyển workspace' }).click();
     await page.getByRole('button', { name: 'Chọn workspace Workspace A' }).click();
     await expect(page.getByText('Bảng Giám Sát Mới')).toHaveCount(0);
+  },
+);
+
+test('067/042–043 WS subscribe/ACK: gates SWITCH until subscribe.ack + post-ACK GET, refreshes on telemetry.stored, handles DELETED',
+  async ({ page }) => {
+    let dashboardRecord = makeSixWidgetDashboard(WS_B_ID);
+    let telemetryValue = 25;
+    let releaseAck = null;
+    const ackHeldPromise = new Promise((resolve) => {
+      releaseAck = resolve;
+    });
+
+    const wsTracker = await setupAuthRoutes(
+      page,
+      async (route, req, url) => {
+        const p = url.pathname;
+        if (p === '/api/v1/dashboards' && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            body: JSON.stringify({
+              items: dashboardRecord
+                ? [{
+                    id: dashboardRecord.id,
+                    workspaceId: dashboardRecord.workspaceId,
+                    ownerId: dashboardRecord.ownerId,
+                    name: dashboardRecord.name,
+                    schemaVersion: dashboardRecord.schemaVersion,
+                    revision: dashboardRecord.revision,
+                    createdAt: dashboardRecord.createdAt,
+                    updatedAt: dashboardRecord.updatedAt,
+                  }]
+                : [],
+              nextCursor: null,
+            }),
+          });
+          return true;
+        }
+        if (p === `/api/v1/dashboards/${DASHBOARD_ID}` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: { 'Content-Type': 'application/json', ETag: `"${dashboardRecord.revision}"` },
+            body: JSON.stringify(dashboardRecord),
+          });
+          return true;
+        }
+        if (p === `/api/v1/devices/${DEVICE_A_ID}` && req.method() === 'GET') {
+          await route.fulfill({ status: 200, body: JSON.stringify(makeDeviceDetail(WS_B_ID)) });
+          return true;
+        }
+        if (p === `/api/v1/devices/${DEVICE_A_ID}/presence` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            body: JSON.stringify({
+              workspaceId: WS_B_ID,
+              deviceId: DEVICE_A_ID,
+              lifecycle: 'ACTIVE',
+              connectivity: 'ONLINE',
+              lastSeen: new Date(Date.now() - 2000).toISOString(),
+              presenceVersion: 4,
+              snapshotTime: new Date().toISOString(),
+              clockStatus: 'SYNCED',
+            }),
+          });
+          return true;
+        }
+        if (p === `/api/v1/devices/${DEVICE_A_ID}/telemetry` && req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            body: JSON.stringify({
+              deviceId: DEVICE_A_ID,
+              stream: 'temp',
+              unit: '°C',
+              resolution: 'RAW',
+              aggregate: null,
+              requestedRange: { from: '2026-12-03T00:00:00Z', to: '2026-12-03T01:00:00Z' },
+              coverageRange: { from: '2026-12-03T00:00:00Z', to: '2026-12-03T01:00:00Z' },
+              retentionTruncated: false,
+              snapshotAt: '2026-12-03T01:00:00Z',
+              totalItems: 1,
+              items: [
+                {
+                  pointId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa99',
+                  effectiveAt: '2026-12-03T00:59:58Z',
+                  observedAt: '2026-12-03T00:59:58Z',
+                  receivedAt: '2026-12-03T00:59:59Z',
+                  value: telemetryValue,
+                  quality: 'GOOD',
+                  timeBasis: 'DEVICE',
+                },
+              ],
+              nextCursor: null,
+            }),
+          });
+          return true;
+        }
+        return false;
+      },
+      {
+        onClientFrame: (ws, frame) => {
+          if (frame.type === 'subscribe' && wsTracker.capturedWsFrames.length === 1) {
+            void ackHeldPromise.then(() => {
+              ws.send(JSON.stringify({
+                type: 'subscribe.ack',
+                requestId: frame.requestId,
+                resources: frame.resources,
+              }));
+            });
+            return true;
+          }
+          return false;
+        },
+      },
+    );
+
+    await loginAndSelectWorkspace(page, 'Workspace B');
+    await page.getByRole('button', { name: 'Dashboards (WB-08)' }).click();
+
+    // Trước khi subscribe.ack về, SWITCH và BUTTON đều bị khóa dù thiết bị ONLINE + clock SYNCED.
+    const switchCard = page.locator('[data-widget-type="SWITCH"]');
+    const switchOnButton = switchCard.locator('button', { hasText: 'BẬT (true)' });
+    await expect(switchOnButton).toBeDisabled();
+    await expect(switchCard.getByText('Chờ WebSocket subscribe.ack & đồng bộ hậu ACK trước khi điều khiển.')).toBeVisible();
+    await expect(page.locator('[data-widget-type="BUTTON"] button', { hasText: /Thực thi nút nhấn/ })).toBeDisabled();
+
+    // Giải phóng subscribe.ack -> refetch hậu ACK hoàn tất -> badge chuyển `WS: ready` và mở khóa nút điều khiển.
+    releaseAck();
+    await expect(page.getByText('WS: ready')).toBeVisible();
+    await expect(switchOnButton).toBeEnabled();
+    expect(wsTracker.capturedWsTickets.length).toBeGreaterThanOrEqual(1);
+    expect(wsTracker.capturedWsTickets[0]).toMatch(/^[0-9a-f]{64}$/);
+    expect(wsTracker.capturedWsFrames[0].resources).toEqual([
+      { resourceType: 'DASHBOARD', resourceId: DASHBOARD_ID },
+      { resourceType: 'DEVICE', resourceId: DEVICE_A_ID },
+    ]);
+
+    // Server đẩy `telemetry.stored` với `revision: null` -> tự động refetch VALUE widget.
+    telemetryValue = 88;
+    const activeSocket = wsTracker.getActiveSockets().at(-1);
+    activeSocket.send(JSON.stringify({
+      eventId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1',
+      type: 'telemetry.stored',
+      workspaceId: WS_B_ID,
+      resourceId: DEVICE_A_ID,
+      revision: null,
+      occurredAt: '2026-12-03T10:15:00Z',
+      data: {},
+    }));
+    await expect(page.locator('[data-widget-type="VALUE"]')).toContainText('88');
+
+    // Server đẩy `config.updated` DELETED -> gỡ dashboard khỏi phiên mở hiện tại.
+    activeSocket.send(JSON.stringify({
+      eventId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2',
+      type: 'config.updated',
+      workspaceId: WS_B_ID,
+      resourceId: DASHBOARD_ID,
+      revision: 9,
+      occurredAt: '2026-12-03T10:16:00Z',
+      data: { resourceType: 'DASHBOARD', changeKind: 'DELETED' },
+    }));
+    await expect(page.getByText(/config\.updated DELETED rev 9/)).toBeVisible();
   },
 );

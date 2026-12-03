@@ -38,6 +38,9 @@ interface CommandControlPanelProps {
   timeZone: string;
   latestValues: ReadonlyMap<string, TelemetryScalarValue | null>;
   incomingCommandEvent?: CommandUpdatedEventDto | null;
+  realtimeSyncReady?: boolean;
+  externalCommandRefreshNonce?: number;
+  onTrackedCommandIdsChange?: (commandIds: string[]) => void;
   onSessionExpired?: () => void;
 }
 
@@ -148,6 +151,9 @@ export function CommandControlPanel({
   timeZone,
   latestValues,
   incomingCommandEvent,
+  realtimeSyncReady = true,
+  externalCommandRefreshNonce = 0,
+  onTrackedCommandIdsChange,
   onSessionExpired,
 }: CommandControlPanelProps) {
   const actuators = useMemo(
@@ -216,6 +222,55 @@ export function CommandControlPanel({
     () => evaluateDeviceControlEligibility(device, clockStatus),
     [device, clockStatus],
   );
+  const controlAllowed = eligibility.eligible && realtimeSyncReady;
+
+  const trackedCommandIds = useMemo(() => {
+    /** Gom danh sách commandId duy nhất cần đăng ký WS `COMMAND` (kể cả lệnh vừa đối soát từ lookup). */
+    const ids = new Set<string>(Object.keys(commandsById));
+    for (const item of pendingDescriptors) {
+      if (item.commandId) {
+        ids.add(item.commandId);
+      }
+    }
+    return Array.from(ids).sort();
+  }, [commandsById, pendingDescriptors]);
+
+  // Đồng bộ danh sách `COMMAND` cần subscribe tới workbench cha khi có lệnh mới hoặc vừa lookup.
+  useEffect(() => {
+    onTrackedCommandIdsChange?.(trackedCommandIds);
+  }, [onTrackedCommandIdsChange, trackedCommandIds]);
+
+  // Refetch hậu `subscribe.ack` / reconnect cho các lệnh đang theo dõi để bù mọi chuyển trạng thái trong lúc mất kết nối.
+  useEffect(() => {
+    if (externalCommandRefreshNonce === 0 || trackedCommandIds.length === 0) {
+      return;
+    }
+    const controller = new AbortController();
+    const expectedGen = contextGenRef.current;
+
+    /** Tải lại các lệnh chưa kết thúc hoặc chưa có snapshot đầy đủ sau khi ACK thành công. */
+    async function refetchAfterAck(): Promise<void> {
+      await Promise.all(
+        trackedCommandIds.map(async (commandId) => {
+          try {
+            const latest = await getCommandApi({ workspaceId, session }, commandId, controller.signal);
+            if (controller.signal.aborted || contextGenRef.current !== expectedGen) return;
+            setCommandsById((prev) => ({
+              ...prev,
+              [latest.id]: mergeCommandRevision(prev[latest.id] ?? null, latest),
+            }));
+          } catch {
+            // Giữ trạng thái hiện tại nếu một lệnh không còn khả dụng trong lượt refetch nền.
+          }
+        }),
+      );
+    }
+
+    void refetchAfterAck();
+    return () => {
+      controller.abort();
+    };
+  }, [externalCommandRefreshNonce, trackedCommandIds, workspaceId, session]);
 
   const orderedCommands = useMemo(
     /** Sắp xếp các command theo thời điểm phát hành mới nhất lên đầu. */
@@ -592,10 +647,21 @@ export function CommandControlPanel({
             Tách biệt rạch ròi <strong>Requested</strong> (ý định gửi) và <strong>Reported</strong> (đọc lại từ thiết bị).
           </p>
         </div>
-        <span className={`dev-badge ${eligibility.eligible ? 'dev-badge-ok' : 'dev-badge-warn'}`}>
-          {eligibility.eligible ? 'Đủ điều kiện gửi lệnh' : 'Đang chặn gửi lệnh'}
+        <span className={`dev-badge ${controlAllowed ? 'dev-badge-ok' : 'dev-badge-warn'}`}>
+          {controlAllowed
+            ? 'Đủ điều kiện gửi lệnh'
+            : !realtimeSyncReady
+              ? 'Chờ đồng bộ WS hậu ACK'
+              : 'Đang chặn gửi lệnh'}
         </span>
       </div>
+
+      {!realtimeSyncReady && (
+        <div className="dev-notice dev-notice-warning" role="status">
+          <strong>Cổng đồng bộ realtime 042/043 đang khóa điều khiển:</strong> Chờ{' '}
+          <code>subscribe.ack</code> và hoàn tất refetch GET hậu ACK trước khi gửi lệnh.
+        </div>
+      )}
 
       {!eligibility.eligible && (
         <div className="dev-notice dev-notice-warning" role="status">
@@ -766,7 +832,7 @@ export function CommandControlPanel({
                   <button
                     type="button"
                     className="dev-btn dev-btn-primary"
-                    disabled={submitting || !eligibility.eligible}
+                    disabled={submitting || !controlAllowed}
                     onClick={() => {
                       setSelectedKey(stream.key);
                       void executeSubmitCommand(stream);

@@ -23,11 +23,17 @@ class DeviceAclLab(LifecycleLab):
         install_device_role(self.control, device_id, username)
         self.control({"command": "createClient", "username": username, "clientid": client_id,
                       "password": password, "roles": [{"rolename": username}]})
+        self.check_client_binding(username, client_id, disabled=False)
+
+    # Param: username/client_id — tuple đã yêu cầu; disabled — trạng thái broker cần đọc lại.
+    # Output: chỉ chấp nhận đúng một role, không group và cờ disable của broker 2.1.4.
+    def check_client_binding(self, username, client_id, *, disabled):
         (reply,) = self.control({"command": "getClient", "username": username})
         client = reply["data"]["client"]
         require(client["username"] == username and client["clientid"] == client_id
                 and [role["rolename"] for role in client["roles"]] == [username]
-                and not client.get("groups"), "Unexpected device credential binding")
+                and client.get("groups") == []
+                and client.get("disabled", False) is disabled, "Unexpected device credential binding")
 
     # Param: tool — client CLI. Param: username/password — credential giả.
     # Param: options — tham số MQTT của ca test. Output: exit code, không in dữ liệu client.

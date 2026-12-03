@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import string
 import subprocess
 import tempfile
 from uuid import uuid4
@@ -159,10 +160,69 @@ def check_tls_and_delivery(lab):
     print("PASS actual QoS 1/non-retained delivery and PUBACK on all six core topic directions")
 
 
+# Param: lab — broker TLS riêng đã cấu hình default deny; không ghi durable issuer hay dùng credential thật.
+# Side effects: chứng minh disable/disconnect/readback trước cấp generation kế tiếp cùng thiết bị.
+def check_generation_replacement(lab):
+    device, other_device = uuid4(), uuid4()
+    alphabet = string.ascii_letters + string.digits
+    old, replacement, unrelated = [
+        (str(uuid4()), "".join(secrets.choice(alphabet) for _ in range(22)), secrets.token_hex(24))
+        for _ in range(3)
+    ]
+    require(len({row[0] for row in (old, replacement, unrelated)}) == 3
+            and len({row[1] for row in (old, replacement, unrelated)}) == 3,
+            "Synthetic credential identities must be distinct")
+    old_name, old_id, old_password = old
+    replacement_name, replacement_id, replacement_password = replacement
+    unrelated_name, unrelated_id, unrelated_password = unrelated
+    hello = f"iot/v1/devices/{device}/hello"
+    unrelated_hello = f"iot/v1/devices/{other_device}/hello"
+    lab.create_device(device, *old)
+    lab.create_device(other_device, *unrelated)
+
+    active = subprocess.Popen(
+        lab.mqtt_command("mosquitto_pub", old_name, "-i", old_id, "-t", hello, "-l"),
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    lab.clients.append(active)
+    active.stdin.write((old_password + "\n").encode())
+    active.stdin.flush()
+    lab.expect_event("old generation connected", rf"New client connected .* as {old_id} .*")
+    lab.control({"command": "disableClient", "username": old_name})
+    lab.expect_event("old generation disconnected", rf"Client {old_id} .*disconnected.*")
+    active.stdin.close()
+    active.wait(timeout=TIMEOUT)
+    lab.check_client_binding(old_name, old_id, disabled=True)
+    require(lab.run_client("mosquitto_pub", old_name, old_password, "-i", old_id, "-t", hello, "-n") == 5,
+            "Disabled old generation reconnected before replacement")
+
+    lab.create_device(device, *replacement)
+    lab.check_publish(replacement_name, replacement_id, replacement_password, hello, True)
+    lab.check_publish(replacement_name, replacement_id, replacement_password, unrelated_hello, False)
+    require(lab.run_client("mosquitto_pub", replacement_name, old_password,
+                           "-i", replacement_id, "-t", hello, "-n") == 5,
+            "Replacement accepted the old password")
+    require(lab.run_client("mosquitto_pub", replacement_name, replacement_password,
+                           "-i", old_id, "-t", hello, "-n") == 5,
+            "Replacement accepted the old client ID")
+    lab.check_client_binding(old_name, old_id, disabled=True)
+    require(lab.run_client("mosquitto_pub", old_name, old_password, "-i", old_id, "-t", hello, "-n") == 5,
+            "Disabled old generation reconnected after replacement")
+    lab.check_client_binding(unrelated_name, unrelated_id, disabled=False)
+    lab.check_publish(unrelated_name, unrelated_id, unrelated_password, unrelated_hello, True)
+    print("PASS TLS generation replacement after old disable, disconnect, readback and denied reconnect")
+
+
 # Tạo CA tạm, chạy ACL cũ qua TLS và kiểm cleanup trước khi dọn file chứng thư.
 def run_tls_acl():
     with tempfile.TemporaryDirectory(prefix="aims-device-tls-") as directory:
-        verify(DeviceTlsAclLab(generate_certificates(Path(directory))), check_tls_and_delivery)
+        verify(DeviceTlsAclLab(generate_certificates(Path(directory))), tls_checks)
+
+
+# Param: lab — chạy các probe protocol, delivery và generation trên cùng broker TLS.
+def tls_checks(lab):
+    check_tls_and_delivery(lab)
+    check_generation_replacement(lab)
 
 
 if __name__ == "__main__":

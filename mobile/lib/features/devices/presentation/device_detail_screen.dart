@@ -405,13 +405,29 @@ class DeviceDetailScreen extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                state.realtimePhase.label,
+                state.isCachedSnapshot
+                    ? '${state.realtimePhase.label} · Bản lưu tạm ngoại tuyến'
+                    : state.realtimePhase.label,
                 style: Theme.of(context).textTheme.titleMedium
                     ?.copyWith(fontWeight: FontWeight.w700),
               ),
+              if (state.isCachedSnapshot) ...[
+                const SizedBox(height: 6),
+                KeyedSubtree(
+                  key: const ValueKey('device-cached-snapshot-banner'),
+                  child: _pill(
+                    context,
+                    'Bản lưu tạm ngoại tuyến',
+                    background: colors.tertiaryContainer,
+                    foreground: colors.onTertiaryContainer,
+                  ),
+                ),
+              ],
               const SizedBox(height: 4),
               Text(
-                isAuthenticated
+                state.isCachedSnapshot
+                    ? 'Đang hiển thị bản lưu tạm ngoại tuyến; chưa kiểm chứng lại quyền từ máy chủ nên luôn khóa điều khiển.'
+                    : isAuthenticated
                     ? 'Kênh realtime gắn chặt phiên và workspace hiện tại.'
                     : 'Chỉ hiển thị snapshot đã đọc; nút điều khiển luôn giữ khóa khi chưa đồng bộ realtime.',
                 style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),

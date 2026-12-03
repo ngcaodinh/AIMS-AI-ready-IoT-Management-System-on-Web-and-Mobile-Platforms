@@ -361,37 +361,26 @@ final class AppSessionRepository {
     );
     // PR29-008: Dọn mọi DTO đã quá hạn TTL 15 phút ngay khi đọc để không tích tụ dữ liệu cũ trong RAM.
     _evictExpiredDeviceCache(_now().toUtc());
-    if (!bypassCache) {
-      final cached = _deviceCache[cacheKey];
-      if (cached != null) {
-        // Cập nhật vị trí LRU mà giữ nguyên cachedAt (không trượt TTL).
+    final fallbackEntry = !bypassCache ? _deviceCache[cacheKey] : null;
+
+    if (_deviceApi == null) {
+      if (fallbackEntry != null) {
+        // Cập nhật thứ tự LRU khi trả bản lưu tạm hợp lệ nhưng vẫn giữ nguyên cachedAt ban đầu.
         _deviceCache.remove(cacheKey);
-        _deviceCache[cacheKey] = cached;
+        _deviceCache[cacheKey] = fallbackEntry;
         _publishDeviceState(
           DeviceDetailState(
             contextGeneration: contextGen,
             workspaceId: workspace.id,
             deviceId: deviceId,
             phase: DeviceDetailPhase.ready,
-            detail: cached.snapshot,
+            detail: fallbackEntry.snapshot,
             realtimePhase: RealtimeConnectionPhase.disconnected,
-          ),
-        );
-        unawaited(
-          _connectDeviceRealtime(
-            accountId: accountId,
-            sessionGeneration: sessionGen,
-            workspaceId: workspace.id,
-            contextGeneration: contextGen,
-            deviceId: deviceId,
-            token: token,
+            isCachedSnapshot: true,
           ),
         );
         return;
       }
-    }
-
-    if (_deviceApi == null) {
       _publishDeviceState(
         DeviceDetailState(
           contextGeneration: contextGen,
@@ -413,6 +402,7 @@ final class AppSessionRepository {
     );
 
     try {
+      // PR29-012: Kể cả khi có cache hợp lệ, vẫn phải gọi scoped GET trước khi xác nhận quyền hoặc mở WS realtime.
       final snapshot = await _deviceApi.getDeviceDetail(
         token,
         workspace.id,
@@ -452,6 +442,36 @@ final class AppSessionRepository {
         );
       }
     } on AppAuthFailure catch (failure) {
+      // Khi mất mạng/dịch vụ gián đoạn và chưa bị từ chối quyền, cho phép rơi về bản lưu tạm có nhãn rõ ràng.
+      if ((failure.kind == AppAuthFailureKind.networkUnavailable ||
+              failure.kind == AppAuthFailureKind.unavailable) &&
+          fallbackEntry != null &&
+          _isDeviceScopeCurrent(
+            accountId: accountId,
+            sessionGeneration: sessionGen,
+            workspaceId: workspace.id,
+            contextGeneration: contextGen,
+            requestId: requestId,
+          )) {
+        _evictExpiredDeviceCache(_now().toUtc());
+        final stillValid = _deviceCache[cacheKey];
+        if (stillValid != null) {
+          _deviceCache.remove(cacheKey);
+          _deviceCache[cacheKey] = stillValid;
+          _publishDeviceState(
+            DeviceDetailState(
+              contextGeneration: contextGen,
+              workspaceId: workspace.id,
+              deviceId: deviceId,
+              phase: DeviceDetailPhase.ready,
+              detail: stillValid.snapshot,
+              realtimePhase: RealtimeConnectionPhase.failed,
+              isCachedSnapshot: true,
+            ),
+          );
+          return;
+        }
+      }
       await _handleDeviceFailure(
         failure: failure,
         accountId: accountId,
@@ -604,6 +624,7 @@ final class AppSessionRepository {
           _publishDeviceState(
             _deviceState.copyWithRealtime(
               realtimePhase: RealtimeConnectionPhase.failed,
+              isCachedSnapshot: true,
             ),
           );
         }
@@ -630,6 +651,7 @@ final class AppSessionRepository {
         _publishDeviceState(
           _deviceState.copyWithRealtime(
             realtimePhase: RealtimeConnectionPhase.failed,
+            isCachedSnapshot: true,
           ),
         );
       }
@@ -710,6 +732,16 @@ final class AppSessionRepository {
       _pendingPasswordChangeSessionGeneration != _sessionGeneration &&
       _token != null;
 
+  /// Output: chỉ áp transition toàn phiên sang `limited` khi không có logout, password mutation unknown outcome hay quarantine.
+  bool get _hasApplicablePendingPasswordChange =>
+      !_disposed &&
+      !_suspended &&
+      _pendingPasswordChangeSessionGeneration != null &&
+      _pendingPasswordChangeSessionGeneration == _sessionGeneration &&
+      !_logoutPending &&
+      !_passwordPending &&
+      !_quarantined;
+
   /// Chuyển lỗi workspace về auth hoặc reload state, xóa stale selection trước mọi route mới.
   /// Input
   /// Param: generation — ownership request, lỗi tới muộn không thay state hiện hành.
@@ -721,7 +753,14 @@ final class AppSessionRepository {
     FullSessionProfile? profile,
   ) async {
     if (!_isCurrent(generation)) return;
-    if (_pendingPasswordChangeSessionGeneration == _sessionGeneration ||
+    // PR29-010: Thu hồi phiên 401 mang tính terminal luôn thắng cờ `limited` chờ đổi mật khẩu.
+    if (failure.kind == AppAuthFailureKind.sessionExpired ||
+        failure.kind == AppAuthFailureKind.invalidCredentials) {
+      _pendingPasswordChangeSessionGeneration = null;
+      await _clearQuarantine(generation);
+      return;
+    }
+    if (_hasApplicablePendingPasswordChange ||
         failure.kind == AppAuthFailureKind.passwordChangeRequired) {
       _pendingPasswordChangeSessionGeneration = null;
       _advanceContextAndPurgeDeviceState();
@@ -729,11 +768,6 @@ final class AppSessionRepository {
       return;
     }
     switch (failure.kind) {
-      case AppAuthFailureKind.sessionExpired:
-        await _clearQuarantine(generation);
-      case AppAuthFailureKind.passwordChangeRequired:
-        _advanceContextAndPurgeDeviceState();
-        _publish(generation, AppSessionPhase.limited);
       case AppAuthFailureKind.permissionDenied ||
           AppAuthFailureKind.resourceNotFound ||
           AppAuthFailureKind.conflict ||
@@ -845,14 +879,8 @@ final class AppSessionRepository {
   ) async {
     try {
       await operation(generation);
-      // PR29-006: Nếu PASSWORD_CHANGE_REQUIRED đến khi switch workspace đang chạy, áp thẳng `limited` trước khi thả `checking`.
-      if (!_disposed &&
-          !_suspended &&
-          generation == _generation &&
-          _pendingPasswordChangeSessionGeneration == _sessionGeneration &&
-          !_logoutPending &&
-          !_passwordPending &&
-          !_quarantined) {
+      // PR29-006/011: Áp transition `limited` bằng đúng một guard thống nhất (bảo toàn pending/quarantine khi unknown).
+      if (_isCurrent(generation) && _hasApplicablePendingPasswordChange) {
         _pendingPasswordChangeSessionGeneration = null;
         _advanceContextAndPurgeDeviceState();
         _publish(generation, AppSessionPhase.limited);
@@ -1949,6 +1977,8 @@ final class AppSessionRepository {
         expectedSessionGeneration != _sessionGeneration) {
       return;
     }
+    // Thu hồi 401 thắng bất kỳ transition `limited` đang xếp hàng nào của cùng phiên.
+    _pendingPasswordChangeSessionGeneration = null;
     if (_canStart) {
       await _start(AppSessionPhase.checking, _clearQuarantine);
       return;
@@ -1978,7 +2008,9 @@ final class AppSessionRepository {
       return;
     }
     if (_canStart) {
-      await _applyPendingPasswordChange(expectedSessionGeneration);
+      if (_hasApplicablePendingPasswordChange) {
+        await _applyPendingPasswordChange(expectedSessionGeneration);
+      }
       return;
     }
     while (!_disposed &&
@@ -1990,10 +2022,9 @@ final class AppSessionRepository {
       if (inFlight == null) break;
       await inFlight;
     }
-    if (!_disposed &&
-        !_suspended &&
+    // PR29-011: Dùng chung guard `_hasApplicablePendingPasswordChange` để không ghi đè `pending`/quarantine sau password mutation unknown.
+    if (_hasApplicablePendingPasswordChange &&
         expectedSessionGeneration == _sessionGeneration &&
-        _pendingPasswordChangeSessionGeneration == expectedSessionGeneration &&
         _canStart) {
       await _applyPendingPasswordChange(expectedSessionGeneration);
     }
@@ -2012,8 +2043,7 @@ final class AppSessionRepository {
         (generation) async {
           if (!_isCurrent(generation) ||
               expectedSessionGeneration != _sessionGeneration ||
-              _pendingPasswordChangeSessionGeneration !=
-                  expectedSessionGeneration) {
+              !_hasApplicablePendingPasswordChange) {
             return;
           }
           _pendingPasswordChangeSessionGeneration = null;
@@ -2193,6 +2223,7 @@ final class AppSessionRepository {
         selected.isOperational &&
         selected.id.toLowerCase() == workspaceId.toLowerCase() &&
         _deviceState.phase == DeviceDetailPhase.ready &&
+        !_deviceState.isCachedSnapshot &&
         _deviceState.contextGeneration == contextGeneration;
   }
 

@@ -27,6 +27,7 @@ final class DeviceDetailState {
   /// Param: realtimePhase — trạng thái kết nối WebSocket cho ngữ cảnh hiện hành.
   /// Param: lastPresenceRevision — revision presence mới nhất quan sát được qua WS (nếu có).
   /// Param: lastRealtimeEventAt — thời điểm nhận khung sự kiện hợp lệ gần nhất.
+  /// Param: isCachedSnapshot — true khi snapshot đang hiển thị là bản lưu tạm ngoại tuyến chưa kiểm chứng lại quyền từ máy chủ.
   const DeviceDetailState({
     required this.contextGeneration,
     required this.phase,
@@ -36,6 +37,7 @@ final class DeviceDetailState {
     this.realtimePhase = RealtimeConnectionPhase.disconnected,
     this.lastPresenceRevision,
     this.lastRealtimeEventAt,
+    this.isCachedSnapshot = false,
   });
 
   /// Tạo trạng thái rỗng an toàn sau khi xóa/đổi workspace hoặc đăng xuất.
@@ -48,7 +50,8 @@ final class DeviceDetailState {
       detail = null,
       realtimePhase = RealtimeConnectionPhase.disconnected,
       lastPresenceRevision = null,
-      lastRealtimeEventAt = null;
+      lastRealtimeEventAt = null,
+      isCachedSnapshot = false;
 
   final int contextGeneration;
   final String? workspaceId;
@@ -58,6 +61,7 @@ final class DeviceDetailState {
   final RealtimeConnectionPhase realtimePhase;
   final int? lastPresenceRevision;
   final DateTime? lastRealtimeEventAt;
+  final bool isCachedSnapshot;
 
   /// Output: tiêu đề lỗi thống nhất, không phân biệt thiết bị thiếu, khác workspace hay khác owner.
   String? get errorTitle => switch (phase) {
@@ -94,11 +98,13 @@ final class DeviceDetailState {
   /// Param: realtimePhase — trạng thái kết nối WS mới trong cùng `contextGeneration`.
   /// Param: lastPresenceRevision — revision presence cập nhật nếu cao hơn bản hiện tại.
   /// Param: lastRealtimeEventAt — mốc thời gian nhận event hợp lệ mới nhất.
+  /// Param: isCachedSnapshot — cập nhật cờ hiển thị bản lưu tạm ngoại tuyến nếu cần.
   /// Output: `DeviceDetailState` mới bất biến.
   DeviceDetailState copyWithRealtime({
     required RealtimeConnectionPhase realtimePhase,
     int? lastPresenceRevision,
     DateTime? lastRealtimeEventAt,
+    bool? isCachedSnapshot,
   }) => DeviceDetailState(
     contextGeneration: contextGeneration,
     workspaceId: workspaceId,
@@ -108,5 +114,6 @@ final class DeviceDetailState {
     realtimePhase: realtimePhase,
     lastPresenceRevision: lastPresenceRevision ?? this.lastPresenceRevision,
     lastRealtimeEventAt: lastRealtimeEventAt ?? this.lastRealtimeEventAt,
+    isCachedSnapshot: isCachedSnapshot ?? this.isCachedSnapshot,
   );
 }

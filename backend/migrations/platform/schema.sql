@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict JsKdUP2NoIzQ0wHYfymSvjevdCdjYqODEdSV0DDPGrbTNGG3RgdEfE44wIaCTAu
+\restrict S1h5eUNuRTb9juV3jTqZqmZBdseq5E9Nc9YjAsPyQv3A5QJF0247cI63MQg38t2
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -746,7 +746,6 @@ END $$;
 -- Name: enforce_template_published_child_insert(); Type: FUNCTION; Schema: public; Owner: -
 --
 
--- Kiểm marker của đúng workspace/version trước khi chấp nhận child trong cùng transaction.
 CREATE FUNCTION public.enforce_template_published_child_insert() RETURNS trigger
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'pg_temp'
@@ -834,6 +833,140 @@ CREATE FUNCTION public.fence_user_workspaces() RETURNS trigger
  END IF;
  RETURN NEW;
 END $$;
+
+
+--
+-- Name: maintain_ota_workspace_quota(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.maintain_ota_workspace_quota() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+    selected_workspace uuid;
+    active_delta integer:=0;
+    active_ledger_count bigint;
+    expected_previous_count bigint;
+    active_execution_count bigint;
+    stored_active_count integer;
+    updated_workspace uuid;
+BEGIN
+    IF TG_OP='DELETE' THEN
+        IF OLD.settled_at IS NULL THEN
+            RAISE EXCEPTION 'Unsettled OTA job cannot be deleted'
+                USING ERRCODE='23514',CONSTRAINT='ck_ota_active_slot_retention';
+        END IF;
+        RETURN NULL;
+    ELSIF TG_OP='INSERT' THEN
+        IF NEW.settled_at IS NOT NULL THEN
+            RETURN NULL;
+        END IF;
+        selected_workspace:=NEW.workspace_id;
+        active_delta:=1;
+    ELSIF TG_OP='UPDATE' THEN
+        IF TG_WHEN<>'BEFORE' THEN
+            RAISE EXCEPTION 'OTA settlement accounting must precede ledger mutation'
+                USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+        END IF;
+        IF OLD.settled_at IS NULL AND NEW.settled_at IS NOT NULL THEN
+            selected_workspace:=OLD.workspace_id;
+            active_delta:=-1;
+        ELSE
+            RETURN NEW;
+        END IF;
+    ELSE
+        RETURN NULL;
+    END IF;
+
+    /* Cùng fence workspace với execution admission để dựng quota thiếu mà không làm mất reservation đang chạy. */
+    UPDATE public.workspaces AS workspace
+    SET authorization_version=workspace.authorization_version
+    WHERE workspace.workspace_id=selected_workspace;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'OTA quota workspace does not exist'
+            USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+    END IF;
+
+    /* BEFORE settlement thấy occupancy cũ; AFTER admission chỉ tăng sau khi INSERT thành công. */
+    SELECT pg_catalog.count(*) INTO active_ledger_count
+    FROM public.ota_jobs AS job
+    WHERE job.workspace_id=selected_workspace AND job.settled_at IS NULL;
+    IF TG_OP='UPDATE' THEN
+        expected_previous_count:=active_ledger_count;
+    ELSE
+        expected_previous_count:=active_ledger_count-active_delta;
+    END IF;
+    IF active_ledger_count NOT BETWEEN 0 AND 1 OR expected_previous_count NOT BETWEEN 0 AND 1 THEN
+        RAISE EXCEPTION 'Active OTA ledger is outside the one-slot invariant'
+            USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+    END IF;
+
+    SELECT quota.active_ota_jobs INTO stored_active_count
+    FROM public.workspace_runtime_quotas AS quota
+    WHERE quota.workspace_id=selected_workspace
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        IF active_delta<>1 OR expected_previous_count<>0 THEN
+            RAISE EXCEPTION 'OTA settlement requires an existing quota row'
+                USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+        END IF;
+
+        SELECT pg_catalog.count(*) INTO active_execution_count
+        FROM public.rule_executions AS execution
+        WHERE execution.workspace_id=selected_workspace AND execution.state IN ('RUNNING','WAITING');
+        IF active_execution_count NOT BETWEEN 0 AND 10 THEN
+            RAISE EXCEPTION 'Execution ledger is outside its workspace quota while rebuilding OTA projection'
+                USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+        END IF;
+
+        INSERT INTO public.workspace_runtime_quotas(workspace_id,active_execution_count,active_ota_jobs,revision)
+        VALUES(selected_workspace,active_execution_count::integer,0,1)
+        ON CONFLICT(workspace_id) DO NOTHING;
+
+        SELECT quota.active_ota_jobs INTO stored_active_count
+        FROM public.workspace_runtime_quotas AS quota
+        WHERE quota.workspace_id=selected_workspace
+        FOR UPDATE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'OTA quota row could not be initialized'
+                USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+        END IF;
+    END IF;
+
+    IF stored_active_count<>expected_previous_count THEN
+        RAISE EXCEPTION 'OTA quota counter does not match prior ledger occupancy'
+            USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+    END IF;
+
+    IF stored_active_count+active_delta NOT BETWEEN 0 AND 1 THEN
+        RAISE EXCEPTION 'OTA quota counter would exceed its workspace limit'
+            USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+    END IF;
+
+    UPDATE public.workspace_runtime_quotas AS quota
+    SET active_ota_jobs=stored_active_count+active_delta,revision=quota.revision+1
+    WHERE quota.workspace_id=selected_workspace AND quota.active_ota_jobs=stored_active_count
+    RETURNING quota.workspace_id INTO updated_workspace;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'OTA quota row changed during ledger transition'
+            USING ERRCODE='23514',CONSTRAINT='ck_workspace_ota_quota_drift';
+    END IF;
+
+    IF TG_OP='UPDATE' THEN
+        RETURN NEW;
+    END IF;
+    RETURN NULL;
+END
+$$;
+
+
+--
+-- Name: FUNCTION maintain_ota_workspace_quota(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.maintain_ota_workspace_quota() IS 'Giữ active_ota_jobs đồng bộ với ota_jobs theo settled_at; settlement kiểm occupancy trước UPDATE, admission chỉ tăng sau INSERT thành công; RECOVERY_REQUIRED vẫn giữ slot.';
 
 
 --
@@ -19259,11 +19392,11 @@ COMMENT ON COLUMN public.workspace_operations.reason_code IS 'Mã nguyên nhân 
 --
 
 /* public.workspace_runtime_quotas
- * Projection đếm execution đang chiếm quota và hàng điều phối quota workspace. Counter phải được đối
- * soát từ rule_executions; không thay thế lịch sử thực thi.
+ * Projection đếm execution đang chiếm quota và OTA job chưa settled theo workspace. Counter được đối
+ * soát từ rule_executions và ota_jobs; không thay thế hai ledger.
  */
--- Bảng workspace_runtime_quotas: Projection đếm execution đang chiếm quota và hàng điều phối quota workspace.
--- Counter phải được đối soát từ rule_executions; không thay thế lịch sử thực thi.
+-- Bảng workspace_runtime_quotas: Projection đếm execution đang chiếm quota và OTA job chưa settled theo workspace.
+-- Counter được đối soát từ rule_executions và ota_jobs; không thay thế hai ledger.
 CREATE TABLE public.workspace_runtime_quotas (
     -- Identity workspace sở hữu dữ liệu, dùng giữ phạm vi tenant trong khóa, FK và truy vấn; không tự chứng minh quyền
     -- của người gọi.
@@ -19301,6 +19434,20 @@ CREATE TABLE public.workspace_runtime_quotas (
     -- CHECK ((revision > 0))
     revision bigint DEFAULT 1 NOT NULL,
 
+    -- Projection số OTA job chưa settled của workspace, miền 0..1; RECOVERY_REQUIRED vẫn chiếm slot cho tới
+    -- settlement.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT 0: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    -- Ràng buộc hiện hành ck_workspace_runtime_quotas_active_ota_jobs: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((active_ota_jobs >= 0) AND (active_ota_jobs <= 1)))
+    active_ota_jobs integer DEFAULT 0 NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_workspace_runtime_quotas_active_ota_jobs CHECK (((active_ota_jobs >= 0) AND (active_ota_jobs <= 1))),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT workspace_runtime_quotas_active_execution_count_check CHECK (((active_execution_count >= 0) AND (active_execution_count <= 10))),
 
@@ -19313,7 +19460,7 @@ CREATE TABLE public.workspace_runtime_quotas (
 -- Name: TABLE workspace_runtime_quotas; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TABLE public.workspace_runtime_quotas IS 'Projection đếm execution đang chiếm quota và hàng điều phối quota workspace. Counter phải được đối soát từ rule_executions; không thay thế lịch sử thực thi.';
+COMMENT ON TABLE public.workspace_runtime_quotas IS 'Projection đếm execution đang chiếm quota và OTA job chưa settled theo workspace. Counter được đối soát từ rule_executions và ota_jobs; không thay thế hai ledger.';
 
 
 --
@@ -19335,6 +19482,13 @@ COMMENT ON COLUMN public.workspace_runtime_quotas.active_execution_count IS 'Pro
 --
 
 COMMENT ON COLUMN public.workspace_runtime_quotas.revision IS 'Phiên bản chỉnh sửa bản ghi dùng cho CAS/If-Match hoặc đối soát; bên ghi chịu trách nhiệm cập nhật theo đúng transaction contract.';
+
+
+--
+-- Name: COLUMN workspace_runtime_quotas.active_ota_jobs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.workspace_runtime_quotas.active_ota_jobs IS 'Projection số OTA job chưa settled của workspace, miền 0..1; RECOVERY_REQUIRED vẫn chiếm slot cho tới settlement.';
 
 
 --
@@ -21688,7 +21842,6 @@ CREATE UNIQUE INDEX uq_workspace_operations_unsettled ON public.workspace_operat
 -- Name: ux_template_versions_source_revision; Type: INDEX; Schema: public; Owner: -
 --
 
--- Một revision đã biết chỉ xuất bản một lần trong mỗi workspace và family.
 CREATE UNIQUE INDEX ux_template_versions_source_revision ON public.template_versions USING btree (workspace_id, template_id, source_revision) WHERE (source_revision IS NOT NULL);
 
 
@@ -22740,6 +22893,34 @@ CREATE TRIGGER tr_ota_settlement BEFORE INSERT OR UPDATE ON public.ota_jobs FOR 
 --
 
 CREATE TRIGGER tr_ota_ticket_expiry BEFORE INSERT ON public.ota_download_tickets FOR EACH ROW EXECUTE FUNCTION public.validate_ota_ticket_expiry();
+
+
+--
+-- Name: ota_jobs tr_ota_workspace_quota_counter; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER tr_ota_workspace_quota_counter AFTER INSERT OR DELETE ON public.ota_jobs FOR EACH ROW EXECUTE FUNCTION public.maintain_ota_workspace_quota();
+
+
+--
+-- Name: TRIGGER tr_ota_workspace_quota_counter ON ota_jobs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TRIGGER tr_ota_workspace_quota_counter ON public.ota_jobs IS 'Ghi nhận admission chỉ sau INSERT thành công; giữ RECOVERY_REQUIRED chiếm slot và từ chối xóa job chưa settled.';
+
+
+--
+-- Name: ota_jobs tr_ota_workspace_quota_settlement; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER tr_ota_workspace_quota_settlement BEFORE UPDATE ON public.ota_jobs FOR EACH ROW EXECUTE FUNCTION public.maintain_ota_workspace_quota();
+
+
+--
+-- Name: TRIGGER tr_ota_workspace_quota_settlement ON ota_jobs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TRIGGER tr_ota_workspace_quota_settlement ON public.ota_jobs IS 'Kiểm ledger trước settlement và nhả đúng một lần; UPDATE quay lui nếu mutation tiếp theo trong statement thất bại.';
 
 
 --
@@ -25158,6 +25339,13 @@ REVOKE ALL ON FUNCTION public.fence_membership_administrators() FROM PUBLIC;
 --
 
 REVOKE ALL ON FUNCTION public.fence_user_workspaces() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION maintain_ota_workspace_quota(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.maintain_ota_workspace_quota() FROM PUBLIC;
 
 
 --
@@ -31303,6 +31491,13 @@ GRANT SELECT(revision) ON TABLE public.workspace_runtime_quotas TO iot_dbeaver_r
 
 
 --
+-- Name: COLUMN workspace_runtime_quotas.active_ota_jobs; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(active_ota_jobs) ON TABLE public.workspace_runtime_quotas TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN workspaces.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -31383,9 +31578,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict JsKdUP2NoIzQ0wHYfymSvjevdCdjYqODEdSV0DDPGrbTNGG3RgdEfE44wIaCTAu
-
-
+\unrestrict S1h5eUNuRTb9juV3jTqZqmZBdseq5E9Nc9YjAsPyQv3A5QJF0247cI63MQg38t2
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */
 GRANT USAGE ON SCHEMA public TO PUBLIC;
 

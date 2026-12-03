@@ -11579,6 +11579,13 @@
           "default": "1",
           "nullable": "NO",
           "description": "Phiên bản chỉnh sửa bản ghi dùng cho CAS/If-Match hoặc đối soát; bên ghi chịu trách nhiệm cập nhật theo đúng transaction contract."
+        },
+        {
+          "name": "active_ota_jobs",
+          "type": "integer",
+          "default": "0",
+          "nullable": "NO",
+          "description": "Projection số OTA job chưa settled của workspace, miền 0..1; RECOVERY_REQUIRED vẫn chiếm slot cho tới settlement."
         }
       ],
       "indexes": [
@@ -11588,6 +11595,11 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_workspace_runtime_quotas_active_ota_jobs",
+          "type": "c",
+          "definition": "CHECK (((active_ota_jobs >= 0) AND (active_ota_jobs <= 1)))"
+        },
         {
           "name": "workspace_runtime_quotas_active_execution_count_check",
           "type": "c",
@@ -11609,7 +11621,7 @@
           "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id)"
         }
       ],
-      "description": "Projection đếm execution đang chiếm quota và hàng điều phối quota workspace. Counter phải được đối soát từ rule_executions; không thay thế lịch sử thực thi.",
+      "description": "Projection đếm execution đang chiếm quota và OTA job chưa settled theo workspace. Counter được đối soát từ rule_executions và ota_jobs; không thay thế hai ledger.",
       "grain": "một hàng khóa quota",
       "candidate_keys_under_declared_constraints": [
         [
@@ -11764,8 +11776,8 @@
       ]
     }
   ],
-  "trigger_count": 271,
-  "function_count": 41,
+  "trigger_count": 273,
+  "function_count": 42,
   "internal_tables": [
     {
       "name": "applied_migrations",

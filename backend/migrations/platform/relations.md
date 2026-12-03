@@ -729,7 +729,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một hàng khóa quota.
 Khóa tối thiểu theo constraints: (workspace_id).
-Thuộc tính: workspace_id, active_execution_count, revision.
+Thuộc tính: workspace_id, active_execution_count, revision, active_ota_jobs.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

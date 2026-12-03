@@ -1,0 +1,334 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import {
+  applyDeviceDetailError,
+  applyDeviceDetailSuccess,
+  assessDeepLinkWorkspaceTarget,
+  beginDeviceDetailLoad,
+  buildDeviceDetailCacheKey,
+  createDeviceDetailClientState,
+  DEVICE_010_BLOCKED_CAPABILITIES,
+  evaluateDeviceControlEligibility,
+  getDetailCommandSafeValueDisplay,
+  getDetailStreamDefaultDisplay,
+  getDetailStreamEnumDisplays,
+  parseDeviceDetailDto,
+  parseDeviceDetailJsonText,
+} from '../src/features/devices/deviceDetailContract.ts';
+import { getDeviceDetailApi } from '../src/features/devices/deviceDetailApi.ts';
+import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
+
+const WORKSPACE_A = '00000000-0000-4000-8000-000000000001';
+const WORKSPACE_B = '00000000-0000-4000-8000-000000000010';
+const DEVICE_ID = '00000000-0000-4000-8000-000000000006';
+const VERSION_ID = '00000000-0000-4000-8000-000000000003';
+const CONTEXT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const ACCOUNT_ID = '00000000-0000-4000-8000-000000000005';
+
+const CTX_A = {
+  workspaceId: WORKSPACE_A,
+  session: {
+    contextId: CONTEXT_ID,
+    csrfToken: '<synthetic-csrf>',
+  },
+};
+
+/** Đọc fixture hợp đồng G1 chuẩn của FEAT-TN-010. */
+function loadDetailFixture() {
+  return JSON.parse(
+    readFileSync(new URL('../../contracts/fixtures/api/device-detail.v1.json', import.meta.url), 'utf8'),
+  );
+}
+
+/** Tạo Response JSON tổng hợp trong RAM cho test API chi tiết thiết bị. */
+function jsonResponse(body, status = 200) {
+  return new Response(typeof body === 'string' ? body : JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' },
+  });
+}
+
+test('010 DeviceDetail parser accepts golden fixtures CT-DETAIL-OWNER-200 and CT-DETAIL-OTA-200 verbatim',
+  /** Kiểm tra `parseDeviceDetailJsonText` + `parseDeviceDetailDto` khớp fixture `device-detail.v1.json` và giữ đúng pin bất biến. */
+  () => {
+    const fixture = loadDetailFixture();
+    const owner200 = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OWNER-200');
+    const ota200 = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OTA-200');
+    assert.ok(owner200 && ota200);
+
+    const parsedOwner = parseDeviceDetailDto(parseDeviceDetailJsonText(JSON.stringify(owner200.response.body)));
+    assert.equal(parsedOwner.id, DEVICE_ID);
+    assert.equal(parsedOwner.templateSnapshot.id, parsedOwner.templateVersionId);
+    assert.equal(parsedOwner.templateSnapshot.schemaVersion, 1);
+    assert.equal(parsedOwner.templateSnapshot.streams.length, 3);
+    assert.equal(parsedOwner.capabilities.length, 1);
+    assert.equal(getDetailCommandSafeValueDisplay(parsedOwner.capabilities[0]), 'false');
+
+    const parsedOta = parseDeviceDetailDto(parseDeviceDetailJsonText(JSON.stringify(ota200.response.body)));
+    assert.equal(parsedOta.lifecycle, 'ACTIVE');
+    assert.equal(parsedOta.connectivity, 'ONLINE');
+    assert.equal(parsedOta.maintenance, 'OTA');
+    assert.equal(parsedOta.firmwareVersion, '1.2.3');
+  },
+);
+
+test('010 parser rejects forbidden secret fields, pin mismatches, duplicate JSON keys, and preserves out-of-float64 numeric tokens',
+  /** Kiểm tra SEC-DETAIL-004 (chặn secret), CT-DETAIL-006 (lệch pin), duplicate JSON key và giữ chính xác số `2^53+1`/`1e309`. */
+  () => {
+    const fixture = loadDetailFixture();
+    const baseBody = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OWNER-200').response.body;
+
+    // Cấm mọi trường secret/credential lồng sâu hoặc ở top-level.
+    for (const secretField of ['password', 'username', 'clientId', 'token', 'secret', 'brokerAdmin', 'deviceSecret']) {
+      assert.throws(
+        () => parseDeviceDetailDto({ ...baseBody, [secretField]: 'leaked' }),
+        (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+        `Must reject top-level ${secretField}`,
+      );
+      assert.throws(
+        () => parseDeviceDetailDto({
+          ...baseBody,
+          templateSnapshot: { ...baseBody.templateSnapshot, [secretField]: 'leaked' },
+        }),
+        (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+        `Must reject nested ${secretField}`,
+      );
+    }
+
+    // Lệch templateSnapshot.id so với templateVersionId hoặc lệch capabilities -> PROTOCOL_ERROR.
+    assert.throws(
+      () => parseDeviceDetailDto({
+        ...baseBody,
+        templateSnapshot: {
+          ...baseBody.templateSnapshot,
+          id: '00000000-0000-4000-8000-000000000099',
+        },
+      }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+    assert.throws(
+      () => parseDeviceDetailDto({
+        ...baseBody,
+        capabilities: [],
+      }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+
+    // Chặn duplicate JSON keys trước JSON.parse.
+    const dupJson = JSON.stringify(baseBody).replace('"revision":1', '"revision":1,"revision":2');
+    assert.throws(
+      () => parseDeviceDetailJsonText(dupJson),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+
+    // Bảo toàn literal số lớn (2^53+1 và 1e309) khi hiển thị stream/command của template đã pin.
+    const precisionJson = JSON.stringify({
+      ...baseBody,
+      capabilities: [{ type: 'SET_VALUE', stream: 'fan_level', safeValue: 0 }],
+      templateSnapshot: {
+        ...baseBody.templateSnapshot,
+        streams: [
+          {
+            key: 'fan_level',
+            type: 'ENUM',
+            channelKind: 'STATE',
+            direction: 'READ_WRITE',
+            enumValues: [0, 1],
+            default: 0,
+          },
+        ],
+        commands: [{ type: 'SET_VALUE', stream: 'fan_level', safeValue: 0 }],
+      },
+    })
+      .replaceAll('"safeValue":0', '"safeValue":9007199254740993')
+      .replace('"enumValues":[0,1]', '"enumValues":[9007199254740993,1e309]')
+      .replace('"default":0', '"default":9007199254740993');
+
+    const precisionDetail = parseDeviceDetailDto(parseDeviceDetailJsonText(precisionJson));
+    assert.equal(getDetailCommandSafeValueDisplay(precisionDetail.capabilities[0]), '9007199254740993');
+    assert.equal(getDetailStreamDefaultDisplay(precisionDetail.templateSnapshot.streams[0]), '9007199254740993');
+    assert.deepEqual(getDetailStreamEnumDisplays(precisionDetail.templateSnapshot.streams[0]), [
+      '9007199254740993',
+      '1e309',
+    ]);
+  },
+);
+
+test('010 evaluateDeviceControlEligibility enforces OTA, OFFLINE, UNKNOWN, sync, credential, clock, and permission without blanket stale veto',
+  /** Kiểm tra AT-WF-010-03 (OTA), UT-DETAIL-003/005 (UNKNOWN/OFFLINE/unsynced) và UT-DETAIL-006 (không khóa oan khi đạt đủ guard). */
+  () => {
+    const fixture = loadDetailFixture();
+    const otaDetail = parseDeviceDetailDto(fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OTA-200').response.body);
+    const ownerDetail = parseDeviceDetailDto(fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OWNER-200').response.body);
+
+    // AT-WF-010-03: Device đang OTA -> khóa control dù ACTIVE + ONLINE + synced.
+    const otaRes = evaluateDeviceControlEligibility(otaDetail, {
+      isSynced: true,
+      hasControlPermission: true,
+      clockEligible: true,
+    });
+    assert.equal(otaRes.eligible, false);
+    assert.ok(otaRes.reasons.includes('OTA_MAINTENANCE'));
+
+    // UT-DETAIL-005: REGISTERED / UNKNOWN / PROVISIONING / chưa sync / clock chưa đạt.
+    const regRes = evaluateDeviceControlEligibility(ownerDetail, {
+      isSynced: false,
+      hasControlPermission: false,
+      clockEligible: false,
+    });
+    assert.equal(regRes.eligible, false);
+    assert.deepEqual(regRes.reasons, [
+      'NO_PERMISSION',
+      'NOT_SYNCED',
+      'LIFECYCLE_NOT_ACTIVE',
+      'CONNECTIVITY_UNKNOWN',
+      'CREDENTIAL_NOT_ACTIVE',
+      'CLOCK_NOT_ELIGIBLE',
+    ]);
+
+    // OFFLINE bị khóa với DEVICE_OFFLINE (phân biệt với CONNECTIVITY_UNKNOWN).
+    const offlineRes = evaluateDeviceControlEligibility(
+      { ...otaDetail, maintenance: 'NONE', connectivity: 'OFFLINE' },
+      { isSynced: true, hasControlPermission: true, clockEligible: true },
+    );
+    assert.equal(offlineRes.eligible, false);
+    assert.deepEqual(offlineRes.reasons, ['DEVICE_OFFLINE']);
+
+    // UT-DETAIL-006: Khi đủ mọi điều kiện runtime + quyền + synced -> eligible=true (không thêm blanket stale veto).
+    const eligibleRes = evaluateDeviceControlEligibility(
+      { ...otaDetail, maintenance: 'NONE' },
+      { isSynced: true, hasControlPermission: true, clockEligible: true },
+    );
+    assert.equal(eligibleRes.eligible, true);
+    assert.deepEqual(eligibleRes.reasons, []);
+  },
+);
+
+test('010 deep-link assessment, context-generation fence, and unified 404 error redaction prevent cross-workspace leaks',
+  /** Kiểm tra E2/MB-DETAIL-004 (deep link B không prefetch trong A), WEB-DETAIL-004 (rào generation) và CT-DETAIL-002 (404 đồng nhất). */
+  () => {
+    const fixture = loadDetailFixture();
+    const validDetail = parseDeviceDetailDto(fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OWNER-200').response.body);
+
+    // Deep link kiểm tra danh sách workspace được phép trước, không tự gọi API thiết bị B trong ngữ cảnh A.
+    const permitted = [
+      { id: WORKSPACE_A, name: 'Workspace A', status: 'ACTIVE', role: 'ADMIN', revision: 1 },
+      { id: WORKSPACE_B, name: 'Workspace B', status: 'ACTIVE', role: 'USER', revision: 1 },
+    ];
+    assert.deepEqual(
+      assessDeepLinkWorkspaceTarget({
+        currentWorkspaceId: WORKSPACE_A,
+        targetWorkspaceId: WORKSPACE_A,
+        permittedWorkspaces: permitted,
+      }),
+      { kind: 'SAME_WORKSPACE', workspaceId: WORKSPACE_A },
+    );
+    const switchDecision = assessDeepLinkWorkspaceTarget({
+      currentWorkspaceId: WORKSPACE_A,
+      targetWorkspaceId: WORKSPACE_B,
+      permittedWorkspaces: permitted,
+    });
+    assert.equal(switchDecision.kind, 'SWITCH_REQUIRED');
+    assert.equal(switchDecision.targetWorkspace.id, WORKSPACE_B);
+
+    assert.deepEqual(
+      assessDeepLinkWorkspaceTarget({
+        currentWorkspaceId: WORKSPACE_A,
+        targetWorkspaceId: '00000000-0000-4000-8000-000000000099',
+        permittedWorkspaces: permitted,
+      }),
+      { kind: 'NOT_PERMITTED' },
+    );
+
+    // WEB-DETAIL-004: Response A (generation 1) đến sau khi UI đã chuyển sang B (generation 2) bị loại bỏ.
+    const stateB = beginDeviceDetailLoad(createDeviceDetailClientState(WORKSPACE_B, DEVICE_ID, 2));
+    const lateFromA = applyDeviceDetailSuccess(stateB, 1, WORKSPACE_A, validDetail);
+    assert.equal(lateFromA.applied, false);
+    assert.equal(lateFromA.state.detail, null);
+
+    // Lỗi 404 (missing / foreign / non-owner) đều cho thông điệp giống hệt nhau và xóa detail cũ.
+    let activeState = beginDeviceDetailLoad(createDeviceDetailClientState(WORKSPACE_A, DEVICE_ID, 1));
+    activeState = applyDeviceDetailSuccess(activeState, 1, WORKSPACE_A, validDetail).state;
+    assert.ok(activeState.detail);
+
+    const errMissing = applyDeviceDetailError(
+      activeState,
+      1,
+      WORKSPACE_A,
+      new WorkspaceApiError('RESOURCE_NOT_FOUND', 404),
+    );
+    assert.equal(errMissing.applied, true);
+    assert.equal(errMissing.state.detail, null);
+    assert.equal(
+      errMissing.state.errorMessage,
+      'Không tìm thấy thiết bị hoặc bạn không có quyền truy cập trong workspace hiện tại.',
+    );
+
+    // Cache key phân tách đầy đủ theo account/context/workspace/device/templateVersionId.
+    const keyA = buildDeviceDetailCacheKey({
+      accountId: ACCOUNT_ID,
+      contextId: CONTEXT_ID,
+      workspaceId: WORKSPACE_A,
+      deviceId: DEVICE_ID,
+      templateVersionId: VERSION_ID,
+    });
+    const keyB = buildDeviceDetailCacheKey({
+      accountId: ACCOUNT_ID,
+      contextId: CONTEXT_ID,
+      workspaceId: WORKSPACE_B,
+      deviceId: DEVICE_ID,
+      templateVersionId: VERSION_ID,
+    });
+    assert.notEqual(keyA, keyB);
+  },
+);
+
+test('getDeviceDetailApi sends workspace-scoped GET, rejects malformed UUID and workspace mismatch, and records BLOCKED_DEPENDENCY',
+  /** Kiểm tra client API `GET /api/v1/devices/{id}` khớp OpenAPI `device-detail.v1.json` và ghi nhận phụ thuộc chưa sẵn sàng. */
+  async () => {
+    const fixture = loadDetailFixture();
+    const ownerScenario = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-OWNER-200');
+    const missing404 = fixture.scenarios.find((s) => s.id === 'CT-DETAIL-MISSING-404').response.body;
+
+    globalThis.window = { setTimeout, clearTimeout };
+    const seen = [];
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url, init });
+      if (url === `/api/v1/devices/${DEVICE_ID}`) {
+        return jsonResponse(ownerScenario.response.body, 200);
+      }
+      return jsonResponse(missing404, 404);
+    };
+
+    const detail = await getDeviceDetailApi(CTX_A, DEVICE_ID);
+    assert.equal(detail.id, DEVICE_ID);
+    assert.equal(seen[0].init.method, 'GET');
+    assert.equal(seen[0].init.cache, 'no-store');
+    assert.equal(seen[0].init.headers['X-Workspace-Id'], WORKSPACE_A);
+    assert.equal(seen[0].init.headers['X-Auth-Context-Id'], CONTEXT_ID);
+
+    // CT-DETAIL-MALFORMED-UTF8-400: từ chối ID sai định dạng UUID ngay tại biên client.
+    await assert.rejects(
+      () => getDeviceDetailApi(CTX_A, '%FF'),
+      (err) => err instanceof WorkspaceApiError
+        && err.status === 400
+        && err.code === 'VALIDATION_ERROR'
+        && err.fieldErrors.some((f) => f.path === '/id' && f.code === 'FORMAT'),
+    );
+
+    // Chặn nếu server trả workspaceId không khớp context đang chọn.
+    globalThis.fetch = async () => jsonResponse({
+      ...ownerScenario.response.body,
+      workspaceId: WORKSPACE_B,
+    }, 200);
+    await assert.rejects(
+      () => getDeviceDetailApi(CTX_A, DEVICE_ID),
+      (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+    );
+
+    // Ghi nhận BLOCKED_DEPENDENCY cho telemetry latest & command dispatch.
+    assert.equal(DEVICE_010_BLOCKED_CAPABILITIES.latestTelemetry.status, 'BLOCKED_DEPENDENCY');
+    assert.equal(DEVICE_010_BLOCKED_CAPABILITIES.commandDispatch.status, 'BLOCKED_DEPENDENCY');
+  },
+);

@@ -4,6 +4,8 @@ import { IconSprite } from '../../IconSprite';
 import { BrandLink } from '../../BrandLink';
 import { newPasswordHint, validatePassword } from './passwordPolicy';
 import { WorkspaceApiError } from '../workspace/workspaceApi';
+import { formatWorkspaceShortId } from '../workspace/workspaceContract';
+import { WorkspaceCreatePanel, WorkspaceDetailPanel } from '../workspace/WorkspacePanels';
 import { listTemplatesApi } from '../templates/templateApi';
 import { recoverDeviceBySerialApi } from '../devices/deviceApi';
 import './auth.css';
@@ -95,6 +97,7 @@ export function AuthPage() {
   const [now, setNow] = useState(Date.now());
   const [dark, setDark] = useState(getInitialDark);
   const [logoutSuccess, setLogoutSuccess] = useState(false);
+  const [showCreateWorkspace, setShowCreateWorkspace] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<'summary' | 'templates' | 'devices'>('summary');
   const [runtimeAvailability, setRuntimeAvailability] = useState<{ templates: boolean; devices: boolean }>({
     templates: false,
@@ -138,6 +141,9 @@ export function AuthPage() {
     setShowPassword(false);
     if (state.phase !== 'selected') {
       setWorkspaceTab('summary');
+    }
+    if (state.phase !== 'picker') {
+      setShowCreateWorkspace(false);
     }
   }, [state.phase]);
 
@@ -445,16 +451,74 @@ export function AuthPage() {
           {state.phase === 'picker' && (
             <>
               <p className="auth-description">{state.profile?.email}. Chọn workspace để tiếp tục.</p>
-              {state.workspaces.length === 0 && !state.nextCursor ? <div className="auth-empty"><h2>Không có workspace khả dụng</h2><p>Bạn chưa có quyền trong workspace đang hoạt động. Liên hệ người quản trị để được cấp quyền, rồi tải lại danh sách.</p><button className="auth-secondary" type="button" disabled aria-describedby="workspace-create-dependency">Tạo workspace</button><p id="workspace-create-dependency" className="auth-hint">Chức năng tạo workspace chưa khả dụng trên phiên bản này.</p></div> : (
-                <ul className="auth-workspaces">{state.workspaces.map(
-                  /** Mỗi workspace có thao tác chọn riêng, không tự chọn dù chỉ có một item. */
-                  (workspace) => <li key={workspace.id}><span className="auth-workspace-icon"><AuthIcon name="grid" /></span><div><h2>{workspace.name}</h2><p>{workspace.role === 'ADMIN' ? 'Quản trị viên' : 'Thành viên'}</p></div><button className="auth-secondary" type="button" disabled={state.busy || offline}
+              {state.workspaces.length === 0 && !state.nextCursor ? (
+                <div className="auth-empty">
+                  <h2>Không có workspace khả dụng</h2>
+                  <p>Bạn chưa có quyền trong workspace đang hoạt động. Liên hệ người quản trị để được cấp quyền, hoặc xem trạng thái tạo workspace mới.</p>
+                  <button
+                    className="auth-secondary"
+                    type="button"
+                    aria-expanded={showCreateWorkspace}
                     onClick={
-                      /** Chỉ mở shell sau recheck membership thật trên server. */
-                      () => void coordinator.choose(workspace.id)
-                    } aria-label={`Chọn workspace ${workspace.name}`}>Chọn</button></li>,
-                )}</ul>
+                      /** Mở bảng tạo workspace 065 (hiện ở trạng thái BLOCKED_DEPENDENCY chờ PR #26). */
+                      () => setShowCreateWorkspace((prev) => !prev)
+                    }
+                  >
+                    {showCreateWorkspace ? 'Ẩn biểu mẫu tạo workspace' : 'Tạo workspace'}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <ul className="auth-workspaces">{state.workspaces.map(
+                    /** Mỗi workspace có thao tác chọn riêng kèm mã rút gọn/trạng thái để phân biệt khi trùng tên. */
+                    (workspace) => (
+                      <li key={workspace.id}>
+                        <span className="auth-workspace-icon"><AuthIcon name="grid" /></span>
+                        <div>
+                          <h2>{workspace.name}</h2>
+                          <p>{workspace.role === 'ADMIN' ? 'Quản trị viên' : 'Thành viên'}</p>
+                          <div className="auth-workspace-meta">
+                            <span className="auth-workspace-id" title={workspace.id}>
+                              ID: {formatWorkspaceShortId(workspace.id)}
+                            </span>
+                            <span className="auth-workspace-status">{workspace.status}</span>
+                          </div>
+                        </div>
+                        <button
+                          className="auth-secondary"
+                          type="button"
+                          disabled={state.busy || offline}
+                          onClick={
+                            /** Chỉ mở shell sau recheck membership thật trên server. */
+                            () => void coordinator.choose(workspace.id)
+                          }
+                          aria-label={`Chọn workspace ${workspace.name}`}
+                        >
+                          Chọn
+                        </button>
+                      </li>
+                    ),
+                  )}</ul>
+                  <button
+                    className="auth-secondary"
+                    type="button"
+                    aria-expanded={showCreateWorkspace}
+                    onClick={
+                      /** Mở biểu mẫu tạo workspace 065 (đang chờ backend PR #26, không tự tạo giả). */
+                      () => setShowCreateWorkspace((prev) => !prev)
+                    }
+                  >
+                    {showCreateWorkspace ? 'Ẩn biểu mẫu tạo workspace' : 'Tạo workspace'}
+                  </button>
+                </>
               )}
+              <WorkspaceCreatePanel
+                isOpen={showCreateWorkspace}
+                onClose={
+                  /** Đóng khung tạo workspace mà vẫn giữ danh sách picker hiện tại. */
+                  () => setShowCreateWorkspace(false)
+                }
+              />
               {state.nextCursor && <button className="auth-secondary" type="button" disabled={state.busy || offline}
                 onClick={
                   /** Phân trang chủ động và không suy empty từ một trang chưa kết thúc. */
@@ -531,6 +595,21 @@ export function AuthPage() {
               >
                 Chuyển workspace
               </button>
+              {workspaceTab === 'summary' && state.selected && activeSession ? (
+                <WorkspaceDetailPanel
+                  workspaceId={state.selected.id}
+                  workspaceName={state.selected.name}
+                  workspaceRole={state.selected.role}
+                  contextId={activeSession.contextId}
+                  onAuthError={
+                    /** Hủy quyền điều phối cũ và đối soát lại phiên khi GET /workspaces/{id} trả 401/409. */
+                    () => {
+                      coordinator.invalidate();
+                      void coordinator.restore();
+                    }
+                  }
+                />
+              ) : null}
             </div>
           )}
           {state.phase === 'recovery' && (

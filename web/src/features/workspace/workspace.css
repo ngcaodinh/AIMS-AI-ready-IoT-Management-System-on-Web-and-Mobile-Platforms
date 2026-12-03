@@ -1,0 +1,255 @@
+/* Giao diện FEAT-TN-065 (tạo & chi tiết workspace) theo bộ token màu và hình khối Nexa. */
+.ws-panel {
+  display: grid;
+  gap: 14px;
+  margin-top: 18px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--surface-2) 82%, transparent);
+  text-align: left;
+  min-width: 0;
+}
+
+.ws-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ws-panel-head h2,
+.ws-panel-head h3 {
+  margin: 6px 0 0;
+  font-family: var(--ff-display);
+  font-size: 1.05rem;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.ws-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: .74rem;
+  font-weight: 700;
+  letter-spacing: .01em;
+}
+
+.ws-badge-blocked {
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 48%, var(--line));
+  color: var(--ink);
+}
+
+.ws-badge-info {
+  background: var(--teal-soft);
+  border-color: color-mix(in srgb, var(--teal) 38%, var(--line));
+  color: var(--teal-deep);
+}
+
+.ws-notice {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  font-size: .8125rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.ws-notice p {
+  margin: 0;
+}
+
+.ws-notice-blocked {
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+  color: var(--ink);
+}
+
+.ws-notice-error {
+  background: var(--coral-soft);
+  border-color: color-mix(in srgb, var(--coral) 45%, var(--line));
+  color: var(--ink);
+}
+
+.ws-hint {
+  margin: 0;
+  font-size: .8rem;
+  line-height: 1.55;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.ws-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ws-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ws-field-full {
+  grid-column: 1 / -1;
+}
+
+.ws-field label {
+  font-size: .82rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ws-input,
+.ws-textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1.5px solid var(--muted);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: .9rem;
+}
+
+.ws-input {
+  min-height: 44px;
+}
+
+.ws-input[aria-invalid="true"],
+.ws-textarea[aria-invalid="true"] {
+  border-color: var(--coral);
+}
+
+.ws-field-error {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 3px solid var(--coral);
+  font-size: .78rem;
+  color: var(--ink);
+}
+
+.ws-validation-status {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--teal-soft);
+  border: 1px solid color-mix(in srgb, var(--teal) 35%, var(--line));
+  color: var(--ink);
+  font-size: .8125rem;
+}
+
+.ws-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.ws-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line);
+  font: inherit;
+  font-size: .86rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ws-btn-primary {
+  background: var(--grad);
+  border-color: transparent;
+  color: #05221C;
+}
+
+.ws-btn-secondary,
+.ws-btn-ghost {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.ws-btn-secondary:hover:enabled,
+.ws-btn-ghost:hover:enabled {
+  background: var(--teal-soft);
+  border-color: var(--teal);
+}
+
+.ws-btn:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.ws-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.ws-meta-grid > div {
+  min-width: 0;
+}
+
+.ws-meta-grid dt {
+  font-size: .74rem;
+  color: var(--muted);
+}
+
+.ws-meta-grid dd {
+  margin: 2px 0 0;
+  font-size: .85rem;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.ws-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: .82em;
+}
+
+.ws-short-id {
+  color: var(--teal-deep);
+}
+
+.ws-config-box {
+  display: grid;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.ws-skeleton {
+  display: grid;
+  gap: 10px;
+}
+
+.ws-skeleton span {
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: linear-gradient(90deg, var(--surface) 0%, var(--teal-soft) 50%, var(--surface) 100%);
+  background-size: 200% 100%;
+}
+
+@media (max-width: 760px) {
+  .ws-form-grid,
+  .ws-meta-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

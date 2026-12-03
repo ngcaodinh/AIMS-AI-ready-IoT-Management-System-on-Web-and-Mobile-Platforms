@@ -6,6 +6,9 @@ import textwrap
 
 # Mô tả grain, trách nhiệm và lý do tách bảng để người đọc hiểu luồng nghiệp vụ.
 TABLE_DESCRIPTIONS = {
+    "ingress_slots": "Prefix hiện hành và ngân sách journal theo một broker slot có lease.",
+    "ingress_journal": "Bản ghi journal bất biến và quyết định consumer theo prefix.",
+    "ingress_device_authority": "Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và consumer.",
     'audit_retention_batches': 'Kết quả immutable của từng batch audit purge, commit cùng DELETE audit; batch ID là khóa replay để retry không xóa thêm hoặc trả count giả. Không chứa nội dung audit đã xóa.',
     'audit_retention_runs': 'Run nội bộ của audit retention; mỗi run giữ cutoff UTC đã đóng để restart/retry không làm thay đổi phạm vi xóa. Không chứa audit payload hoặc quyền của user request.',
     "users": "Danh tính tài khoản dùng chung toàn hệ thống: lưu email đăng nhập, bộ kiểm chứng mật khẩu và trạng thái kích hoạt. Vai trò theo workspace nằm ở memberships, không gắn vai trò toàn cục vào tài khoản.",
@@ -458,6 +461,40 @@ COLUMN_DESCRIPTIONS = {
 
 # Override cho các tên xuất hiện nhiều nhưng khác nghĩa hoặc có TTL/NULL riêng quan trọng.
 COLUMN_OVERRIDES = {
+    "ingress_slots": {
+        "broker_slot": "Tên ổn định của slot broker.",
+        "producer_role": "Login PostgreSQL producer được gắn riêng cho slot.",
+        "consumer_role": "Login PostgreSQL consumer được gắn riêng cho slot.",
+        "consumer_id": "ID consumer cố định để tạo ACK v1.",
+        "term": "Term dương của authority hiện hành.",
+        "incarnation": "ID incarnation của term hiện hành.",
+        "lease_until": "Hạn lease theo thời gian PostgreSQL, bằng hạn là hết hiệu lực.",
+        "last_sequence": "Sequence cuối của prefix đã append trong term hiện hành.",
+        "consumer_cursor": "Sequence cuối đã quyết định liên tục trong term hiện hành.",
+        "used_bytes": "Tổng số byte attempt gốc trong term hiện hành.",
+        "record_limit": "Giới hạn bản ghi ingress đã cấu hình cho slot.",
+        "byte_limit": "Giới hạn byte attempt gốc đã cấu hình cho slot.",
+    },
+    "ingress_journal": {
+        "broker_slot": "Slot broker sở hữu bản ghi.",
+        "term": "Term gốc của bản ghi.",
+        "incarnation": "Incarnation gốc của bản ghi.",
+        "sequence": "Sequence liên tục được cấp trong transaction append.",
+        "append_id": "ID cố định của một callback attempt để đối chiếu commit không chắc chắn.",
+        "attempt": "Bytes attempt gốc, dùng so khớp chính xác khi retry.",
+        "record": "Record v1 có khóa do PostgreSQL cấp.",
+        "decision": "Quyết định consumer đã stage cùng cursor và business effects.",
+        "reason": "Mã lý do quyết định theo v1.",
+    },
+    "ingress_device_authority": {
+        "workspace_id": "Workspace sở hữu thiết bị.",
+        "device_id": "Thiết bị được gate trong slot.",
+        "broker_slot": "Slot được phép mang connection hiện hành.",
+        "term": "Term của binding hoặc fence đóng đã cài.",
+        "incarnation": "Broker incarnation được cài cho authority.",
+        "fence_revision": "Phiên bản fence dương của thiết bị.",
+        "binding": "Tuple authenticated binding v1; NULL đóng admission.",
+    },
     "template_versions": {
         "source_revision": "Revision draft đã khóa khi công bố snapshot; NULL khi writer cũ chưa lưu nguồn.",
     },

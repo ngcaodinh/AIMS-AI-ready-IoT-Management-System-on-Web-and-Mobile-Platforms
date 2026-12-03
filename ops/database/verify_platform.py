@@ -42,6 +42,7 @@ SOURCE_NAMES = (
     "0029_invitation_expired_revoke.sql",
     "0030_dashboard_cas.sql",
     "0031_realtime_outbox.sql",
+    "0032_authenticated_ingress.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (
@@ -317,6 +318,9 @@ def schema_manifest():
             "template_draft_capabilities": "một capability của stream draft",
             "datastream_enum_values": "một literal ENUM trong stream đã publish",
             "datastream_capabilities": "một capability của stream đã publish",
+            "ingress_slots": "một broker slot có lease, prefix và consumer được cấp quyền",
+            "ingress_journal": "một bản ghi trong prefix của broker slot, term và incarnation",
+            "ingress_device_authority": "một fence hiện hành của thiết bị trong workspace",
         }.get(table["name"], "")).strip()
         nonnull = {column["name"] for column in table["columns"] if column["nullable"] == "NO"}
         keys = []

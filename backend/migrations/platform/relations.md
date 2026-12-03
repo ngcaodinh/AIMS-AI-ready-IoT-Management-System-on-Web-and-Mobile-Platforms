@@ -293,6 +293,30 @@ Thuộc tính: user_id, route_key, key_digest, request_digest, admitted_at, expi
 FD/ngoại lệ: expires_at là deadline lưu bền vững theo policy của aggregate; TTL cố định được CHECK, expiry theo clock vẫn phải kiểm tại admission.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
+## ingress_device_authority
+
+Grain: một fence hiện hành của thiết bị trong workspace.
+Khóa tối thiểu theo constraints: (workspace_id, device_id).
+Thuộc tính: workspace_id, device_id, broker_slot, term, incarnation, fence_revision, binding.
+FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## ingress_journal
+
+Grain: một bản ghi trong prefix của broker slot, term và incarnation.
+Khóa tối thiểu theo constraints: (broker_slot, term, incarnation, append_id); (broker_slot, term, incarnation, sequence).
+Thuộc tính: broker_slot, term, incarnation, sequence, append_id, attempt, record, decision, reason.
+FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## ingress_slots
+
+Grain: một broker slot có lease, prefix và consumer được cấp quyền.
+Khóa tối thiểu theo constraints: (consumer_id); (consumer_role); (broker_slot); (producer_role).
+Thuộc tính: broker_slot, producer_role, consumer_role, consumer_id, term, incarnation, lease_until, last_sequence, consumer_cursor, used_bytes, record_limit, byte_limit.
+FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
 ## login_attempt_buckets
 
 Grain: một canonical email digest.

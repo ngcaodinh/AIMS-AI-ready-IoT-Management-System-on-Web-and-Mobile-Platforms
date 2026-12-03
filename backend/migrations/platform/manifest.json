@@ -4746,6 +4746,417 @@
       ]
     },
     {
+      "name": "ingress_device_authority",
+      "columns": [
+        {
+          "name": "workspace_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Workspace sở hữu thiết bị."
+        },
+        {
+          "name": "device_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Thiết bị được gate trong slot."
+        },
+        {
+          "name": "broker_slot",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Slot được phép mang connection hiện hành."
+        },
+        {
+          "name": "term",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Term của binding hoặc fence đóng đã cài."
+        },
+        {
+          "name": "incarnation",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Broker incarnation được cài cho authority."
+        },
+        {
+          "name": "fence_revision",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Phiên bản fence dương của thiết bị."
+        },
+        {
+          "name": "binding",
+          "type": "jsonb",
+          "default": null,
+          "nullable": "YES",
+          "description": "Tuple authenticated binding v1; NULL đóng admission."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ingress_device_authority_pkey",
+          "definition": "CREATE UNIQUE INDEX ingress_device_authority_pkey ON public.ingress_device_authority USING btree (workspace_id, device_id)"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ingress_device_authority_broker_slot_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)"
+        },
+        {
+          "name": "ingress_device_authority_check",
+          "type": "c",
+          "definition": "CHECK (((binding IS NULL) OR ((jsonb_typeof(binding) = 'object'::text) AND (NOT ((binding -> 'workspaceId'::text) IS DISTINCT FROM to_jsonb(workspace_id))) AND (NOT ((binding -> 'deviceId'::text) IS DISTINCT FROM to_jsonb(device_id))))))"
+        },
+        {
+          "name": "ingress_device_authority_fence_revision_check",
+          "type": "c",
+          "definition": "CHECK ((fence_revision > 0))"
+        },
+        {
+          "name": "ingress_device_authority_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (workspace_id, device_id)"
+        },
+        {
+          "name": "ingress_device_authority_term_check",
+          "type": "c",
+          "definition": "CHECK ((term > 0))"
+        },
+        {
+          "name": "ingress_device_authority_workspace_id_device_id_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, device_id) REFERENCES devices(workspace_id, device_id)"
+        }
+      ],
+      "description": "Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và consumer.",
+      "grain": "một fence hiện hành của thiết bị trong workspace",
+      "candidate_keys_under_declared_constraints": [
+        [
+          "workspace_id",
+          "device_id"
+        ]
+      ]
+    },
+    {
+      "name": "ingress_journal",
+      "columns": [
+        {
+          "name": "broker_slot",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Slot broker sở hữu bản ghi."
+        },
+        {
+          "name": "term",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Term gốc của bản ghi."
+        },
+        {
+          "name": "incarnation",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "Incarnation gốc của bản ghi."
+        },
+        {
+          "name": "sequence",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Sequence liên tục được cấp trong transaction append."
+        },
+        {
+          "name": "append_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "ID cố định của một callback attempt để đối chiếu commit không chắc chắn."
+        },
+        {
+          "name": "attempt",
+          "type": "bytea",
+          "default": null,
+          "nullable": "NO",
+          "description": "Bytes attempt gốc, dùng so khớp chính xác khi retry."
+        },
+        {
+          "name": "record",
+          "type": "jsonb",
+          "default": null,
+          "nullable": "NO",
+          "description": "Record v1 có khóa do PostgreSQL cấp."
+        },
+        {
+          "name": "decision",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Quyết định consumer đã stage cùng cursor và business effects."
+        },
+        {
+          "name": "reason",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Mã lý do quyết định theo v1."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ingress_journal_broker_slot_term_incarnation_append_id_key",
+          "definition": "CREATE UNIQUE INDEX ingress_journal_broker_slot_term_incarnation_append_id_key ON public.ingress_journal USING btree (broker_slot, term, incarnation, append_id)"
+        },
+        {
+          "name": "ingress_journal_pkey",
+          "definition": "CREATE UNIQUE INDEX ingress_journal_pkey ON public.ingress_journal USING btree (broker_slot, term, incarnation, sequence)"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ingress_journal_broker_slot_fkey",
+          "type": "f",
+          "definition": "FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)"
+        },
+        {
+          "name": "ingress_journal_broker_slot_term_incarnation_append_id_key",
+          "type": "u",
+          "definition": "UNIQUE (broker_slot, term, incarnation, append_id)"
+        },
+        {
+          "name": "ingress_journal_check",
+          "type": "c",
+          "definition": "CHECK ((((decision IS NULL) AND (reason IS NULL)) OR ((decision IS NOT NULL) AND (reason IS NOT NULL) AND (((decision = 'ADMITTED'::text) AND (reason = ANY (ARRAY['APPLIED'::text, 'DUPLICATE'::text, 'ACCEPTED_LIFECYCLE'::text]))) OR ((decision = 'REJECTED'::text) AND (reason = ANY (ARRAY['STALE_AUTHORITY'::text, 'INVALID_PAYLOAD'::text, 'INVALID_TOPIC'::text, 'INELIGIBLE'::text])))))))"
+        },
+        {
+          "name": "ingress_journal_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (broker_slot, term, incarnation, sequence)"
+        },
+        {
+          "name": "ingress_journal_sequence_check",
+          "type": "c",
+          "definition": "CHECK ((sequence > 0))"
+        },
+        {
+          "name": "ingress_journal_term_check",
+          "type": "c",
+          "definition": "CHECK ((term > 0))"
+        }
+      ],
+      "description": "Bản ghi journal bất biến và quyết định consumer theo prefix.",
+      "grain": "một bản ghi trong prefix của broker slot, term và incarnation",
+      "candidate_keys_under_declared_constraints": [
+        [
+          "broker_slot",
+          "term",
+          "incarnation",
+          "append_id"
+        ],
+        [
+          "broker_slot",
+          "term",
+          "incarnation",
+          "sequence"
+        ]
+      ]
+    },
+    {
+      "name": "ingress_slots",
+      "columns": [
+        {
+          "name": "broker_slot",
+          "type": "text",
+          "default": null,
+          "nullable": "NO",
+          "description": "Tên ổn định của slot broker."
+        },
+        {
+          "name": "producer_role",
+          "type": "name",
+          "default": null,
+          "nullable": "NO",
+          "description": "Login PostgreSQL producer được gắn riêng cho slot."
+        },
+        {
+          "name": "consumer_role",
+          "type": "name",
+          "default": null,
+          "nullable": "NO",
+          "description": "Login PostgreSQL consumer được gắn riêng cho slot."
+        },
+        {
+          "name": "consumer_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "ID consumer cố định để tạo ACK v1."
+        },
+        {
+          "name": "term",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Term dương của authority hiện hành."
+        },
+        {
+          "name": "incarnation",
+          "type": "uuid",
+          "default": null,
+          "nullable": "NO",
+          "description": "ID incarnation của term hiện hành."
+        },
+        {
+          "name": "lease_until",
+          "type": "timestamp with time zone",
+          "default": null,
+          "nullable": "NO",
+          "description": "Hạn lease theo thời gian PostgreSQL, bằng hạn là hết hiệu lực."
+        },
+        {
+          "name": "last_sequence",
+          "type": "bigint",
+          "default": "0",
+          "nullable": "NO",
+          "description": "Sequence cuối của prefix đã append trong term hiện hành."
+        },
+        {
+          "name": "consumer_cursor",
+          "type": "bigint",
+          "default": "0",
+          "nullable": "NO",
+          "description": "Sequence cuối đã quyết định liên tục trong term hiện hành."
+        },
+        {
+          "name": "used_bytes",
+          "type": "bigint",
+          "default": "0",
+          "nullable": "NO",
+          "description": "Tổng số byte attempt gốc trong term hiện hành."
+        },
+        {
+          "name": "record_limit",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Giới hạn bản ghi ingress đã cấu hình cho slot."
+        },
+        {
+          "name": "byte_limit",
+          "type": "bigint",
+          "default": null,
+          "nullable": "NO",
+          "description": "Giới hạn byte attempt gốc đã cấu hình cho slot."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ingress_slots_consumer_id_key",
+          "definition": "CREATE UNIQUE INDEX ingress_slots_consumer_id_key ON public.ingress_slots USING btree (consumer_id)"
+        },
+        {
+          "name": "ingress_slots_consumer_role_key",
+          "definition": "CREATE UNIQUE INDEX ingress_slots_consumer_role_key ON public.ingress_slots USING btree (consumer_role)"
+        },
+        {
+          "name": "ingress_slots_pkey",
+          "definition": "CREATE UNIQUE INDEX ingress_slots_pkey ON public.ingress_slots USING btree (broker_slot)"
+        },
+        {
+          "name": "ingress_slots_producer_role_key",
+          "definition": "CREATE UNIQUE INDEX ingress_slots_producer_role_key ON public.ingress_slots USING btree (producer_role)"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ingress_slots_broker_slot_check",
+          "type": "c",
+          "definition": "CHECK ((broker_slot ~ '^[a-z0-9][a-z0-9-]{0,62}$'::text))"
+        },
+        {
+          "name": "ingress_slots_check",
+          "type": "c",
+          "definition": "CHECK (((consumer_cursor >= 0) AND (consumer_cursor <= last_sequence)))"
+        },
+        {
+          "name": "ingress_slots_check1",
+          "type": "c",
+          "definition": "CHECK (((record_limit > 0) AND (last_sequence <= record_limit)))"
+        },
+        {
+          "name": "ingress_slots_check2",
+          "type": "c",
+          "definition": "CHECK (((byte_limit > 0) AND (used_bytes <= byte_limit)))"
+        },
+        {
+          "name": "ingress_slots_check3",
+          "type": "c",
+          "definition": "CHECK ((producer_role <> consumer_role))"
+        },
+        {
+          "name": "ingress_slots_consumer_id_key",
+          "type": "u",
+          "definition": "UNIQUE (consumer_id)"
+        },
+        {
+          "name": "ingress_slots_consumer_role_key",
+          "type": "u",
+          "definition": "UNIQUE (consumer_role)"
+        },
+        {
+          "name": "ingress_slots_last_sequence_check",
+          "type": "c",
+          "definition": "CHECK ((last_sequence >= 0))"
+        },
+        {
+          "name": "ingress_slots_pkey",
+          "type": "p",
+          "definition": "PRIMARY KEY (broker_slot)"
+        },
+        {
+          "name": "ingress_slots_producer_role_key",
+          "type": "u",
+          "definition": "UNIQUE (producer_role)"
+        },
+        {
+          "name": "ingress_slots_term_check",
+          "type": "c",
+          "definition": "CHECK ((term > 0))"
+        },
+        {
+          "name": "ingress_slots_used_bytes_check",
+          "type": "c",
+          "definition": "CHECK ((used_bytes >= 0))"
+        }
+      ],
+      "description": "Prefix hiện hành và ngân sách journal theo một broker slot có lease.",
+      "grain": "một broker slot có lease, prefix và consumer được cấp quyền",
+      "candidate_keys_under_declared_constraints": [
+        [
+          "consumer_id"
+        ],
+        [
+          "consumer_role"
+        ],
+        [
+          "broker_slot"
+        ],
+        [
+          "producer_role"
+        ]
+      ]
+    },
+    {
       "name": "login_attempt_buckets",
       "columns": [
         {
@@ -11818,7 +12229,7 @@
     }
   ],
   "trigger_count": 274,
-  "function_count": 44,
+  "function_count": 48,
   "internal_tables": [
     {
       "name": "applied_migrations",
@@ -11861,12 +12272,15 @@
     }
   ],
   "database": "iot_platform_lab",
-  "table_count": 92,
+  "table_count": 95,
   "catalog_table_count": 88,
   "catalog_missing": [],
   "extra_relations": [
     "datastream_capabilities",
     "datastream_enum_values",
+    "ingress_device_authority",
+    "ingress_journal",
+    "ingress_slots",
     "template_draft_capabilities",
     "template_draft_enum_values"
   ],

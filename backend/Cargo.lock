@@ -788,6 +788,7 @@ dependencies = [
  "iot-domain",
  "iot-postgres",
  "rand 0.8.5",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -795,6 +796,7 @@ dependencies = [
  "tokio",
  "tower",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

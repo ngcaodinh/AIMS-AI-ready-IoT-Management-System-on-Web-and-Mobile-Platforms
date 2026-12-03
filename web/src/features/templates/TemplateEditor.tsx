@@ -70,7 +70,13 @@ interface TemplateEditorProps {
   rebaseConflicts?: readonly DraftRebaseConflict[];
   onResolveRebaseConflict?: (
     conflictId: string,
-    action: 'use_server' | 'remove_command' | 'restore_command' | 'accept_stream_deletion' | 'acknowledge',
+    action:
+      | 'use_server'
+      | 'remove_command'
+      | 'restore_command'
+      | 'accept_stream_deletion'
+      | 'accept_server_readonly_stream'
+      | 'acknowledge',
   ) => void;
 }
 
@@ -686,7 +692,13 @@ function RebaseConflictsNotice({
   isSubmitting: boolean;
   onResolve?: (
     conflictId: string,
-    action: 'use_server' | 'remove_command' | 'restore_command' | 'accept_stream_deletion' | 'acknowledge',
+    action:
+      | 'use_server'
+      | 'remove_command'
+      | 'restore_command'
+      | 'accept_stream_deletion'
+      | 'accept_server_readonly_stream'
+      | 'acknowledge',
   ) => void;
 }) {
   if (conflicts.length === 0) return null;
@@ -701,6 +713,7 @@ function RebaseConflictsNotice({
       (conflict.kind === 'stream_dropped' || conflict.kind === 'stream_not_writable')
       && conflict.commandLocalId !== null;
     const isMissingCommand = conflict.kind === 'writable_stream_missing_command';
+    const isConvertedReadOnly = conflict.kind === 'writable_stream_converted_readonly';
 
     /** Áp dụng giá trị `safeValue` hợp lệ từ máy chủ cho dòng capability đang xung đột. */
     function handleUseServerClick(): void {
@@ -720,6 +733,11 @@ function RebaseConflictsNotice({
     /** Chấp nhận việc máy chủ đã xóa kênh ghi được và loại kênh khỏi bản nháp hòa giải. */
     function handleAcceptStreamDeletionClick(): void {
       onResolve?.(conflict.id, 'accept_stream_deletion');
+    }
+
+    /** Áp dụng định nghĩa kênh chỉ đọc (kèm `default`/metadata) từ máy chủ và bỏ capability của kênh đó. */
+    function handleAcceptServerReadOnlyClick(): void {
+      onResolve?.(conflict.id, 'accept_server_readonly_stream');
     }
 
     /** Xác nhận đã kiểm tra thông báo xung đột khi không còn dòng command gắn kèm. */
@@ -752,7 +770,17 @@ function RebaseConflictsNotice({
                 </button>
               </>
             ) : null}
-            {!canApplyServer && !canRemoveCommand && !isMissingCommand ? (
+            {isConvertedReadOnly ? (
+              <>
+                <button type="button" className="tpl-btn tpl-btn-primary" disabled={isSubmitting} onClick={handleRestoreCommandClick}>
+                  Khôi phục capability &ldquo;{conflict.streamKey}&rdquo;
+                </button>
+                <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={handleAcceptServerReadOnlyClick}>
+                  Áp dụng kênh chỉ đọc &ldquo;{conflict.streamKey}&rdquo; từ máy chủ
+                </button>
+              </>
+            ) : null}
+            {!canApplyServer && !canRemoveCommand && !isMissingCommand && !isConvertedReadOnly ? (
               <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={handleAcknowledgeClick}>
                 Đã kiểm tra xung đột này
               </button>

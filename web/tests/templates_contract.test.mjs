@@ -2012,3 +2012,127 @@ test('Restored writable stream A with remotely deleted unchanged SET_VALUE surfa
     assert.deepEqual(acceptedPatch.commands, [{ type: 'SET_VALUE', stream: 'b', safeValue: false }]);
   },
 );
+
+test('PR18-FE-REBASE-001: remote READ A conversion + removed command keeps server READ A/default/metadata on server resolution while preserving unrelated local B',
+  /** Hồi quy PR18-FE-REBASE-001: khi local sửa default A (READ_WRITE) + safeValue B còn remote chuyển A sang READ (kèm default/metadata mới) và xóa SET_VALUE của A, hòa giải tách biệt khỏi xóa kênh, chặn PATCH trước khi chọn và áp dụng chuẩn READ A của máy chủ hoặc khôi phục capability A mà vẫn giữ B. */
+  async () => {
+    const baseRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Writable To Read Draft',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'a', type: 'NUMBER', channelKind: 'STATE', direction: 'READ_WRITE', unit: 'C', min: 0, max: 50, default: 10 },
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: 20 },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // Đầu vào local hợp lệ: đổi default của A (10 -> 25), đổi safeValue của B (true -> false), giữ nguyên SET_VALUE của A (20).
+    const localForm = liveDtoToForm(baseRoot);
+    const localStreamA = localForm.streams.find((s) => s.key === 'a');
+    assert.ok(localStreamA);
+    const localDefaults = {
+      ...extractStreamDefaults(baseRoot),
+      [localStreamA.localId]: { present: true, text: '25' },
+    };
+    localForm.commands = localForm.commands.map((cmd) => (
+      cmd.stream === 'b' ? { ...cmd, safeValueText: 'false' } : cmd
+    ));
+    assert.deepEqual(validateLiveDraftBeforeSubmit(localForm), []);
+
+    // Đầu vào remote hợp lệ tại R=2: giữ kênh A nhưng chuyển sang READ với metadata/default mới, bỏ SET_VALUE của A, giữ nguyên B.
+    const serverReadAR2 = parseTemplateDto({
+      ...baseRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:01:00Z',
+      streams: [
+        { key: 'a', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'F', min: 32, max: 122, default: 77 },
+        baseRoot.streams[1],
+      ],
+      commands: [baseRoot.commands[1]],
+    });
+
+    const rebased = rebaseLocalDraftOntoServerRoot(baseRoot, serverReadAR2, localForm, localDefaults);
+    assert.deepEqual(rebased.form.streams.map((s) => s.key), ['a', 'b']);
+    const mergedStreamA = rebased.form.streams.find((s) => s.key === 'a');
+    assert.ok(mergedStreamA);
+    assert.equal(mergedStreamA.direction, 'READ_WRITE');
+    assert.deepEqual(
+      rebased.form.commands.map((c) => [c.stream, c.safeValueText]),
+      [['b', 'false']],
+    );
+
+    assert.equal(rebased.conflicts.length, 1);
+    const conflict = rebased.conflicts[0];
+    assert.equal(conflict.kind, 'writable_stream_converted_readonly');
+    assert.equal(conflict.streamKey, 'a');
+    assert.equal(conflict.conflictingSafeValueText, '20');
+    assert.equal(conflict.message.includes('chuyển sang chỉ đọc'), true);
+    assert.equal(conflict.message.includes('xóa cùng kênh'), false);
+    assert.equal(conflict.serverStreamDraft?.direction, 'READ');
+    assert.equal(conflict.serverStreamDraft?.channelKind, 'TELEMETRY');
+    assert.equal(conflict.serverStreamDraft?.unit, 'F');
+    assert.equal(conflict.serverStreamDraft?.minText, '32');
+    assert.equal(conflict.serverStreamDraft?.maxText, '122');
+    assert.deepEqual(conflict.serverDefaultState, { present: true, text: '77' });
+
+    // Chặn tuyệt đối gửi PATCH trước khi người dùng chọn hướng giải quyết tường minh.
+    const errorsDefault = validateLiveDraftBeforeSubmit(rebased.form);
+    assert.equal(errorsDefault.length, 1);
+    assert.equal(errorsDefault[0].code, 'REBASE_CONFLICT_UNRESOLVED');
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverReadAR2, rebased.form, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverReadAR2, { ...rebased.form }, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+
+    // Lựa chọn phía máy chủ: giữ nguyên READ A (kèm default/metadata của server), bỏ command A và giữ chỉnh sửa B.
+    const serverResolvedForm = {
+      ...rebased.form,
+      streams: rebased.form.streams.map((s) => (
+        s.localId === mergedStreamA.localId && conflict.serverStreamDraft
+          ? { ...conflict.serverStreamDraft, localId: s.localId }
+          : s
+      )),
+    };
+    const serverResolvedDefaults = {
+      ...rebased.streamDefaults,
+      [mergedStreamA.localId]: conflict.serverDefaultState,
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(serverResolvedForm, []), []);
+    const readAPatch = buildLiveDraftPatchPayload(serverReadAR2, serverResolvedForm, serverResolvedDefaults);
+    assert.equal('streams' in readAPatch, false);
+    assert.deepEqual(readAPatch.commands, [{ type: 'SET_VALUE', stream: 'b', safeValue: false }]);
+
+    // Lựa chọn phía cục bộ: khôi phục capability SET_VALUE cho A và vẫn giữ B hợp lệ.
+    const restoredForm = {
+      ...rebased.form,
+      commands: [
+        ...rebased.form.commands,
+        { localId: 'live-cmd-restored-a', type: 'SET_VALUE', stream: 'a', safeValueText: '20' },
+      ],
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(restoredForm, []), []);
+    const restoredPatch = buildLiveDraftPatchPayload(serverReadAR2, restoredForm, rebased.streamDefaults);
+    const patchedA = restoredPatch.streams?.find((s) => s.key === 'a');
+    assert.equal(patchedA?.direction, 'READ_WRITE');
+    assert.equal(patchedA?.default, 25);
+    assert.deepEqual(restoredPatch.commands, [
+      { type: 'SET_VALUE', stream: 'b', safeValue: false },
+      { type: 'SET_VALUE', stream: 'a', safeValue: 20 },
+    ]);
+  },
+);

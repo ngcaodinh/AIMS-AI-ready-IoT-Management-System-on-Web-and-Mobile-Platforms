@@ -39,7 +39,8 @@ export type DraftRebaseConflictKind =
   | 'safe_value_domain_mismatch'
   | 'stream_dropped'
   | 'stream_not_writable'
-  | 'writable_stream_missing_command';
+  | 'writable_stream_missing_command'
+  | 'writable_stream_converted_readonly';
 
 /**
  * Mô tả một xung đột cụ thể sau hòa giải 412 để giao diện hiển thị rõ ràng và chặn gửi PATCH không hợp lệ.
@@ -54,6 +55,8 @@ export interface DraftRebaseConflict {
   conflictingSafeValueText?: string;
   mergedStreamType?: DatastreamType;
   serverSafeValueText?: string;
+  serverStreamDraft?: TemplateStreamDraft;
+  serverDefaultState?: StreamDefaultInputState;
   message: string;
 }
 
@@ -943,6 +946,7 @@ function mergeCommandsForRebase(
   serverStreams: readonly TemplateStreamDraft[],
   localStreams: readonly TemplateStreamDraft[],
   mergedStreams: readonly TemplateStreamDraft[],
+  serverDefaults: Readonly<Record<string, StreamDefaultInputState>>,
   prevCommands: readonly TemplateCommandDraft[],
   serverCommands: readonly TemplateCommandDraft[],
   localCommands: readonly TemplateCommandDraft[],
@@ -1141,6 +1145,29 @@ function mergeCommandsForRebase(
       continue;
     }
     const localSourceType = localStreamByKey.get(streamKey)?.type;
+    const serverStream = serverStreamByKey.get(streamKey);
+    if (serverStream && (serverStream.direction === 'READ' || serverStream.type === 'STRING')) {
+      // Máy chủ vẫn giữ kênh nhưng đã chuyển sang chỉ đọc và bỏ capability; tách riêng để không đánh đồng với xóa kênh.
+      conflicts.push({
+        id: `cmd-conflict-server-readonly-${streamKey}`,
+        kind: 'writable_stream_converted_readonly',
+        streamKey,
+        commandLocalId: null,
+        streamLocalId: mergedStream.localId,
+        sourceStreamType: localSourceType,
+        conflictingSafeValueText: localCmd.safeValueText,
+        mergedStreamType: mergedStream.type,
+        serverStreamDraft: serverStream,
+        serverDefaultState: serverDefaults[serverStream.localId] ?? { present: false, text: '' },
+        message:
+          `Kênh "${streamKey}" vẫn được giữ ở chế độ ghi được (${mergedStream.type} · ${mergedStream.direction}) theo chỉnh sửa cục bộ, `
+          + `nhưng trên máy chủ kênh này đã chuyển sang chỉ đọc (${serverStream.type} · ${serverStream.direction}) và gỡ capability SET_VALUE `
+          + `(safeValue cũ: ${localCmd.safeValueText || '(trống)'}). `
+          + `Hãy khôi phục capability SET_VALUE cho "${streamKey}" hoặc áp dụng định nghĩa chỉ đọc của máy chủ trước khi lưu.`,
+      });
+      continue;
+    }
+
     conflicts.push({
       id: `cmd-conflict-missing-${streamKey}`,
       kind: 'writable_stream_missing_command',
@@ -1151,9 +1178,13 @@ function mergeCommandsForRebase(
       conflictingSafeValueText: localCmd.safeValueText,
       mergedStreamType: mergedStream.type,
       message:
-        `Kênh ghi được "${streamKey}" được giữ lại theo chỉnh sửa cục bộ, nhưng capability SET_VALUE `
-        + `(safeValue cũ: ${localCmd.safeValueText || '(trống)'}) đã bị máy chủ xóa cùng kênh này. `
-        + `Hãy khôi phục capability SET_VALUE hoặc chấp nhận xóa kênh "${streamKey}" trước khi lưu.`,
+        serverStream
+          ? `Kênh ghi được "${streamKey}" được giữ lại theo chỉnh sửa cục bộ, nhưng capability SET_VALUE `
+            + `(safeValue cũ: ${localCmd.safeValueText || '(trống)'}) hiện không còn trên máy chủ. `
+            + `Hãy khôi phục capability SET_VALUE hoặc chấp nhận xóa kênh "${streamKey}" trước khi lưu.`
+          : `Kênh ghi được "${streamKey}" được giữ lại theo chỉnh sửa cục bộ, nhưng capability SET_VALUE `
+            + `(safeValue cũ: ${localCmd.safeValueText || '(trống)'}) đã bị máy chủ xóa cùng kênh này. `
+            + `Hãy khôi phục capability SET_VALUE hoặc chấp nhận xóa kênh "${streamKey}" trước khi lưu.`,
     });
   }
 
@@ -1215,6 +1246,7 @@ export function rebaseLocalDraftOntoServerRoot(
     serverForm.streams,
     localForm.streams,
     mergedStreams.streams,
+    serverDefaults,
     prevForm.commands,
     serverForm.commands,
     localForm.commands,

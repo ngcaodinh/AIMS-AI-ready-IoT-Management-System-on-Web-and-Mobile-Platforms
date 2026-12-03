@@ -1794,7 +1794,10 @@ export function TemplatesWorkbench({
     return conflicts.filter(
       /** Giữ lại xung đột nếu dòng command/stream gắn kèm vẫn chưa đạt trạng thái hợp lệ sau chỉnh sửa. */
       (conflict) => {
-        if (conflict.kind === 'writable_stream_missing_command') {
+        if (
+          conflict.kind === 'writable_stream_missing_command'
+          || conflict.kind === 'writable_stream_converted_readonly'
+        ) {
           const restoredStream = streamByKey.get(conflict.streamKey);
           if (!restoredStream || restoredStream.type === 'STRING' || restoredStream.direction === 'READ') {
             return false;
@@ -1824,14 +1827,20 @@ export function TemplatesWorkbench({
 
   /**
    * Xử lý hành động giải quyết xung đột hòa giải 412 từ banner
-   * (`use_server`, `remove_command`, `restore_command`, `accept_stream_deletion` hoặc `acknowledge`).
+   * (`use_server`, `remove_command`, `restore_command`, `accept_stream_deletion`, `accept_server_readonly_stream` hoặc `acknowledge`).
    * Input
    * Param: conflictId — mã xung đột cần xử lý.
    * Param: action — lựa chọn xử lý tường minh của người dùng.
    */
   function handleResolveRebaseConflict(
     conflictId: string,
-    action: 'use_server' | 'remove_command' | 'restore_command' | 'accept_stream_deletion' | 'acknowledge',
+    action:
+      | 'use_server'
+      | 'remove_command'
+      | 'restore_command'
+      | 'accept_stream_deletion'
+      | 'accept_server_readonly_stream'
+      | 'acknowledge',
   ): void {
     if (saveOwnerRef.current !== null || isSubmitting) return;
     const targetConflict = rebaseConflicts.find((item) => item.id === conflictId);
@@ -1861,7 +1870,10 @@ export function TemplatesWorkbench({
         ),
       };
       setEditorForm(nextForm);
-    } else if (action === 'restore_command' && targetConflict.kind === 'writable_stream_missing_command') {
+    } else if (
+      action === 'restore_command'
+      && (targetConflict.kind === 'writable_stream_missing_command' || targetConflict.kind === 'writable_stream_converted_readonly')
+    ) {
       const restoredStream = editorForm.streams.find(
         /** Tìm kênh ghi được vừa giữ lại khớp theo khóa đích của xung đột. */
         (stream) => stream.key.trim() === targetConflict.streamKey,
@@ -1917,6 +1929,41 @@ export function TemplatesWorkbench({
         const next: Record<string, StreamDefaultInputState> = {};
         for (const [id, entry] of Object.entries(prev)) {
           if (!removedStreamIds.has(id)) next[id] = entry;
+        }
+        return next;
+      });
+    } else if (
+      action === 'accept_server_readonly_stream'
+      && targetConflict.kind === 'writable_stream_converted_readonly'
+      && targetConflict.serverStreamDraft
+    ) {
+      const authoritativeStream = targetConflict.serverStreamDraft;
+      const authoritativeDefault = targetConflict.serverDefaultState ?? { present: false, text: '' };
+      const replacedStreamIds = new Set<string>();
+      nextForm = {
+        ...editorForm,
+        streams: editorForm.streams.map(
+          /** Giữ `localId` trên form nhưng thay toàn bộ định nghĩa kênh sang bản chỉ đọc chuẩn từ máy chủ. */
+          (stream) => {
+            const isTarget =
+              stream.key.trim() === targetConflict.streamKey
+              || (targetConflict.streamLocalId ? stream.localId === targetConflict.streamLocalId : false);
+            if (!isTarget) return stream;
+            replacedStreamIds.add(stream.localId);
+            return { ...authoritativeStream, localId: stream.localId };
+          },
+        ),
+        commands: editorForm.commands.filter(
+          /** Loại bỏ capability không còn hợp lệ đối với kênh chỉ đọc trên máy chủ. */
+          (cmd) => cmd.stream.trim() !== targetConflict.streamKey,
+        ),
+      };
+      setEditorForm(nextForm);
+      setStreamDefaults((prev) => {
+        const next = { ...prev };
+        for (const localId of replacedStreamIds) {
+          if (authoritativeDefault.present) next[localId] = authoritativeDefault;
+          else delete next[localId];
         }
         return next;
       });

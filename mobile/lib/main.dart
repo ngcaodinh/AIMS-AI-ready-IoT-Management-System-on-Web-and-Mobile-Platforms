@@ -44,6 +44,7 @@ class MainApp extends StatefulWidget {
 class _MainAppState extends State<MainApp> {
   AppAuthCoordinator? _coordinator;
   AppSessionRepository? _session;
+  AppDeviceRealtimeClient? _realtimeClient;
   StreamSubscription<AppSessionState>? _scopeSubscription;
   final _cache = WorkspaceReadCache();
   String? _cacheAccount;
@@ -64,6 +65,7 @@ class _MainAppState extends State<MainApp> {
         uri,
         createClient: createClient,
       );
+      _realtimeClient = realtimeClient;
       final session = AppSessionRepository(
         api: api,
         workspaceApi: api,
@@ -102,12 +104,14 @@ class _MainAppState extends State<MainApp> {
     super.dispose();
   }
 
-  /// Mở luồng REST theo account và workspace đã được admission.
+  /// Mở luồng REST và WS scoped theo account và workspace đã được admission.
   Widget _workspaceBuilder(AppSessionState state, VoidCallback close) {
     final workspace = state.selectedWorkspace!;
     return WorkspaceDashboardFlow(
       key: ValueKey(state.generation),
       transport: _session!.requestWorkspace,
+      createRealtimeTicket: _session!.createScopedRealtimeTicket,
+      realtimeClient: _realtimeClient,
       accountId: state.profile!.userId,
       workspaceId: workspace.id,
       workspaceName: workspace.name,

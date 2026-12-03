@@ -230,6 +230,433 @@ final class AppRealtimeFrameEvent extends AppRealtimeSocketEvent {
   final RealtimeEventFrame frame;
 }
 
+/// Loại tài nguyên được phép đăng ký trên kênh WebSocket scoped (`DASHBOARD`, `DEVICE`, `COMMAND`).
+enum RealtimeResourceType {
+  dashboard('DASHBOARD'),
+  device('DEVICE'),
+  command('COMMAND');
+
+  /// Gắn tên wire chữ hoa bắt buộc theo hợp đồng `do_an_3-473`.
+  const RealtimeResourceType(this.wireValue);
+
+  final String wireValue;
+
+  /// Giải mã chuỗi loại tài nguyên chữ hoa từ JSON server trả về.
+  /// Input
+  /// Param: raw — giá trị chuỗi `resourceType`.
+  /// Output: `RealtimeResourceType` tương ứng hoặc `null` nếu không hợp lệ.
+  static RealtimeResourceType? tryParse(Object? raw) => switch (raw) {
+    'DASHBOARD' => RealtimeResourceType.dashboard,
+    'DEVICE' => RealtimeResourceType.device,
+    'COMMAND' => RealtimeResourceType.command,
+    _ => null,
+  };
+}
+
+/// Tham chiếu tài nguyên bất biến dùng cho frame `subscribe` / `unsubscribe` và ACK.
+final class RealtimeResourceRef {
+  /// Khởi tạo cặp tài nguyên hợp lệ với UUID chuẩn hóa chữ thường.
+  /// Input
+  /// Param: resourceType — loại tài nguyên (`DASHBOARD`, `DEVICE`, `COMMAND`).
+  /// Param: resourceId — UUID tài nguyên (sẽ chuẩn hóa chữ thường khi tạo khóa).
+  const RealtimeResourceRef({
+    required this.resourceType,
+    required this.resourceId,
+  });
+
+  final RealtimeResourceType resourceType;
+  final String resourceId;
+
+  /// Output: khóa duy nhất dạng `<TYPE>:<uuid_lowercase>`.
+  String get key => '${resourceType.wireValue}:${resourceId.toLowerCase()}';
+
+  /// Output: map JSON sẵn sàng serialize vào mảng `resources`.
+  Map<String, Object?> toJson() => <String, Object?>{
+    'resourceType': resourceType.wireValue,
+    'resourceId': resourceId.toLowerCase(),
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is RealtimeResourceRef &&
+      other.resourceType == resourceType &&
+      other.resourceId.toLowerCase() == resourceId.toLowerCase();
+
+  @override
+  int get hashCode =>
+      Object.hash(resourceType, resourceId.toLowerCase());
+}
+
+const int realtimeMaxResourcesPerSocket = 64;
+const int realtimeMaxFrameBytes = 8 * 1024;
+final _requestIdAsciiPattern = RegExp(r'^[!-~]{1,64}$');
+int _realtimeRequestCounter = 0;
+
+/// Sinh `requestId` ASCII 1–64 byte không khoảng trắng cho mỗi frame `subscribe` / `unsubscribe`.
+/// Output: chuỗi ASCII hợp lệ theo hợp đồng `do_an_3-473`.
+String createRealtimeRequestId() {
+  _realtimeRequestCounter = (_realtimeRequestCounter + 1) & 0x7fffffff;
+  final ts = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+  return 'req_${ts}_$_realtimeRequestCounter';
+}
+
+/// Khử trùng lặp và giới hạn tối đa 64 tài nguyên UUID hợp lệ trên một kết nối WS.
+/// Input
+/// Param: resources — tập tham chiếu đầu vào từ state UI.
+/// Output: danh sách `RealtimeResourceRef` duy nhất giữ nguyên thứ tự đầu tiên (tối đa 64).
+List<RealtimeResourceRef> dedupeRealtimeResources(
+  Iterable<RealtimeResourceRef> resources,
+) {
+  final seen = <String>{};
+  final result = <RealtimeResourceRef>[];
+  for (final item in resources) {
+    final normalizedId = item.resourceId.trim().toLowerCase();
+    if (!_strictUuid(normalizedId)) continue;
+    final canonical = RealtimeResourceRef(
+      resourceType: item.resourceType,
+      resourceId: normalizedId,
+    );
+    if (!seen.add(canonical.key)) continue;
+    result.add(canonical);
+    if (result.length >= realtimeMaxResourcesPerSocket) break;
+  }
+  return List<RealtimeResourceRef>.unmodifiable(result);
+}
+
+/// Kiểm tra hai danh sách tài nguyên khớp chính xác từng phần tử và thứ tự trong `subscribe.ack` / `unsubscribe.ack`.
+/// Input
+/// Param: expected — mảng đã gửi từ client.
+/// Param: actual — mảng server trả lại trong frame ACK.
+/// Output: `true` khi độ dài và từng vị trí đều trùng khớp.
+bool haveSameOrderedResources(
+  List<RealtimeResourceRef> expected,
+  List<RealtimeResourceRef> actual,
+) {
+  if (expected.length != actual.length) return false;
+  for (var i = 0; i < expected.length; i++) {
+    if (expected[i] != actual[i]) return false;
+  }
+  return true;
+}
+
+/// Đóng gói frame JSON `subscribe` hoặc `unsubscribe` hợp lệ (1–64 resource, `requestId` 1–64 ASCII, <= 8 KiB).
+/// Input
+/// Param: action — `'subscribe'` hoặc `'unsubscribe'`.
+/// Param: requestId — định danh yêu cầu ASCII không khoảng trắng.
+/// Param: resources — danh sách tài nguyên duy nhất cần gửi.
+/// Output: chuỗi JSON text frame hợp lệ.
+/// Errors: `FormatException('PROTOCOL_ERROR')` nếu vượt giới hạn hoặc sai định dạng.
+String buildRealtimeSubscriptionFrame({
+  required String action,
+  required String requestId,
+  required List<RealtimeResourceRef> resources,
+}) {
+  if ((action != 'subscribe' && action != 'unsubscribe') ||
+      !_requestIdAsciiPattern.hasMatch(requestId) ||
+      resources.isEmpty ||
+      resources.length > realtimeMaxResourcesPerSocket) {
+    throw const FormatException('PROTOCOL_ERROR');
+  }
+  final canonical = dedupeRealtimeResources(resources);
+  if (canonical.length != resources.length) {
+    throw const FormatException('PROTOCOL_ERROR');
+  }
+  final encoded = jsonEncode(<String, Object?>{
+    'type': action,
+    'requestId': requestId,
+    'resources': canonical.map((r) => r.toJson()).toList(),
+  });
+  if (utf8.encode(encoded).length > realtimeMaxFrameBytes) {
+    throw const FormatException('PROTOCOL_ERROR');
+  }
+  return encoded;
+}
+
+/// Phân biệt loại frame điều khiển từ WS server (`subscribe.ack`, `unsubscribe.ack`, `error`).
+enum RealtimeControlKind { subscribeAck, unsubscribeAck, error }
+
+/// Thông báo điều khiển (`subscribe.ack`, `unsubscribe.ack` hoặc `error` từ chối atomic).
+final class AppRealtimeControlEvent extends AppRealtimeSocketEvent {
+  /// Tạo sự kiện điều khiển gắn `workspaceId` và `contextGeneration`.
+  /// Input
+  /// Param: kind — loại frame điều khiển.
+  /// Param: requestId — ID yêu cầu client hoặc `null` nếu frame lỗi cú pháp.
+  /// Param: resources — danh sách tài nguyên được ACK (rỗng khi `error`).
+  /// Param: errorCode — mã lỗi khi `kind == error` (`RESOURCE_NOT_FOUND` | `INVALID_SUBSCRIPTION`).
+  const AppRealtimeControlEvent({
+    required super.workspaceId,
+    required super.contextGeneration,
+    required this.kind,
+    required this.requestId,
+    this.resources = const [],
+    this.errorCode,
+  });
+
+  final RealtimeControlKind kind;
+  final String? requestId;
+  final List<RealtimeResourceRef> resources;
+  final String? errorCode;
+
+  /// Giải mã frame điều khiển nếu JSON thuộc nhóm ACK hoặc error; ngược lại trả `null`.
+  /// Input
+  /// Param: raw — object JSON đã decode từ text frame WS.
+  /// Param: workspaceId — UUID workspace của kết nối hiện tại.
+  /// Param: contextGeneration — `contextGeneration` hiện hành.
+  /// Output: `AppRealtimeControlEvent` hợp lệ hoặc `null` nếu là event envelope thông thường.
+  static AppRealtimeControlEvent? tryFromJson(
+    Object? raw, {
+    required String workspaceId,
+    required int contextGeneration,
+  }) {
+    if (raw is! Map<String, dynamic>) return null;
+    final type = raw['type'];
+    if (type == 'subscribe.ack' || type == 'unsubscribe.ack') {
+      final requestId = raw['requestId'];
+      final rawResources = raw['resources'];
+      if (requestId is! String ||
+          !_requestIdAsciiPattern.hasMatch(requestId) ||
+          rawResources is! List ||
+          rawResources.isEmpty ||
+          rawResources.length > realtimeMaxResourcesPerSocket) {
+        return null;
+      }
+      final parsed = <RealtimeResourceRef>[];
+      for (final item in rawResources) {
+        if (item is! Map<String, dynamic>) return null;
+        final resType = RealtimeResourceType.tryParse(item['resourceType']);
+        final resId = item['resourceId'];
+        if (resType == null || !_strictUuid(resId)) return null;
+        parsed.add(
+          RealtimeResourceRef(
+            resourceType: resType,
+            resourceId: (resId as String).toLowerCase(),
+          ),
+        );
+      }
+      return AppRealtimeControlEvent(
+        workspaceId: workspaceId,
+        contextGeneration: contextGeneration,
+        kind: type == 'subscribe.ack'
+            ? RealtimeControlKind.subscribeAck
+            : RealtimeControlKind.unsubscribeAck,
+        requestId: requestId,
+        resources: List<RealtimeResourceRef>.unmodifiable(parsed),
+      );
+    }
+    if (type == 'error') {
+      final rawReqId = raw['requestId'];
+      final code = raw['code'];
+      final String? requestId = rawReqId is String &&
+              _requestIdAsciiPattern.hasMatch(rawReqId)
+          ? rawReqId
+          : null;
+      if ((rawReqId != null && requestId == null) ||
+          code is! String ||
+          code.isEmpty) {
+        return null;
+      }
+      return AppRealtimeControlEvent(
+        workspaceId: workspaceId,
+        contextGeneration: contextGeneration,
+        kind: RealtimeControlKind.error,
+        requestId: requestId,
+        errorCode: code,
+      );
+    }
+    return null;
+  }
+}
+
+/// Tập payload invalidation đã chuẩn hóa ngoài `device.presence.changed` (`config.updated`, `device.updated`, `command.updated`, `telemetry.stored`).
+sealed class RealtimeInvalidationMessage {
+  /// Thông tin envelope chung của mọi invalidation WS theo hợp đồng `do_an_3-473`.
+  const RealtimeInvalidationMessage({
+    required this.eventId,
+    required this.workspaceId,
+    required this.resourceId,
+    required this.occurredAt,
+  });
+
+  final String eventId;
+  final String workspaceId;
+  final String resourceId;
+  final DateTime occurredAt;
+
+  /// Giải mã các loại invalidation mới ngoài `device.presence.changed`.
+  /// Input
+  /// Param: raw — object JSON frame đã parse.
+  /// Output: `RealtimeInvalidationMessage` hoặc `null` nếu type không thuộc nhóm hỗ trợ.
+  /// Errors: `FormatException('PROTOCOL_ERROR')` khi cùng type nhưng sai schema wire.
+  static RealtimeInvalidationMessage? tryParseOther(Map<String, dynamic> raw) {
+    final type = raw['type'];
+    if (type != 'config.updated' &&
+        type != 'device.updated' &&
+        type != 'command.updated' &&
+        type != 'telemetry.stored') {
+      return null;
+    }
+    final eventId = raw['eventId'];
+    final workspaceId = raw['workspaceId'];
+    final resourceId = raw['resourceId'];
+    final data = raw['data'];
+    if (!_strictUuid(eventId) ||
+        !_strictUuid(workspaceId) ||
+        !_strictUuid(resourceId) ||
+        data is! Map<String, dynamic>) {
+      throw const FormatException('PROTOCOL_ERROR');
+    }
+    final occurredAt = _parseStrictUtc(raw['occurredAt']);
+    final evId = (eventId as String).toLowerCase();
+    final wsId = (workspaceId as String).toLowerCase();
+    final resId = (resourceId as String).toLowerCase();
+
+    if (type == 'telemetry.stored') {
+      // telemetry.stored bắt buộc revision=null và data={}, chỉ khử trùng bằng eventId.
+      if (raw['revision'] != null || data.isNotEmpty) {
+        throw const FormatException('PROTOCOL_ERROR');
+      }
+      return RealtimeTelemetryStoredMessage(
+        eventId: evId,
+        workspaceId: wsId,
+        resourceId: resId,
+        occurredAt: occurredAt,
+      );
+    }
+
+    final revision = raw['revision'];
+    if (revision is! int || revision < 1) {
+      throw const FormatException('PROTOCOL_ERROR');
+    }
+
+    if (type == 'config.updated') {
+      final resourceType = data['resourceType'];
+      final changeKind = data['changeKind'];
+      if (resourceType != 'DASHBOARD' ||
+          (changeKind != 'UPDATED' && changeKind != 'DELETED')) {
+        throw const FormatException('PROTOCOL_ERROR');
+      }
+      return RealtimeDashboardConfigUpdatedMessage(
+        eventId: evId,
+        workspaceId: wsId,
+        resourceId: resId,
+        revision: revision,
+        occurredAt: occurredAt,
+        changeKind: changeKind as String,
+      );
+    }
+
+    if (type == 'device.updated') {
+      final resourceType = data['resourceType'];
+      final changeKind = data['changeKind'];
+      final changedFields = data['changedFields'];
+      if (resourceType != 'DEVICE' ||
+          changeKind != 'UPDATED' ||
+          changedFields is! List ||
+          changedFields.any(
+            (f) => f is! String || !const {'name', 'room', 'tags'}.contains(f),
+          )) {
+        throw const FormatException('PROTOCOL_ERROR');
+      }
+      return RealtimeDeviceUpdatedMessage(
+        eventId: evId,
+        workspaceId: wsId,
+        resourceId: resId,
+        revision: revision,
+        occurredAt: occurredAt,
+        changedFields: List<String>.unmodifiable(changedFields.cast<String>()),
+      );
+    }
+
+    final deviceId = data['deviceId'];
+    if (!_strictUuid(deviceId)) {
+      throw const FormatException('PROTOCOL_ERROR');
+    }
+    return RealtimeCommandUpdatedMessage(
+      eventId: evId,
+      workspaceId: wsId,
+      resourceId: resId,
+      revision: revision,
+      occurredAt: occurredAt,
+      deviceId: (deviceId as String).toLowerCase(),
+      rawPayload: Map<String, Object?>.unmodifiable(raw),
+    );
+  }
+}
+
+/// Sự kiện `config.updated` của dashboard (`UPDATED` hoặc `DELETED` kèm revision dương).
+final class RealtimeDashboardConfigUpdatedMessage
+    extends RealtimeInvalidationMessage {
+  /// Tạo bản ghi `config.updated` cho dashboard.
+  const RealtimeDashboardConfigUpdatedMessage({
+    required super.eventId,
+    required super.workspaceId,
+    required super.resourceId,
+    required this.revision,
+    required super.occurredAt,
+    required this.changeKind,
+  });
+
+  final int revision;
+  final String changeKind;
+}
+
+/// Sự kiện `device.updated` báo thay đổi metadata `name`/`room`/`tags` kèm revision dương.
+final class RealtimeDeviceUpdatedMessage extends RealtimeInvalidationMessage {
+  /// Tạo bản ghi `device.updated` cho thiết bị.
+  const RealtimeDeviceUpdatedMessage({
+    required super.eventId,
+    required super.workspaceId,
+    required super.resourceId,
+    required this.revision,
+    required super.occurredAt,
+    required this.changedFields,
+  });
+
+  final int revision;
+  final List<String> changedFields;
+}
+
+/// Sự kiện `command.updated` mang `commandId` (`resourceId`), revision dương và `data.deviceId`.
+final class RealtimeCommandUpdatedMessage extends RealtimeInvalidationMessage {
+  /// Tạo bản ghi `command.updated` giữ nguyên payload gốc để repository refetch an toàn.
+  const RealtimeCommandUpdatedMessage({
+    required super.eventId,
+    required super.workspaceId,
+    required super.resourceId,
+    required this.revision,
+    required super.occurredAt,
+    required this.deviceId,
+    required this.rawPayload,
+  });
+
+  final int revision;
+  final String deviceId;
+  final Map<String, Object?> rawPayload;
+}
+
+/// Sự kiện `telemetry.stored` không có revision (`revision: null`, `data: {}`), chỉ dedupe theo `eventId`.
+final class RealtimeTelemetryStoredMessage extends RealtimeInvalidationMessage {
+  /// Tạo bản ghi `telemetry.stored` gắn với `deviceId` (`resourceId`).
+  const RealtimeTelemetryStoredMessage({
+    required super.eventId,
+    required super.workspaceId,
+    required super.resourceId,
+    required super.occurredAt,
+  });
+}
+
+/// Thông báo sự kiện invalidation ngoài `device.presence.changed` qua stream của socket handle.
+final class AppRealtimeInvalidationEvent extends AppRealtimeSocketEvent {
+  /// Gắn bản ghi invalidation đã kiểm workspace/schema vào stream sự kiện của socket.
+  const AppRealtimeInvalidationEvent({
+    required super.workspaceId,
+    required super.contextGeneration,
+    required this.message,
+  });
+
+  final RealtimeInvalidationMessage message;
+}
+
 /// Thông báo socket đã đóng hoặc xác thực thất bại.
 final class AppRealtimeClosedEvent extends AppRealtimeSocketEvent {
   /// Tạo sự kiện đóng kết nối.
@@ -257,6 +684,14 @@ abstract interface class AppRealtimeHandle {
 
   /// Đóng kết nối WebSocket ngay lập tức khi đổi workspace, suspend hoặc logout.
   Future<void> close();
+}
+
+/// Mở rộng `AppRealtimeHandle` cho phép gửi TEXT frame (`subscribe` / `unsubscribe`) sau `"AUTHENTICATED"`.
+abstract interface class SubscribableRealtimeHandle implements AppRealtimeHandle {
+  /// Gửi một frame TEXT (JSON subscribe/unsubscribe) qua kết nối WebSocket hiện đang mở.
+  /// Input
+  /// Param: textFrame — chuỗi JSON đã đóng gói qua `buildRealtimeSubscriptionFrame`.
+  void sendText(String textFrame);
 }
 
 /// Client trừu tượng mở kết nối WebSocket qua first-frame ticket mà không đưa ticket vào URL.
@@ -342,7 +777,7 @@ final class WebSocketDeviceRealtimeClient implements AppDeviceRealtimeClient {
 }
 
 /// Quản lý vòng đời bất đồng bộ của một WebSocket thật, bảo đảm đóng sạch và không rò ticket.
-final class _ManagedWebSocketHandle implements AppRealtimeHandle {
+final class _ManagedWebSocketHandle implements SubscribableRealtimeHandle {
   /// Bắt đầu nâng cấp và gửi ticket trong frame đầu tiên mà không ghi log ticket.
   _ManagedWebSocketHandle({
     required Uri wsUri,
@@ -368,6 +803,13 @@ final class _ManagedWebSocketHandle implements AppRealtimeHandle {
   /// Output: stream sự kiện đã gắn đúng `workspaceId` và `contextGeneration`.
   @override
   Stream<AppRealtimeSocketEvent> get events => _controller.stream;
+
+  /// Gửi frame JSON subscribe/unsubscribe sau khi đã xác thực; bỏ qua an toàn nếu socket đã đóng.
+  @override
+  void sendText(String textFrame) {
+    if (_closed || !_authenticated) return;
+    _socket?.add(textFrame);
+  }
 
   /// Thực hiện upgrade TLS, gửi frame ticket đầu tiên và lắng nghe `AUTHENTICATED` + frame tiếp theo.
   /// Input
@@ -476,6 +918,33 @@ final class _ManagedWebSocketHandle implements AppRealtimeHandle {
 
     try {
       final decoded = jsonDecode(message);
+      final control = AppRealtimeControlEvent.tryFromJson(
+        decoded,
+        workspaceId: workspaceId,
+        contextGeneration: contextGeneration,
+      );
+      if (control != null) {
+        _controller.add(control);
+        return;
+      }
+
+      if (decoded is Map<String, dynamic>) {
+        final other = RealtimeInvalidationMessage.tryParseOther(decoded);
+        if (other != null) {
+          if (other.workspaceId.toLowerCase() != workspaceId.toLowerCase()) {
+            return;
+          }
+          _controller.add(
+            AppRealtimeInvalidationEvent(
+              workspaceId: workspaceId,
+              contextGeneration: contextGeneration,
+              message: other,
+            ),
+          );
+          return;
+        }
+      }
+
       final frame = RealtimeEventFrame.fromJson(decoded);
       // Bỏ qua ngay frame không thuộc workspace đã bind với kết nối này.
       if (frame.workspaceId.toLowerCase() != workspaceId.toLowerCase()) {

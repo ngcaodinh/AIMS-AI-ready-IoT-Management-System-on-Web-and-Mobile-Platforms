@@ -18,6 +18,8 @@ final class TrackedCommandDetail extends StatefulWidget {
     required this.repository,
     required this.canAcknowledge,
     required this.onBack,
+    this.externalRefreshNonce = 0,
+    this.onCommandIdKnown,
   });
   final PendingCommandScope scope;
   final String deviceName;
@@ -25,6 +27,8 @@ final class TrackedCommandDetail extends StatefulWidget {
   final CommandRepository repository;
   final bool canAcknowledge;
   final VoidCallback onBack;
+  final int externalRefreshNonce;
+  final void Function(String commandId)? onCommandIdKnown;
 
   /// Tạo view theo dõi riêng cho actuator đang mở.
   @override
@@ -47,6 +51,15 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
   void initState() {
     super.initState();
     unawaited(_refresh(_generation));
+  }
+
+  /// Refetch khi WebSocket nhận `command.updated` hoặc `subscribe.ack` cho `COMMAND`.
+  @override
+  void didUpdateWidget(covariant TrackedCommandDetail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.externalRefreshNonce != oldWidget.externalRefreshNonce) {
+      unawaited(_refresh(_generation));
+    }
   }
 
   /// Dừng timer và fence phản hồi khi app mất scope hoặc rời màn.
@@ -76,8 +89,15 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
         });
         return;
       }
+      final knownDescriptorId = descriptor.commandId;
+      if (knownDescriptorId != null && knownDescriptorId.isNotEmpty) {
+        widget.onCommandIdKnown?.call(knownDescriptorId);
+      }
       final command = await widget.tracker.recover(widget.scope);
       if (!_current(generation)) return;
+      if (command != null) {
+        widget.onCommandIdKnown?.call(command.id);
+      }
       setState(() {
         _command = command;
         _inconclusive = command == null && descriptor.submissionUncertain;

@@ -21,6 +21,7 @@ final class ScopedTelemetryHistory extends StatefulWidget {
     required this.initialStream,
     required this.cache,
     required this.onBack,
+    this.externalRefreshNonce = 0,
   });
   final HttpTelemetryRepository repository;
   final String workspaceId;
@@ -29,6 +30,7 @@ final class ScopedTelemetryHistory extends StatefulWidget {
   final String initialStream;
   final WorkspaceReadCache cache;
   final VoidCallback onBack;
+  final int externalRefreshNonce;
 
   /// Giữ filter, cursor và CSV trong vòng đời màn history.
   @override
@@ -59,6 +61,15 @@ final class _ScopedTelemetryHistoryState extends State<ScopedTelemetryHistory> {
   void initState() {
     super.initState();
     unawaited(_load());
+  }
+
+  /// Tải lại series hiện hành khi WebSocket nhận `telemetry.stored` hoặc hoàn tất đồng bộ hậu ACK.
+  @override
+  void didUpdateWidget(covariant ScopedTelemetryHistory oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.externalRefreshNonce != oldWidget.externalRefreshNonce) {
+      unawaited(_load());
+    }
   }
 
   /// Dọn tệp đã tạo khi đóng; kết quả tải tới muộn tự dọn theo generation.

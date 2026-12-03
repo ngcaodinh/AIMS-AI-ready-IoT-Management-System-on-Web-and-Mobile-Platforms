@@ -160,6 +160,44 @@ final class AppSessionRepository {
     }
   }
 
+  /// Cấp ticket WebSocket một lần cho đúng workspace đang chọn mà không để lộ bearer ra khỏi repository.
+  /// Input
+  /// Param: workspaceId — UUID workspace đang hoạt động.
+  /// Output: `RealtimeTicketResponse` chứa ticket 64 hex dùng cho frame TEXT đầu tiên.
+  /// Errors: `WorkspaceFailure('CONTEXT_CHANGED')` khi ngữ cảnh đổi hoặc `AppAuthFailure` khi phiên lỗi.
+  Future<RealtimeTicketResponse> createScopedRealtimeTicket(
+    String workspaceId,
+  ) async {
+    final snapshot = _state;
+    final api = _deviceApi;
+    final token = _token;
+    if (api == null ||
+        token == null ||
+        !_canUseCapabilities ||
+        snapshot.phase != AppSessionPhase.full ||
+        snapshot.selectedWorkspace?.id.toLowerCase() !=
+            workspaceId.toLowerCase()) {
+      throw const WorkspaceFailure('CONTEXT_CHANGED');
+    }
+    try {
+      final ticket = await api.createRealtimeTicket(token, workspaceId);
+      if (!identical(snapshot, _state) || !_canUseCapabilities) {
+        throw const WorkspaceFailure('CONTEXT_CHANGED');
+      }
+      return ticket;
+    } on AppAuthFailure catch (failure) {
+      if (!identical(snapshot, _state) || !_canUseCapabilities) {
+        throw const WorkspaceFailure('CONTEXT_CHANGED');
+      }
+      if (failure.kind == AppAuthFailureKind.sessionExpired ||
+          failure.kind == AppAuthFailureKind.passwordChangeRequired) {
+        final generation = ++_generation;
+        await _workspaceFailure(generation, failure, snapshot.profile);
+      }
+      rethrow;
+    }
+  }
+
   /// Output: stream thay đổi; consumer luôn đối chiếu generation với state hiện tại.
   Stream<AppSessionState> get changes => _events.stream.where(
     /// Loại event xếp hàng trước suspend/dispose hoặc state mới; tránh giao profile stale cho UI.
@@ -1765,6 +1803,8 @@ final class AppSessionRepository {
       contextGeneration: contextGeneration,
     );
     _realtimeHandle = handle;
+    String? pendingSubscribeRequestId;
+    List<RealtimeResourceRef>? pendingResources;
     _realtimeSubscription = handle.events.listen(
       /// Lọc mọi sự kiện WebSocket theo `contextGeneration`, `workspaceId` và `deviceId` hiện hành.
       /// Input
@@ -1784,6 +1824,25 @@ final class AppSessionRepository {
         }
         switch (event) {
           case AppRealtimeAuthenticatedEvent():
+            if (handle is SubscribableRealtimeHandle) {
+              final resources = [
+                RealtimeResourceRef(
+                  resourceType: RealtimeResourceType.device,
+                  resourceId: deviceId,
+                ),
+              ];
+              final reqId = createRealtimeRequestId();
+              pendingSubscribeRequestId = reqId;
+              pendingResources = resources;
+              handle.sendText(
+                buildRealtimeSubscriptionFrame(
+                  action: 'subscribe',
+                  requestId: reqId,
+                  resources: resources,
+                ),
+              );
+              return;
+            }
             if (_deviceApi == null) {
               _publishDeviceState(
                 _deviceState.copyWithRealtime(
@@ -1792,7 +1851,7 @@ final class AppSessionRepository {
               );
               return;
             }
-            // PR29-FE-014: Sau AUTHENTICATED ACK trên WS, refetch lại theo scope hiện tại để hội tụ khoảng trễ GET -> subscribe.
+            // Tương thích các fake socket cũ trong PR29 chưa cài `SubscribableRealtimeHandle`.
             _presenceInvalidationVersion++;
             _publishDeviceState(
               _deviceState.copyWithRealtime(
@@ -1817,6 +1876,89 @@ final class AppSessionRepository {
                 token: token,
               ),
             );
+          case AppRealtimeControlEvent(
+            :final kind,
+            :final requestId,
+            :final resources,
+          ):
+            if (kind == RealtimeControlKind.error) {
+              if (pendingSubscribeRequestId == null ||
+                  requestId == null ||
+                  requestId == pendingSubscribeRequestId) {
+                pendingSubscribeRequestId = null;
+                pendingResources = null;
+                _publishDeviceState(
+                  _deviceState.copyWithRealtime(
+                    realtimePhase: RealtimeConnectionPhase.failed,
+                  ),
+                );
+                unawaited(handle.close());
+              }
+              return;
+            }
+            if (kind == RealtimeControlKind.subscribeAck &&
+                pendingSubscribeRequestId != null &&
+                requestId == pendingSubscribeRequestId &&
+                pendingResources != null &&
+                haveSameOrderedResources(pendingResources!, resources)) {
+              pendingSubscribeRequestId = null;
+              pendingResources = null;
+              _presenceInvalidationVersion++;
+              _publishDeviceState(
+                _deviceState.copyWithRealtime(
+                  realtimePhase: RealtimeConnectionPhase.authenticated,
+                  isPresenceStale: true,
+                ),
+              );
+              if (_deviceApi == null ||
+                  (_presenceRefetchInFlight &&
+                      _activePresenceRefetchAttemptId == attemptId) ||
+                  (_presenceRetryTimer?.isActive ?? false) ||
+                  _presenceBackoffExhausted) {
+                return;
+              }
+              unawaited(
+                _runCoalescedPresenceRefetch(
+                  accountId: accountId,
+                  sessionGeneration: sessionGeneration,
+                  workspaceId: workspaceId,
+                  contextGeneration: contextGeneration,
+                  attemptId: attemptId,
+                  deviceId: deviceId,
+                  token: token,
+                ),
+              );
+            }
+          case AppRealtimeInvalidationEvent(:final message):
+            if (message is RealtimeDeviceUpdatedMessage &&
+                message.resourceId.toLowerCase() == deviceId.toLowerCase()) {
+              _presenceInvalidationVersion++;
+              _publishDeviceState(
+                _deviceState.copyWithRealtime(
+                  realtimePhase: RealtimeConnectionPhase.authenticated,
+                  lastRealtimeEventAt: message.occurredAt,
+                  isPresenceStale: true,
+                ),
+              );
+              if (_deviceApi == null ||
+                  (_presenceRefetchInFlight &&
+                      _activePresenceRefetchAttemptId == attemptId) ||
+                  (_presenceRetryTimer?.isActive ?? false) ||
+                  _presenceBackoffExhausted) {
+                return;
+              }
+              unawaited(
+                _runCoalescedPresenceRefetch(
+                  accountId: accountId,
+                  sessionGeneration: sessionGeneration,
+                  workspaceId: workspaceId,
+                  contextGeneration: contextGeneration,
+                  attemptId: attemptId,
+                  deviceId: deviceId,
+                  token: token,
+                ),
+              );
+            }
           case AppRealtimeFrameEvent(:final frame):
             if (frame.workspaceId.toLowerCase() != workspaceId.toLowerCase() ||
                 frame.resourceId.toLowerCase() != deviceId.toLowerCase()) {

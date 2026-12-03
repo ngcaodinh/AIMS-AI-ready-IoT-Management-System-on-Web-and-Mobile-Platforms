@@ -665,6 +665,49 @@ async fn revoke_current_reader(custodian: &PgPool, actor: &Actor, workspace_id: 
     transaction.commit().await.expect("commit read revocation");
 }
 
+// Các cột INSERT đã duyệt trong QA288, sắp theo tên để đối chiếu catalog.
+const AUDIT_INSERT_COLUMNS: [&str; 12] = [
+    "actor_user_id",
+    "audit_event_id",
+    "client_type",
+    "correlation_id",
+    "event_type",
+    "outcome",
+    "reason_code",
+    "redacted_diff",
+    "resource_id",
+    "resource_type",
+    "session_id",
+    "workspace_id",
+];
+
+type AuditInsertAcl = (bool, Vec<String>, Vec<String>);
+
+/**
+ * Đọc quyền INSERT hiệu lực trên audit, kể cả quyền qua PUBLIC hoặc role kế thừa.
+ * Input
+ * Param: custodian — pool quản lý ACL của cơ sở dữ liệu dùng một lần.
+ * Output
+ * Quyền cấp bảng, danh sách cột có INSERT và danh sách cột có quyền cấp lại.
+ */
+async fn audit_insert_acl(custodian: &PgPool) -> Result<AuditInsertAcl, sqlx::Error> {
+    // Tên role và bảng cố định. Đọc mọi cột để phát hiện quyền cấp thừa.
+    sqlx::query_as(
+        r#"SELECT has_table_privilege('iot_repository_probe','public.audit_events','INSERT'),
+                  ARRAY(SELECT attname::text FROM pg_attribute
+                        WHERE attrelid='public.audit_events'::regclass AND attnum>0 AND NOT attisdropped
+                          AND has_column_privilege('iot_repository_probe',attrelid,attnum,'INSERT')
+                        ORDER BY attname::text COLLATE "C"),
+                  ARRAY(SELECT attname::text FROM pg_attribute
+                        WHERE attrelid='public.audit_events'::regclass AND attnum>0 AND NOT attisdropped
+                          AND has_column_privilege('iot_repository_probe',attrelid,attnum,
+                                                   'INSERT WITH GRANT OPTION')
+                        ORDER BY attname::text COLLATE "C")"#,
+    )
+    .fetch_one(custodian)
+    .await
+}
+
 /// Kiểm API, ACL tách vai trò, quota race, snapshot replay, rollback và seed trên PostgreSQL disposable.
 #[tokio::test]
 #[ignore = "requires a granted disposable profile and private role credentials on stdin"]
@@ -851,44 +894,63 @@ async fn provider_creates_workspace_atomically_at_creator_quota_boundary() {
     assert_eq!(changed_replay.1["error"]["code"], "IDEMPOTENCY_CONFLICT");
 
     let before_failed_b = owned_counts(&observer, fixtures.actor_b.user_id).await;
-    let audit_insert_before: bool = sqlx::query_scalar(
-        "SELECT has_table_privilege('iot_repository_probe','public.audit_events','INSERT')",
-    )
-    .fetch_one(&custodian)
-    .await
-    .expect("attest runtime audit insertion before rollback test");
-    assert!(audit_insert_before);
-    sqlx::query("REVOKE INSERT ON TABLE public.audit_events FROM iot_repository_probe")
+    let baseline_acl = audit_insert_acl(&custodian)
+        .await
+        .expect("read baseline audit ACL");
+    assert_eq!(
+        baseline_acl,
+        (
+            false,
+            AUDIT_INSERT_COLUMNS.map(str::to_owned).to_vec(),
+            vec![]
+        )
+    );
+    let mut expected_denied_acl = baseline_acl.clone();
+    expected_denied_acl
+        .1
+        .retain(|column| column != "audit_event_id");
+
+    // Chặn đúng một cột bắt buộc để lỗi xảy ra tại bước ghi audit.
+    sqlx::query("REVOKE INSERT (audit_event_id) ON public.audit_events FROM iot_repository_probe")
         .execute(&custodian)
         .await
-        .expect("temporarily deny only runtime audit insertion");
-    let audit_insert_denied: bool = sqlx::query_scalar(
-        "SELECT has_table_privilege('iot_repository_probe','public.audit_events','INSERT')",
-    )
-    .fetch_one(&custodian)
-    .await
-    .expect("attest temporary runtime audit denial");
-    assert!(!audit_insert_denied);
-    let failed_b = create_bearer(
-        &router,
-        &fixtures.actor_b,
-        "first-create-empty-01",
-        Some(workspace_id),
-        json!({"name":"First workspace","defaultTimezone":"UTC"}),
-    )
-    .await;
-    sqlx::query("GRANT INSERT ON TABLE public.audit_events TO iot_repository_probe")
+        .expect("temporarily revoke one runtime audit column");
+    let denied_acl = audit_insert_acl(&custodian).await;
+    let failed_b = if denied_acl
+        .as_ref()
+        .is_ok_and(|acl| acl == &expected_denied_acl)
+    {
+        Some(
+            create_bearer(
+                &router,
+                &fixtures.actor_b,
+                "first-create-empty-01",
+                Some(workspace_id),
+                json!({"name":"First workspace","defaultTimezone":"UTC"}),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    // Khôi phục cột vừa thu hồi kể cả khi catalog không đạt điều kiện chạy POST.
+    sqlx::query("GRANT INSERT (audit_event_id) ON public.audit_events TO iot_repository_probe")
         .execute(&custodian)
         .await
-        .expect("restore runtime audit insertion");
-    let restored_audit_insert: bool = sqlx::query_scalar(
-        "SELECT has_table_privilege('iot_repository_probe','public.audit_events','INSERT')",
-    )
-    .fetch_one(&custodian)
-    .await
-    .expect("re-attest restored runtime audit privilege");
-    assert!(restored_audit_insert);
+        .expect("restore the original runtime audit column");
+    assert_eq!(
+        audit_insert_acl(&custodian)
+            .await
+            .expect("re-attest restored audit ACL"),
+        baseline_acl
+    );
+    assert_eq!(
+        denied_acl.expect("read restricted audit ACL"),
+        expected_denied_acl
+    );
+    let failed_b = failed_b.expect("execute POST with exactly the audit ID column denied");
     assert_eq!(failed_b.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed_b.1["error"]["code"], "SERVICE_UNAVAILABLE");
     assert_eq!(
         owned_counts(&observer, fixtures.actor_b.user_id).await,
         before_failed_b

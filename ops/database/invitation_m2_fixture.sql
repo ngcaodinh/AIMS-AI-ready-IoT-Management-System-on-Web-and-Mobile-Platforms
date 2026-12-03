@@ -51,9 +51,9 @@ VALUES (:'admin',:'admin_email','invalid-test-verifier','ACTIVE',false,clock_tim
        (:'member',:'member_email','invalid-test-verifier','ACTIVE',false,clock_timestamp(),'TEST_FIXTURE'),
        (:'foreign',:'foreign_email','invalid-test-verifier','ACTIVE',false,clock_timestamp(),'TEST_FIXTURE');
 INSERT INTO public.sessions(session_id,user_id,token_digest,auth_context_id,limited,client_type,issued_at,expires_at)
-VALUES (:'admin_session',:'admin',decode(:'admin_digest','hex'),:'admin_context',false,'ANDROID',now(),now()+interval '1 hour'),
-       (:'member_session',:'member',decode(:'member_digest','hex'),:'member_context',false,'ANDROID',now(),now()+interval '1 hour'),
-       (:'foreign_session',:'foreign',decode(:'foreign_digest','hex'),:'foreign_context',false,'ANDROID',now(),now()+interval '1 hour');
+VALUES (:'admin_session',:'admin',decode(:'admin_digest','hex'),:'admin_context',false,'ANDROID',now(),now()+interval '24 hours'),
+       (:'member_session',:'member',decode(:'member_digest','hex'),:'member_context',false,'ANDROID',now(),now()+interval '24 hours'),
+       (:'foreign_session',:'foreign',decode(:'foreign_digest','hex'),:'foreign_context',false,'ANDROID',now(),now()+interval '24 hours');
 INSERT INTO public.workspaces(workspace_id,name,created_by_user_id)
 VALUES (:'workspace','M2 fixture',:'admin'),(:'foreign_workspace','M2 foreign fixture',:'foreign');
 INSERT INTO public.memberships(workspace_id,user_id,role,current_grant_generation)

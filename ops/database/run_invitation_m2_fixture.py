@@ -311,7 +311,11 @@ def main(argv=None):
         try:
             remove_work_files(receipt.path.parent, receipt)
             receipt.record(workFilesCleanup='removed')
-        except (OSError, ProbeError):
+        except ProbeError as failure:
+            receipt.record(workFilesCleanup='retained', workFilesCleanupError=str(failure))
+            error = error or 'M2_WORK_CLEANUP'
+        except OSError:
+            receipt.record(workFilesCleanup='retained', workFilesCleanupError='M2_WORK_CLEANUP_IO')
             error = error or 'M2_WORK_CLEANUP'
     else:
         error = error or 'M2_CUSTODY_UNPROVEN'

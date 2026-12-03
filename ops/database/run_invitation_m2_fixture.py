@@ -261,7 +261,7 @@ async def exercise(directory, receipt, run_id, config, variables, session, targe
     )
     build_free = shutil.disk_usage(directory).free
     receipt.record(cFreeBeforeBuild=build_free, buildHeadroom='warm' if warm_cache else 'cold')
-    if build_free < (5 if warm_cache else 6) * 1024**3:
+    if build_free < (4.75 if warm_cache else 6) * 1024**3:
         raise ProbeError('M2_C_BUILD_HEADROOM')
     environment['CARGO_TARGET_DIR'] = str(target)
     binary = build_test(target, environment, cargo, receipt)

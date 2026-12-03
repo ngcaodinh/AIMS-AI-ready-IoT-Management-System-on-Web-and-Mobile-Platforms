@@ -1792,8 +1792,16 @@ export function TemplatesWorkbench({
       nextForm.commands.map((cmd) => [cmd.localId, cmd] as const),
     );
     return conflicts.filter(
-      /** Giữ lại xung đột nếu dòng command gắn kèm vẫn chưa trỏ tới kênh ghi được hoặc `safeValue` chưa hợp lệ. */
+      /** Giữ lại xung đột nếu dòng command/stream gắn kèm vẫn chưa đạt trạng thái hợp lệ sau chỉnh sửa. */
       (conflict) => {
+        if (conflict.kind === 'writable_stream_missing_command') {
+          const restoredStream = streamByKey.get(conflict.streamKey);
+          if (!restoredStream || restoredStream.type === 'STRING' || restoredStream.direction === 'READ') {
+            return false;
+          }
+          const matchedCmd = nextForm.commands.find((cmd) => cmd.stream.trim() === conflict.streamKey);
+          return !(matchedCmd && validateSafeValueForStreamDraft(matchedCmd.safeValueText, restoredStream).valid);
+        }
         if (!conflict.commandLocalId) return true;
         const cmd = commandById.get(conflict.commandLocalId);
         if (!cmd) return false;
@@ -1815,14 +1823,15 @@ export function TemplatesWorkbench({
   }
 
   /**
-   * Xử lý hành động giải quyết xung đột hòa giải 412 từ banner (`use_server`, `remove_command` hoặc `acknowledge`).
+   * Xử lý hành động giải quyết xung đột hòa giải 412 từ banner
+   * (`use_server`, `remove_command`, `restore_command`, `accept_stream_deletion` hoặc `acknowledge`).
    * Input
    * Param: conflictId — mã xung đột cần xử lý.
    * Param: action — lựa chọn xử lý tường minh của người dùng.
    */
   function handleResolveRebaseConflict(
     conflictId: string,
-    action: 'use_server' | 'remove_command' | 'acknowledge',
+    action: 'use_server' | 'remove_command' | 'restore_command' | 'accept_stream_deletion' | 'acknowledge',
   ): void {
     if (saveOwnerRef.current !== null || isSubmitting) return;
     const targetConflict = rebaseConflicts.find((item) => item.id === conflictId);
@@ -1852,6 +1861,65 @@ export function TemplatesWorkbench({
         ),
       };
       setEditorForm(nextForm);
+    } else if (action === 'restore_command' && targetConflict.kind === 'writable_stream_missing_command') {
+      const restoredStream = editorForm.streams.find(
+        /** Tìm kênh ghi được vừa giữ lại khớp theo khóa đích của xung đột. */
+        (stream) => stream.key.trim() === targetConflict.streamKey,
+      );
+      const rawSafeText = targetConflict.conflictingSafeValueText ?? '';
+      const safeText =
+        restoredStream && validateSafeValueForStreamDraft(rawSafeText, restoredStream).valid
+          ? rawSafeText
+          : '';
+      const hasExistingCmd = editorForm.commands.some(
+        /** Tránh tạo trùng capability nếu biểu mẫu đã có lệnh trỏ tới cùng kênh. */
+        (cmd) => cmd.stream.trim() === targetConflict.streamKey,
+      );
+      if (!hasExistingCmd) {
+        nextForm = {
+          ...editorForm,
+          commands: [
+            ...editorForm.commands,
+            {
+              localId: `live-cmd-restored-${Date.now()}-${targetConflict.streamKey}`,
+              type: 'SET_VALUE',
+              stream: targetConflict.streamKey,
+              safeValueText: safeText,
+            },
+          ],
+        };
+        setEditorForm(nextForm);
+      }
+    } else if (action === 'accept_stream_deletion' && targetConflict.kind === 'writable_stream_missing_command') {
+      const removedStreamIds = new Set(
+        editorForm.streams
+          .filter(
+            /** Thu thập `localId` của kênh được chấp nhận xóa theo quyết định phía máy chủ. */
+            (stream) =>
+              stream.key.trim() === targetConflict.streamKey
+              || (targetConflict.streamLocalId ? stream.localId === targetConflict.streamLocalId : false),
+          )
+          .map((stream) => stream.localId),
+      );
+      nextForm = {
+        ...editorForm,
+        streams: editorForm.streams.filter(
+          /** Loại bỏ kênh đã chấp nhận xóa khỏi danh sách datastream hòa giải. */
+          (stream) => !removedStreamIds.has(stream.localId),
+        ),
+        commands: editorForm.commands.filter(
+          /** Bảo đảm không còn capability mồ côi gắn với kênh vừa chấp nhận xóa. */
+          (cmd) => cmd.stream.trim() !== targetConflict.streamKey,
+        ),
+      };
+      setEditorForm(nextForm);
+      setStreamDefaults((prev) => {
+        const next: Record<string, StreamDefaultInputState> = {};
+        for (const [id, entry] of Object.entries(prev)) {
+          if (!removedStreamIds.has(id)) next[id] = entry;
+        }
+        return next;
+      });
     }
 
     const remainingConflicts = action === 'acknowledge'

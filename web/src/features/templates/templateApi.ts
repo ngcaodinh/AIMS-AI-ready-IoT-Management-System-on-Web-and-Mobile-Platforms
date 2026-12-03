@@ -181,6 +181,15 @@ function assertPatchCommandsIntegrity(
       }
     },
   );
+
+  if (streams) {
+    for (const stream of streams) {
+      if (stream.type !== 'STRING' && stream.direction !== 'READ' && !seenTargets.has(stream.key)) {
+        // Không gửi PATCH kèm streams ghi được nếu thiếu capability SET_VALUE tương ứng.
+        throw new WorkspaceApiError('STREAM_INVALID', 422, [{ path: '/commands', code: 'COMMAND_REQUIRED' }]);
+      }
+    }
+  }
 }
 
 /**

@@ -1890,3 +1890,125 @@ test('ARCHIVED template root preserves ARCHIVED status in editor/conflict projec
     assert.equal(liveDtoToForm(archivedRoot).status, 'ARCHIVED');
   },
 );
+
+test('Restored writable stream A with remotely deleted unchanged SET_VALUE surfaces explicit conflict, blocks 422 PATCH, and supports restore or accept deletion while keeping B',
+  /** Hồi quy PR18 inverse pairing: local sửa default của kênh ghi được A và safeValue của B trong khi remote xóa A cùng SET_VALUE của A; hòa giải không cho gửi PATCH thiếu capability A, giữ B hợp lệ và cho phép khôi phục capability A hoặc chấp nhận xóa A. */
+  async () => {
+    const baseRoot = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Paired Writable Draft',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: true },
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: false },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    // Đầu vào local hợp lệ: đổi default A (true -> false), đổi safeValue B (true -> false), giữ nguyên SET_VALUE của A.
+    const localForm = liveDtoToForm(baseRoot);
+    const localStreamA = localForm.streams.find((s) => s.key === 'a');
+    assert.ok(localStreamA);
+    const localDefaults = {
+      ...extractStreamDefaults(baseRoot),
+      [localStreamA.localId]: { present: true, text: 'false' },
+    };
+    localForm.commands = localForm.commands.map((cmd) => (
+      cmd.stream === 'b' ? { ...cmd, safeValueText: 'false' } : cmd
+    ));
+    assert.deepEqual(validateLiveDraftBeforeSubmit(localForm), []);
+
+    // Đầu vào remote hợp lệ tại R=2: xóa kênh A cùng capability của A, giữ nguyên B.
+    const serverDeletedAR2 = parseTemplateDto({
+      ...baseRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:01:00Z',
+      streams: [baseRoot.streams[1]],
+      commands: [baseRoot.commands[1]],
+    });
+
+    const rebased = rebaseLocalDraftOntoServerRoot(baseRoot, serverDeletedAR2, localForm, localDefaults);
+    assert.deepEqual(rebased.form.streams.map((s) => s.key), ['b', 'a']);
+    const restoredStreamA = rebased.form.streams.find((s) => s.key === 'a');
+    assert.ok(restoredStreamA);
+    assert.deepEqual(rebased.streamDefaults[restoredStreamA.localId], { present: true, text: 'false' });
+    assert.deepEqual(
+      rebased.form.commands.map((c) => [c.stream, c.safeValueText]),
+      [['b', 'false']],
+    );
+
+    assert.equal(rebased.conflicts.length, 1);
+    assert.equal(rebased.conflicts[0].kind, 'writable_stream_missing_command');
+    assert.equal(rebased.conflicts[0].streamKey, 'a');
+    assert.equal(rebased.conflicts[0].conflictingSafeValueText, 'false');
+
+    // Chặn gửi PATCH thiếu safeValue khi chưa chọn khôi phục capability A hay chấp nhận xóa A.
+    const errorsDefault = validateLiveDraftBeforeSubmit(rebased.form);
+    assert.equal(errorsDefault.length, 1);
+    assert.equal(errorsDefault[0].code, 'REBASE_CONFLICT_UNRESOLVED');
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverDeletedAR2, rebased.form, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+    assert.throws(
+      () => buildLiveDraftPatchPayload(serverDeletedAR2, { ...rebased.form }, rebased.streamDefaults),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+
+    let networkCalls = 0;
+    globalThis.window = { setTimeout, clearTimeout };
+    globalThis.fetch = async () => {
+      networkCalls += 1;
+      return jsonResponse(serverDeletedAR2, 200);
+    };
+    await assert.rejects(
+      () => patchTemplateDraftApi(CTX, TEMPLATE_ID, 2, {
+        streams: [
+          { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+          { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+        ],
+        commands: [{ type: 'SET_VALUE', stream: 'b', safeValue: false }],
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+    assert.equal(networkCalls, 0);
+
+    // Lựa chọn 1: khôi phục capability SET_VALUE cho A -> PATCH hợp lệ giữ cả A (default false + safeValue false) lẫn B (safeValue false).
+    const restoredForm = {
+      ...rebased.form,
+      commands: [
+        ...rebased.form.commands,
+        { localId: 'live-cmd-restored-a', type: 'SET_VALUE', stream: 'a', safeValueText: 'false' },
+      ],
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(restoredForm, []), []);
+    const restoredPatch = buildLiveDraftPatchPayload(serverDeletedAR2, restoredForm, rebased.streamDefaults);
+    assert.equal(restoredPatch.streams?.find((s) => s.key === 'a')?.default, false);
+    assert.deepEqual(restoredPatch.commands, [
+      { type: 'SET_VALUE', stream: 'b', safeValue: false },
+      { type: 'SET_VALUE', stream: 'a', safeValue: false },
+    ]);
+
+    // Lựa chọn 2: chấp nhận xóa kênh A -> bỏ A + default của A, chỉ gửi sửa B (safeValue false) và không gửi lại A.
+    const acceptedDefaults = { ...rebased.streamDefaults };
+    delete acceptedDefaults[restoredStreamA.localId];
+    const acceptedForm = {
+      ...rebased.form,
+      streams: rebased.form.streams.filter((s) => s.key !== 'a'),
+    };
+    assert.deepEqual(validateLiveDraftBeforeSubmit(acceptedForm, []), []);
+    const acceptedPatch = buildLiveDraftPatchPayload(serverDeletedAR2, acceptedForm, acceptedDefaults);
+    assert.equal('streams' in acceptedPatch, false);
+    assert.deepEqual(acceptedPatch.commands, [{ type: 'SET_VALUE', stream: 'b', safeValue: false }]);
+  },
+);

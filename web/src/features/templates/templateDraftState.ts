@@ -38,7 +38,8 @@ export type DraftRebaseConflictKind =
   | 'safe_value_type_mismatch'
   | 'safe_value_domain_mismatch'
   | 'stream_dropped'
-  | 'stream_not_writable';
+  | 'stream_not_writable'
+  | 'writable_stream_missing_command';
 
 /**
  * Mô tả một xung đột cụ thể sau hòa giải 412 để giao diện hiển thị rõ ràng và chặn gửi PATCH không hợp lệ.
@@ -48,12 +49,16 @@ export interface DraftRebaseConflict {
   kind: DraftRebaseConflictKind;
   streamKey: string;
   commandLocalId: string | null;
+  streamLocalId?: string | null;
   sourceStreamType?: DatastreamType;
   conflictingSafeValueText?: string;
   mergedStreamType?: DatastreamType;
   serverSafeValueText?: string;
   message: string;
 }
+
+// Lưu kèm danh sách xung đột hòa giải theo tham chiếu form để `buildLiveDraftPatchPayload`/`validateLiveDraftBeforeSubmit` chặn mọi PATCH chưa xử lý xung đột.
+const REBASE_CONFLICTS_BY_FORM = new WeakMap<TemplateDraftForm, readonly DraftRebaseConflict[]>();
 
 /**
  * Kết quả hòa giải bản nháp cục bộ lên revision mới nhất của máy chủ sau phản hồi 412 VERSION_CONFLICT.
@@ -429,10 +434,34 @@ export function buildLiveDraftPatchPayload(
   const baselineForm = liveDtoToForm(currentRoot);
   const baselineDefaults = extractStreamDefaults(currentRoot);
 
-  // Chặn tạo payload PATCH nếu còn command mồ côi, trỏ tới kênh chỉ đọc hoặc safeValue chưa hợp lệ.
-  const draftValidationErrors = validateLiveDraftBeforeSubmit(form);
+  // Chặn tạo payload PATCH nếu còn xung đột hòa giải 412, command mồ côi/lệch kiểu hoặc kênh ghi được mới phục hồi chưa có capability SET_VALUE.
+  const trackedConflicts = REBASE_CONFLICTS_BY_FORM.get(form) ?? [];
+  const draftValidationErrors = validateLiveDraftBeforeSubmit(form, trackedConflicts);
   if (draftValidationErrors.length > 0) {
     throw new WorkspaceApiError('STREAM_INVALID', 422, draftValidationErrors);
+  }
+  const currentRootWritableKeys = new Set(
+    currentRoot.streams
+      .filter((stream) => stream.type !== 'STRING' && stream.direction !== 'READ')
+      .map((stream) => stream.key),
+  );
+  const commandTargetKeys = new Set(form.commands.map((cmd) => cmd.stream.trim()).filter(Boolean));
+  for (const stream of form.streams) {
+    const key = stream.key.trim();
+    if (
+      key
+      && stream.type !== 'STRING'
+      && stream.direction !== 'READ'
+      && !currentRootWritableKeys.has(key)
+      && !commandTargetKeys.has(key)
+    ) {
+      throw new WorkspaceApiError('STREAM_INVALID', 422, [
+        {
+          path: '/commands',
+          code: 'COMMAND_REQUIRED',
+        },
+      ]);
+    }
   }
 
   const patch: TemplatePatchInput = {};
@@ -786,8 +815,9 @@ export function validateSafeValueForStreamDraft(
  */
 export function validateLiveDraftBeforeSubmit(
   form: TemplateDraftForm,
-  conflicts: readonly DraftRebaseConflict[] = [],
+  conflicts?: readonly DraftRebaseConflict[],
 ): FieldErrorItem[] {
+  const activeConflicts = conflicts ?? REBASE_CONFLICTS_BY_FORM.get(form) ?? [];
   const errors: FieldErrorItem[] = [];
   const streamByKey = new Map<string, TemplateStreamDraft>();
   for (const stream of form.streams) {
@@ -799,7 +829,7 @@ export function validateLiveDraftBeforeSubmit(
 
   const conflictByCommandId = new Map<string, DraftRebaseConflict>();
   const globalConflicts: DraftRebaseConflict[] = [];
-  for (const conflict of conflicts) {
+  for (const conflict of activeConflicts) {
     if (conflict.commandLocalId) {
       conflictByCommandId.set(conflict.commandLocalId, conflict);
     } else {
@@ -969,6 +999,16 @@ function mergeCommandsForRebase(
       .filter((cmd) => cmd.stream.trim() !== '')
       .map((cmd) => [cmd.stream.trim(), cmd] as const),
   );
+  const localStreamByKey = new Map(
+    localStreams
+      .filter((stream) => stream.key.trim() !== '')
+      .map((stream) => [stream.key.trim(), stream] as const),
+  );
+  const localCmdByKey = new Map(
+    localCommands
+      .filter((cmd) => cmd.stream.trim() !== '')
+      .map((cmd) => [cmd.stream.trim(), cmd] as const),
+  );
 
   const usedIds = new Set<string>();
   const seenTargetKeys = new Set<string>();
@@ -1085,6 +1125,38 @@ function mergeCommandsForRebase(
     },
   );
 
+  // Bảo đảm mọi kênh ghi được còn lại sau hòa giải (như kênh vừa được giữ từ sửa default cục bộ) không bị mất capability SET_VALUE trước khi gửi PATCH.
+  for (const mergedStream of mergedStreams) {
+    const streamKey = mergedStream.key.trim();
+    if (
+      !streamKey
+      || mergedStream.type === 'STRING'
+      || mergedStream.direction === 'READ'
+      || seenTargetKeys.has(streamKey)
+    ) {
+      continue;
+    }
+    const localCmd = localCmdByKey.get(streamKey);
+    if (!localCmd) {
+      continue;
+    }
+    const localSourceType = localStreamByKey.get(streamKey)?.type;
+    conflicts.push({
+      id: `cmd-conflict-missing-${streamKey}`,
+      kind: 'writable_stream_missing_command',
+      streamKey,
+      commandLocalId: null,
+      streamLocalId: mergedStream.localId,
+      sourceStreamType: localSourceType,
+      conflictingSafeValueText: localCmd.safeValueText,
+      mergedStreamType: mergedStream.type,
+      message:
+        `Kênh ghi được "${streamKey}" được giữ lại theo chỉnh sửa cục bộ, nhưng capability SET_VALUE `
+        + `(safeValue cũ: ${localCmd.safeValueText || '(trống)'}) đã bị máy chủ xóa cùng kênh này. `
+        + `Hãy khôi phục capability SET_VALUE hoặc chấp nhận xóa kênh "${streamKey}" trước khi lưu.`,
+    });
+  }
+
   return { commands, conflicts };
 }
 
@@ -1148,14 +1220,19 @@ export function rebaseLocalDraftOntoServerRoot(
     localForm.commands,
   );
 
+  const rebasedForm: TemplateDraftForm = {
+    ...serverForm,
+    name: nameChanged ? localForm.name : serverForm.name,
+    model: modelChanged ? localForm.model : serverForm.model,
+    streams: mergedStreams.streams,
+    commands: mergedCommands.commands,
+  };
+  if (mergedCommands.conflicts.length > 0) {
+    REBASE_CONFLICTS_BY_FORM.set(rebasedForm, mergedCommands.conflicts);
+  }
+
   return {
-    form: {
-      ...serverForm,
-      name: nameChanged ? localForm.name : serverForm.name,
-      model: modelChanged ? localForm.model : serverForm.model,
-      streams: mergedStreams.streams,
-      commands: mergedCommands.commands,
-    },
+    form: rebasedForm,
     streamDefaults: mergedStreams.streamDefaults,
     baselineKey,
     conflicts: mergedCommands.conflicts,

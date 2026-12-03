@@ -68,7 +68,10 @@ interface TemplateEditorProps {
   onChangeStreamDefault?: (localId: string, next: StreamDefaultInputState) => void;
   candidatePagination?: UnknownCandidatePaginationState;
   rebaseConflicts?: readonly DraftRebaseConflict[];
-  onResolveRebaseConflict?: (conflictId: string, action: 'use_server' | 'remove_command' | 'acknowledge') => void;
+  onResolveRebaseConflict?: (
+    conflictId: string,
+    action: 'use_server' | 'remove_command' | 'restore_command' | 'accept_stream_deletion' | 'acknowledge',
+  ) => void;
 }
 
 const MAX_ENUM_VALUES_PER_STREAM = 64;
@@ -681,7 +684,10 @@ function RebaseConflictsNotice({
 }: {
   conflicts: readonly DraftRebaseConflict[];
   isSubmitting: boolean;
-  onResolve?: (conflictId: string, action: 'use_server' | 'remove_command' | 'acknowledge') => void;
+  onResolve?: (
+    conflictId: string,
+    action: 'use_server' | 'remove_command' | 'restore_command' | 'accept_stream_deletion' | 'acknowledge',
+  ) => void;
 }) {
   if (conflicts.length === 0) return null;
 
@@ -694,6 +700,7 @@ function RebaseConflictsNotice({
     const canRemoveCommand =
       (conflict.kind === 'stream_dropped' || conflict.kind === 'stream_not_writable')
       && conflict.commandLocalId !== null;
+    const isMissingCommand = conflict.kind === 'writable_stream_missing_command';
 
     /** Áp dụng giá trị `safeValue` hợp lệ từ máy chủ cho dòng capability đang xung đột. */
     function handleUseServerClick(): void {
@@ -703,6 +710,16 @@ function RebaseConflictsNotice({
     /** Gỡ dòng capability không còn kênh đích hợp lệ để hoàn tất hòa giải. */
     function handleRemoveCommandClick(): void {
       onResolve?.(conflict.id, 'remove_command');
+    }
+
+    /** Khôi phục capability SET_VALUE cho kênh ghi được vừa giữ lại theo chỉnh sửa cục bộ. */
+    function handleRestoreCommandClick(): void {
+      onResolve?.(conflict.id, 'restore_command');
+    }
+
+    /** Chấp nhận việc máy chủ đã xóa kênh ghi được và loại kênh khỏi bản nháp hòa giải. */
+    function handleAcceptStreamDeletionClick(): void {
+      onResolve?.(conflict.id, 'accept_stream_deletion');
     }
 
     /** Xác nhận đã kiểm tra thông báo xung đột khi không còn dòng command gắn kèm. */
@@ -725,7 +742,17 @@ function RebaseConflictsNotice({
                 Gỡ capability {conflict.streamKey ? `"${conflict.streamKey}"` : 'này'}
               </button>
             ) : null}
-            {!canApplyServer && !canRemoveCommand ? (
+            {isMissingCommand ? (
+              <>
+                <button type="button" className="tpl-btn tpl-btn-primary" disabled={isSubmitting} onClick={handleRestoreCommandClick}>
+                  Khôi phục capability &ldquo;{conflict.streamKey}&rdquo;
+                </button>
+                <button type="button" className="tpl-btn tpl-btn-danger" disabled={isSubmitting} onClick={handleAcceptStreamDeletionClick}>
+                  Chấp nhận xóa kênh &ldquo;{conflict.streamKey}&rdquo;
+                </button>
+              </>
+            ) : null}
+            {!canApplyServer && !canRemoveCommand && !isMissingCommand ? (
               <button type="button" className="tpl-btn" disabled={isSubmitting} onClick={handleAcknowledgeClick}>
                 Đã kiểm tra xung đột này
               </button>

@@ -430,6 +430,56 @@ export class AuthCoordinator {
     }
   }
 
+  /**
+   * Đối soát lại chi tiết workspace vừa tạo qua `GET /workspaces/{id}` rồi mới mở vào workspace đó,
+   * đồng thời làm mới trang picker đầu tiên và chặn callback thuộc phiên hoặc generation cũ.
+   * Input
+   * Param: workspaceId — UUID workspace vừa nhận từ `201 Created`.
+   * Param: expectedContextId — `contextId` của phiên đã gửi lệnh tạo để chặn áp dụng chéo phiên.
+   * Output: true khi đã mở workspace, false khi ý định không còn hiệu lực hoặc đối soát thất bại.
+   * Side effects: chuyển sang `selected` nếu vẫn đúng phiên/generation, hoặc đưa về `recovery` khi auth fail.
+   */
+  async selectCreatedWorkspace(workspaceId: string, expectedContextId?: string): Promise<boolean> {
+    if (!this.session || this.state.busy || this.state.phase !== 'picker') return false;
+    if (expectedContextId && this.session.contextId !== expectedContextId) return false;
+    const contextId = this.session.contextId;
+    const generation = this.generation;
+    const intentId = this.currentIntent;
+    this.update({ busy: true, error: '' });
+    try {
+      const selected = await selectWorkspace(contextId, workspaceId);
+      if (generation !== this.generation || intentId !== this.currentIntent) return false;
+      this.assertCurrent(intentId);
+      let refreshedWorkspaces = this.state.workspaces;
+      let refreshedCursor = this.state.nextCursor;
+      try {
+        const page = await listWorkspaces(contextId);
+        refreshedWorkspaces = page.items;
+        refreshedCursor = page.nextCursor;
+      } catch (error) {
+        // Chỉ lỗi kết nối hoặc 5xx cho phép dùng GET chi tiết đã xác thực. Lỗi quyền phải khóa phiên.
+        if (!(error instanceof AuthError)
+          || !(error.status >= 500 || (error.status === 0 && error.code === 'NETWORK_ERROR'))) {
+          throw error;
+        }
+      }
+      if (generation !== this.generation || intentId !== this.currentIntent) return false;
+      this.assertCurrent(intentId);
+      this.update({
+        phase: 'selected',
+        busy: false,
+        selected,
+        workspaces: refreshedWorkspaces,
+        nextCursor: refreshedCursor,
+      });
+      return true;
+    } catch (error) {
+      if (generation !== this.generation || intentId !== this.currentIntent) return false;
+      this.fail(error, true);
+      return false;
+    }
+  }
+
   /** Logout khóa ngay và giữ marker khi network UNKNOWN; không mở lại cache phiên cũ. */
   private async executeSignOut(): Promise<void> {
     if (!this.session) return;

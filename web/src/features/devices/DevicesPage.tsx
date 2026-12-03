@@ -15,6 +15,7 @@ import {
   type SetupMethod,
   type WorkspaceActiveMemberDto,
 } from './deviceContract.ts';
+import { DeviceDetailPanel } from './DeviceDetailPanel.tsx';
 import { DeviceRegistrationPanel, type RegistrationOutcome } from './DeviceRegistrationPanel.tsx';
 import { UsbCredentialPanel } from './UsbCredentialPanel.tsx';
 import './devices.css';
@@ -24,6 +25,7 @@ interface DevicesPageProps {
   workspaceName: string;
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
+  currentUserId?: string;
   onAuthError: (code: string) => void;
 }
 
@@ -39,6 +41,7 @@ export function DevicesPage({
   workspaceName,
   workspaceRole,
   session,
+  currentUserId = '',
   onAuthError,
 }: DevicesPageProps) {
   const [publishedVersions, setPublishedVersions] = useState<TemplateVersionDto[]>([]);
@@ -48,6 +51,7 @@ export function DevicesPage({
   const [depsLoadError, setDepsLoadError] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [outcome, setOutcome] = useState<RegistrationOutcome>(null);
+  const [showSelectedDeviceDetail, setShowSelectedDeviceDetail] = useState<boolean>(false);
   const [selectedDevice, setSelectedDevice] = useState<DeviceDto | null>(null);
   const [selectedSetupMethod, setSelectedSetupMethod] = useState<SetupMethod | null>(null);
   const [errorFocusNonce, setErrorFocusNonce] = useState<number>(0);
@@ -90,6 +94,7 @@ export function DevicesPage({
     setSelectedDevice(null);
     setSelectedSetupMethod(null);
     setIsLoadingDeps(workspaceRole === 'ADMIN');
+    setShowSelectedDeviceDetail(false);
 
     /** Hủy toàn bộ request tải phụ thuộc và thao tác khi rời workspace hoặc unmount. */
     return () => {
@@ -173,6 +178,13 @@ export function DevicesPage({
     setSelectedDevice(device);
     setSelectedSetupMethod(null);
   }
+
+  const selectedDeviceId = selectedDevice?.id ?? '';
+
+  /** Đóng bảng chi tiết WB-06 mỗi khi đổi hoặc xóa thiết bị đang chọn trên WB-04. */
+  useEffect(() => {
+    setShowSelectedDeviceDetail(false);
+  }, [selectedDeviceId]);
 
   /** Gửi đăng ký thiết bị mới (`POST /api/v1/devices`) và đối soát `GET /devices?serial=` khi mất ACK 201. */
   async function handleSubmitRegister(input: DeviceCreateInput): Promise<void> {
@@ -365,6 +377,40 @@ export function DevicesPage({
       />
 
       <UsbCredentialPanel ctx={ctx} device={selectedDevice} setupMethod={selectedSetupMethod} onAuthError={onAuthError} />
+
+      {selectedDevice ? (
+        <div className="dd-inline-strip">
+          <span>
+            Thiết bị đang chọn: <strong>{selectedDevice.name}</strong> (<code>{selectedDevice.serial}</code>)
+          </span>
+          <button
+            type="button"
+            className="dd-btn"
+            aria-expanded={showSelectedDeviceDetail}
+            onClick={
+              /** Chủ động gắn hoặc ẩn khung chi tiết FEAT-TN-010 khi người dùng yêu cầu xem GET /devices/{id}. */
+              () => setShowSelectedDeviceDetail((prev) => !prev)
+            }
+          >
+            {showSelectedDeviceDetail ? 'Ẩn chi tiết thiết bị (WB-06)' : 'Xem chi tiết thiết bị (WB-06)'}
+          </button>
+        </div>
+      ) : null}
+
+      {selectedDevice && showSelectedDeviceDetail ? (
+        <DeviceDetailPanel
+          workspaceId={workspaceId}
+          deviceId={selectedDevice.id}
+          session={session}
+          currentUserId={currentUserId}
+          workspaceRole={workspaceRole}
+          onAuthError={onAuthError}
+          onBack={
+            /** Đóng khung chi tiết WB-06 ngay tại màn đăng ký & USB. */
+            () => setShowSelectedDeviceDetail(false)
+          }
+        />
+      ) : null}
     </div>
   );
 }

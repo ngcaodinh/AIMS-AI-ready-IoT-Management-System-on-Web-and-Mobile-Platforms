@@ -3,7 +3,7 @@
 use super::{
     HttpError, HttpState,
     template_wire::{self, CommandOutput, field_error},
-    templates::{api_error, exact_uuid, json_response, scope},
+    templates::{api_error, exact_uuid, json_response, metadata_patch_scope, scope},
 };
 use axum::{
     Router,
@@ -365,7 +365,13 @@ async fn patch_metadata(
     request: Request,
 ) -> Response {
     let result: Result<Response, HttpError> = async move {
-        let scope = scope(&state, &headers, true).await?;
+        let scope = metadata_patch_scope(&state, &headers, async |proof, transport| {
+            state
+                .auth
+                .inspect_session_with_context_error(proof, transport, false)
+                .await
+        })
+        .await?;
         let raw_id = request.uri().path().rsplit('/').next().unwrap_or_default();
         let id = decode_path_segment(raw_id)?;
         let device_id = exact_uuid(&id, "/id", 400)?;
@@ -673,7 +679,81 @@ fn invalid_device_id() -> HttpError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApplicationError, metadata_error};
+    use super::{
+        ApplicationError, HeaderMap, HeaderValue, HttpState, IntoResponse, Uuid, metadata_error,
+        metadata_patch_scope, private_no_store,
+    };
+    use crate::http::security;
+    use iot_domain::identity::ClientType;
+
+    /// Kiểm lỗi lookup typed qua admission PATCH thật, dùng pool lazy để không mở kết nối.
+    #[tokio::test]
+    async fn metadata_admission_distinguishes_storage_abort_from_web_context() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://test@127.0.0.1:1/unused")
+            .unwrap();
+        let origin = "http://localhost:5173";
+        let state = HttpState::new(pool, [19; 32], origin).await.unwrap();
+        let context = Uuid::from_u128(1);
+        let token = "a".repeat(64);
+        let mut bearer = HeaderMap::new();
+        bearer.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        bearer.insert(
+            "x-workspace-id",
+            Uuid::from_u128(2).to_string().parse().unwrap(),
+        );
+        let mut web = bearer.clone();
+        web.remove("authorization");
+        web.insert("cookie", format!("iot_session={token}").parse().unwrap());
+        web.insert("origin", HeaderValue::from_static(origin));
+        web.insert("x-auth-context-id", context.to_string().parse().unwrap());
+        web.insert(
+            "x-csrf-token",
+            security::sign(&state.signing_key, b"csrf-v1:", context.as_bytes())
+                .parse()
+                .unwrap(),
+        );
+
+        for (headers, transport, expected_context, failure, status, code) in [
+            (
+                &bearer,
+                ClientType::Android,
+                None,
+                ApplicationError::Conflict,
+                503,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                &web,
+                ClientType::Web,
+                Some(context),
+                ApplicationError::Conflict,
+                503,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                &web,
+                ClientType::Web,
+                Some(context),
+                ApplicationError::AuthContextMismatch,
+                409,
+                "AUTH_CONTEXT_MISMATCH",
+            ),
+        ] {
+            let error = metadata_patch_scope(&state, headers, async |proof, actual_transport| {
+                assert_eq!(actual_transport, transport);
+                assert_eq!(proof.expected_context, expected_context);
+                Err(failure)
+            })
+            .await
+            .err()
+            .expect("session lookup failure must stop metadata admission");
+            assert_eq!((error.status, error.code), (status, code));
+            assert_eq!(error.details, serde_json::json!({}));
+            let response = private_no_store(error.into_response());
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+        }
+    }
 
     /// Khóa mã PATCH cho lifecycle, Web context, revision và lỗi PostgreSQL đã được adapter lọc.
     #[test]

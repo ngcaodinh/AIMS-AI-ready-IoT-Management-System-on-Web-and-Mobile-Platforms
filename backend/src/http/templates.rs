@@ -15,9 +15,9 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use iot_application::error::ApplicationError;
+use iot_application::{auth_read::SessionInspection, error::ApplicationError};
 use iot_domain::{
-    identity::SessionProof,
+    identity::{ClientType, SessionProof},
     template::{TemplateField, TemplateIssueReason, TemplateValidation},
     template_snapshot::{TemplateSnapshot, TemplateStatus, TemplateVersionSnapshot},
 };
@@ -66,6 +66,29 @@ pub(super) async fn scope(
     mutation: bool,
 ) -> Result<Scope, HttpError> {
     let (proof, transport, session) = sessions::inspect(state, headers, false, false).await?;
+    admitted_scope(state, headers, mutation, proof, transport, session)
+}
+
+/// Kiểm admission PATCH metadata với phân loại lỗi storage riêng và giữ cùng guard workspace/CSRF.
+pub(super) async fn metadata_patch_scope(
+    state: &HttpState,
+    headers: &HeaderMap,
+    lookup: impl AsyncFnOnce(&SessionProof, ClientType) -> Result<SessionInspection, ApplicationError>,
+) -> Result<Scope, HttpError> {
+    let (proof, transport, session) =
+        sessions::inspect_metadata_admission(state, headers, lookup).await?;
+    admitted_scope(state, headers, true, proof, transport, session)
+}
+
+/// Dùng session đã đối soát để kiểm limited, CSRF khi mutation và workspace selector.
+fn admitted_scope(
+    state: &HttpState,
+    headers: &HeaderMap,
+    mutation: bool,
+    proof: SessionProof,
+    transport: ClientType,
+    session: SessionInspection,
+) -> Result<Scope, HttpError> {
     if session.limited {
         return Err(HttpError::code(403, "PASSWORD_CHANGE_REQUIRED"));
     }

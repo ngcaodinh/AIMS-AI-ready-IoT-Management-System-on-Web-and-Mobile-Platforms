@@ -622,10 +622,12 @@ fn metadata_validation_error(error: DeviceMetadataValidation) -> HttpError {
     }
 }
 
-/// Ánh xạ conflict metadata tách stale-before-archived, giữ lỗi GET và auth dùng mapper cũ.
+/// Ánh xạ kết quả CAS metadata, phân biệt lifecycle, context phiên và lỗi giao dịch.
 fn metadata_error(error: ApplicationError) -> HttpError {
     match error {
-        ApplicationError::Conflict => HttpError::code(409, "DEVICE_STATE_CONFLICT"),
+        ApplicationError::DeviceArchived => HttpError::code(409, "DEVICE_STATE_CONFLICT"),
+        ApplicationError::AuthContextMismatch => HttpError::context_mismatch(),
+        ApplicationError::Conflict => HttpError::unavailable(),
         ApplicationError::StaleRevision => HttpError::code(412, "VERSION_CONFLICT"),
         ApplicationError::InvalidInput => HttpError::code(422, "VALIDATION_ERROR"),
         other => api_error(other),
@@ -667,4 +669,33 @@ fn hex_digit(value: u8) -> Option<u8> {
 
 fn invalid_device_id() -> HttpError {
     field_error(400, "VALIDATION_ERROR", "/id", "FORMAT")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApplicationError, metadata_error};
+
+    /// Khóa mã PATCH cho lifecycle, Web context, revision và lỗi PostgreSQL đã được adapter lọc.
+    #[test]
+    fn metadata_errors_distinguish_archived_from_transaction_conflict() {
+        for (error, status, code) in [
+            (
+                ApplicationError::DeviceArchived,
+                409,
+                "DEVICE_STATE_CONFLICT",
+            ),
+            (
+                ApplicationError::AuthContextMismatch,
+                409,
+                "AUTH_CONTEXT_MISMATCH",
+            ),
+            (ApplicationError::Conflict, 503, "SERVICE_UNAVAILABLE"),
+            (ApplicationError::Unavailable, 503, "SERVICE_UNAVAILABLE"),
+            (ApplicationError::CommitUnknown, 503, "SERVICE_UNAVAILABLE"),
+            (ApplicationError::StaleRevision, 412, "VERSION_CONFLICT"),
+        ] {
+            let response = metadata_error(error);
+            assert_eq!((response.status, response.code), (status, code));
+        }
+    }
 }

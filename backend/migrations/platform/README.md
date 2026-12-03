@@ -165,8 +165,8 @@ chỉ gồm metadata snapshot trong tenant, các cột metadata/revision/time đ
 intent `device.updated` đã redacted. Migration không tạo `outbox_consumptions` hay sửa
 `device_runtime`; delivery của FEAT-TN-067 và coexistence presence của FEAT-TN-009 vẫn là gate riêng.
 
-`schema.sql`, `manifest.json` và `relations.md` được sinh từ PostgreSQL thật, không sửa tay theo
-văn bản migration. Lượt verify PostgreSQL disposable được phân công phải apply 0028, kiểm
-checksum ledger và ACL, rồi refresh và đối chiếu các artifact này trước khi xem snapshot là hiện
-hành. Target Rust mounted-router bị ignore tường minh; target kiểm CAS, rollback, audit/intent,
-bảo toàn heartbeat đã seed và các đường đọc detail hiện hành.
+`schema.sql`, `manifest.json` và `relations.md` được sinh từ PostgreSQL 17.11 disposable sau khi
+áp đủ 27 migration. Kiểm chứng dựng sạch, khôi phục snapshot vào database trống, so fingerprint
+và ACL, ledger restore không có hàng, và chạy lại bundle giữ nguyên ledger đều đạt. Target Rust
+mounted-router bị ignore tường minh; target kiểm CAS, rollback, audit/intent, bảo toàn heartbeat
+đã seed và các đường đọc detail hiện hành.

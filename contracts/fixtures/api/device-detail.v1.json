@@ -388,10 +388,13 @@
     "websocketEnvelopeShape": "contracts/schemas/device/device-presence-event.v1.json#/$defs/WsDevicePresenceChangedEvent (shared FEAT-TN-067 field envelope only; device.updated revision remains Device.revision)"
   },
   "metadataContractStatus": {
-    "implementation": "CONTRACT_ONLY_NOT_IMPLEMENTED",
-    "atomicityGate": "BLOCKED_UNTIL_METADATA_REVISION_AUDIT_AND_DURABLE_OUTBOX_INTENT_ARE_PROVEN_ATOMIC",
-    "migrationNumber": null,
-    "runtimeEvidence": false,
+    "implementation": "MOUNTED_INTEGRATED_LAB_ONLY",
+    "atomicityGate": "VERIFIED_INTEGRATED_LAB_ONLY",
+    "router": "integrated_lab_router",
+    "feature": "integrated-lab",
+    "migrationNumber": "0028",
+    "runtimeEvidence": true,
+    "productionActivation": false,
     "scopedDeviceUpdatedDelivery067": "NOT_RUN_FEAT_TN_067_SCOPED_DELIVERY",
     "presenceCoexistenceFullDetail009": "NOT_RUN_FEAT_TN_009_PRESENCE_COEXISTENCE_FULL_DETAIL_PROOF"
   },

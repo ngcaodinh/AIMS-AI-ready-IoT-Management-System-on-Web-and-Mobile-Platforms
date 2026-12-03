@@ -12,12 +12,20 @@ use iot_domain::{
         ApprovedDeviceModels, DeviceDraft, DeviceMetadataField, DeviceMetadataPatch, DeviceRecord,
         DeviceUpdatedIntent, DeviceValidation, RegisteredDevice, valid_device_serial,
     },
-    identity::{AuditRecord, SessionProof},
+    identity::{AccessFailure, AuditRecord, SessionProof},
     template::ValidatedTemplate,
     template_snapshot::TemplateVersionSnapshot,
     workspace::WorkspaceRole,
 };
 use uuid::Uuid;
+
+/// Giữ lỗi Web context khi kiểm lại phiên PATCH dưới khóa để tách khỏi lỗi giao dịch.
+fn metadata_access_error(failure: AccessFailure) -> ApplicationError {
+    match failure {
+        AccessFailure::ContextMismatch => ApplicationError::AuthContextMismatch,
+        other => other.into(),
+    }
+}
 
 /// Kết quả đọc device cùng nội dung immutable đúng version đang được pin.
 pub struct DeviceDetailRead {
@@ -351,10 +359,10 @@ impl<S: DeviceStore, C: TemplateDigest> DeviceService<S, C> {
     ) -> Result<(), ApplicationError> {
         let mut transaction = self.store.begin_device().await?;
         let locked = transaction.lock_device_actor(proof, None).await?;
-        let principal =
-            locked
-                .session
-                .authorize_actor(&locked.account, proof, locked.observed_at, false)?;
+        let principal = locked
+            .session
+            .authorize_actor(&locked.account, proof, locked.observed_at, false)
+            .map_err(metadata_access_error)?;
         let admission = transaction
             .lock_device_scope(workspace_id, principal.user_id())
             .await?
@@ -369,7 +377,8 @@ impl<S: DeviceStore, C: TemplateDigest> DeviceService<S, C> {
         let now = transaction.device_now().await?;
         locked
             .session
-            .authorize_actor(&locked.account, proof, now, false)?;
+            .authorize_actor(&locked.account, proof, now, false)
+            .map_err(metadata_access_error)?;
         transaction.commit_device().await
     }
 
@@ -394,10 +403,10 @@ impl<S: DeviceStore, C: TemplateDigest> DeviceService<S, C> {
             .map_err(|_| ApplicationError::InvalidInput)?;
         let mut transaction = self.store.begin_device().await?;
         let locked = transaction.lock_device_actor(proof, None).await?;
-        let principal =
-            locked
-                .session
-                .authorize_actor(&locked.account, proof, locked.observed_at, false)?;
+        let principal = locked
+            .session
+            .authorize_actor(&locked.account, proof, locked.observed_at, false)
+            .map_err(metadata_access_error)?;
         let admission = transaction
             .lock_device_scope(workspace_id, principal.user_id())
             .await?
@@ -416,7 +425,7 @@ impl<S: DeviceStore, C: TemplateDigest> DeviceService<S, C> {
             return Err(ApplicationError::StaleRevision);
         }
         if current.lifecycle == "ARCHIVED" {
-            return Err(ApplicationError::Conflict);
+            return Err(ApplicationError::DeviceArchived);
         }
         let revision_after = current
             .revision
@@ -439,7 +448,8 @@ impl<S: DeviceStore, C: TemplateDigest> DeviceService<S, C> {
         let observed_at = transaction.device_now().await?;
         locked
             .session
-            .authorize_actor(&locked.account, proof, observed_at, false)?;
+            .authorize_actor(&locked.account, proof, observed_at, false)
+            .map_err(metadata_access_error)?;
         let updated_at = observed_at.max(current.updated_at + chrono::Duration::microseconds(1));
         transaction
             .update_device_metadata(

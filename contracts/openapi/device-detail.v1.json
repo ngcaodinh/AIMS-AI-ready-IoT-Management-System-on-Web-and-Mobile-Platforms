@@ -3,8 +3,8 @@
   "info": {
     "title": "Nexa IoT device detail and metadata contract",
     "version": "0.2.0",
-    "description": "Scoped FEAT-TN-010 core read contract plus the FEAT-TN-011 G1 metadata mutation contract. GET retains the FEAT-TN-007 Device DTO and immutable pinned template snapshot. PATCH is a contract checkpoint only; runtime remains gated on a proven atomic metadata, audit, and durable outbox intent transaction. Latest telemetry, presenceVersion, clockStatus, and UI behavior remain outside this slice.",
-    "x-contract-status": "G1_CONTRACT_ONLY_RUNTIME_BLOCKED_ATOMIC_AUDIT_OUTBOX"
+    "description": "Scoped FEAT-TN-010 core read and FEAT-TN-011 metadata mutation. GET retains the FEAT-TN-007 Device DTO and immutable pinned template snapshot. PATCH is mounted by the integrated-lab router with migration 0028. This contract records that lab scope. Latest telemetry, presenceVersion, clockStatus, and UI behavior remain outside this slice.",
+    "x-contract-status": "INTEGRATED_LAB_ONLY"
   },
   "servers": [
     {
@@ -265,8 +265,13 @@
           "compare-and-swap-revision",
           "archived-state"
         ],
-        "x-implementation-status": "CONTRACT_ONLY_NOT_IMPLEMENTED",
-        "x-runtime-gate": "Atomic metadata, revision, updatedAt, append-only audit, and durable redacted outbox intent must be proven before route publication."
+        "x-implementation-status": "MOUNTED_INTEGRATED_LAB_ONLY",
+        "x-runtime-scope": {
+          "router": "integrated_lab_router",
+          "feature": "integrated-lab",
+          "migrationNumber": "0028",
+          "productionActivation": false
+        }
       }
     }
   },

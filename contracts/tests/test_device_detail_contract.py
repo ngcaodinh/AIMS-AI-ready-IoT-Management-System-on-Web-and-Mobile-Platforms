@@ -369,8 +369,20 @@ class DeviceDetailContractTests(unittest.TestCase):
             "#/components/schemas/DeviceDTO",
         )
         self.assertNotIn("ETag", patch_operation["responses"]["200"].get("headers", {}))
-        self.assertEqual(patch_operation["x-implementation-status"], "CONTRACT_ONLY_NOT_IMPLEMENTED")
-        self.assertEqual(self.fixture["metadataContractStatus"]["runtimeEvidence"], False)
+        self.assertEqual(self.openapi["info"]["x-contract-status"], "INTEGRATED_LAB_ONLY")
+        status = self.fixture["metadataContractStatus"]
+        self.assertEqual(patch_operation["x-implementation-status"], "MOUNTED_INTEGRATED_LAB_ONLY")
+        self.assertEqual(status["implementation"], patch_operation["x-implementation-status"])
+        scope = {
+            "router": "integrated_lab_router",
+            "feature": "integrated-lab",
+            "migrationNumber": "0028",
+            "productionActivation": False,
+        }
+        self.assertEqual(patch_operation["x-runtime-scope"], scope)
+        self.assertEqual({key: status[key] for key in scope}, scope)
+        self.assertIs(status["runtimeEvidence"], True)
+        self.assertEqual(status["atomicityGate"], "VERIFIED_INTEGRATED_LAB_ONLY")
 
     def test_metadata_fixtures_match_response_contract_and_error_precedence(self):
         """Fixture G1 khóa error precedence, If-Match, JSON body và Cache-Control."""

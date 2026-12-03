@@ -1,0 +1,302 @@
+{
+  "contractVersion": "1.0.0",
+  "fixtureKind": "synthetic-contract-example",
+  "storage": {
+    "acceptance": {
+      "schemaVersion": 1,
+      "classification": "ACCEPTED",
+      "result": {
+        "state": "ACCEPTED",
+        "resultCode": "ACCEPTED",
+        "reported": null,
+        "appliedAt": null
+      }
+    },
+    "timelySuccess": {
+      "schemaVersion": 1,
+      "classification": "TIMELY_TERMINAL",
+      "result": {
+        "state": "SUCCEEDED",
+        "resultCode": "APPLIED",
+        "reported": {
+          "fan": true
+        },
+        "appliedAt": "2026-09-22T03:00:01.000Z"
+      }
+    },
+    "timelyFailure": {
+      "schemaVersion": 1,
+      "classification": "TIMELY_TERMINAL",
+      "result": {
+        "state": "FAILED",
+        "resultCode": "READBACK_MISMATCH",
+        "reported": {
+          "fan": false
+        },
+        "appliedAt": null
+      }
+    },
+    "lateReceipt": {
+      "schemaVersion": 1,
+      "classification": "LATE_TERMINAL",
+      "result": {
+        "state": "SUCCEEDED",
+        "resultCode": "APPLIED",
+        "reported": {
+          "fan": true
+        },
+        "appliedAt": "2026-09-22T03:00:01.000Z"
+      }
+    },
+    "lateEvidence": {
+      "schemaVersion": 1,
+      "result": {
+        "state": "SUCCEEDED",
+        "resultCode": "APPLIED",
+        "reported": {
+          "fan": true
+        },
+        "appliedAt": "2026-09-22T03:00:01.000Z"
+      }
+    },
+    "conflict": {
+      "schemaVersion": 1,
+      "phase": "TERMINAL",
+      "reason": "RESULT_BODY_CONFLICT"
+    },
+    "manualObservation": {
+      "source": "MANUAL_OBSERVATION",
+      "value": false,
+      "actorId": "10000000-0000-4000-8000-000000000004",
+      "recordedAt": "2026-09-22T03:00:11.000Z"
+    }
+  },
+  "digest": {
+    "wire": {
+      "commandId": "10000000-0000-4000-8000-000000000003",
+      "state": "SUCCEEDED",
+      "resultCode": "APPLIED",
+      "reported": {
+        "fan": true
+      },
+      "appliedAt": "2026-09-22T03:00:01.000Z"
+    },
+    "verifiedStorageFactsExcluded": [
+      "classification",
+      "credentialGeneration",
+      "receivedAt"
+    ],
+    "bodyHash": "27248439c63b2e40caa36190bcc69692d2d66f89162f34984dfc0dec6a001fca"
+  },
+  "cases": [
+    {
+      "id": "017-ACCEPTED-PENDING",
+      "given": {
+        "phase": "ACCEPTED",
+        "durableAttempt": true,
+        "authCurrent": true,
+        "receivedAt": "2026-09-22T03:00:01.000Z",
+        "state": "DISPATCHING"
+      },
+      "expect": {
+        "state": "ACCEPTED",
+        "outcome": "PENDING",
+        "acceptedAt": "2026-09-22T03:00:01.000Z",
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "reported": null,
+        "provenance": null
+      }
+    },
+    {
+      "id": "017-TERMINAL-BEFORE-PUBACK",
+      "given": {
+        "phase": "TERMINAL",
+        "durableAttempt": true,
+        "authCurrent": true,
+        "state": "DISPATCHING",
+        "brokerPubackSeen": false
+      },
+      "expect": {
+        "state": "SUCCEEDED",
+        "outcome": "SUCCEEDED",
+        "acceptedAt": null,
+        "reported": {
+          "fan": true
+        },
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "provenance": "DEVICE_RESULT"
+      }
+    },
+    {
+      "id": "017-FAILED-READBACK",
+      "given": {
+        "phase": "TERMINAL",
+        "durableAttempt": true,
+        "authCurrent": true
+      },
+      "expect": {
+        "state": "FAILED",
+        "outcome": "FAILED",
+        "reported": {
+          "fan": false
+        },
+        "observedAt": null,
+        "provenance": "DEVICE_RESULT"
+      }
+    },
+    {
+      "id": "017-DUPLICATE-TERMINAL",
+      "given": {
+        "storedPhysicalPhase": "SUCCEEDED",
+        "incomingPhase": "SUCCEEDED",
+        "sameBodyHash": true
+      },
+      "expect": {
+        "revisionDelta": 0,
+        "receiptInserts": 0,
+        "refreshReceivedAt": false
+      }
+    },
+    {
+      "id": "017-CONFLICT-TERMINAL-KEYS",
+      "given": {
+        "storedPhysicalPhase": "SUCCEEDED",
+        "incomingPhase": "FAILED",
+        "sameBodyHash": false
+      },
+      "expect": {
+        "revisionDelta": 0,
+        "receiptInserts": 0,
+        "qualifiedEvidenceInserts": 0,
+        "diagnostic": "RESULT_BODY_CONFLICT"
+      }
+    },
+    {
+      "id": "017-MISSING-ATTEMPT",
+      "given": {
+        "state": "DISPATCHING",
+        "durableAttempt": false,
+        "authCurrent": true
+      },
+      "expect": {
+        "mutatesCommand": false,
+        "promotesPresence": false
+      }
+    },
+    {
+      "id": "017-STALE-BOOT",
+      "given": {
+        "state": "DISPATCHING",
+        "durableAttempt": true,
+        "authCurrent": false
+      },
+      "expect": {
+        "mutatesCommand": false,
+        "promotesPresence": false
+      }
+    },
+    {
+      "id": "019-AT-EXPIRY",
+      "given": {
+        "receivedAt": "2026-09-22T03:00:10.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "watchdogRan": false,
+        "priorAck": false
+      },
+      "expect": {
+        "state": "TIMED_OUT",
+        "outcome": "UNKNOWN",
+        "resolutionStatus": "DEVICE_CONFIRMED_LATE",
+        "revisionDelta": 1,
+        "completionEvents": 1,
+        "reported": null,
+        "resultReceivedAt": null,
+        "lateEvidenceCount": 1,
+        "resolvedBy": null,
+        "resolvedAt": null
+      }
+    },
+    {
+      "id": "019-TIMEOUT-CAS-WON",
+      "given": {
+        "receivedAt": "2026-09-22T03:00:01.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "timeoutAlreadyWon": true,
+        "priorAck": true
+      },
+      "expect": {
+        "state": "TIMED_OUT",
+        "outcome": "UNKNOWN",
+        "resolutionStatus": "DEVICE_CONFIRMED_LATE",
+        "completionEvents": 0,
+        "reported": null,
+        "resultReceivedAt": null,
+        "lateEvidenceCount": 1,
+        "resolvedBy": "10000000-0000-4000-8000-000000000004",
+        "resolvedAt": "2026-09-22T03:00:11.000Z"
+      }
+    },
+    {
+      "id": "019-MANUAL-ACK-NO-VALUE",
+      "given": {
+        "reason": "Output inspected",
+        "observedValuePresent": false,
+        "currentRevision": 4,
+        "expectedRevision": 4
+      },
+      "expect": {
+        "state": "TIMED_OUT",
+        "outcome": "UNKNOWN",
+        "resolutionStatus": "ACKNOWLEDGED_UNKNOWN",
+        "resolutionReason": "Output inspected",
+        "manualObservation": null,
+        "reported": null,
+        "resolvedBy": "10000000-0000-4000-8000-000000000004",
+        "resolvedAt": "2026-09-22T03:00:11.000Z",
+        "dispatches": 0
+      }
+    },
+    {
+      "id": "019-ACK-REPLAY",
+      "given": {
+        "authCurrent": true,
+        "sameKeyAndBody": true,
+        "expectedRevision": 4,
+        "currentRevision": 6,
+        "storedRevision": 5
+      },
+      "expect": {
+        "status": 200,
+        "revision": 5,
+        "revisionDelta": 0,
+        "outboxInserts": 0
+      }
+    },
+    {
+      "id": "019-LATE-A-AFTER-NEW-B",
+      "given": {
+        "oldCommandId": "10000000-0000-4000-8000-000000000003",
+        "evidenceId": "10000000-0000-4000-8000-000000000005",
+        "currentSlot": "NEW_COMMAND",
+        "newerIntent": true
+      },
+      "expect": {
+        "projectActuatorReadback": false,
+        "releaseSlot": false,
+        "resumeRule": false
+      }
+    }
+  ],
+  "typedLateProjection": {
+    "id": "10000000-0000-4000-8000-000000000005",
+    "source": "DEVICE_RESULT",
+    "state": "SUCCEEDED",
+    "resultCode": "APPLIED",
+    "reported": {
+      "fan": true
+    },
+    "appliedAt": "2026-09-22T03:00:01.000Z",
+    "receivedAt": "2026-09-22T03:00:10.000Z",
+    "bodyHash": "27248439c63b2e40caa36190bcc69692d2d66f89162f34984dfc0dec6a001fca"
+  }
+}

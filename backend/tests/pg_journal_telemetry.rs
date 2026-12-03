@@ -29,6 +29,8 @@ struct Fixture {
     connection: Uuid,
     boot: Uuid,
     resumed: bool,
+    #[serde(default)]
+    replacement: bool,
 }
 
 #[derive(Clone)]
@@ -92,6 +94,33 @@ async fn resolves_ready_generation_and_settles_telemetry() {
         incarnation: fixture.incarnation,
     };
     let budget = NonZeroUsize::new(4096).unwrap();
+    if fixture.replacement {
+        assert!(matches!(
+            consume_journal_head(&store, &FixtureDigest, &slot, budget)
+                .await
+                .unwrap(),
+            JournalProgress::LifecycleCommitted { .. }
+        ));
+        assert!(matches!(
+            consume_journal_head(&store, &FixtureDigest, &slot, budget)
+                .await
+                .unwrap(),
+            JournalProgress::PresenceCommitted { .. }
+        ));
+        let JournalProgress::TelemetryCommitted {
+            result: StagedTelemetry::Replayed { message_id },
+            receipt: Some(receipt),
+            ..
+        } = consume_journal_head(&store, &FixtureDigest, &slot, budget)
+            .await
+            .unwrap()
+        else {
+            panic!("EXPECTED_REPLACEMENT_REPLAY");
+        };
+        assert_eq!(fixture.message, message_id);
+        assert_receipt_lineage(&receipt, &fixture, 12);
+        return;
+    }
     if fixture.resumed {
         let JournalProgress::TelemetryCommitted {
             ack,

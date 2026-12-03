@@ -23,6 +23,7 @@ TEST = 'http_workspace_invitations_m2'
 CASE = 'invitation_m2_runtime_fixture'
 ROLLBACK_CASE = 'invitation_m2_materialized_audit_rollback'
 M2_MIGRATION = '0029_invitation_expired_revoke.sql'
+BUILD_CACHE_ROOT = Path('C:/ao-cargo-target')
 MIGRATIONS = ROOT / 'backend/migrations'
 BUILD = ('test', '--offline', '--locked', '--jobs', '2', '--features', 'http-server',
          '--test', TEST, '--no-run', '--message-format=json', '--target', TARGET)
@@ -56,7 +57,20 @@ def new_fixture(run_id):
     return config, variables
 
 
-def build_test(directory, environment, cargo, receipt):
+def target_for_run(directory, head, retain_build_cache):
+    """Chỉ giữ cache khi opt-in, trong thư mục riêng theo full SHA thuộc root cố định trên C."""
+    if not retain_build_cache:
+        return directory / 'target'
+    root = BUILD_CACHE_ROOT
+    if not root.is_dir() or root.resolve() != root:
+        raise ProbeError('M2_CACHE_ROOT_UNPROVEN')
+    target = root / f'invitation-m2-{head}'
+    if target.resolve() != target or (target.exists() and not target.is_dir()):
+        raise ProbeError('M2_CACHE_TARGET_UNPROVEN')
+    return target
+
+
+def build_test(target, environment, cargo, receipt):
     """Build đúng test executable và lưu SHA-256, không bắt đầu cluster nếu build thất bại."""
     receipt.record(build='started')
     try:
@@ -73,7 +87,7 @@ def build_test(directory, environment, cargo, receipt):
     binaries = [Path(item['executable']).resolve() for item in artifacts
                 if item.get('reason') == 'compiler-artifact' and item.get('executable')
                 and item['target']['name'] == TEST and item['target']['kind'] == ['test']]
-    if len(binaries) != 1 or not binaries[0].is_file() or not binaries[0].is_relative_to(directory / 'target'):
+    if len(binaries) != 1 or not binaries[0].is_file() or not binaries[0].is_relative_to(target):
         raise ProbeError('M2_BUILD_ARTIFACT_UNPROVEN')
     with binaries[0].open('rb') as binary:
         receipt.record(build='passed', binarySha256=hashlib.file_digest(binary, 'sha256').hexdigest())
@@ -216,12 +230,13 @@ SELECT jsonb_build_array(
 """)
 
 
-async def exercise(directory, receipt, run_id, config, variables, session):
+async def exercise(directory, receipt, run_id, config, variables, session, target):
     """Đi theo chính xác build → bootstrap → ACL/seed → bridge → HTTP → cleanup."""
     environment, docker_path, cargo = tool_environment(directory)
     if shutil.disk_usage(directory).free < 6 * 1024**3:
         raise ProbeError('M2_C_BUILD_HEADROOM')
-    binary = build_test(directory, environment, cargo, receipt)
+    environment['CARGO_TARGET_DIR'] = str(target)
+    binary = build_test(target, environment, cargo, receipt)
     if shutil.disk_usage(directory).free < 4 * 1024**3:
         raise ProbeError('M2_C_FREE_SPACE')
     docker_config = directory / 'docker'
@@ -273,7 +288,9 @@ def main(argv=None):
     """Yêu cầu opt-in, checkout C sạch và thứ tự 0028 rồi 0029; xuất chỉ custody hoặc mã lỗi đã lọc."""
     parser = argparse.ArgumentParser(description='Run the disposable FEAT-TN-066 M2 HTTP fixture.', allow_abbrev=False)
     parser.add_argument('--disposable', required=True, action='store_true')
-    parser.parse_args(argv)
+    parser.add_argument('--retain-build-cache', action='store_true',
+                        help='Keep only the exact-commit Cargo target under C:/ao-cargo-target.')
+    options = parser.parse_args(argv)
     receipt = None
     error = None
     try:
@@ -295,7 +312,10 @@ def main(argv=None):
         receipt = Receipt(directory, run_id, [variables['workspace'], variables['foreign_workspace']],
                           [variables[name] for name in ('admin', 'member', 'foreign')], session)
         receipt.record(phase='invitationM2Runtime', sourceCommit=head)
-        asyncio.run(exercise(directory, receipt, run_id, config, variables, session))
+        target = target_for_run(directory, head, options.retain_build_cache)
+        if options.retain_build_cache:
+            receipt.record(buildCacheRetention='explicit', retainedBuildTarget=str(target))
+        asyncio.run(exercise(directory, receipt, run_id, config, variables, session, target))
     except ProbeError as failure:
         error = str(failure)
     except (KeyboardInterrupt, asyncio.CancelledError):

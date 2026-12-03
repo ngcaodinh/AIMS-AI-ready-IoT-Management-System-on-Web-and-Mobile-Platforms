@@ -28,13 +28,16 @@ FROM compiler AS plugin
 COPY --from=libpq /usr/local/include/ /pg-headers/
 COPY --from=libpq /pg-runtime/libpq.so.5 /pg-lib/libpq.so
 COPY ingress_journal_fixture.c /tmp/ingress_journal_fixture.c
+COPY ingress_commit_relay_fixture.c /tmp/ingress_commit_relay_fixture.c
 RUN cc -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
     -I /tmp/mosquitto-2.1.4/include -I /pg-headers \
     -o /ingress_journal_fixture.so /tmp/ingress_journal_fixture.c /pg-lib/libpq.so; \
     readelf -h /ingress_journal_fixture.so | grep 'Advanced Micro Devices X86-64'
+RUN cc -std=c11 -Wall -Wextra -Werror -O2 -o /ingress_commit_relay_fixture /tmp/ingress_commit_relay_fixture.c
 
 FROM eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
 COPY --from=libpq /pg-runtime/ /usr/local/lib/
 COPY --from=plugin /ingress_journal_fixture.so /usr/local/lib/ingress_journal_fixture.so
+COPY --from=plugin /ingress_commit_relay_fixture /usr/local/bin/ingress_commit_relay_fixture
 RUN set -eu; ldd /usr/local/lib/libpq.so.5 > /tmp/libpq-ldd; \
     ! grep -E '(not found|Error)' /tmp/libpq-ldd; rm /tmp/libpq-ldd

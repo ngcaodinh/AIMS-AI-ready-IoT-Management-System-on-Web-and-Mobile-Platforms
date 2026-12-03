@@ -49,7 +49,7 @@ def digest():
         + b''.join(b''.join(map(length,[key,name,'TELEMETRY','READ','NUMBER'])) + tail for key,name in streams)).hexdigest()
 
 # Tạo DB riêng, áp bundle canonical, seed registry và luôn dọn container sở hữu.
-def main(iid_file, reject_append):
+def main(iid_file, reject_append, lose_commit):
     secret_env = os.environ.copy()
     secret_env['POSTGRES_PASSWORD'] = secrets.token_hex(32)
     child = run(['docker','run','--detach','--name',container,'--pull','never',
@@ -103,7 +103,7 @@ COMMIT;
         incarnation, consumer = [str(uuid.uuid4()) for _ in range(2)]
         alias = ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(22))
         native_smoke(child, workspace, device, credential, boot, version, alias, incarnation, consumer,
-                     iid_file, reject_append)
+                     iid_file, reject_append, lose_commit)
     finally:
         run(['docker','rm','-f',child],stage='exact owned cleanup')
         assert not run(['docker','ps','-aq','--filter',f'id={child}'],stage='cleanup assertion')
@@ -111,7 +111,7 @@ COMMIT;
 
 # Các tham số chỉ định DB sở hữu, binding synthetic và boot đã pin trước khi chạy MQTT thật.
 def native_smoke(pg, workspace, device, credential, boot, version, alias, incarnation, consumer,
-                 iid_file, reject_append):
+                 iid_file, reject_append, lose_commit):
     sys.path.insert(0, str(root / 'ops' / 'messaging'))
     from run_device_acl_tls import DeviceTlsAclLab, generate_certificates
     from device_acl import DEFAULT_ACCESS
@@ -152,7 +152,11 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
                 shutil.copyfile(keys/(role+'.'+ext),bundle/(role+'.'+ext))
         service=''
         for nick,role in zip(('control','producer','consumer'),roles):
-            service+=f'[ingress-fixture-{nick}]\nhost={server}\nport=5432\ndbname={db}\nuser={role}\nsslmode=verify-full\nsslrootcert=/run/ingress/ca.crt\nsslcert=/run/ingress/{role}.crt\nsslkey=/run/ingress/{role}.key\n'
+            loopback = nick == 'producer' and lose_commit
+            port = 15432 if loopback else 5432
+            service+=f'[ingress-fixture-{nick}]\nhost={server}\nport={port}\ndbname={db}\nuser={role}\nsslmode=verify-full\nsslrootcert=/run/ingress/ca.crt\nsslcert=/run/ingress/{role}.crt\nsslkey=/run/ingress/{role}.key\n'
+            if loopback:
+                service += 'hostaddr=127.0.0.1\n'
         (bundle/'services').write_text(service,encoding='ascii')
         hba=stage/'pg_hba.conf'
         hba.write_text('local all postgres trust\n'+''.join(f'hostssl {db} {role} all cert\n' for role in roles)+'host all all all reject\n',encoding='ascii')
@@ -185,6 +189,9 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
                 'unset password; exec mosquitto -c /presence.conf')
             from run_presence_lifecycle import ADMIN
             init=init.replace('lifecycle-admin',ADMIN)
+            if lose_commit:
+                init=init.replace('exec mosquitto', 'ingress_commit_relay_fixture & '
+                    'while [ ! -f /run/ingress/relay-ready ]; do sleep 0.02; done; exec mosquitto')
             options={'SLOT':'fixture-slot','TERM':'1','INCARNATION':incarnation,'WORKSPACE':workspace,
                 'DEVICE':device,'PRINCIPAL':credential,'ALIAS':alias,'GENERATION':'1'}
             args=dock+['create','-i','--pull','never','--name',broker,'--network',net,
@@ -220,6 +227,10 @@ INSERT INTO public.ingress_issuer_bindings VALUES ('{workspace}','{device}',1,'{
 """,'owned authoritative issuer seed after actual DynSec readback')
             hello=dict(bootId=boot,model='ESP32',firmwareVersion='1.0',firmwareDigest='aa'*32,
                        templateVersion=version,clockStatus='UNSYNCED')
+            if lose_commit:
+                verify_lost_commit(lab, broker_id, pg, keys, credential, alias, device, password,
+                                   hello, incarnation)
+                return
             result=lab.client_result('mosquitto_pub',credential,password,'-i',alias,'-t',
                 f'iot/v1/devices/{device}/hello','-m',json.dumps(hello),'-d')
             assert result.returncode==0 and b'received PUBACK' in result.stdout
@@ -267,9 +278,76 @@ WHERE broker_slot='fixture-slot';
             if attached:
                 run(dock+['network','disconnect',net,pg],stage='detach owned PG')
             run(dock+['network','rm',net],stage='owned internal network cleanup')
+def verify_lost_commit(lab, broker, pg, keys, credential, alias, device, password, hello, incarnation):
+    """Giữ phản hồi TLS của COMMIT sau khi owner observer thấy producer vào deferred trigger."""
+    producer = 'iot_ingress_producer_fixture'
+    for extension in ('key', 'crt'):
+        name = producer + '.' + extension
+        run(['docker','cp',str(keys/name),pg+':/tmp/'+name],stage='owned replay certificate')
+        run(['docker','exec','--user','root',pg,'chown','postgres:postgres','/tmp/'+name],
+            stage='owned replay certificate owner')
+        run(['docker','exec','--user','root',pg,'chmod','600','/tmp/'+name],
+            stage='owned replay certificate mode')
+    sql("""
+CREATE FUNCTION public.fixture_pause_commit() RETURNS trigger LANGUAGE plpgsql
+SET search_path=pg_catalog AS $body$
+BEGIN PERFORM pg_sleep(0.8); RETURN NULL; END
+$body$;
+CREATE CONSTRAINT TRIGGER fixture_pause_commit AFTER INSERT ON public.ingress_journal
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.lifecycle_applied IS NULL)
+EXECUTE FUNCTION public.fixture_pause_commit();
+UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds'
+WHERE broker_slot='fixture-slot';
+""", 'sole fixture deferred COMMIT barrier')
+    command = lab.mqtt_command('mosquitto_pub',credential,'-i',alias,'-t',
+        f'iot/v1/devices/{device}/hello','-m',json.dumps(hello),'-d')
+    client = subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    try:
+        client.stdin.write((password+'\n').encode())
+        client.stdin.close()
+        client.stdin = None
+        for _ in range(25):
+            waiting = sql("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename="
+                          "'iot_ingress_producer_fixture' AND query='COMMIT' "
+                          "AND wait_event='PgSleep');", 'observer confirms producer COMMIT barrier')
+            if waiting == 't':
+                break
+        assert waiting == 't'
+        run(['docker','exec',broker,'touch','/run/ingress/relay-arm'],stage='arm producer relay')
+        committed_query = ("SELECT sequence::text||'|'||encode(attempt,'hex')||'|'||(record->>'receivedAt') "
+                           "FROM public.ingress_journal WHERE broker_slot='fixture-slot' "
+                           "AND record->>'type'='INGRESS';")
+        for _ in range(20):
+            committed = sql(committed_query, 'independent durable observation')
+            if committed:
+                break
+        expected_sequence, body, received_at = committed.split('|')
+        assert received_at
+        run(['docker','exec',broker,'test','-f','/run/ingress/relay-withheld'],
+            stage='relay retained PostgreSQL TLS response')
+        assert client.poll() is None, 'MQTT connection ended before durable observation'
+        stdout, _ = client.communicate(timeout=5)
+        assert client.returncode != 0 and b'sending PUBLISH' in stdout and b'received PUBACK' not in stdout
+        assert re.fullmatch(r'[0-9a-f]+', body)
+        conn = (f'host=journal-pg hostaddr=127.0.0.1 dbname={db} user={producer} '
+            f'sslmode=verify-full sslrootcert=/tmp/ca.crt sslcert=/tmp/{producer}.crt sslkey=/tmp/{producer}.key')
+        replay = run(['docker','exec','-i','--user','postgres',pg,'psql','-XqAt','-v','ON_ERROR_STOP=1',conn],
+            f"SELECT public.append_ingress_v1('fixture-slot',1,'{incarnation}',decode('{body}','hex'));".encode(),
+            stage='same immutable attempt over direct producer mTLS')
+        assert replay == expected_sequence
+        assert sql(committed_query, 'original sequence, bytes and receivedAt remain unique') == committed
+        print('NATIVE_DURABLE_LOST_COMMIT_NO_PUBACK_EXACT_REPLAY_PASS')
+    finally:
+        if client.poll() is None:
+            client.kill()
+            client.communicate(timeout=5)
+
+
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('iid_file', type=Path)
-    parser.add_argument('--reject-append', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--reject-append', action='store_true')
+    mode.add_argument('--lose-commit', action='store_true')
     args = parser.parse_args()
-    main(args.iid_file, args.reject_append)
+    main(args.iid_file, args.reject_append, args.lose_commit)

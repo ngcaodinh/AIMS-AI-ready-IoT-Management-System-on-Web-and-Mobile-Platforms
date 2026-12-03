@@ -1,0 +1,279 @@
+{
+  "contractVersion": "1.0.0",
+  "fixtureKind": "synthetic-contract-example",
+  "event": {
+    "workspaceId": "00000000-0000-4000-8000-000000000070",
+    "eventType": "ACTUATOR_MANUAL_EPOCH_ADVANCED",
+    "eventKey": "ACTUATOR_MANUAL_EPOCH_ADVANCED:00000000-0000-4000-8000-000000000130",
+    "payloadSchemaVersion": 1,
+    "consumerCode": "AUTOMATION_MANUAL_OVERRIDE",
+    "payload": {
+      "deviceId": "00000000-0000-4000-8000-000000000074",
+      "actuatorKey": "fan",
+      "commandId": "00000000-0000-4000-8000-000000000130",
+      "manualEpoch": "7"
+    }
+  },
+  "cases": [
+    {
+      "id": "RC-PRIO-001-MANUAL-WINS",
+      "given": {
+        "source": "MANUAL",
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "fan"
+        },
+        "initialEpoch": "6",
+        "oldCommandState": "ADMITTED",
+        "finalClaimWon": false
+      },
+      "expect": {
+        "httpStatus": 202,
+        "epoch": "7",
+        "epochIncrement": 1,
+        "outboxInserts": 1,
+        "oldCommand": {
+          "state": "CANCELLED",
+          "outcome": "FAILED",
+          "revisionIncrement": 1
+        },
+        "oldAutomationCanDispatch": false
+      }
+    },
+    {
+      "id": "033-MANUAL-VS-DISPATCHING",
+      "given": {
+        "source": "MANUAL",
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "fan"
+        },
+        "initialEpoch": "6",
+        "oldCommandState": "DISPATCHING",
+        "finalClaimWon": true
+      },
+      "expect": {
+        "httpStatus": 409,
+        "error": "DEVICE_BUSY",
+        "epoch": "6",
+        "epochIncrement": 0,
+        "outboxInserts": 0,
+        "oldCommandUnchanged": true
+      }
+    },
+    {
+      "id": "RC-PRIO-002-CRASH-THEN-CONSUME",
+      "given": {
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "fan"
+        },
+        "action": {
+          "state": "BLOCKED",
+          "expectedEpoch": "6",
+          "hasJob": false
+        },
+        "epochCommitted": true,
+        "currentEpoch": "7"
+      },
+      "expect": {
+        "oldAutomationCanDispatch": false,
+        "actionState": "CANCELLED",
+        "reason": "CANCELLED_MANUAL_OVERRIDE",
+        "jobsCreated": 0,
+        "historyWrites": 1,
+        "result": {
+          "group": "CANCELLED_GUARD",
+          "scope": "TARGET",
+          "phase": "PENDING_INVALIDATION",
+          "reason": "CANCELLED_MANUAL_OVERRIDE",
+          "cause": "MANUAL_EPOCH_CHANGED",
+          "recordedAt": "2026-12-03T01:00:00Z"
+        }
+      }
+    },
+    {
+      "id": "RC-PRIO-004-REPLAY-WHEN-BUSY",
+      "given": {
+        "source": "MANUAL",
+        "initialEpoch": "7",
+        "authorized": true,
+        "replaySameKeyAndBody": true,
+        "actuatorBusy": true
+      },
+      "expect": {
+        "httpStatus": 202,
+        "commandId": "00000000-0000-4000-8000-000000000130",
+        "epoch": "7",
+        "epochIncrement": 0,
+        "outboxInserts": 0
+      }
+    },
+    {
+      "id": "RC-PRIO-005-OTHER-TARGET",
+      "given": {
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "pump"
+        },
+        "action": {
+          "state": "BLOCKED",
+          "expectedEpoch": "6"
+        },
+        "onFailure": "CONTINUE"
+      },
+      "expect": {
+        "cancelledByEvent": false,
+        "requiresFreshGuard": true,
+        "historyWrites": 0
+      }
+    },
+    {
+      "id": "033-OTHER-WORKSPACE",
+      "given": {
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000075",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "fan"
+        },
+        "action": {
+          "state": "READY",
+          "expectedEpoch": "6"
+        }
+      },
+      "expect": {
+        "cancelledByEvent": false,
+        "historyWrites": 0
+      }
+    },
+    {
+      "id": "033-OUTBOX-REDELIVERY",
+      "given": {
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "fan"
+        },
+        "action": {
+          "state": "CANCELLED",
+          "expectedEpoch": "6"
+        },
+        "currentEpoch": "7",
+        "sameEvent": true
+      },
+      "expect": {
+        "sameEventKey": true,
+        "historyWrites": 0,
+        "policyTransitions": 0
+      }
+    },
+    {
+      "id": "033-OUT-OF-ORDER-CUTOFF",
+      "given": {
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "fan"
+        },
+        "action": {
+          "state": "READY",
+          "expectedEpoch": "7"
+        },
+        "currentEpoch": "8",
+        "deliveryEpoch": "7"
+      },
+      "expect": {
+        "cancelledByEvent": false,
+        "historyWrites": 0
+      }
+    },
+    {
+      "id": "033-EVENT-AHEAD-OF-AUTHORITY",
+      "given": {
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "fan"
+        },
+        "action": {
+          "state": "READY",
+          "expectedEpoch": "6"
+        },
+        "currentEpoch": "6",
+        "deliveryEpoch": "7"
+      },
+      "expect": {
+        "cancelledByEvent": false,
+        "completeReceipt": false
+      }
+    },
+    {
+      "id": "033-UNSYNCED-NO-NEW-INTENT",
+      "given": {
+        "source": "MANUAL",
+        "online": true,
+        "clockSynced": false,
+        "actuatorBusy": true,
+        "initialEpoch": "6"
+      },
+      "expect": {
+        "httpStatus": 409,
+        "error": "CLOCK_UNSYNCED",
+        "epoch": "6",
+        "epochIncrement": 0,
+        "outboxInserts": 0
+      }
+    },
+    {
+      "id": "RC-PRIO-004-OFFLINE-BEFORE-BUSY",
+      "given": {
+        "source": "MANUAL",
+        "online": false,
+        "actuatorBusy": true,
+        "initialEpoch": "6"
+      },
+      "expect": {
+        "httpStatus": 409,
+        "error": "DEVICE_OFFLINE",
+        "epoch": "6",
+        "epochIncrement": 0,
+        "outboxInserts": 0
+      }
+    },
+    {
+      "id": "033-INTEGRATION-WINS",
+      "given": {
+        "source": "INTEGRATION",
+        "target": {
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "actuatorKey": "fan"
+        },
+        "initialEpoch": "6",
+        "oldCommandState": null,
+        "finalClaimWon": false
+      },
+      "expect": {
+        "httpStatus": 202,
+        "epoch": "7",
+        "epochIncrement": 1,
+        "outboxInserts": 1
+      }
+    },
+    {
+      "id": "033-STALE-LEASE",
+      "given": {
+        "receiptLeaseGeneration": 2,
+        "currentLeaseGeneration": 3
+      },
+      "expect": {
+        "historyWrites": 0,
+        "completeReceipt": false
+      }
+    }
+  ]
+}

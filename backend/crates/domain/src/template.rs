@@ -116,7 +116,7 @@ impl StreamDraft {
             field,
             reason,
         };
-        if !valid_key(&self.key) {
+        if !valid_stream_key(&self.key) {
             return Err(issue(
                 TemplateField::Key,
                 TemplateIssueReason::InvalidPattern,
@@ -270,7 +270,8 @@ impl StreamDraft {
  * Param: key — text nguyên bản, không tự trim/lowercase làm đổi identity.
  * Output: true khi khớp ASCII [a-z][a-z0-9_]{0,63}.
  */
-fn valid_key(key: &str) -> bool {
+#[must_use]
+pub fn valid_stream_key(key: &str) -> bool {
     let bytes = key.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()

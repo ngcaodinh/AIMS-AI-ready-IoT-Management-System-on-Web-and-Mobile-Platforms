@@ -1,8 +1,9 @@
 //! HTTP adapter cho IAM; business rule vẫn thuộc application/domain, không mở CORS ambient.
 
 #[cfg(feature = "integrated-lab")]
+mod dashboards;
+#[cfg(feature = "integrated-lab")]
 mod devices;
-mod input;
 mod invitations;
 mod members;
 #[cfg(feature = "integrated-lab")]
@@ -11,11 +12,16 @@ mod realtime;
 mod security;
 mod sessions;
 #[cfg(feature = "integrated-lab")]
+mod telemetry;
+#[cfg(feature = "integrated-lab")]
+mod telemetry_export;
+#[cfg(feature = "integrated-lab")]
 mod template_wire;
 #[cfg(feature = "integrated-lab")]
 mod templates;
 
 use crate::adapters::security::{CryptoService, PasswordService};
+use crate::input;
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -41,6 +47,11 @@ use uuid::Uuid;
 
 pub(super) type AuthService = IdentityService<PgIdentityStore, CryptoService>;
 #[cfg(feature = "integrated-lab")]
+type DashboardService = iot_application::dashboard::DashboardService<PgIdentityStore>;
+#[cfg(feature = "integrated-lab")]
+type HistoryService =
+    iot_application::telemetry_history::HistoryService<PgIdentityStore, CryptoService>;
+#[cfg(feature = "integrated-lab")]
 type TemplateService = iot_application::template::TemplateService<PgIdentityStore, CryptoService>;
 #[cfg(feature = "integrated-lab")]
 type DeviceService = iot_application::device::DeviceService<PgIdentityStore, CryptoService>;
@@ -52,6 +63,10 @@ type ProvisioningPollService =
 #[derive(Clone)]
 pub struct HttpState {
     pub(super) auth: AuthService,
+    #[cfg(feature = "integrated-lab")]
+    dashboards: DashboardService,
+    #[cfg(feature = "integrated-lab")]
+    telemetry_history: HistoryService,
     #[cfg(feature = "integrated-lab")]
     templates: TemplateService,
     #[cfg(feature = "integrated-lab")]
@@ -113,6 +128,10 @@ impl HttpState {
         }
         let crypto = CryptoService::new(passwords, signing_key).await?;
         Ok(Self {
+            #[cfg(feature = "integrated-lab")]
+            dashboards: DashboardService::new(store.clone()),
+            #[cfg(feature = "integrated-lab")]
+            telemetry_history: HistoryService::new(store.clone(), crypto.clone()),
             #[cfg(feature = "integrated-lab")]
             templates: TemplateService::new(store.clone(), crypto.clone()),
             #[cfg(feature = "integrated-lab")]
@@ -464,6 +483,8 @@ pub fn auth_router(state: HttpState) -> Router {
 #[cfg(feature = "integrated-lab")]
 pub fn integrated_lab_router(state: HttpState) -> Router {
     auth_router(state.clone())
+        .merge(dashboards::routes().with_state(state.clone()))
+        .merge(telemetry::routes().with_state(state.clone()))
         .merge(templates::routes().with_state(state.clone()))
         .merge(devices::routes().with_state(state.clone()))
         .merge(provisioning::routes().with_state(state))

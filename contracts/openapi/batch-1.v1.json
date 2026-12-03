@@ -1,0 +1,3436 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Batch 1 telemetry, commands and dashboard",
+    "version": "0.1.2",
+    "x-contract-status": "DRAFT_G1"
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "WebSession": []
+    },
+    {
+      "AppBearer": []
+    }
+  ],
+  "paths": {
+    "/api/v1/devices/{id}/telemetry": {
+      "get": {
+        "operationId": "getTelemetryHistory",
+        "description": "Current session and ACTIVE workspace; scoped device Admin or assigned owner. UTC [from,to), RAW by default, numeric bucket resolution only, 7 days and 1,000 items per entire series. Cursor is opaque and scoped; invalidation restarts the query.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/HistoryQuery/properties/from"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/HistoryQuery/properties/to"
+            }
+          },
+          {
+            "in": "query",
+            "name": "stream",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/HistoryQuery/properties/stream"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resolution",
+            "required": false,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/HistoryQuery/properties/resolution"
+            }
+          },
+          {
+            "in": "query",
+            "name": "aggregate",
+            "required": false,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/HistoryQuery/properties/aggregate"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/HistoryQuery/properties/cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/HistoryQuery/properties/limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw or aggregate series with coverage.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/TelemetryHistory"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "CURSOR_INVALID or malformed query/authentication. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "CURSOR_INVALID",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource outside caller visibility or resource absent.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "VALIDATION_ERROR, AGGREGATE_UNSUPPORTED, QUERY_TOO_LARGE, or INVALID_STREAM for an unknown pinned stream after current Device authorization.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AGGREGATE_UNSUPPORTED",
+                            "INVALID_STREAM",
+                            "QUERY_TOO_LARGE",
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/{id}/telemetry/export": {
+      "get": {
+        "operationId": "exportTelemetryCsv",
+        "description": "Session-only. CSV uses the telemetry contract's raw/bucket columns and a 10,000-row cap. Recheck current authorization and commit PREPARED audit before starting bytes. Confirm complete body before offering save/share.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/ExportQuery/properties/from"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/ExportQuery/properties/to"
+            }
+          },
+          {
+            "in": "query",
+            "name": "stream",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/ExportQuery/properties/stream"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resolution",
+            "required": false,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/ExportQuery/properties/resolution"
+            }
+          },
+          {
+            "in": "query",
+            "name": "aggregate",
+            "required": false,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/ExportQuery/properties/aggregate"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Complete CSV prepared and audited under current session authority. Coverage follows the retention intersection, independently of the row count.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              },
+              "Content-Disposition": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "pattern": "^attachment; filename=\"?telemetry-[A-Za-z0-9.-]+[.]csv\"?(?![\\s\\S])"
+                }
+              },
+              "Content-Length": {
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                }
+              },
+              "X-Export-Row-Count": {
+                "required": true,
+                "description": "Canonical decimal data row count, excluding the CSV header.",
+                "schema": {
+                  "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/CsvCoverageHeaders/properties/X-Export-Row-Count"
+                }
+              },
+              "X-Content-Type-Options": {
+                "required": true,
+                "schema": {
+                  "const": "nosniff"
+                }
+              },
+              "X-Export-Requested-Range": {
+                "required": true,
+                "description": "Requested UTC half-open range as fromZ/toZ, no spaces.",
+                "schema": {
+                  "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/CsvCoverageHeaders/properties/X-Export-Requested-Range"
+                }
+              },
+              "X-Export-Coverage-Range": {
+                "required": true,
+                "description": "Readable UTC half-open intersection as fromZ/toZ; literal none for no overlap.",
+                "schema": {
+                  "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/CsvCoverageHeaders/properties/X-Export-Coverage-Range"
+                }
+              },
+              "X-Export-Retention-Truncated": {
+                "required": true,
+                "description": "Lowercase true when retention truncated the request, otherwise false.",
+                "schema": {
+                  "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/CsvCoverageHeaders/properties/X-Export-Retention-Truncated"
+                }
+              }
+            },
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request, mixed authentication, invalid header, or invalid query syntax. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "SCOPE_REQUIRED for API key, or current session/workspace authorization denial.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource outside caller visibility or resource absent.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "QUERY_TOO_LARGE, AGGREGATE_UNSUPPORTED, or VALIDATION_ERROR. No partial attachment.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AGGREGATE_UNSUPPORTED",
+                            "QUERY_TOO_LARGE",
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/{id}/commands": {
+      "post": {
+        "operationId": "submitDeviceCommand",
+        "description": "Current authorized session only in this batch. Recheck scope before idempotency replay. New intent receives ADMITTED/PENDING; immutable TTL 10 seconds. POST replay returns the original admission, even if GET now has a higher revision.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/CsrfToken"
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/command/command.v1.json#/$defs/IdempotencyKey"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Original admission snapshot.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/command/command.v1.json#/$defs/CommandDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "IDEMPOTENCY_KEY_REQUIRED, IDEMPOTENCY_KEY_INVALID, or malformed request. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "IDEMPOTENCY_KEY_INVALID",
+                            "IDEMPOTENCY_KEY_REQUIRED",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource outside caller visibility or resource absent.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_KEY_EXPIRED, DEVICE_STATE_CONFLICT, DEVICE_MAINTENANCE, DEVICE_OFFLINE, CLOCK_UNSYNCED, or DEVICE_BUSY.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH",
+                            "CLOCK_UNSYNCED",
+                            "DEVICE_BUSY",
+                            "DEVICE_MAINTENANCE",
+                            "DEVICE_OFFLINE",
+                            "DEVICE_STATE_CONFLICT",
+                            "IDEMPOTENCY_CONFLICT",
+                            "IDEMPOTENCY_KEY_EXPIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body exceeds 64 KiB.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected application/json.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "COMMAND_INVALID with a JSON Pointer.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "COMMAND_INVALID",
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "../schemas/command/command.v1.json#/$defs/CommandRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/{id}/commands/lookup": {
+      "get": {
+        "operationId": "lookupDeviceCommand",
+        "description": "Read-only lookup with current authorization. Missing intent is inconclusive if original admission may still commit.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/command/command.v1.json#/$defs/IdempotencyKey"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current command snapshot.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/command/command.v1.json#/$defs/CommandDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request, mixed authentication, invalid header, or invalid query syntax. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "IDEMPOTENCY_KEY_INVALID",
+                            "IDEMPOTENCY_KEY_REQUIRED",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "COMMAND_INTENT_NOT_FOUND for an absent admissible intent; resource visibility still applies.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "COMMAND_INTENT_NOT_FOUND",
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/commands/{id}": {
+      "get": {
+        "operationId": "getCommand",
+        "description": "Return current scoped snapshot under current device read authority or applicable historical access.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current command snapshot.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/command/command.v1.json#/$defs/CommandDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request, mixed authentication, invalid header, or invalid query syntax. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource outside caller visibility or resource absent.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/commands/{id}/acknowledge-unknown": {
+      "post": {
+        "operationId": "acknowledgeUnknownCommand",
+        "description": "Current Admin or assigned device owner in ACTIVE workspace; SUSPENDED exception requires current ACTIVE Admin under FEAT-TN-068. Replay before CAS after current authorization. Records an acknowledgement without changing TIMED_OUT/UNKNOWN.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/CsrfToken"
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/command/command.v1.json#/$defs/IdempotencyKey"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/command/command.v1.json#/$defs/IfMatch"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resolution snapshot.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/command/command.v1.json#/$defs/CommandDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request, mixed authentication, invalid header, or invalid query syntax. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "IDEMPOTENCY_KEY_INVALID",
+                            "IDEMPOTENCY_KEY_REQUIRED",
+                            "INVALID_IF_MATCH",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource outside caller visibility or resource absent.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "COMMAND_NOT_UNKNOWN, COMMAND_ALREADY_RESOLVED, IDEMPOTENCY_CONFLICT, IDEMPOTENCY_KEY_EXPIRED, or AUTH_CONTEXT_MISMATCH.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH",
+                            "COMMAND_ALREADY_RESOLVED",
+                            "COMMAND_NOT_UNKNOWN",
+                            "IDEMPOTENCY_CONFLICT",
+                            "IDEMPOTENCY_KEY_EXPIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "VERSION_CONFLICT with currentRevision for an authorized current owner.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VERSION_CONFLICT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body exceeds 64 KiB.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected application/json.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Semantic validation failure.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "PRECONDITION_REQUIRED when If-Match is absent.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "PRECONDITION_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "../schemas/command/command.v1.json#/$defs/AcknowledgeUnknown"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dashboards": {
+      "post": {
+        "operationId": "createDashboard",
+        "description": "Current workspace member creates an owner-scoped dashboard; validate all bindings atomically. Lost response can be reconciled by read, with no automatic replay.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/CsrfToken"
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Canonical dashboard with revision 1.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/dashboard/dashboard.v1.json#/$defs/DashboardDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request, mixed authentication, invalid header, or invalid query syntax. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "DASHBOARD_NOT_FOUND for an absent, deleted, or out-of-scope dashboard.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "DASHBOARD_NOT_FOUND",
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body exceeds 64 KiB.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected application/json.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "WIDGET_INVALID for invalid widget/config or BINDING_UNAVAILABLE at the widget path; does not disclose device metadata. Other invalid configuration uses the shared validation envelope.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "BINDING_UNAVAILABLE",
+                            "VALIDATION_ERROR",
+                            "WIDGET_INVALID"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "../schemas/dashboard/dashboard.v1.json#/$defs/DashboardCreate"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listOwnDashboards",
+        "description": "Current authenticated owner with ACTIVE membership in the selected ACTIVE workspace. List own non-deleted dashboards only, with no hydrated device data. Sort by createdAt DESC, then dashboard UUID DESC by UUID value. Continue with a strict tuple less-than comparison. Names are not unique; after a lost create response, use listing and explicit scoped detail GET by actual ID. A name match cannot prove which create committed. Do not automatically replay POST.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Signed opaque keyset cursor bound to the route, current principal, workspace, authorization fingerprint, filter and sort, last (createdAt, id) tuple and the common ten-minute expiry profile. Check current scope before decoding and current authority before returning. CURSOR_INVALID for a bad, expired, or mismatched token. Null nextCursor ends pagination."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Descending owner-only page of dashboard metadata with an opaque continuation or null.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/dashboard/dashboard.v1.json#/$defs/DashboardListEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "CURSOR_INVALID if the opaque token is invalid, expired, or for another scope/sort; also applies standard malformed authentication/query errors. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "VALIDATION_ERROR",
+                            "CURSOR_INVALID",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dashboards/{id}": {
+      "get": {
+        "operationId": "getDashboard",
+        "description": "Current dashboard owner only. Saved references do not grant device access.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current canonical dashboard.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              },
+              "ETag": {
+                "required": true,
+                "schema": {
+                  "$ref": "../schemas/command/command.v1.json#/$defs/IfMatch"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/dashboard/dashboard.v1.json#/$defs/DashboardDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request, mixed authentication, invalid header, or invalid query syntax. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "DASHBOARD_NOT_FOUND for an absent, deleted, or out-of-scope dashboard.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "DASHBOARD_NOT_FOUND",
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchDashboard",
+        "description": "Current owner and quoted If-Match. Top-level partial update; widgets replaces the complete array if supplied. Validate the entire candidate. Valid no-op increments revision.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/CsrfToken"
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/command/command.v1.json#/$defs/IfMatch"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Canonical committed dashboard.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              },
+              "ETag": {
+                "required": true,
+                "schema": {
+                  "$ref": "../schemas/command/command.v1.json#/$defs/IfMatch"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../schemas/dashboard/dashboard.v1.json#/$defs/DashboardDTO"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request, mixed authentication, invalid header, or invalid query syntax. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "INVALID_IF_MATCH",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "DASHBOARD_NOT_FOUND for an absent, deleted, or out-of-scope dashboard.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "DASHBOARD_NOT_FOUND",
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "VERSION_CONFLICT with the authorized current revision; no partial write.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VERSION_CONFLICT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body exceeds 64 KiB.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected application/json.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "WIDGET_INVALID for invalid widget/config or BINDING_UNAVAILABLE at the widget path; does not disclose device metadata. Other invalid configuration uses the shared validation envelope.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR",
+                            "WIDGET_INVALID"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "PRECONDITION_REQUIRED when If-Match is absent.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "PRECONDITION_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "../schemas/dashboard/dashboard.v1.json#/$defs/DashboardPatch"
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteDashboard",
+        "description": "Current owner and quoted If-Match. Soft-delete without checking stale widget bindings.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/AuthContext"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/telemetry/telemetry.v1.json#/$defs/Uuid"
+            }
+          },
+          {
+            "$ref": "./auth.v1.json#/components/parameters/CsrfToken"
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$ref": "../schemas/command/command.v1.json#/$defs/IfMatch"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Dashboard tombstoned.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request, mixed authentication, invalid header, or invalid query syntax. Missing workspace header is WORKSPACE_REQUIRED; malformed or duplicate workspace header is INVALID_WORKSPACE_CONTEXT.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_AMBIGUOUS",
+                            "INVALID_IF_MATCH",
+                            "VALIDATION_ERROR",
+                            "WORKSPACE_REQUIRED",
+                            "INVALID_WORKSPACE_CONTEXT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session invalid, expired, or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SESSION_EXPIRED",
+                            "SESSION_REVOKED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Current authorization, workspace, limited-session, or Web CSRF guard denied access.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "CSRF_INVALID",
+                            "FORBIDDEN",
+                            "PASSWORD_CHANGE_REQUIRED",
+                            "SCOPE_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "DASHBOARD_NOT_FOUND for an absent, deleted, or out-of-scope dashboard.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "DASHBOARD_NOT_FOUND",
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "AUTH_CONTEXT_MISMATCH"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "VERSION_CONFLICT with the authorized current revision; no partial write.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VERSION_CONFLICT"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "PRECONDITION_REQUIRED when If-Match is absent.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "PRECONDITION_REQUIRED"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable or durable outcome cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "SERVICE_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "WebSession": {
+        "$ref": "./auth.v1.json#/components/securitySchemes/WebSession"
+      },
+      "AppBearer": {
+        "$ref": "./auth.v1.json#/components/securitySchemes/AppBearer"
+      }
+    },
+    "schemas": {
+      "BatchErrorEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "message",
+              "details",
+              "correlationId"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "pattern": "^[A-Z][A-Z0-9_]*(?![\\s\\S])"
+              },
+              "message": {
+                "type": "string"
+              },
+              "details": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "fieldErrors": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "./auth.v1.json#/components/schemas/FieldError"
+                    }
+                  },
+                  "currentRevision": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              },
+              "correlationId": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "x-websocket-events": {
+    "command.updated": {
+      "schema": {
+        "$ref": "../schemas/command/command.v1.json#/$defs/CommandUpdatedEvent"
+      }
+    }
+  }
+}

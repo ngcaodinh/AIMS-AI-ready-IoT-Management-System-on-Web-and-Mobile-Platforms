@@ -1,0 +1,783 @@
+{
+  "contractVersion": "0.1.2",
+  "schema": "../../schemas/command/command.v1.json",
+  "examples": [
+    {
+      "name": "set-value",
+      "definition": "CommandRequest",
+      "valid": true,
+      "payload": {
+        "type": "SET_VALUE",
+        "params": {
+          "key": "fan",
+          "value": true
+        }
+      }
+    },
+    {
+      "name": "reject-null-output",
+      "definition": "CommandRequest",
+      "valid": false,
+      "payload": {
+        "type": "SET_VALUE",
+        "params": {
+          "key": "fan",
+          "value": null
+        }
+      }
+    },
+    {
+      "name": "reject-client-source",
+      "definition": "CommandRequest",
+      "valid": false,
+      "payload": {
+        "type": "SET_VALUE",
+        "params": {
+          "key": "fan",
+          "value": true
+        },
+        "source": "MANUAL"
+      }
+    },
+    {
+      "name": "command-key",
+      "definition": "IdempotencyKey",
+      "valid": true,
+      "payload": "synthetic-key-0001"
+    },
+    {
+      "name": "reject-key-with-space",
+      "definition": "IdempotencyKey",
+      "valid": false,
+      "payload": "synthetic key 0001"
+    },
+    {
+      "name": "mqtt-dispatch",
+      "definition": "CommandDispatch",
+      "valid": true,
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000003",
+        "type": "SET_VALUE",
+        "params": {
+          "key": "fan",
+          "value": true
+        },
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "correlationId": "10000000-0000-4000-8000-000000000004"
+      }
+    },
+    {
+      "name": "accepted",
+      "definition": "DeviceResult",
+      "valid": true,
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000003",
+        "state": "ACCEPTED",
+        "resultCode": "ACCEPTED"
+      }
+    },
+    {
+      "name": "success-readback",
+      "definition": "DeviceResult",
+      "valid": true,
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000003",
+        "state": "SUCCEEDED",
+        "resultCode": "APPLIED",
+        "reported": {
+          "fan": true
+        },
+        "appliedAt": "2026-09-22T03:00:01.000Z"
+      }
+    },
+    {
+      "name": "failed-readback",
+      "definition": "DeviceResult",
+      "valid": true,
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000003",
+        "state": "FAILED",
+        "resultCode": "READBACK_MISMATCH",
+        "reported": {
+          "fan": false
+        },
+        "appliedAt": "2026-09-22T03:00:01.000Z"
+      }
+    },
+    {
+      "name": "reject-success-without-evidence",
+      "definition": "DeviceResult",
+      "valid": false,
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000003",
+        "state": "SUCCEEDED",
+        "resultCode": "APPLIED"
+      }
+    },
+    {
+      "name": "reject-multiple-reports",
+      "definition": "DeviceResult",
+      "valid": false,
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000003",
+        "state": "SUCCEEDED",
+        "resultCode": "APPLIED",
+        "reported": {
+          "fan": true,
+          "relay": true
+        },
+        "appliedAt": "2026-09-22T03:00:01.000Z"
+      }
+    },
+    {
+      "name": "admission-and-identical-replay",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "ADMITTED",
+        "outcome": "PENDING",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 1,
+        "resultCode": null,
+        "acceptedAt": null,
+        "completedAt": null,
+        "resultReceivedAt": null,
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "iot-device-accepted-pending",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "ACCEPTED",
+        "outcome": "PENDING",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 3,
+        "resultCode": "ACCEPTED",
+        "acceptedAt": "2026-09-22T03:00:01.000Z",
+        "completedAt": null,
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "lookup-terminal",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "SUCCEEDED",
+        "outcome": "SUCCEEDED",
+        "requestedValue": true,
+        "reported": {
+          "fan": true
+        },
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 4,
+        "resultCode": "APPLIED",
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:01.000Z",
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "observedAt": "2026-09-22T03:00:01.000Z",
+        "provenance": "DEVICE_RESULT",
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "failed-with-readback",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "FAILED",
+        "outcome": "FAILED",
+        "requestedValue": true,
+        "reported": {
+          "fan": false
+        },
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 4,
+        "resultCode": "READBACK_MISMATCH",
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:01.000Z",
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "observedAt": "2026-09-22T03:00:01.000Z",
+        "provenance": "DEVICE_RESULT",
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "known-not-sent-expired",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "EXPIRED_BEFORE_DISPATCH",
+        "outcome": "FAILED",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 4,
+        "resultCode": null,
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:10.000Z",
+        "resultReceivedAt": null,
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "uncertain-timeout",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "TIMED_OUT",
+        "outcome": "UNKNOWN",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 4,
+        "resultCode": null,
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:10.000Z",
+        "resultReceivedAt": null,
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "ack-intent",
+      "definition": "AcknowledgeUnknown",
+      "valid": true,
+      "payload": {
+        "reason": "Output inspected",
+        "observedValue": false
+      }
+    },
+    {
+      "name": "manual-resolution-keeps-unknown",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "TIMED_OUT",
+        "outcome": "UNKNOWN",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 5,
+        "resultCode": null,
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:10.000Z",
+        "resultReceivedAt": null,
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "ACKNOWLEDGED_UNKNOWN",
+        "resolutionReason": "Output inspected",
+        "resolvedBy": "10000000-0000-4000-8000-000000000004",
+        "resolvedAt": "2026-09-22T03:00:11.000Z",
+        "manualObservation": {
+          "source": "MANUAL_OBSERVATION",
+          "value": false,
+          "actorId": "10000000-0000-4000-8000-000000000004",
+          "recordedAt": "2026-09-22T03:00:11.000Z"
+        },
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "late-proof-keeps-unknown",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "TIMED_OUT",
+        "outcome": "UNKNOWN",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 6,
+        "resultCode": null,
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:10.000Z",
+        "resultReceivedAt": null,
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "DEVICE_CONFIRMED_LATE",
+        "resolutionReason": "Output inspected",
+        "resolvedBy": "10000000-0000-4000-8000-000000000004",
+        "resolvedAt": "2026-09-22T03:00:11.000Z",
+        "manualObservation": {
+          "source": "MANUAL_OBSERVATION",
+          "value": false,
+          "actorId": "10000000-0000-4000-8000-000000000004",
+          "recordedAt": "2026-09-22T03:00:11.000Z"
+        },
+        "lateEvidence": [
+          {
+            "id": "10000000-0000-4000-8000-000000000004",
+            "source": "DEVICE_RESULT",
+            "state": "SUCCEEDED",
+            "resultCode": "APPLIED",
+            "reported": {
+              "fan": true
+            },
+            "appliedAt": "2026-09-22T03:00:01.000Z",
+            "receivedAt": "2026-09-22T03:00:11.000Z",
+            "bodyHash": "1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "reject-late-success-rewrite",
+      "definition": "CommandDTO",
+      "valid": false,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "TIMED_OUT",
+        "outcome": "SUCCEEDED",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 6,
+        "resultCode": null,
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:10.000Z",
+        "resultReceivedAt": null,
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "DEVICE_CONFIRMED_LATE",
+        "resolutionReason": "Output inspected",
+        "resolvedBy": "10000000-0000-4000-8000-000000000004",
+        "resolvedAt": "2026-09-22T03:00:11.000Z",
+        "manualObservation": {
+          "source": "MANUAL_OBSERVATION",
+          "value": false,
+          "actorId": "10000000-0000-4000-8000-000000000004",
+          "recordedAt": "2026-09-22T03:00:11.000Z"
+        },
+        "lateEvidence": [
+          {
+            "id": "10000000-0000-4000-8000-000000000004",
+            "source": "DEVICE_RESULT",
+            "state": "SUCCEEDED",
+            "resultCode": "APPLIED",
+            "reported": {
+              "fan": true
+            },
+            "appliedAt": "2026-09-22T03:00:01.000Z",
+            "receivedAt": "2026-09-22T03:00:11.000Z",
+            "bodyHash": "1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "reject-pending-with-readback",
+      "definition": "CommandDTO",
+      "valid": false,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "ADMITTED",
+        "outcome": "PENDING",
+        "requestedValue": true,
+        "reported": {
+          "fan": true
+        },
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 1,
+        "resultCode": null,
+        "acceptedAt": null,
+        "completedAt": null,
+        "resultReceivedAt": null,
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "failed-readback-without-applied-at",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "FAILED",
+        "outcome": "FAILED",
+        "requestedValue": true,
+        "reported": {
+          "fan": false
+        },
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 4,
+        "resultCode": "READBACK_MISMATCH",
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:01.000Z",
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "observedAt": null,
+        "provenance": "DEVICE_RESULT",
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "failed-no-readback",
+      "definition": "CommandDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "FAILED",
+        "outcome": "FAILED",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 4,
+        "resultCode": "READBACK_MISMATCH",
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:01.000Z",
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "observedAt": null,
+        "provenance": null,
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "failed-applied-at-without-readback-ignored",
+      "definition": "DeviceResult",
+      "valid": true,
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000003",
+        "state": "FAILED",
+        "resultCode": "READBACK_FAILED",
+        "appliedAt": "2026-09-22T03:00:00.000Z"
+      }
+    },
+    {
+      "name": "reject-observed-at-without-readback",
+      "definition": "CommandDTO",
+      "valid": false,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "FAILED",
+        "outcome": "FAILED",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 4,
+        "resultCode": "READBACK_MISMATCH",
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:01.000Z",
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "observedAt": "2026-09-22T03:00:00.000Z",
+        "provenance": null,
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "reject-provenance-without-readback",
+      "definition": "CommandDTO",
+      "valid": false,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "deviceId": "10000000-0000-4000-8000-000000000001",
+        "actuatorKey": "fan",
+        "type": "SET_VALUE",
+        "source": "MANUAL",
+        "state": "FAILED",
+        "outcome": "FAILED",
+        "requestedValue": true,
+        "reported": null,
+        "issuedAt": "2026-09-22T03:00:00.000Z",
+        "expiresAt": "2026-09-22T03:00:10.000Z",
+        "revision": 4,
+        "resultCode": "READBACK_MISMATCH",
+        "acceptedAt": null,
+        "completedAt": "2026-09-22T03:00:01.000Z",
+        "resultReceivedAt": "2026-09-22T03:00:01.000Z",
+        "observedAt": null,
+        "provenance": "DEVICE_RESULT",
+        "resolutionStatus": "UNRESOLVED",
+        "resolutionReason": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "manualObservation": null,
+        "lateEvidence": []
+      }
+    },
+    {
+      "name": "reject-mqtt-result-seconds-only",
+      "definition": "DeviceResult",
+      "valid": false,
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000003",
+        "state": "SUCCEEDED",
+        "resultCode": "APPLIED",
+        "reported": {
+          "fan": true
+        },
+        "appliedAt": "2026-09-22T03:00:01Z"
+      }
+    },
+    {
+      "name": "command-updated-refetch",
+      "definition": "CommandUpdatedEvent",
+      "valid": true,
+      "payload": {
+        "eventId": "10000000-0000-4000-8000-000000000005",
+        "type": "command.updated",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "resourceId": "10000000-0000-4000-8000-000000000003",
+        "revision": 6,
+        "occurredAt": "2026-09-22T03:00:11.000Z",
+        "data": {
+          "deviceId": "10000000-0000-4000-8000-000000000001"
+        }
+      }
+    },
+    {
+      "name": "reject-result-payload-in-websocket",
+      "definition": "CommandUpdatedEvent",
+      "valid": false,
+      "payload": {
+        "eventId": "10000000-0000-4000-8000-000000000005",
+        "type": "command.updated",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "resourceId": "10000000-0000-4000-8000-000000000003",
+        "revision": 6,
+        "occurredAt": "2026-09-22T03:00:11.000Z",
+        "data": {
+          "deviceId": "10000000-0000-4000-8000-000000000001",
+          "reported": {
+            "fan": true
+          }
+        }
+      }
+    },
+    {
+      "name": "reject-webhook-type-in-websocket",
+      "definition": "CommandUpdatedEvent",
+      "valid": false,
+      "payload": {
+        "eventId": "10000000-0000-4000-8000-000000000005",
+        "type": "command.completed",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "resourceId": "10000000-0000-4000-8000-000000000003",
+        "revision": 6,
+        "occurredAt": "2026-09-22T03:00:11.000Z",
+        "data": {
+          "deviceId": "10000000-0000-4000-8000-000000000001"
+        }
+      }
+    }
+  ],
+  "replay": {
+    "original": "admission-and-identical-replay",
+    "retry": "admission-and-identical-replay",
+    "lookup": "lookup-terminal",
+    "expiresAt": "2026-09-22T03:00:10.000Z"
+  },
+  "httpErrors": [
+    [
+      "submitDeviceCommand",
+      404,
+      "RESOURCE_NOT_FOUND"
+    ],
+    [
+      "submitDeviceCommand",
+      409,
+      "IDEMPOTENCY_CONFLICT"
+    ],
+    [
+      "submitDeviceCommand",
+      409,
+      "DEVICE_OFFLINE"
+    ],
+    [
+      "lookupDeviceCommand",
+      404,
+      "COMMAND_INTENT_NOT_FOUND"
+    ],
+    [
+      "acknowledgeUnknownCommand",
+      412,
+      "VERSION_CONFLICT"
+    ],
+    [
+      "acknowledgeUnknownCommand",
+      428,
+      "PRECONDITION_REQUIRED"
+    ]
+  ],
+  "invalidationScenarios": [
+    {
+      "name": "late-revision-current-scope",
+      "event": "command-updated-refetch",
+      "sameGeneration": true,
+      "sameWorkspace": true,
+      "currentRevision": 5,
+      "expected": "SCOPED_GET",
+      "expectedWebhookCount": 0
+    },
+    {
+      "name": "stale-after-workspace-switch",
+      "event": "command-updated-refetch",
+      "sameGeneration": false,
+      "sameWorkspace": false,
+      "currentRevision": 1,
+      "expected": "IGNORE",
+      "expectedWebhookCount": 0
+    },
+    {
+      "name": "duplicate-invalidation",
+      "event": "command-updated-refetch",
+      "sameGeneration": true,
+      "sameWorkspace": true,
+      "currentRevision": 6,
+      "expected": "IGNORE",
+      "expectedWebhookCount": 0
+    }
+  ]
+}

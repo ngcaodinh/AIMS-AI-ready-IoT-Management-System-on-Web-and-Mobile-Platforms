@@ -195,8 +195,10 @@ impl<'a> OperationDto<'a> {
         // Chặn metadata mâu thuẫn để poll không suy đoán trạng thái claim.
         if matches!(
             (operation.delivery_status, operation.claimed_at.is_some()),
-            (DeliveryStatus::Pending | DeliveryStatus::Available, true)
-                | (DeliveryStatus::Claimed, false)
+            (
+                DeliveryStatus::Pending | DeliveryStatus::Available | DeliveryStatus::Expired,
+                true
+            ) | (DeliveryStatus::Claimed, false)
         ) {
             return Err(HttpError::unavailable());
         }
@@ -397,6 +399,7 @@ mod tests {
         for (state, claimed_at) in [
             (DeliveryStatus::Available, Some(now)),
             (DeliveryStatus::Pending, Some(now)),
+            (DeliveryStatus::Expired, Some(now)),
             (DeliveryStatus::Claimed, None),
         ] {
             operation.delivery_status = state;

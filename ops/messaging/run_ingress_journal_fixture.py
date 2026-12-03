@@ -66,7 +66,12 @@ def main():
         migrations=root/'backend/migrations'
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
         sql('SET ROLE iot_migrator;\n'+(migrations/'platform.sql').read_text(encoding='utf-8'),'platform bundle')
-        assert sql("SELECT count(*) FROM migration_control.applied_migrations;",'migration count')=='33'
+        assert sql(
+            "SELECT count(*) FROM migration_control.applied_migrations WHERE version IN "
+            "('platform-0032-authenticated-ingress','platform-0033-ingress-connection-lifecycle',"
+            "'platform-0034-ingress-presence-activity');",
+            'required ingress migrations',
+        ) == '3'
         user, workspace, template, version, device, boot = [str(uuid.uuid4()) for _ in range(6)]
         credential=str(uuid.uuid4())
         sql(f"""

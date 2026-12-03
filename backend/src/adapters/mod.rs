@@ -2,6 +2,7 @@
 
 pub mod auth_diagnostics;
 pub mod command_action_key;
+pub mod command_result_read;
 #[cfg(feature = "provisioning-escrow")]
 pub mod credential_escrow;
 #[cfg(feature = "provisioning-escrow")]

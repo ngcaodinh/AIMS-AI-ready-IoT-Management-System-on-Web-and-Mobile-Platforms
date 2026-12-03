@@ -70,6 +70,7 @@ final class AppSessionRepository {
   bool _presenceRefetchInFlight = false;
   int? _activePresenceRefetchAttemptId;
   int _presenceBackoffAttempts = 0;
+  bool _presenceBackoffExhausted = false;
   static const Duration _deviceCacheTtl = Duration(minutes: 15);
   static const int _maxDeviceCacheEntries = 32;
   static const int _maxPresenceRefetchRounds = 3;
@@ -357,6 +358,7 @@ final class AppSessionRepository {
     _realtimeAttemptCounter++;
     _cancelPresenceRetryTimer();
     _presenceBackoffAttempts = 0;
+    _presenceBackoffExhausted = false;
     _presenceInvalidationVersion = 0;
     _presenceRefetchInFlight = false;
     _activePresenceRefetchAttemptId = null;
@@ -465,6 +467,7 @@ final class AppSessionRepository {
       );
       _displayedDetailAuthorizedSequence = opSeq;
       _presenceBackoffAttempts = 0;
+      _presenceBackoffExhausted = false;
       _publishDeviceState(
         DeviceDetailState(
           contextGeneration: contextGen,
@@ -544,6 +547,7 @@ final class AppSessionRepository {
     _cancelDeviceCacheExpiryTimer();
     _cancelPresenceRetryTimer();
     _presenceBackoffAttempts = 0;
+    _presenceBackoffExhausted = false;
     _presenceInvalidationVersion = 0;
     _presenceRefetchInFlight = false;
     _activePresenceRefetchAttemptId = null;
@@ -586,6 +590,7 @@ final class AppSessionRepository {
     _realtimeAttemptCounter++;
     _cancelPresenceRetryTimer();
     _presenceBackoffAttempts = 0;
+    _presenceBackoffExhausted = false;
     _presenceInvalidationVersion = 0;
     _presenceRefetchInFlight = false;
     _activePresenceRefetchAttemptId = null;
@@ -640,6 +645,7 @@ final class AppSessionRepository {
       );
       _displayedDetailAuthorizedSequence = opSeq;
       _presenceBackoffAttempts = 0;
+      _presenceBackoffExhausted = false;
       _publishDeviceState(
         DeviceDetailState(
           contextGeneration: contextGen,
@@ -894,6 +900,7 @@ final class AppSessionRepository {
     _realtimeAttemptCounter++;
     _displayedDetailAuthorizedSequence = null;
     _presenceBackoffAttempts = 0;
+    _presenceBackoffExhausted = false;
     _presenceInvalidationVersion = 0;
     _presenceRefetchInFlight = false;
     _activePresenceRefetchAttemptId = null;
@@ -1742,7 +1749,8 @@ final class AppSessionRepository {
             );
             if ((_presenceRefetchInFlight &&
                     _activePresenceRefetchAttemptId == attemptId) ||
-                (_presenceRetryTimer?.isActive ?? false)) {
+                (_presenceRetryTimer?.isActive ?? false) ||
+                _presenceBackoffExhausted) {
               return;
             }
             unawaited(
@@ -1779,7 +1787,8 @@ final class AppSessionRepository {
             );
             if ((_presenceRefetchInFlight &&
                     _activePresenceRefetchAttemptId == attemptId) ||
-                (_presenceRetryTimer?.isActive ?? false)) {
+                (_presenceRetryTimer?.isActive ?? false) ||
+                _presenceBackoffExhausted) {
               return;
             }
             unawaited(
@@ -1914,6 +1923,7 @@ final class AppSessionRepository {
       );
       _displayedDetailAuthorizedSequence = opSeq;
       _presenceBackoffAttempts = 0;
+      _presenceBackoffExhausted = false;
       _publishDeviceState(
         DeviceDetailState(
           contextGeneration: contextGeneration,
@@ -2396,6 +2406,7 @@ final class AppSessionRepository {
           if (synced) {
             _cancelPresenceRetryTimer();
             _presenceBackoffAttempts = 0;
+            _presenceBackoffExhausted = false;
           }
           // IT-DETAIL-005 / FEAT-TN-010 §8.5: xuất bản snapshot mới kể cả khi config `revision` không đổi;
           // chỉ đánh hết stale khi chưa có invalidation chen vào trong vòng fetch hiện tại.
@@ -2506,9 +2517,12 @@ final class AppSessionRepository {
     required String deviceId,
     required String token,
   }) {
-    if (_disposed ||
-        _suspended ||
-        _presenceBackoffAttempts >= _maxPresenceBackoffAttempts) {
+    if (_disposed || _suspended) {
+      return;
+    }
+    if (_presenceBackoffAttempts >= _maxPresenceBackoffAttempts) {
+      // Đánh dấu đã cạn ngân sách backoff trên scope stale hiện tại để frame mới không kích lại vòng GET vô hạn.
+      _presenceBackoffExhausted = true;
       return;
     }
     if (!_isRealtimeScopeCurrent(
@@ -2576,6 +2590,7 @@ final class AppSessionRepository {
     _realtimeAttemptCounter++;
     _displayedDetailAuthorizedSequence = null;
     _presenceBackoffAttempts = 0;
+    _presenceBackoffExhausted = false;
     _presenceInvalidationVersion = 0;
     _presenceRefetchInFlight = false;
     _activePresenceRefetchAttemptId = null;
@@ -3044,6 +3059,7 @@ final class AppSessionRepository {
     }
     if (next.phase != DeviceDetailPhase.ready || next.detail == null) {
       _displayedDetailAuthorizedSequence = null;
+      _presenceBackoffExhausted = false;
       _cancelPresenceRetryTimer();
     }
     _deviceState = next;

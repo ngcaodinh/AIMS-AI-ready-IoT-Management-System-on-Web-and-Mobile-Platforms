@@ -2640,6 +2640,81 @@ void main() {
     }
     expect(h.deviceApi.detailCalls.length, callsAtBackoffStart + 3);
     expect(h.timers.activeCount, 0);
+    expect(h.repository.deviceState.isPresenceStale, isTrue);
+
+    // Sau khi can ngan sach 1s/2s/4s, cac su kien presence tang revision tiep theo (du mang khoe lai)
+    // KHONG duoc kich hoat GET ngay lap tuc hay khoi dong lai timer, chi giai phong khi reconnect/scope moi.
+    h.deviceApi.failuresByWorkspaceDevice.remove('$_workspaceA|$_deviceA');
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        onlineSnap;
+    final callsAfterExhaustion = h.deviceApi.detailCalls.length;
+    for (final rev in [11, 12]) {
+      ws1.emit(
+        AppRealtimeFrameEvent(
+          workspaceId: _workspaceA,
+          contextGeneration: h.coordinator.contextGeneration,
+          frame: RealtimeEventFrame(
+            eventId: '00000000-0000-4000-8000-0000000007$rev',
+            type: 'device.presence.changed',
+            workspaceId: _workspaceA,
+            resourceId: _deviceA,
+            revision: rev,
+            occurredAt: DateTime.utc(2026, 11, 27, 5, 12, rev),
+            connectivityTo: DeviceConnectivity.online,
+          ),
+        ),
+      );
+      await _flush();
+    }
+    expect(h.deviceApi.detailCalls.length, callsAfterExhaustion);
+    expect(h.timers.activeCount, 0);
+    expect(h.repository.deviceState.lastPresenceRevision, 12);
+    expect(h.repository.deviceState.isPresenceStale, isTrue);
+
+    // Goi reconnectDeviceRealtime() chu dong phai go cooldown exhausted va khoi phuc kha nang dong bo binh thuong.
+    await h.repository.reconnectDeviceRealtime();
+    await _flush();
+    final wsReconnected = h.realtimeClient.handles.last;
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        recoveredOffline;
+    wsReconnected.emit(
+      AppRealtimeAuthenticatedEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+      ),
+    );
+    await _flush();
+    expect(h.repository.deviceState.isPresenceStale, isFalse);
+    expect(
+      h.repository.deviceState.detail?.connectivity,
+      DeviceConnectivity.offline,
+    );
+
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        onlineSnap;
+    final callsBeforeRev13 = h.deviceApi.detailCalls.length;
+    wsReconnected.emit(
+      AppRealtimeFrameEvent(
+        workspaceId: _workspaceA,
+        contextGeneration: h.coordinator.contextGeneration,
+        frame: RealtimeEventFrame(
+          eventId: '00000000-0000-4000-8000-000000000713',
+          type: 'device.presence.changed',
+          workspaceId: _workspaceA,
+          resourceId: _deviceA,
+          revision: 13,
+          occurredAt: DateTime.utc(2026, 11, 27, 5, 12, 13),
+          connectivityTo: DeviceConnectivity.online,
+        ),
+      ),
+    );
+    await _flush();
+    expect(h.deviceApi.detailCalls.length, callsBeforeRev13 + 1);
+    expect(h.repository.deviceState.isPresenceStale, isFalse);
+    expect(
+      h.repository.deviceState.detail?.connectivity,
+      DeviceConnectivity.online,
+    );
 
     // 3) Huy sach timer backoff khi switch workspace / dong man / doi tai khoan -> khong cap nhat state moi.
     h.deviceApi.failuresByWorkspaceDevice.remove('$_workspaceA|$_deviceA');

@@ -197,8 +197,12 @@ def verify_template_guard_bootstrap():
 
 
 # Một file psql đầy đủ numbered migrations và ledger; rerun cùng checksum không tạo object lầnhai.
-def bundle_sql():
-    """Output: SQL tổng hợp có target guard, transaction/version/checksum; không credential hoặc seed."""
+def bundle_sql(*, migration_sources=None):
+    """Dựng SQL tổng hợp có target guard và ledger từ tập migration có thứ tự.
+
+    Input: migration_sources là executable sources của fixture, mặc định lấy danh sách canonical.
+    Output: psql script có transaction/version/checksum, không credential hoặc seed.
+    """
     sections = ["""/* Bản tổng hợp database toàn hệ thống; sinh từ numbered migrations, không sửa tay.
  * Chỉ chạy trên iot_platform_lab bằng iot_migrator sau bootstrap role/database.
  * Không chạy nối tiếp schema.sql; file này có ledger và chạy lại an toàn theo checksum.
@@ -210,7 +214,7 @@ SELECT current_database()='iot_platform_lab' AS target_matches \\gset
 DO $$ BEGIN RAISE EXCEPTION 'Wrong canonical database target'; END $$;
 \\endif
 """]
-    for path in sources():
+    for path in sources() if migration_sources is None else migration_sources:
         version, checksum = migration_identity(path)
         sections.append(f"\\set migration_version {version}\n\\set migration_checksum {checksum}\n")
         sections.append(lab.migration_script(path.read_text(encoding="utf-8"), checksum, version))

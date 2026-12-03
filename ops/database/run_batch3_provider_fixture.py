@@ -21,6 +21,8 @@ from repository_probe_runtime import (
     Bridge, DatabaseContainer, Docker, ProbeError, prove_port_closed, start_owned, stop_owned,
 )
 from run_repository_probe import ROOT, Receipt, tool_environment
+from sql_source_documentation import executable_source
+from verify_platform import bundle_sql
 
 
 TEST = 'http_workspace_create'
@@ -50,19 +52,20 @@ COMMIT;
 
 def verify_candidate_catalog(database, receipt):
     """Xác minh replay byte-exact, guard catalog và dữ liệu legacy giữ nguyên trên PostgreSQL riêng."""
-    candidates = [row for row in migrations(MIGRATIONS) if row[0][:4] in BATCH3_VERSIONS]
+    source_rows = migrations(MIGRATIONS)
+    candidates = [row for row in source_rows if row[0][:4] in BATCH3_VERSIONS]
     if {filename[:4] for filename, *_ in candidates} != BATCH3_VERSIONS:
         raise ProbeError('BATCH3_MIGRATION_SOURCE_SET')
     template = (MIGRATIONS / 'runner/apply.sql').read_text(encoding='utf-8')
     ledger = (MIGRATIONS / 'runner/ledger.sql').read_text(encoding='utf-8')
     fingerprint = (MIGRATIONS / 'runner/fingerprint.sql').read_text(encoding='utf-8')
     before = database.sql('BATCH3_CATALOG_BEFORE_REPLAY', fingerprint)
-    for filename, version, checksum, body in candidates:
-        statement = template.replace('{{ledger_sql}}', ledger).replace('{{migration_sql}}', body)
-        result = database.sql('BATCH3_REPLAY_' + filename[:4], f'SET ROLE {OWNER};\n' + statement,
-                              variables=(('migration_version', version), ('migration_checksum', checksum)))
-        if result.splitlines() != ['ALREADY_APPLIED']:
-            raise ProbeError('BATCH3_MIGRATION_REPLAY')
+    # Dùng đúng renderer canonical nhưng không ghi platform.sql hoặc sửa danh sách SOURCE_NAMES.
+    candidate_sources = tuple(executable_source(MIGRATIONS / 'platform' / row[0]) for row in source_rows)
+    bundle = bundle_sql(migration_sources=candidate_sources)
+    replayed = database.sql('BATCH3_BUNDLE_REPLAY', f'SET ROLE {OWNER};\n' + bundle)
+    if [line for line in replayed.splitlines() if line] != ['ALREADY_APPLIED'] * len(source_rows):
+        raise ProbeError('BATCH3_MIGRATION_REPLAY')
     _, version, checksum, body = candidates[-1]
     statement = template.replace('{{ledger_sql}}', ledger).replace('{{migration_sql}}', body)
     drifted = ('0' if checksum[0] != '0' else '1') + checksum[1:]
@@ -111,6 +114,7 @@ SELECT json_build_array(
     if json.loads(checks) != [True] * 6:
         raise ProbeError('BATCH3_MIGRATION_CATALOG')
     receipt.record(probe='passed', case='candidate-migration-upgrade',
+                   bundleSha256=hashlib.sha256(bundle.encode('utf-8')).hexdigest(),
                    migrationChecksums={filename: checksum for filename, _, checksum, _ in candidates})
 
 
@@ -395,7 +399,7 @@ def main():
                               'location': receipt.data.get('rustFailureLocation')}))
             return 1
         result = {'status': receipt.data['probe'], 'case': receipt.data['case'], 'cleanup': receipt.data['cleanup']}
-        for optional in ('binarySha256', 'migrationChecksums'):
+        for optional in ('binarySha256', 'bundleSha256', 'migrationChecksums'):
             if optional in receipt.data:
                 result[optional] = receipt.data[optional]
         print(json.dumps(result))

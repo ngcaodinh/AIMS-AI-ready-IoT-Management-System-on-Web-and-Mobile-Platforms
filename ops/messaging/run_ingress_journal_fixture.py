@@ -1,0 +1,242 @@
+"""Kiểm broker TLS và appender v1 bằng PostgreSQL disposable và chứng thư tổng hợp."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+import uuid
+
+root = Path(__file__).resolve().parents[2]
+image = 'postgres@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27'
+container = 'ao-batch1-472-' + uuid.uuid4().hex[:12]
+db = 'iot_platform_lab'
+session_label = 'ao.session=' + (os.getenv('AO_SESSION_ID') or 'ingress-journal-local')
+
+# Param: args, data, stage — lệnh fixture và chẩn đoán giới hạn; không log bí mật.
+def run(args, data=None, stage='fixture', **kwargs):
+    result = subprocess.run(args, input=data, capture_output=True, timeout=90, **kwargs)
+    if result.returncode:
+        # Filter out SQL statements, literals and credentials.
+        codes = [line for line in result.stderr.decode(errors='replace').splitlines() if 'ERROR:' in line and ('constraint' in line or 'permission denied for' in line)]
+        if stage == 'ready telemetry acceptance': print(result.stderr.decode(errors='replace'))
+        raise RuntimeError(f'{stage} failed (exit {result.returncode}) ' + str(codes[:1]))
+    return result.stdout.decode().strip()
+
+# Param: text, stage, database — SQL owner chỉ chạy trong database disposable.
+def sql(text, stage, database=db):
+    return run(['docker','exec','-i','--user','postgres',container,'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d',database],text.encode(), stage)
+
+# Param: text — mã hóa length prefix của template fixture để xác minh pin thật.
+def length(text):
+    return f'{len(text)}:{text}'.encode()
+
+# Tính digest template synthetic gồm hai stream theo canonical bytes hiện hành.
+def digest():
+    bounds = b'\x00\x01' + struct.pack('>d',-20.0) + b'\x01' + struct.pack('>d',100.0)
+    tail = bounds + b'\x00' + length('0') + b'\x00'
+    streams = [('pressure','Pressure'),('temperature','Temperature')]
+    return hashlib.sha256(b'TEMPLATE_SNAPSHOT_V1:' + b''.join(map(length,['Fixture Sensor','ESP32','2']))
+        + b''.join(b''.join(map(length,[key,name,'TELEMETRY','READ','NUMBER'])) + tail for key,name in streams)).hexdigest()
+
+# Tạo DB riêng, áp bundle canonical, seed registry và luôn dọn container sở hữu.
+def main():
+    secret_env = os.environ.copy()
+    secret_env['POSTGRES_PASSWORD'] = secrets.token_hex(32)
+    child = run(['docker','run','--detach','--name',container,'--pull','never',
+          '--label',session_label,
+          '--env','POSTGRES_PASSWORD','--env','POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256',
+          '--tmpfs','/var/lib/postgresql/data','--tmpfs','/var/run/postgresql',image],stage='owned postgres',env=secret_env)
+    try:
+        for attempt in range(45):
+            status=subprocess.run(['docker','exec',child,'pg_isready','-h','127.0.0.1','-U','postgres'],capture_output=True,timeout=5)
+            if status.returncode == 0: break
+            time.sleep(1)
+        else: raise RuntimeError('Owned postgres did not start')
+        sql(f"CREATE ROLE iot_ingress_consumer_fixture LOGIN NOINHERIT; CREATE ROLE iot_ingress_producer_fixture LOGIN NOINHERIT; CREATE ROLE iot_ingress_control_fixture LOGIN NOINHERIT;",'fixture roles','postgres')
+        sql(f"CREATE ROLE iot_migrator NOLOGIN; CREATE ROLE iot_runtime LOGIN NOINHERIT; CREATE DATABASE {db} OWNER iot_migrator;",'bootstrap','postgres')
+        migrations=root/'backend/migrations'
+        sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
+        sql('SET ROLE iot_migrator;\n'+(migrations/'platform.sql').read_text(encoding='utf-8'),'platform bundle')
+        assert sql("SELECT count(*) FROM migration_control.applied_migrations;",'migration count')=='33'
+        user, workspace, template, version, device, boot = [str(uuid.uuid4()) for _ in range(6)]
+        credential=str(uuid.uuid4())
+        sql(f"""
+BEGIN;
+SET LOCAL ROLE iot_migrator;
+INSERT INTO users(user_id,email_normalized,password_hash,account_status,activated_at,activation_provenance)
+VALUES ('{user}','batch-fixture@example.invalid','fixture-disabled','ACTIVE',now(),'BATCH_FIXTURE');
+INSERT INTO workspaces(workspace_id,name,created_by_user_id) VALUES ('{workspace}','Batch Fixture','{user}');
+INSERT INTO memberships(workspace_id,user_id,role,current_grant_generation) VALUES ('{workspace}','{user}','ADMIN',1);
+INSERT INTO membership_grants(workspace_id,user_id,grant_generation) VALUES ('{workspace}','{user}',1);
+INSERT INTO templates(workspace_id,template_id,name,model,created_by_user_id)
+VALUES ('{workspace}','{template}','Fixture Sensor','ESP32','{user}');
+INSERT INTO template_versions(workspace_id,template_version_id,template_id,version_number,name,model,published_by_user_id,content_digest)
+VALUES ('{workspace}','{version}','{template}',1,'Fixture Sensor','ESP32','{user}',decode('{digest()}','hex'));
+INSERT INTO datastream_definitions(workspace_id,template_version_id,stream_key,display_name,data_type,direction,channel_kind,min_value,max_value)
+VALUES ('{workspace}','{version}','temperature','Temperature','NUMBER','READ','TELEMETRY',-20,100), ('{workspace}','{version}','pressure','Pressure','NUMBER','READ','TELEMETRY',-20,100);
+INSERT INTO devices(device_id,workspace_id,serial_number,template_version_id,owner_user_id,name,model,lifecycle_status)
+VALUES ('{device}','{workspace}','BATCH-FIXTURE','{version}','{user}','Batch Sensor','ESP32','ACTIVE');
+
+INSERT INTO device_credentials(workspace_id,device_id,credential_generation,credential_identifier,verifier_digest,credential_state)
+VALUES ('{workspace}','{device}',1,'{credential}',decode(repeat('02',32),'hex'),'ACTIVE');
+INSERT INTO device_boot_sessions(workspace_id,device_id,boot_id,credential_generation,connection_generation,started_at)
+VALUES ('{workspace}','{device}','{boot}',1,1,now());
+INSERT INTO device_runtime(workspace_id,device_id,presence_state,current_boot_id,connection_generation)
+VALUES ('{workspace}','{device}','ONLINE','{boot}',1);
+COMMIT;
+""",'fixture seed')
+        incarnation, consumer = [str(uuid.uuid4()) for _ in range(2)]
+        alias = ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(22))
+        native_smoke(child, workspace, device, credential, boot, version, alias, incarnation, consumer)
+    finally:
+        run(['docker','rm','-f',child],stage='exact owned cleanup')
+        assert not run(['docker','ps','-aq','--filter',f'id={child}'],stage='cleanup assertion')
+        print('Verified cleanup for owned PostgreSQL container')
+
+# Các tham số chỉ định DB sở hữu, binding synthetic và boot đã pin trước khi chạy MQTT thật.
+def native_smoke(pg, workspace, device, credential, boot, version, alias, incarnation, consumer):
+    sys.path.insert(0, str(root / 'ops' / 'messaging'))
+    from run_device_acl_tls import DeviceTlsAclLab, generate_certificates
+    from device_acl import DEFAULT_ACCESS
+
+    instance = uuid.uuid4().hex[:12]
+    image = Path(sys.argv[1]).read_text(encoding='ascii').strip()
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
+        raise RuntimeError('invalid fixture image digest')
+    server = 'journal-pg'
+    roles = ('iot_ingress_control_fixture','iot_ingress_producer_fixture','iot_ingress_consumer_fixture')
+    dock = ['docker']
+    with tempfile.TemporaryDirectory(prefix='ao-472-native-') as folder:
+        stage = Path(folder)
+        mqtt_tls = generate_certificates(stage)
+        keys = stage/'postgres'
+        keys.mkdir()
+        openssl = shutil.which('openssl')
+        # Param: args — tham số OpenSSL cố định cho CA/SAN và client fixture.
+        def certificate(*args):
+            run([openssl, *args], stage='native synthetic certificate')
+        certificate('req','-new','-x509','-newkey','rsa:2048','-nodes','-days','1',
+            '-subj','/CN=AIMS PostgreSQL fixture CA','-addext','basicConstraints=critical,CA:TRUE',
+            '-out',str(keys/'ca.crt'),'-keyout',str(stage/'pg-ca.key'))
+        for n, name in enumerate((server,*roles),1):
+            pem, req, ext = keys/(name+'.crt'), stage/(name+'.csr'), stage/(name+'.ext')
+            certificate('req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+name,
+                '-out',str(req),'-keyout',str(keys/(name+'.key')))
+            ext.write_text('extendedKeyUsage=serverAuth\nsubjectAltName=DNS:journal-pg\n'
+                if name==server else 'extendedKeyUsage=clientAuth\n',encoding='ascii')
+            certificate('x509','-req','-in',str(req),'-CA',str(keys/'ca.crt'),
+                '-CAkey',str(stage/'pg-ca.key'),'-set_serial',str(n),'-days','1',
+                '-extfile',str(ext),'-out',str(pem))
+        bundle=stage/'broker-pg'
+        bundle.mkdir()
+        shutil.copyfile(keys/'ca.crt',bundle/'ca.crt')
+        for role in roles:
+            for ext in ('crt','key'):
+                shutil.copyfile(keys/(role+'.'+ext),bundle/(role+'.'+ext))
+        service=''
+        for nick,role in zip(('control','producer','consumer'),roles):
+            service+=f'[ingress-fixture-{nick}]\nhost={server}\nport=5432\ndbname={db}\nuser={role}\nsslmode=verify-full\nsslrootcert=/run/ingress/ca.crt\nsslcert=/run/ingress/{role}.crt\nsslkey=/run/ingress/{role}.key\n'
+        (bundle/'services').write_text(service,encoding='ascii')
+        hba=stage/'pg_hba.conf'
+        hba.write_text('local all postgres trust\n'+''.join(f'hostssl {db} {role} all cert\n' for role in roles)+'host all all all reject\n',encoding='ascii')
+        pending=[keys/'ca.crt',keys/(server+'.crt'),keys/(server+'.key'),hba]
+        for f in pending:
+            run(dock+['cp',str(f),pg+':/tmp/'+f.name],stage='owned PostgreSQL fixture file')
+        run(dock+['exec','--user','root',pg,'chown','postgres:postgres',
+            *('/tmp/'+f.name for f in pending)],stage='owned PostgreSQL fixture ACL')
+        run(dock+['exec','--user','root',pg,'chmod','600','/tmp/'+server+'.key'],stage='owned PostgreSQL TLS key mode')
+        for setting,value in [('ssl','on'),('ssl_ca_file','/tmp/ca.crt'),('ssl_cert_file','/tmp/'+server+'.crt'),
+            ('ssl_key_file','/tmp/'+server+'.key')]:
+            sql(f"ALTER SYSTEM SET {setting} = '{value}';", 'owned TLS setting')
+        run(dock+['exec','--user','postgres',pg,'cp','/tmp/pg_hba.conf','/var/lib/postgresql/data/pg_hba.conf'],stage='owned HBA replacement')
+        assert sql("SELECT pg_reload_conf();",'owned reload')=='t'
+        net=run(dock+['network','create','--internal','--label',session_label,'ao-472-native-'+instance],
+                stage='owned internal broker DB network')
+        broker_id=None
+        attached=False
+        try:
+            run(dock+['network','connect','--alias',server,net,pg],stage='attach owned PG')
+            attached=True
+            lab=DeviceTlsAclLab(mqtt_tls)
+            broker='ao-472-native-'+instance
+            lab.name=broker
+            profile=stage/'native.conf'
+            orig=(root/'ops/messaging/device_acl_tls.conf').read_text(encoding='utf-8')
+            profile.write_text(orig+'\nplugin /usr/local/lib/ingress_journal_fixture.so\n',encoding='utf-8')
+            init=('set -eu; cp /broker-pg/* /run/ingress/; chmod 600 /run/ingress/*.key; '
+                'IFS= read -r password; mosquitto_ctrl dynsec init /mosquitto/data/dynsec.json lifecycle-admin "$password" >/dev/null 2>&1; '
+                'unset password; exec mosquitto -c /presence.conf')
+            from run_presence_lifecycle import ADMIN
+            init=init.replace('lifecycle-admin',ADMIN)
+            options={'SLOT':'fixture-slot','TERM':'1','INCARNATION':incarnation,'WORKSPACE':workspace,
+                'DEVICE':device,'PRINCIPAL':credential,'ALIAS':alias,'GENERATION':'1'}
+            args=dock+['create','-i','--pull','never','--name',broker,'--network',net,
+                '--label',session_label,'--user','1883:1883','--cap-drop','ALL','--read-only']
+            for path in ('/run/ingress','/mosquitto/data','/mosquitto/log'):
+                args+=['--tmpfs',path+':rw,noexec,nosuid,nodev,uid=1883,gid=1883,mode=0700']
+            for source,dest in ((mqtt_tls,'/fixture-tls'),(bundle,'/broker-pg'),(profile,'/presence.conf')):
+                args+=['--mount',f'type=bind,src={source},dst={dest},readonly']
+            args+=['--env','PGSERVICEFILE=/run/ingress/services']
+            for k,v in options.items():
+                args+=['--env','AIMS_FIXTURE_'+k+'='+v]
+            args+=['--entrypoint','/bin/sh',image,'-c',init]
+            broker_id=run(args,stage='native broker container')
+            lab.container_id=broker_id
+            lab.broker=subprocess.Popen(dock+['start','-ai',broker_id],stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            Thread(target=lab.read_events, daemon=True).start()
+            lab.broker.stdin.write((lab.admin_password+'\n').encode())
+            lab.broker.stdin.close()
+            lab.expect_event('native broker ready',r'.*mosquitto version 2\.1\.4 running')
+            tls_sql="SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid) WHERE a.usename IN ('"+roles[0]+"','"+roles[1]+"') AND s.ssl AND s.client_dn IS NOT NULL;"
+            assert sql(tls_sql,'native mTLS independent monitor')=='2'
+            lab.control({'command':'setDefaultACLAccess','acls':[{'acltype':k,'allow':v} for k,v in DEFAULT_ACCESS.items()]})
+            password=secrets.token_hex(24)
+            lab.create_device(uuid.UUID(device),credential,alias,password)
+            sql(f"""
+UPDATE public.devices SET firmware_version='1.0',firmware_digest=decode(repeat('aa',32),'hex') WHERE device_id='{device}';
+GRANT EXECUTE ON FUNCTION public.append_ingress_v1(text,bigint,uuid,bytea) TO iot_ingress_producer_fixture;
+GRANT EXECUTE ON FUNCTION public.append_ingress_lifecycle_v1(text,bigint,uuid,uuid,text,bigint,jsonb) TO iot_ingress_control_fixture;
+INSERT INTO public.ingress_slots (broker_slot,producer_role,consumer_role,control_role,consumer_id,term,incarnation,lease_until,record_limit,byte_limit)
+VALUES ('fixture-slot','iot_ingress_producer_fixture','iot_ingress_consumer_fixture','iot_ingress_control_fixture','{consumer}',1,'{incarnation}',clock_timestamp()+interval '5 seconds',10,16000);
+INSERT INTO public.ingress_issuer_bindings VALUES ('{workspace}','{device}',1,'{credential}','fixture-slot','{credential}','{alias}');
+""",'owned authoritative issuer seed after actual DynSec readback')
+            hello=dict(bootId=boot,model='ESP32',firmwareVersion='1.0',firmwareDigest='aa'*32,
+                       templateVersion=version,clockStatus='UNSYNCED')
+            result=lab.client_result('mosquitto_pub',credential,password,'-i',alias,'-t',
+                f'iot/v1/devices/{device}/hello','-m',json.dumps(hello),'-d')
+            assert result.returncode==0 and b'received PUBACK' in result.stdout
+            for _ in range(12):
+                actual=sql("SELECT string_agg(record->>'type',',' ORDER BY sequence) FROM public.ingress_journal WHERE broker_slot='fixture-slot';",'durable native journal sequence')
+                if actual=='OPEN,INGRESS,CLOSE': break
+                time.sleep(.1)
+            assert actual=='OPEN,INGRESS,CLOSE',actual
+            print('NATIVE_FIXTURE_MTLS_OPEN_HELLO_CLOSE_PUBACK_PASS')
+            sql("UPDATE public.ingress_slots SET lease_until=clock_timestamp()-interval '1 second' WHERE broker_slot='fixture-slot';",
+                'expire owned broker slot')
+            denied = lab.client_result('mosquitto_pub', credential, password, '-i', alias, '-t',
+                f'iot/v1/devices/{device}/hello', '-m', json.dumps(hello), '-W', '3', '-d')
+            assert denied.returncode != 0 and b'received PUBACK' not in denied.stdout
+            assert sql("SELECT count(*) FROM public.ingress_journal WHERE broker_slot='fixture-slot';",
+                       'expired-slot no write') == '3'
+            print('NATIVE_EXPIRED_OPEN_NO_PUBACK_NO_JOURNAL_PASS')
+        finally:
+            if broker_id:
+                run(dock+['rm','-f',broker_id],stage='owned broker cleanup')
+                assert not run(dock+['ps','-aq','--filter',f'id={broker_id}'],stage='owned broker absent')
+            if attached:
+                run(dock+['network','disconnect',net,pg],stage='detach owned PG')
+            run(dock+['network','rm',net],stage='owned internal network cleanup')
+if __name__=='__main__':
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+        raise SystemExit('Pass the IID receipt of the locally built ingress_journal_fixture.Dockerfile')
+    main()

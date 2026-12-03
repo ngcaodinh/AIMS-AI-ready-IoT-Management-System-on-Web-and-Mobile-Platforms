@@ -1,0 +1,8 @@
+# POSIX shell assignments used by the disposable CRED-1 Dockerfile only.
+# Verified from Alpine's signed v3.24/main x86_64 APKINDEX on 2026-12-02.
+# Index entries establish source availability only, not package-install or ABI proof.
+CRED1_ALPINE_REPOSITORY='https://dl-cdn.alpinelinux.org/alpine/v3.24/main'
+CRED1_ALPINE_ARCH='x86_64'
+CRED1_APKINDEX_SHA256='d42f1b9f5dba0de6bcf23649a1d763b8d85d3d91ab5e976c7323e65af54add86'
+CRED1_BUILD_PACKAGES='gcc=15.2.0-r5 musl-dev=1.2.6-r3 libpq-dev=18.7-r0'
+CRED1_RUNTIME_PACKAGES='libpq=18.7-r0'

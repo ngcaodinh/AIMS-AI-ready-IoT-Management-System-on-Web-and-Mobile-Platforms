@@ -1,0 +1,246 @@
+/* Adapter v1 cho fixture một binding đã readback; không cấp quyền hoặc chạy ở listener sản phẩm. */
+#define _POSIX_C_SOURCE 200809L
+#include <inttypes.h>
+#include <libpq-fe.h>
+#include <mosquitto/broker.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+struct fixture {
+    const char *slot, *term, *incarnation, *workspace, *device, *principal, *alias, *generation;
+    PGconn *control, *producer;
+    const struct mosquitto *client;
+    mosquitto_plugin_id_t *plugin;
+    char connection[37], attempt[37], body[8192];
+    uint64_t revision;
+    int closed;
+};
+
+/* Tạo UUID v4 từ entropy Linux; không tái sử dụng ID để mở phiên thay thế. */
+static int uuid4(char id[37])
+{
+    unsigned char bytes[16];
+    FILE *random = fopen("/dev/urandom", "rb");
+    if (!random) return 0;
+    size_t n = fread(bytes, 1, sizeof(bytes), random);
+    fclose(random);
+    if (n != sizeof(bytes)) return 0;
+    bytes[6] = (bytes[6] & 15U) | 64U;
+    bytes[8] = (bytes[8] & 63U) | 128U;
+    return snprintf(id, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7],
+        bytes[8],bytes[9],bytes[10],bytes[11],bytes[12],bytes[13],bytes[14],bytes[15]) == 36;
+}
+
+/* Param: text, shape — kiểm metadata fixture trước khi ghép chuỗi JSON đã giới hạn. */
+static int token(const char *text, const char *shape)
+{
+    return text && *text && strlen(text) == strspn(text, shape);
+}
+
+/* Param: db, query, argc, args — chỉ trả 1 nếu routine trả sequence và COMMIT được xác nhận. */
+static int commit_call(PGconn *db, const char *query, int argc, const char *const *args)
+{
+    if (!db || PQstatus(db) != CONNECTION_OK) return 0;
+    PGresult *result = PQexec(db, "BEGIN; SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='1200ms';");
+    int begun = result && PQresultStatus(result) == PGRES_COMMAND_OK;
+    PQclear(result);
+    if (!begun) return 0;
+    result = PQexecParams(db, query, argc, NULL, args, NULL, NULL, 0);
+    int appended = result && PQresultStatus(result) == PGRES_TUPLES_OK
+        && PQntuples(result) == 1 && PQnfields(result) == 1 && !PQgetisnull(result, 0, 0);
+    PQclear(result);
+    result = PQexec(db, appended ? "COMMIT" : "ROLLBACK");
+    int committed = appended && result && PQresultStatus(result) == PGRES_COMMAND_OK
+        && strcmp(PQcmdStatus(result), "COMMIT") == 0;
+    PQclear(result);
+    return committed;
+}
+
+/* Param: f, kind — chỉ control login của slot được so lại binding issuer và ghi OPEN/CLOSE. */
+static int lifecycle(struct fixture *f, const char *kind)
+{
+    char attempt[37], revision[21];
+    if (f->revision == INT64_MAX || !uuid4(attempt)) return 0;
+    snprintf(revision, sizeof(revision), "%" PRIu64, ++f->revision);
+    const char *args[] = {f->slot,f->term,f->incarnation,attempt,kind,revision,
+        f->workspace,f->device,f->principal,f->generation,f->alias,f->connection};
+    return commit_call(f->control,
+        "SELECT public.append_ingress_lifecycle_v1($1,$2::bigint,$3::uuid,$4::uuid,$5,$6::bigint,"
+        "pg_catalog.jsonb_build_object('workspaceId',$7::text,'deviceId',$8::text,"
+        "'credentialId',$9::text,'principal',$9::text,'credentialGeneration',$10::text,"
+        "'clientId',$11::text,'connectionId',$12::text))", 12, args);
+}
+
+/* Param: input, size, output — mã hóa tối đa 4096 byte vào buffer fixture 5465 byte. */
+static void encode64(const unsigned char *input, size_t size, char *output)
+{
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (size_t i = 0; i < size; i += 3) {
+        unsigned v = (unsigned)input[i] << 16;
+        if (i + 1 < size) v |= (unsigned)input[i + 1] << 8;
+        if (i + 2 < size) v |= input[i + 2];
+        *output++ = alphabet[v >> 18];
+        *output++ = alphabet[(v >> 12) & 63U];
+        *output++ = i + 1 < size ? alphabet[(v >> 6) & 63U] : '=';
+        *output++ = i + 2 < size ? alphabet[v & 63U] : '=';
+    }
+    *output = '\0';
+}
+
+/* Param: f, m — đóng băng đúng callback, lấy thời gian broker và giữ nguyên bytes nếu mất COMMIT. */
+static int save_attempt(struct fixture *f, const struct mosquitto_evt_message *m)
+{
+    char payload[5465], timestamp[32], seconds[21];
+    struct timespec now;
+    struct tm utc;
+    if (!m->payload || m->payloadlen == 0 || m->payloadlen > 4096 ||
+        !uuid4(f->attempt) || clock_gettime(CLOCK_REALTIME, &now) ||
+        !gmtime_r(&now.tv_sec, &utc) ||
+        strftime(seconds, sizeof(seconds), "%Y-%m-%dT%H:%M:%S", &utc) != 19) return 0;
+    if (snprintf(timestamp, sizeof(timestamp), "%s.%06ldZ", seconds, now.tv_nsec / 1000L) != 27) return 0;
+    encode64(m->payload, m->payloadlen, payload);
+    int n = snprintf(f->body, sizeof(f->body),
+        "{\"schemaVersion\":1,\"type\":\"INGRESS\",\"appendId\":\"%s\",\"binding\":{"
+        "\"workspaceId\":\"%s\",\"deviceId\":\"%s\",\"credentialId\":\"%s\","
+        "\"principal\":\"%s\",\"credentialGeneration\":\"%s\",\"clientId\":\"%s\","
+        "\"connectionId\":\"%s\"},\"topic\":\"%s\",\"qos\":1,\"retain\":false,"
+        "\"receivedAt\":\"%s\",\"payloadBase64\":\"%s\"}",
+        f->attempt,f->workspace,f->device,f->principal,f->principal,f->generation,f->alias,
+        f->connection,m->topic,timestamp,payload);
+    return n > 0 && (size_t)n < sizeof(f->body);
+}
+
+/* Param: event, data, userdata — OPEN chưa commit thì không có context dùng được cho PUBLISH. */
+static int callback(int event, void *data, void *userdata)
+{
+    struct fixture *f = userdata;
+    if (event == MOSQ_EVT_CONNECT) {
+        struct mosquitto *client = ((struct mosquitto_evt_connect *)data)->client;
+        const char *principal = mosquitto_client_username(client);
+        const char *alias = mosquitto_client_id(client);
+        if (!principal || strcmp(principal, f->principal)) return MOSQ_ERR_SUCCESS;
+        if (f->closed || f->client || !alias || strcmp(alias, f->alias) ||
+            !uuid4(f->connection) || !lifecycle(f, "OPEN")) {
+            f->closed = 1;
+            /* CONNACK có thể đã phát; Mosquitto không dùng return CONNECT để từ chối. */
+            if (alias) mosquitto_kick_client_by_clientid(alias, false);
+            else mosquitto_kick_client_by_username(principal, false);
+            return MOSQ_ERR_UNKNOWN;
+        }
+        f->client = client;
+        return MOSQ_ERR_SUCCESS;
+    }
+    if (event == MOSQ_EVT_DISCONNECT) {
+        if (((struct mosquitto_evt_disconnect *)data)->client == f->client && f->client) {
+            f->client = NULL;
+            if (!lifecycle(f, "CLOSE")) f->closed = 1;
+        }
+        return MOSQ_ERR_SUCCESS;
+    }
+    const struct mosquitto_evt_message *m = data;
+    static const char root[] = "iot/v1/devices/";
+    if (!m->topic || strncmp(m->topic, root, sizeof(root) - 1)) return MOSQ_ERR_SUCCESS;
+    const char *tail = m->topic + sizeof(root) - 1;
+    if (f->closed || !f->client || m->client != f->client || m->qos != 1 || m->retain ||
+        strncmp(tail, f->device, 36) || tail[36] != '/' ||
+        (strcmp(tail + 37, "hello") && strcmp(tail + 37, "heartbeat") && strcmp(tail + 37, "telemetry")))
+        return MOSQ_ERR_UNKNOWN;
+    const char *args[] = {f->slot, f->term, f->incarnation, f->body};
+    if (!save_attempt(f, m) || !commit_call(f->producer,
+        "SELECT public.append_ingress_v1($1,$2::bigint,$3::uuid,pg_catalog.convert_to($4,'UTF8'))",
+        4, args)) {
+        /* Chặn retry trong process sau kết quả bất định; không phát PUBACK hay STORED. */
+        f->closed = 1;
+        return MOSQ_ERR_UNKNOWN;
+    }
+    f->body[0] = '\0';
+    return MOSQ_ERR_SUCCESS;
+}
+
+/* Param: login — service name cố định của fixture, yêu cầu hostname và client cert qua libpq. */
+static PGconn *connect_cert(const char *login)
+{
+    const char *keys[] = {"service", "sslmode", "connect_timeout", NULL};
+    const char *values[] = {login, "verify-full", "2", NULL};
+    PGconn *db = PQconnectdbParams(keys, values, 0);
+    if (db && PQstatus(db) == CONNECTION_OK && PQsslInUse(db)) return db;
+    if (db) PQfinish(db);
+    return NULL;
+}
+
+static const int events[] = { MOSQ_EVT_CONNECT, MOSQ_EVT_MESSAGE_IN, MOSQ_EVT_DISCONNECT };
+
+/* Param: count, versions — chọn ABI broker v5 đã ghim; từ chối mọi ABI khác. */
+int mosquitto_plugin_version(int count, const int *versions)
+{
+    for (int i = 0; i < count; i++) if (versions[i] == 5) return 5;
+    return -1;
+}
+
+/* Param: plugin, userdata, options, count — chỉ nạp khi đủ scope fixture và cả hai TLS login. */
+int mosquitto_plugin_init(mosquitto_plugin_id_t *plugin, void **userdata,
+                          struct mosquitto_opt *options, int count)
+{
+    static const char hex[] = "0123456789abcdef-";
+    static const char digits[] = "0123456789";
+    static const char alnum[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    *userdata = NULL;
+    struct fixture *f = calloc(1, sizeof(*f));
+    if (!f) return MOSQ_ERR_NOMEM;
+    (void)options;
+    (void)count;
+    f->plugin = plugin;
+    /* Chỉ metadata không bí mật của fixture; chứng thư thuộc service libpq riêng. */
+    f->slot = getenv("AIMS_FIXTURE_SLOT");
+    f->term = getenv("AIMS_FIXTURE_TERM");
+    f->incarnation = getenv("AIMS_FIXTURE_INCARNATION");
+    f->workspace = getenv("AIMS_FIXTURE_WORKSPACE");
+    f->device = getenv("AIMS_FIXTURE_DEVICE");
+    f->principal = getenv("AIMS_FIXTURE_PRINCIPAL");
+    f->alias = getenv("AIMS_FIXTURE_ALIAS");
+    f->generation = getenv("AIMS_FIXTURE_GENERATION");
+    int ready = token(f->slot, "abcdefghijklmnopqrstuvwxyz0123456789-") &&
+        token(f->term, digits) && token(f->generation, digits) &&
+        token(f->incarnation, hex) && strlen(f->incarnation) == 36 &&
+        token(f->workspace, hex) && strlen(f->workspace) == 36 &&
+        token(f->device, hex) && strlen(f->device) == 36 &&
+        token(f->principal, hex) && strlen(f->principal) == 36 &&
+        token(f->alias, alnum) && strlen(f->alias) == 22;
+    if (ready) {
+        f->control = connect_cert("ingress-fixture-control");
+        f->producer = connect_cert("ingress-fixture-producer");
+    }
+    size_t i = 0;
+    if (f->control && f->producer) {
+        for (; i < sizeof(events)/sizeof(events[0]); i++)
+            if (mosquitto_callback_register(plugin, events[i], callback, NULL, f) != MOSQ_ERR_SUCCESS) break;
+        if (i == sizeof(events)/sizeof(events[0])) {
+            *userdata = f;
+            return MOSQ_ERR_SUCCESS;
+        }
+    }
+    while (i > 0) mosquitto_callback_unregister(plugin, events[--i], callback, NULL);
+    if (f->control) PQfinish(f->control);
+    if (f->producer) PQfinish(f->producer);
+    free(f);
+    return MOSQ_ERR_INVAL;
+}
+
+/* Param: userdata — gỡ callback và đóng cả hai kết nối PostgreSQL khi dừng broker fixture. */
+int mosquitto_plugin_cleanup(void *userdata, struct mosquitto_opt *options, int count)
+{
+    struct fixture *f = userdata;
+    (void)options;
+    (void)count;
+    /* Broker vẫn có thể gọi cleanup sau init lỗi và chưa cấp userdata. */
+    if (!f) return MOSQ_ERR_SUCCESS;
+    for (size_t i = 0; i < sizeof(events)/sizeof(events[0]); i++)
+        mosquitto_callback_unregister(f->plugin, events[i], callback, NULL);
+    PQfinish(f->control);
+    PQfinish(f->producer);
+    free(f);
+    return MOSQ_ERR_SUCCESS;
+}

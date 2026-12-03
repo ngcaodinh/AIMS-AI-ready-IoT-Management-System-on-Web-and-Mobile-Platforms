@@ -1,0 +1,1285 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aims:contracts:rule:action-runtime:v1",
+  "title": "Rule execution action runtime",
+  "x-contract-version": "1.0.0",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ActionExecution"
+    },
+    {
+      "$ref": "#/$defs/ActionJob"
+    },
+    {
+      "$ref": "#/$defs/GuardDecision"
+    },
+    {
+      "$ref": "#/$defs/ExecutionTerminal"
+    },
+    {
+      "$ref": "#/$defs/FinalDispatchGate"
+    }
+  ],
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,6})?Z(?![\\s\\S])"
+    },
+    "StableActionId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "ActionIndex": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4
+    },
+    "ActionStatus": {
+      "enum": [
+        "BLOCKED",
+        "READY",
+        "WAITING",
+        "DISPATCHING",
+        "AWAITING_RESULT",
+        "SUCCEEDED",
+        "FAILED",
+        "CANCELLED",
+        "NEEDS_ATTENTION"
+      ]
+    },
+    "OnFailure": {
+      "enum": [
+        "STOP",
+        "CONTINUE"
+      ]
+    },
+    "Priority": {
+      "enum": [
+        "HIGH",
+        "NORMAL",
+        "LOW"
+      ]
+    },
+    "FailureScope": {
+      "enum": [
+        "NONE",
+        "ACTION",
+        "TARGET",
+        "EXECUTION"
+      ]
+    },
+    "ResultGroup": {
+      "enum": [
+        "SUCCEEDED",
+        "FAILED_KNOWN",
+        "CANCELLED_GUARD",
+        "CANCELLED_DEADLINE",
+        "UNKNOWN"
+      ]
+    },
+    "TerminalExecutionStatus": {
+      "enum": [
+        "SUCCEEDED",
+        "PARTIAL",
+        "FAILED",
+        "CANCELLED",
+        "NEEDS_ATTENTION"
+      ]
+    },
+    "ActionDefinition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "type",
+            "deviceId",
+            "stream",
+            "value"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "type": {
+              "const": "SET_VALUE"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "stream": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "value": {
+              "type": [
+                "number",
+                "boolean",
+                "string"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "type",
+            "seconds"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "type": {
+              "const": "WAIT"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 600
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "type",
+            "message"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "type": {
+              "const": "NOTIFY"
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Target": {
+      "type": "object",
+      "required": [
+        "deviceId",
+        "stream",
+        "expectedManualEpoch"
+      ],
+      "properties": {
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "stream": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "expectedManualEpoch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "Lease": {
+      "type": "object",
+      "required": [
+        "owner",
+        "until",
+        "epoch"
+      ],
+      "properties": {
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "ActionExecution": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "workspaceId",
+        "executionId",
+        "ruleVersionId",
+        "actionId",
+        "index",
+        "definition",
+        "stableActionId",
+        "status",
+        "target",
+        "commandId",
+        "result"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "executionId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "ruleVersionId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "actionId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "index": {
+          "$ref": "#/$defs/ActionIndex"
+        },
+        "definition": {
+          "$ref": "#/$defs/ActionDefinition"
+        },
+        "stableActionId": {
+          "$ref": "#/$defs/StableActionId"
+        },
+        "status": {
+          "$ref": "#/$defs/ActionStatus"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Target"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "commandId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ActionResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "result"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "BLOCKED",
+                "READY",
+                "WAITING",
+                "DISPATCHING",
+                "AWAITING_RESULT"
+              ]
+            },
+            "result": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "result"
+          ],
+          "properties": {
+            "status": {
+              "const": "SUCCEEDED"
+            },
+            "result": {
+              "type": "object",
+              "required": [
+                "group"
+              ],
+              "properties": {
+                "group": {
+                  "enum": [
+                    "SUCCEEDED"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "result"
+          ],
+          "properties": {
+            "status": {
+              "const": "FAILED"
+            },
+            "result": {
+              "type": "object",
+              "required": [
+                "group"
+              ],
+              "properties": {
+                "group": {
+                  "enum": [
+                    "FAILED_KNOWN"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "result"
+          ],
+          "properties": {
+            "status": {
+              "const": "CANCELLED"
+            },
+            "result": {
+              "type": "object",
+              "required": [
+                "group"
+              ],
+              "properties": {
+                "group": {
+                  "enum": [
+                    "CANCELLED_GUARD",
+                    "CANCELLED_DEADLINE"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "result"
+          ],
+          "properties": {
+            "status": {
+              "const": "NEEDS_ATTENTION"
+            },
+            "result": {
+              "type": "object",
+              "required": [
+                "group"
+              ],
+              "properties": {
+                "group": {
+                  "enum": [
+                    "UNKNOWN"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ActionJob": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "workspaceId",
+        "executionId",
+        "actionId",
+        "jobId",
+        "status",
+        "stableActionId",
+        "dueAt",
+        "lease",
+        "attemptNo",
+        "expectedManualEpoch"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "executionId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "actionId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "jobId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "status": {
+          "$ref": "#/$defs/ActionStatus"
+        },
+        "stableActionId": {
+          "$ref": "#/$defs/StableActionId"
+        },
+        "dueAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "lease": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Lease"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attemptNo": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "expectedManualEpoch": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ActionResult": {
+      "type": "object",
+      "required": [
+        "group",
+        "scope",
+        "phase",
+        "reason",
+        "cause",
+        "recordedAt"
+      ],
+      "properties": {
+        "group": {
+          "$ref": "#/$defs/ResultGroup"
+        },
+        "scope": {
+          "$ref": "#/$defs/FailureScope"
+        },
+        "phase": {
+          "enum": [
+            "COMMAND_RESULT",
+            "WAIT_DUE",
+            "INBOX_COMMIT",
+            "ACTION_ADMISSION",
+            "FINAL_DISPATCH",
+            "PENDING_INVALIDATION",
+            "POLICY_PROPAGATION",
+            "COMMAND_EXPIRY"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "SUCCEEDED",
+            "DEVICE_OFFLINE",
+            "DEVICE_BUSY",
+            "DEVICE_MAINTENANCE",
+            "CAPABILITY_INVALID",
+            "EXPIRED_BEFORE_DISPATCH",
+            "DEVICE_REJECTED",
+            "MESSAGE_INVALID",
+            "CANCELLED_PERMISSION_CHANGED",
+            "CANCELLED_WORKSPACE_UNAVAILABLE",
+            "CANCELLED_RULE_VERSION_STALE",
+            "CANCELLED_TARGET_UNAVAILABLE",
+            "CANCELLED_MANUAL_OVERRIDE",
+            "CANCELLED_POLICY_STOP",
+            "CANCELLED_DEADLINE",
+            "COMMAND_OUTCOME_UNKNOWN"
+          ]
+        },
+        "cause": {
+          "enum": [
+            null,
+            "MEMBERSHIP_REVOKED",
+            "ACCOUNT_DISABLED",
+            "AUTHZ_VERSION_CHANGED",
+            "WORKSPACE_SUSPENDED",
+            "WORKSPACE_ARCHIVED",
+            "RULE_DISABLED",
+            "VERSION_REPLACED",
+            "DEVICE_SUSPENDED",
+            "DEVICE_ARCHIVED",
+            "OFFLINE",
+            "MAINTENANCE",
+            "MANUAL_EPOCH_CHANGED"
+          ]
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "SUCCEEDED"
+            },
+            "scope": {
+              "const": "NONE"
+            },
+            "phase": {
+              "enum": [
+                "COMMAND_RESULT"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "SUCCEEDED"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "SUCCEEDED"
+            },
+            "scope": {
+              "const": "NONE"
+            },
+            "phase": {
+              "enum": [
+                "WAIT_DUE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "SUCCEEDED"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "SUCCEEDED"
+            },
+            "scope": {
+              "const": "NONE"
+            },
+            "phase": {
+              "enum": [
+                "INBOX_COMMIT"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "SUCCEEDED"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "FAILED_KNOWN"
+            },
+            "scope": {
+              "const": "TARGET"
+            },
+            "phase": {
+              "enum": [
+                "ACTION_ADMISSION",
+                "FINAL_DISPATCH"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "DEVICE_OFFLINE",
+                "DEVICE_BUSY",
+                "DEVICE_MAINTENANCE",
+                "CAPABILITY_INVALID",
+                "EXPIRED_BEFORE_DISPATCH"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "FAILED_KNOWN"
+            },
+            "scope": {
+              "const": "TARGET"
+            },
+            "phase": {
+              "enum": [
+                "COMMAND_RESULT"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "DEVICE_REJECTED"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "FAILED_KNOWN"
+            },
+            "scope": {
+              "const": "ACTION"
+            },
+            "phase": {
+              "enum": [
+                "ACTION_ADMISSION"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "MESSAGE_INVALID"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "CANCELLED_GUARD"
+            },
+            "scope": {
+              "const": "EXECUTION"
+            },
+            "phase": {
+              "enum": [
+                "ACTION_ADMISSION",
+                "FINAL_DISPATCH",
+                "PENDING_INVALIDATION",
+                "WAIT_DUE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "CANCELLED_PERMISSION_CHANGED"
+              ]
+            },
+            "cause": {
+              "enum": [
+                "MEMBERSHIP_REVOKED",
+                "ACCOUNT_DISABLED",
+                "AUTHZ_VERSION_CHANGED"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "CANCELLED_GUARD"
+            },
+            "scope": {
+              "const": "EXECUTION"
+            },
+            "phase": {
+              "enum": [
+                "ACTION_ADMISSION",
+                "FINAL_DISPATCH",
+                "PENDING_INVALIDATION",
+                "WAIT_DUE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "CANCELLED_WORKSPACE_UNAVAILABLE"
+              ]
+            },
+            "cause": {
+              "enum": [
+                "WORKSPACE_SUSPENDED",
+                "WORKSPACE_ARCHIVED"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "CANCELLED_GUARD"
+            },
+            "scope": {
+              "const": "EXECUTION"
+            },
+            "phase": {
+              "enum": [
+                "ACTION_ADMISSION",
+                "FINAL_DISPATCH",
+                "PENDING_INVALIDATION",
+                "WAIT_DUE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "CANCELLED_RULE_VERSION_STALE"
+              ]
+            },
+            "cause": {
+              "enum": [
+                "RULE_DISABLED",
+                "VERSION_REPLACED"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "CANCELLED_GUARD"
+            },
+            "scope": {
+              "const": "TARGET"
+            },
+            "phase": {
+              "enum": [
+                "ACTION_ADMISSION",
+                "FINAL_DISPATCH",
+                "PENDING_INVALIDATION"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "CANCELLED_TARGET_UNAVAILABLE"
+              ]
+            },
+            "cause": {
+              "enum": [
+                "DEVICE_SUSPENDED",
+                "DEVICE_ARCHIVED",
+                "OFFLINE",
+                "MAINTENANCE"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "CANCELLED_GUARD"
+            },
+            "scope": {
+              "const": "TARGET"
+            },
+            "phase": {
+              "enum": [
+                "ACTION_ADMISSION",
+                "FINAL_DISPATCH",
+                "PENDING_INVALIDATION"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "CANCELLED_MANUAL_OVERRIDE"
+              ]
+            },
+            "cause": {
+              "enum": [
+                "MANUAL_EPOCH_CHANGED"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "CANCELLED_GUARD"
+            },
+            "scope": {
+              "const": "EXECUTION"
+            },
+            "phase": {
+              "enum": [
+                "POLICY_PROPAGATION"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "CANCELLED_POLICY_STOP"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "CANCELLED_DEADLINE"
+            },
+            "scope": {
+              "const": "EXECUTION"
+            },
+            "phase": {
+              "enum": [
+                "ACTION_ADMISSION",
+                "FINAL_DISPATCH",
+                "PENDING_INVALIDATION",
+                "WAIT_DUE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "CANCELLED_DEADLINE"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "group",
+            "scope",
+            "phase",
+            "reason",
+            "cause"
+          ],
+          "properties": {
+            "group": {
+              "const": "UNKNOWN"
+            },
+            "scope": {
+              "const": "EXECUTION"
+            },
+            "phase": {
+              "enum": [
+                "COMMAND_EXPIRY"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "COMMAND_OUTCOME_UNKNOWN"
+              ]
+            },
+            "cause": {
+              "enum": [
+                null
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "GuardDecision": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "decision",
+            "authzVersion"
+          ],
+          "properties": {
+            "decision": {
+              "const": "ALLOW"
+            },
+            "authzVersion": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "decision",
+            "result"
+          ],
+          "properties": {
+            "decision": {
+              "const": "DENY"
+            },
+            "result": {
+              "$ref": "#/$defs/ActionResult"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "decision",
+            "reason"
+          ],
+          "properties": {
+            "decision": {
+              "const": "NO_OP"
+            },
+            "reason": {
+              "enum": [
+                "STALE_LEASE",
+                "SCOPE_UNAVAILABLE",
+                "ALREADY_DECIDED"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ExecutionTerminal": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "workspaceId",
+        "executionId",
+        "policy",
+        "status",
+        "terminalReason",
+        "terminalActionIndex"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "executionId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "policy": {
+          "$ref": "#/$defs/OnFailure"
+        },
+        "status": {
+          "$ref": "#/$defs/TerminalExecutionStatus"
+        },
+        "terminalReason": {
+          "oneOf": [
+            {
+              "enum": [
+                "SUCCEEDED",
+                "DEVICE_OFFLINE",
+                "DEVICE_BUSY",
+                "DEVICE_MAINTENANCE",
+                "CAPABILITY_INVALID",
+                "EXPIRED_BEFORE_DISPATCH",
+                "DEVICE_REJECTED",
+                "MESSAGE_INVALID",
+                "CANCELLED_PERMISSION_CHANGED",
+                "CANCELLED_WORKSPACE_UNAVAILABLE",
+                "CANCELLED_RULE_VERSION_STALE",
+                "CANCELLED_TARGET_UNAVAILABLE",
+                "CANCELLED_MANUAL_OVERRIDE",
+                "CANCELLED_POLICY_STOP",
+                "CANCELLED_DEADLINE",
+                "COMMAND_OUTCOME_UNKNOWN"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "terminalActionIndex": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ActionIndex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "FinalDispatchGate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "schemaVersion",
+            "workspaceId",
+            "actionId",
+            "commandId",
+            "leaseEpoch",
+            "stableActionId",
+            "decision",
+            "authzVersion",
+            "expectedManualEpoch",
+            "claimedAt"
+          ],
+          "properties": {
+            "schemaVersion": {
+              "const": 1
+            },
+            "workspaceId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "actionId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "commandId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "leaseEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "stableActionId": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "decision": {
+              "const": "CLAIMED"
+            },
+            "authzVersion": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "expectedManualEpoch": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "claimedAt": {
+              "$ref": "#/$defs/Timestamp"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "schemaVersion",
+            "workspaceId",
+            "actionId",
+            "commandId",
+            "leaseEpoch",
+            "stableActionId",
+            "decision",
+            "result"
+          ],
+          "properties": {
+            "schemaVersion": {
+              "const": 1
+            },
+            "workspaceId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "actionId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "commandId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "leaseEpoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "stableActionId": {
+              "$ref": "#/$defs/StableActionId"
+            },
+            "decision": {
+              "const": "DENIED"
+            },
+            "result": {
+              "$ref": "#/$defs/ActionResult"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

@@ -566,6 +566,112 @@ void main() {
       await ws.close();
     }
   });
+
+  test('PR29-005: post-AUTHENTICATED policy close 1008 sets failed and surfaces closeCode=1008 while 1000 does not', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    var closeCodeToSend = 1008;
+    final activeSockets = <WebSocket>[];
+
+    server.listen(
+      /// Mô phỏng server đóng kết nối sau `AUTHENTICATED` bằng mã 1008 hoặc 1000.
+      /// Input
+      /// Param: request — request nâng cấp WebSocket qua loopback.
+      (request) async {
+        final ws = await WebSocketTransformer.upgrade(request);
+        activeSockets.add(ws);
+        ws.listen(
+          /// Gửi `"AUTHENTICATED"` rồi chủ động đóng kết nối theo mã cấu hình.
+          /// Input
+          /// Param: _ — frame ticket đầu tiên từ client.
+          (_) {
+            ws.add('AUTHENTICATED');
+            unawaited(
+              Future<void>.delayed(
+                const Duration(milliseconds: 20),
+
+                /// Đóng socket sau khi đã phát `"AUTHENTICATED"` để kiểm tra post-auth close code.
+                () => ws.close(closeCodeToSend, 'POLICY_CHECK'),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    final client = WebSocketDeviceRealtimeClient(
+      Uri.parse('https://127.0.0.1:${server.port}'),
+      createClient: () => _PlainLoopbackClient(server.port),
+    );
+
+    // 1) Đóng 1008 sau AUTHENTICATED -> failed=true, closeCode=1008, isPolicyClose=true.
+    final policyHandle = client.connect(
+      ticket: _ticketHex,
+      workspaceId: _workspaceId,
+      contextGeneration: 31,
+    );
+    final policyEvents = await policyHandle.events.take(2).toList();
+    expect(policyEvents[0], isA<AppRealtimeAuthenticatedEvent>());
+    expect(
+      policyEvents[1],
+      isA<AppRealtimeClosedEvent>()
+          .having(
+            /// Kiểm tra đóng chính sách 1008 phải đánh dấu failed=true.
+            (e) => e.failed,
+            'failed',
+            isTrue,
+          )
+          .having(
+            /// Kiểm tra giữ nguyên closeCode=1008 cho repository kiểm chứng lại.
+            (e) => e.closeCode,
+            'closeCode',
+            1008,
+          )
+          .having(
+            /// Kiểm tra cờ helper isPolicyClose=true đối với mã 1008.
+            (e) => e.isPolicyClose,
+            'isPolicyClose',
+            isTrue,
+          ),
+    );
+
+    // 2) Đóng bình thường 1000 sau AUTHENTICATED -> failed=false, closeCode=1000, isPolicyClose=false.
+    closeCodeToSend = 1000;
+    final normalHandle = client.connect(
+      ticket: _ticketHex,
+      workspaceId: _workspaceId,
+      contextGeneration: 32,
+    );
+    final normalEvents = await normalHandle.events.take(2).toList();
+    expect(normalEvents[0], isA<AppRealtimeAuthenticatedEvent>());
+    expect(
+      normalEvents[1],
+      isA<AppRealtimeClosedEvent>()
+          .having(
+            /// Đóng 1000 sau xác thực là ngắt kết nối bình thường.
+            (e) => e.failed,
+            'failed',
+            isFalse,
+          )
+          .having(
+            /// Giữ nguyên mã đóng 1000 từ server.
+            (e) => e.closeCode,
+            'closeCode',
+            1000,
+          )
+          .having(
+            /// Không gắn cờ policy close cho mã 1000.
+            (e) => e.isPolicyClose,
+            'isPolicyClose',
+            isFalse,
+          ),
+    );
+
+    for (final ws in activeSockets) {
+      await ws.close();
+    }
+  });
 }
 
 /// Client HTTP chỉ dùng trong test để chuyển hướng `https://127.0.0.1` sang server loopback HTTP nội bộ.
@@ -605,20 +711,35 @@ final class _PlainLoopbackClient implements HttpClient {
 
 /// `HttpClient` giả không mở socket mạng, chỉ ghi lại method/URI và state chống redirect khi nâng cấp WS.
 final class _CaptureUpgradeHttpClient implements HttpClient {
+  /// Tạo bản ghi lưu các lời gọi upgrade và callback proxy để assert trong test.
+  _CaptureUpgradeHttpClient();
+
   final capturedCalls =
       <({String method, Uri url, _CaptureUpgradeRequest request})>[];
   String Function(Uri url)? _findProxy;
   Duration? _connectionTimeout;
 
+  /// Gán hàm resolve proxy trên client giả nhằm kiểm tra adapter đã vô hiệu hóa proxy trước handshake.
+  /// Input
+  /// Param: f — callback resolve proxy (phải là `null` ở adapter thật).
   @override
   set findProxy(String Function(Uri url)? f) => _findProxy = f;
 
+  /// Output: thời gian chờ kết nối hiện tại của client giả.
   @override
   Duration? get connectionTimeout => _connectionTimeout;
 
+  /// Gán thời gian chờ kết nối trước khi mở request nâng cấp WebSocket.
+  /// Input
+  /// Param: value — khoảng timeout do adapter cấu hình.
   @override
   set connectionTimeout(Duration? value) => _connectionTimeout = value;
 
+  /// Ghi nhận method/URI upgrade mà không mở socket mạng thật, trả về request giả để adapter hardening redirect.
+  /// Input
+  /// Param: method — phương thức HTTP gửi tới endpoint realtime.
+  /// Param: url — URI đã chuyển sang `https://` kèm effective port.
+  /// Output: `_CaptureUpgradeRequest` cho phép adapter gán `followRedirects` và `maxRedirects`.
   @override
   Future<HttpClientRequest> openUrl(String method, Uri url) async {
     // Khẳng định proxy luôn tắt trước khi adapter mở upgrade request.
@@ -628,15 +749,25 @@ final class _CaptureUpgradeHttpClient implements HttpClient {
     return req;
   }
 
+  /// Đóng client giả không tạo kết nối mạng.
+  /// Input
+  /// Param: force — cờ buộc đóng tức thì.
   @override
   void close({bool force = false}) {}
 
+  /// Bỏ qua các member `HttpClient` khác không tham gia đường dẫn `openUrl` trong test capture.
+  /// Input
+  /// Param: invocation — thông tin lời gọi phương thức/getter/setter dự phòng.
+  /// Output: luôn trả `null` vì không có I/O nền.
   @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
 
 /// Request giả dùng trong test capture để kiểm tra `followRedirects`/`maxRedirects` mà không chạm socket thật.
 final class _CaptureUpgradeRequest implements HttpClientRequest {
+  /// Khởi tạo request giả gắn với `uri` nâng cấp vừa bị chặn trước khi nối mạng.
+  /// Input
+  /// Param: uri — URI đầy đủ truyền vào `openUrl`.
   _CaptureUpgradeRequest(this.uri);
 
   @override
@@ -650,25 +781,46 @@ final class _CaptureUpgradeRequest implements HttpClientRequest {
 
   final _headers = _CaptureHttpHeaders();
 
+  /// Output: bộ header tối thiểu để `WebSocket.connect` ghi các header bắt tay RFC 6455.
   @override
   HttpHeaders get headers => _headers;
 
+  /// Chặn bước gửi request ra mạng bằng `SocketException` cố định ngay sau khi đã ghi nhận header/cấu hình redirect.
+  /// Output: `Future` lỗi với `SocketException('CAPTURE_ONLY_NO_NETWORK')`.
   @override
   Future<HttpClientResponse> close() =>
       Future.error(const SocketException('CAPTURE_ONLY_NO_NETWORK'));
 
+  /// Bỏ qua các member `HttpClientRequest` không dùng tới trong test capture không mở mạng.
+  /// Input
+  /// Param: invocation — thông tin lời gọi dự phòng.
+  /// Output: luôn trả `null`.
   @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
 
 /// Bộ header giả tối thiểu phục vụ `WebSocket.connect` gắn handshake header trong test không mở mạng.
 final class _CaptureHttpHeaders implements HttpHeaders {
+  /// Ghi đè giá trị header handshake trong RAM mà không truyền qua socket.
+  /// Input
+  /// Param: name — tên HTTP header.
+  /// Param: value — giá trị header.
+  /// Param: preserveHeaderCase — giữ nguyên hoa/thường tên header nếu cần.
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {}
 
+  /// Thêm giá trị header handshake trong RAM phục vụ quá trình chuẩn bị `WebSocket.connect`.
+  /// Input
+  /// Param: name — tên HTTP header.
+  /// Param: value — giá trị header.
+  /// Param: preserveHeaderCase — giữ nguyên hoa/thường tên header nếu cần.
   @override
   void add(String name, Object value, {bool preserveHeaderCase = false}) {}
 
+  /// Bỏ qua các member `HttpHeaders` không dùng trong test capture.
+  /// Input
+  /// Param: invocation — thông tin lời gọi dự phòng.
+  /// Output: luôn trả `null`.
   @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }

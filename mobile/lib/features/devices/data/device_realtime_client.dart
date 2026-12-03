@@ -234,14 +234,20 @@ final class AppRealtimeFrameEvent extends AppRealtimeSocketEvent {
 final class AppRealtimeClosedEvent extends AppRealtimeSocketEvent {
   /// Tạo sự kiện đóng kết nối.
   /// Input
-  /// Param: failed — true nếu đóng bất thường hoặc server từ chối ticket (1008).
+  /// Param: failed — true nếu đóng bất thường, lỗi transport hoặc đóng do chính sách (`1008`).
+  /// Param: closeCode — mã đóng WebSocket do peer gửi (ví dụ `1008` policy violation) nếu có.
   const AppRealtimeClosedEvent({
     required super.workspaceId,
     required super.contextGeneration,
     required this.failed,
+    this.closeCode,
   });
 
   final bool failed;
+  final int? closeCode;
+
+  /// Output: true khi máy chủ đóng socket với mã chính sách/thu hồi phiên `1008`.
+  bool get isPolicyClose => closeCode == 1008;
 }
 
 /// Handle điều khiển một kết nối WebSocket duy nhất; đóng là idempotent.
@@ -420,8 +426,17 @@ final class _ManagedWebSocketHandle implements AppRealtimeHandle {
         /// Param: error — lỗi từ luồng socket, không ghi ra UI.
         onError: (Object error) => unawaited(_terminate(failed: true)),
 
-        /// Chuyển trạng thái sang đóng/lỗi khi phía server ngắt kết nối.
-        onDone: () => unawaited(_terminate(failed: !_authenticated)),
+        /// Chuyển trạng thái sang đóng/lỗi và giữ nguyên mã đóng khi phía server ngắt kết nối.
+        onDone: () {
+          final code = socket.closeCode;
+          unawaited(
+            _terminate(
+              // PR29-005: Sau AUTHENTICATED, mã đóng 1008 từ provider vẫn là đóng lỗi/chính sách.
+              failed: !_authenticated || code == 1008,
+              closeCode: code,
+            ),
+          );
+        },
         cancelOnError: true,
       );
 
@@ -485,7 +500,8 @@ final class _ManagedWebSocketHandle implements AppRealtimeHandle {
   /// Giải phóng timer, subscription, socket và stream controller đúng một lần.
   /// Input
   /// Param: failed — true nếu kết nối lỗi hoặc server đóng trước/sau xác thực bất thường.
-  Future<void> _terminate({required bool failed}) async {
+  /// Param: closeCode — mã đóng WebSocket thu được từ peer trước khi đóng cục bộ (nếu có).
+  Future<void> _terminate({required bool failed, int? closeCode}) async {
     if (_closed) return;
     _closed = true;
     _authTimer?.cancel();
@@ -495,6 +511,7 @@ final class _ManagedWebSocketHandle implements AppRealtimeHandle {
     _subscription = null;
     final socket = _socket;
     _socket = null;
+    final observedCloseCode = closeCode ?? socket?.closeCode;
     try {
       await socket?.close();
     } catch (_) {
@@ -509,6 +526,7 @@ final class _ManagedWebSocketHandle implements AppRealtimeHandle {
           workspaceId: workspaceId,
           contextGeneration: contextGeneration,
           failed: failed,
+          closeCode: observedCloseCode,
         ),
       );
       await _controller.close();

@@ -255,7 +255,13 @@ COMMIT;
 async def exercise(directory, receipt, run_id, config, variables, session, target):
     """Đi theo chính xác build → bootstrap → ACL/seed → bridge → HTTP → cleanup."""
     environment, docker_path, cargo = tool_environment(directory)
-    if shutil.disk_usage(directory).free < 6 * 1024**3:
+    # Cache đã có binary cùng target/test được build lại từ checkout đã pin, không cần dư chỗ của build lạnh.
+    warm_cache = 'retainedBuildTarget' in receipt.data and any(
+        path.is_file() for path in (target / TARGET / 'debug/deps').glob(f'{TEST}-*.exe')
+    )
+    build_free = shutil.disk_usage(directory).free
+    receipt.record(cFreeBeforeBuild=build_free, buildHeadroom='warm' if warm_cache else 'cold')
+    if build_free < (5 if warm_cache else 6) * 1024**3:
         raise ProbeError('M2_C_BUILD_HEADROOM')
     environment['CARGO_TARGET_DIR'] = str(target)
     binary = build_test(target, environment, cargo, receipt)

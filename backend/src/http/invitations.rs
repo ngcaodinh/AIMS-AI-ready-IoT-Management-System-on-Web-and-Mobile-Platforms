@@ -479,7 +479,7 @@ mod tests {
             HeaderValue::from_str(&format!("iot_session={token}")).unwrap(),
         );
         web.insert(
-            "x-auth-context",
+            "x-auth-context-id",
             HeaderValue::from_str(&Uuid::nil().to_string()).unwrap(),
         );
         web.insert(

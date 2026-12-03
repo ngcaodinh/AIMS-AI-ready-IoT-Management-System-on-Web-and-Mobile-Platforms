@@ -188,6 +188,7 @@ async fn dispatch(router: &Router, request: Request<Body>) -> (StatusCode, Value
  * Param: status — HTTP status theo contract.
  * Param: code — mã wire đã pin.
  */
+#[track_caller]
 fn assert_error(response: (StatusCode, Value), status: u16, code: &str) {
     assert_eq!(response.0.as_u16(), status);
     assert!(
@@ -375,7 +376,7 @@ async fn invitation_m2_runtime_fixture() {
             .method(method)
             .uri(path)
             .header("cookie", format!("iot_session={}", fixture.web_token))
-            .header("x-auth-context", context.to_string())
+            .header("x-auth-context-id", context.to_string())
             .header("origin", "https://foreign.example.invalid")
             .body(Body::empty())
             .expect("Web invitation guard request");

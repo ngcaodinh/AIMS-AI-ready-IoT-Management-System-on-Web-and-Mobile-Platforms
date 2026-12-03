@@ -30,6 +30,23 @@ pub enum IngressDecision {
 }
 
 impl PgUnitOfWork {
+    /// Param: slot, sequence — HELLO/heartbeat của journal head hiện hành.
+    /// Output: ACK tạm sau khi stage presence, hoặc None nếu hồ sơ chưa đủ điều kiện.
+    pub async fn stage_ingress_presence(
+        &mut self,
+        slot: &JournalSlot<'_>,
+        sequence: i64,
+    ) -> Result<Option<String>, ApplicationError> {
+        sqlx::query_scalar("SELECT public.stage_ingress_presence_v1($1,$2,$3,$4)::text")
+            .bind(slot.name)
+            .bind(slot.term)
+            .bind(slot.incarnation)
+            .bind(sequence)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)
+    }
+
     /// Param: slot, sequence — HELLO at the current journal head.
     /// Output: ACK tạm cho nhánh same-boot UNSYNCED; None khi không đủ bằng chứng để stage.
     pub async fn stage_same_boot_hello(

@@ -1714,12 +1714,23 @@
           "default": null,
           "nullable": "YES",
           "description": "Identity boot của thiết bị theo wire dạng text, không suy UUID; chỉ chấp nhận khi gắn với credential/connection đã xác minh."
+        },
+        {
+          "name": "transition_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "ID ổn định cho event và outbox của transition mới; hàng lịch sử có thể không mang ID."
         }
       ],
       "indexes": [
         {
           "name": "connectivity_transitions_pkey",
           "definition": "CREATE UNIQUE INDEX connectivity_transitions_pkey ON public.connectivity_transitions USING btree (workspace_id, device_id, transition_sequence)"
+        },
+        {
+          "name": "connectivity_transitions_transition_id_key",
+          "definition": "CREATE UNIQUE INDEX connectivity_transitions_transition_id_key ON public.connectivity_transitions USING btree (transition_id)"
         },
         {
           "name": "ix_fk_connectivity_transitions_c56b845b",
@@ -1740,7 +1751,7 @@
         {
           "name": "connectivity_transitions_from_state_check",
           "type": "c",
-          "definition": "CHECK ((from_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text])))"
+          "definition": "CHECK (((from_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text])) OR ((from_state = 'UNKNOWN'::text) AND (to_state = 'ONLINE'::text))))"
         },
         {
           "name": "connectivity_transitions_pkey",
@@ -1751,6 +1762,11 @@
           "name": "connectivity_transitions_to_state_check",
           "type": "c",
           "definition": "CHECK ((to_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text])))"
+        },
+        {
+          "name": "connectivity_transitions_transition_id_key",
+          "type": "u",
+          "definition": "UNIQUE (transition_id)"
         },
         {
           "name": "connectivity_transitions_transition_sequence_check",
@@ -2533,6 +2549,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Sequence nguồn gần nhất đã ghi nhận cho boot; NULL khi chưa có mốc, không dùng thay thứ tự server ingest."
+        },
+        {
+          "name": "last_heartbeat_sequence",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Số heartbeat đã nhận cao nhất theo boot; NULL khi chưa có và không dùng chung sequence telemetry."
         }
       ],
       "indexes": [
@@ -2564,6 +2587,11 @@
           "name": "device_boot_sessions_connection_generation_check",
           "type": "c",
           "definition": "CHECK ((connection_generation > 0))"
+        },
+        {
+          "name": "device_boot_sessions_last_heartbeat_sequence_check",
+          "type": "c",
+          "definition": "CHECK (((last_heartbeat_sequence >= 0) AND (last_heartbeat_sequence <= '9007199254740991'::bigint)))"
         },
         {
           "name": "device_boot_sessions_pkey",
@@ -12412,7 +12440,7 @@
     }
   ],
   "trigger_count": 274,
-  "function_count": 51,
+  "function_count": 52,
   "internal_tables": [
     {
       "name": "applied_migrations",

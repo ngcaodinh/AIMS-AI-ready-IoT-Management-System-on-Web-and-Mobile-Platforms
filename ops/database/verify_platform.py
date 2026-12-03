@@ -44,6 +44,7 @@ SOURCE_NAMES = (
     "0031_realtime_outbox.sql",
     "0032_authenticated_ingress.sql",
     "0033_ingress_connection_lifecycle.sql",
+    "0034_ingress_presence_activity.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (

@@ -462,6 +462,7 @@ COLUMN_DESCRIPTIONS = {
 
 # Override cho các tên xuất hiện nhiều nhưng khác nghĩa hoặc có TTL/NULL riêng quan trọng.
 COLUMN_OVERRIDES = {
+    "connectivity_transitions": {"transition_id": "ID ổn định cho event và outbox của transition mới; hàng lịch sử có thể không mang ID."},
     "ingress_issuer_bindings": {
         "workspace_id": "Workspace sở hữu credential được đối chiếu trong mapping issuer.",
         "device_id": "Thiết bị được issuer xác nhận thuộc đúng workspace và credential.",
@@ -550,7 +551,7 @@ COLUMN_OVERRIDES = {
         "error_code": "Mã lỗi public đã lọc cho status poll; không dùng lỗi broker hoặc giá trị credential làm nội dung.",
     },
     "device_runtime": {"ingestion_sequence": "Bộ đếm server đã tiếp nhận cho device, ban đầu 0; tăng theo ingest commit, không lấy wire seq thay thế."},
-    "device_boot_sessions": {"started_at": "Thời điểm backend xác minh boot/kết nối theo credential generation; không chỉ tin boot_id trong payload."},
+    "device_boot_sessions": {"last_heartbeat_sequence": "Số heartbeat đã nhận cao nhất theo boot; NULL khi chưa có và không dùng chung sequence telemetry.", "started_at": "Thời điểm backend xác minh boot/kết nối theo credential generation; không chỉ tin boot_id trong payload."},
     "telemetry_envelopes": {"observed_at": "Timestamp do thiết bị khai chung cho envelope; NULL khi thiết bị chưa có clock, không nhận timestamp khác nhau cho từng point.", "received_at": "Server first-received time phải khớp receipt, không thay thành thời gian nhận lại khi retry."},
     "telemetry_points": {"observed_at": "Bản sao observed_at của envelope để phục vụ lịch sử; so khớp null-safe, không phải per-point timestamp độc lập từ wire."},
     "commands": {"state": "Tiến trình command từ ADMITTED qua dispatch tới terminal; transition được guard, không nhảy thẳng admission thành success.", "outcome": "Kết quả vật lý PENDING/SUCCEEDED/FAILED/UNKNOWN; TIMED_OUT giữ UNKNOWN kể cả sau ACK thủ công hoặc thêm late evidence.", "deadline_at": "Deadline cố định admitted_at + 10 giây; command đã có khả năng dispatch mà hết hạn không được blind retry.", "actor_user_id": "Người phát lệnh MANUAL; phải NULL cho AUTOMATION/INTEGRATION vì hai nguồn đó có principal typed riêng."},

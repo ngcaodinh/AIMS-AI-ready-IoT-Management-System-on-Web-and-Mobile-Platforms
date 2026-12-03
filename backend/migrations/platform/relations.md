@@ -113,7 +113,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một online/offline transition.
 Khóa tối thiểu theo constraints: (workspace_id, device_id, transition_sequence).
-Thuộc tính: workspace_id, device_id, transition_sequence, connection_generation, from_state, to_state, observed_at, boot_id.
+Thuộc tính: workspace_id, device_id, transition_sequence, connection_generation, from_state, to_state, observed_at, boot_id, transition_id.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -169,7 +169,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một boot/session broker đã xác minh.
 Khóa tối thiểu theo constraints: (workspace_id, device_id, boot_id).
-Thuộc tính: workspace_id, device_id, boot_id, credential_generation, connection_generation, started_at, retired_at, source_sequence_floor, last_source_sequence.
+Thuộc tính: workspace_id, device_id, boot_id, credential_generation, connection_generation, started_at, retired_at, source_sequence_floor, last_source_sequence, last_heartbeat_sequence.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

@@ -384,8 +384,10 @@ def verify_batch_one_projection(database, password):
     Param: password — mật khẩu tạm; chỉ chuyển stdin, không đưa vào argv hoặc receipt.
     Output: marker boolean sau khi thực thi SELECT được phép và SELECT bị DB từ chối.
     """
+    # Python text mode trên Windows gửi CRLF vào Docker stdin; bỏ CR trước SCRAM.
     command = (
-        'IFS= read -r PGPASSWORD && export PGPASSWORD && '
+        'IFS= read -r PGPASSWORD && PGPASSWORD=$(printf "%s" "$PGPASSWORD" | tr -d "\\r") && '
+        'export PGPASSWORD && '
         f'exec psql -XqAtw -v ON_ERROR_STOP=1 -v VERBOSITY=verbose '
         f'-h /tmp -U {ROLE} -d {DATABASE}'
     )

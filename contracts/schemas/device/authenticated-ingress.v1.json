@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aims:contracts:device:authenticated-ingress:v1",
+  "title": "Authenticated broker ingress and durable consumer receipts",
+  "x-contract-version": "1.0.0",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Open"
+    },
+    {
+      "$ref": "#/$defs/Close"
+    },
+    {
+      "$ref": "#/$defs/Ingress"
+    },
+    {
+      "$ref": "#/$defs/ConsumerAck"
+    },
+    {
+      "$ref": "#/$defs/ConsumerRevokeReceipt"
+    },
+    {
+      "$ref": "#/$defs/CurrentAuthority"
+    }
+  ],
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![\\s\\S])"
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,6})?Z(?![\\s\\S])"
+    },
+    "Counter": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,18}(?![\\s\\S])"
+    },
+    "RecordKey": {
+      "type": "object",
+      "required": [
+        "brokerSlot",
+        "term",
+        "incarnation",
+        "sequence"
+      ],
+      "properties": {
+        "brokerSlot": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}(?![\\s\\S])"
+        },
+        "term": {
+          "$ref": "#/$defs/Counter"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "sequence": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AuthenticatedBinding": {
+      "type": "object",
+      "required": [
+        "workspaceId",
+        "deviceId",
+        "credentialId",
+        "credentialGeneration",
+        "principal",
+        "clientId",
+        "connectionId"
+      ],
+      "properties": {
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "credentialId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "credentialGeneration": {
+          "$ref": "#/$defs/Counter"
+        },
+        "principal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "clientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "connectionId": {
+          "$ref": "#/$defs/Uuid"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Open": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "recordKey",
+        "appendId",
+        "binding",
+        "type",
+        "fenceRevision"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "recordKey": {
+          "$ref": "#/$defs/RecordKey"
+        },
+        "appendId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "binding": {
+          "$ref": "#/$defs/AuthenticatedBinding"
+        },
+        "type": {
+          "const": "OPEN"
+        },
+        "fenceRevision": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Close": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "recordKey",
+        "appendId",
+        "binding",
+        "type",
+        "fenceRevision"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "recordKey": {
+          "$ref": "#/$defs/RecordKey"
+        },
+        "appendId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "binding": {
+          "$ref": "#/$defs/AuthenticatedBinding"
+        },
+        "type": {
+          "const": "CLOSE"
+        },
+        "fenceRevision": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Ingress": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "recordKey",
+        "appendId",
+        "binding",
+        "type",
+        "topic",
+        "qos",
+        "retain",
+        "receivedAt",
+        "payloadBase64"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "recordKey": {
+          "$ref": "#/$defs/RecordKey"
+        },
+        "appendId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "binding": {
+          "$ref": "#/$defs/AuthenticatedBinding"
+        },
+        "type": {
+          "const": "INGRESS"
+        },
+        "topic": {
+          "type": "string",
+          "pattern": "^iot/v1/devices/[0-9a-f-]{36}/(?:hello|heartbeat|telemetry|results|ota/status)(?![\\s\\S])"
+        },
+        "qos": {
+          "type": "integer",
+          "const": 1
+        },
+        "retain": {
+          "const": false
+        },
+        "receivedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "payloadBase64": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![\\s\\S])"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConsumerAck": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "type",
+        "consumerId",
+        "recordKey",
+        "cursor",
+        "decision",
+        "reason"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "type": {
+          "const": "CONSUMER_ACK"
+        },
+        "consumerId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "recordKey": {
+          "$ref": "#/$defs/RecordKey"
+        },
+        "cursor": {
+          "$ref": "#/$defs/Counter"
+        },
+        "decision": {
+          "enum": [
+            "ADMITTED",
+            "REJECTED"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "APPLIED",
+            "DUPLICATE",
+            "ACCEPTED_LIFECYCLE",
+            "STALE_AUTHORITY",
+            "INVALID_PAYLOAD",
+            "INVALID_TOPIC",
+            "INELIGIBLE"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConsumerRevokeReceipt": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "type",
+        "consumerId",
+        "operationId",
+        "workspaceId",
+        "deviceId",
+        "credentialId",
+        "credentialGeneration",
+        "fenceRevision"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "type": {
+          "const": "CONSUMER_REVOKE_RECEIPT"
+        },
+        "consumerId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "credentialId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "credentialGeneration": {
+          "$ref": "#/$defs/Counter"
+        },
+        "fenceRevision": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CurrentAuthority": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "type",
+        "brokerSlot",
+        "term",
+        "incarnation",
+        "workspaceId",
+        "deviceId",
+        "fenceRevision",
+        "leaseUntil",
+        "binding"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "type": {
+          "const": "CURRENT_AUTHORITY"
+        },
+        "brokerSlot": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}(?![\\s\\S])"
+        },
+        "term": {
+          "$ref": "#/$defs/Counter"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "fenceRevision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "leaseUntil": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "binding": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/AuthenticatedBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

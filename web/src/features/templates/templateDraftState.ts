@@ -9,6 +9,7 @@ import {
   getStreamDefaultDescriptor,
   getStreamEnumDescriptors,
   hasLegacyNumericEnum,
+  type DatastreamType,
   type StreamInputDto,
   type TemplateCommandDto,
   type TemplateDto as LiveTemplateDto,
@@ -305,30 +306,77 @@ export function serializeStreamsState(
 }
 
 /**
- * Tuần tự hóa một capability `SET_VALUE` theo chuẩn canonical để so sánh thay đổi từng dòng lệnh.
+ * Tạo khóa danh tính có kiểu dữ liệu cho `safeValueText` dựa trên kiểu của kênh đích
+ * để phân biệt boolean `true` (`b:true`) với chuỗi ENUM `"true"` (`s:true`) và số canonical (`n:...`).
+ * Input
+ * Param: safeValueText — chuỗi `safeValue` đang giữ trên form capability.
+ * Param: targetType — kiểu dữ liệu của kênh đích trong danh sách stream tương ứng.
+ * Output: chuỗi danh tính có tiền tố kiểu (`b:` / `n:` / `s:` / `raw:` / `u:`).
+ */
+function getTypedCommandSafeValueKey(
+  safeValueText: string,
+  targetType: DatastreamType | undefined,
+): string {
+  if (targetType === 'BOOLEAN') {
+    if (safeValueText === 'true') return 'b:true';
+    if (safeValueText === 'false') return 'b:false';
+    return `raw:${safeValueText}`;
+  }
+  if (targetType === 'NUMBER') {
+    const trimmed = safeValueText.trim();
+    if (trimmed !== '') {
+      const parsed = Number(trimmed);
+      const canonical = canonicalDecimalIdentity(trimmed);
+      if (canonical !== null && Number.isFinite(parsed)) {
+        return `n:${canonical}`;
+      }
+    }
+    return `raw:${safeValueText}`;
+  }
+  if (targetType === 'ENUM' || targetType === 'STRING') {
+    return `s:${safeValueText}`;
+  }
+  return `u:${safeValueText}`;
+}
+
+/**
+ * Tuần tự hóa một capability `SET_VALUE` kèm khóa danh tính có kiểu theo schema stream đích.
  * Input
  * Param: cmd — dữ liệu capability `SET_VALUE` trên form.
- * Output: chuỗi chuẩn đại diện một dòng capability.
+ * Param: targetType — kiểu dữ liệu của kênh đích nếu đã biết để phân biệt kiểu `safeValue`.
+ * Output: chuỗi chuẩn đại diện một dòng capability cùng kiểu giá trị an toàn.
  */
-function serializeSingleCommandState(cmd: TemplateCommandDraft): string {
+function serializeSingleCommandState(
+  cmd: TemplateCommandDraft,
+  targetType: DatastreamType | undefined,
+): string {
+  const targetStream = cmd.stream.trim();
   return JSON.stringify({
     type: cmd.type,
-    stream: cmd.stream.trim(),
+    stream: targetStream,
     safeValueText: cmd.safeValueText,
+    safeValueTypedKey: getTypedCommandSafeValueKey(cmd.safeValueText, targetType),
   });
 }
 
 /**
- * Tuần tự hóa danh sách capability `SET_VALUE` để phát hiện thay đổi phần `commands` khi lưu PATCH.
+ * Tuần tự hóa danh sách capability `SET_VALUE` để phát hiện thay đổi phần `commands` (kể cả đổi kiểu `safeValue`) khi lưu PATCH.
  * Input
  * Param: commands — mảng lệnh an toàn trên form.
+ * Param: streams — danh sách stream tương ứng để giải mã kiểu dữ liệu của `safeValue`.
  * Output: chuỗi phản ánh cấu hình `commands[]`.
  */
-export function serializeCommandsState(commands: readonly TemplateCommandDraft[]): string {
+export function serializeCommandsState(
+  commands: readonly TemplateCommandDraft[],
+  streams?: readonly TemplateStreamDraft[],
+): string {
+  const streamTypeByKey = streams
+    ? new Map(streams.map((stream) => [stream.key.trim(), stream.type] as const))
+    : undefined;
   return JSON.stringify(
     commands.map(
-      /** Giữ nguyên khóa kênh đích đã trim và giá trị `safeValueText` để so sánh thay đổi. */
-      (cmd) => serializeSingleCommandState(cmd),
+      /** Giữ nguyên khóa kênh đích đã trim và danh tính có kiểu của `safeValueText` để so sánh thay đổi. */
+      (cmd) => serializeSingleCommandState(cmd, streamTypeByKey?.get(cmd.stream.trim())),
     ),
   );
 }
@@ -368,7 +416,10 @@ export function buildLiveDraftPatchPayload(
   ) {
     patch.streams = full.streams;
   }
-  if (serializeCommandsState(form.commands) !== serializeCommandsState(baselineForm.commands)) {
+  if (
+    serializeCommandsState(form.commands, form.streams)
+    !== serializeCommandsState(baselineForm.commands, baselineForm.streams)
+  ) {
     patch.commands = full.commands;
   }
   if (Object.keys(patch).length === 0) {
@@ -392,7 +443,7 @@ export function serializeDraftStateKey(
     name: form.name.normalize('NFC').trim(),
     model: form.model.trim(),
     streamsKey: serializeStreamsState(form.streams, streamDefaults),
-    commandsKey: serializeCommandsState(form.commands),
+    commandsKey: serializeCommandsState(form.commands, form.streams),
   });
 }
 
@@ -526,13 +577,16 @@ function mergeKeyedDraftRows<T>(
     }
 
     const intentQueue = localIntentByKey.get(serverKey);
-    const conflictingLocalIdx = intentQueue?.find((idx) => !emittedLocal[idx]);
-    if (conflictingLocalIdx !== undefined) {
-      merged.push(localRows[conflictingLocalIdx]);
-      emittedLocal[conflictingLocalIdx] = true;
-    } else {
-      merged.push(serverRow);
+    if (intentQueue !== undefined) {
+      const conflictingLocalIdx = intentQueue.find((idx) => !emittedLocal[idx]);
+      if (conflictingLocalIdx !== undefined) {
+        merged.push(localRows[conflictingLocalIdx]);
+        emittedLocal[conflictingLocalIdx] = true;
+      }
+      // Bất kể thứ tự duyệt `serverRows`, nếu khóa `serverKey` đã có intent cục bộ chiếm chỗ thì không thêm bản sao từ server.
+      continue;
     }
+    merged.push(serverRow);
   }
 
   // Bảo toàn theo thứ tự cục bộ các dòng đã sửa (khi server vừa xóa dòng đó) hoặc dòng mới thêm cục bộ.
@@ -623,29 +677,58 @@ function mergeStreamsForRebase(
 }
 
 /**
- * Hòa giải từng dòng `commands[]` theo khóa kênh đích/ý định ổn định để không mang giá trị `safeValue`
- * cũ của một command không sửa áp sang kiểu stream mới đã thay đổi trên máy chủ.
+ * Hòa giải từng dòng `commands[]` theo khóa kênh đích/ý định ổn định và so sánh `safeValue` có xét kiểu kênh nguồn
+ * (`prevStreams`/`localStreams`/`serverStreams`) để không làm mất thay đổi kiểu giá trị khi giữ cùng text hiển thị.
  * Input
+ * Param: prevStreams — danh sách stream ở revision cơ sở.
+ * Param: serverStreams — danh sách stream ở revision mới nhất trên máy chủ.
+ * Param: localStreams — danh sách stream cục bộ.
  * Param: prevCommands — danh sách capability ở revision cơ sở.
  * Param: serverCommands — danh sách capability ở revision mới nhất trên máy chủ.
  * Param: localCommands — danh sách capability cục bộ.
  * Output: mảng `TemplateCommandDraft[]` đã hòa giải và không trùng `localId`.
  */
 function mergeCommandsForRebase(
+  prevStreams: readonly TemplateStreamDraft[],
+  serverStreams: readonly TemplateStreamDraft[],
+  localStreams: readonly TemplateStreamDraft[],
   prevCommands: readonly TemplateCommandDraft[],
   serverCommands: readonly TemplateCommandDraft[],
   localCommands: readonly TemplateCommandDraft[],
 ): TemplateCommandDraft[] {
-  const merged = mergeKeyedDraftRows(prevCommands, serverCommands, localCommands, {
-    getLocalId: (cmd) => cmd.localId,
-    getKey: (cmd) => cmd.stream.trim(),
-    isEqual: (a, b) => serializeSingleCommandState(a) === serializeSingleCommandState(b),
-  });
+  type TypedCommandRow = {
+    cmd: TemplateCommandDraft;
+    targetType: DatastreamType | undefined;
+  };
+  /** Gắn kiểu dữ liệu kênh đích theo đúng nguồn schema của từng snapshot để so sánh typed `safeValue`. */
+  const toTypedRows = (
+    commands: readonly TemplateCommandDraft[],
+    streams: readonly TemplateStreamDraft[],
+  ): TypedCommandRow[] => {
+    const typeByKey = new Map(streams.map((stream) => [stream.key.trim(), stream.type] as const));
+    return commands.map((cmd) => ({
+      cmd,
+      targetType: typeByKey.get(cmd.stream.trim()),
+    }));
+  };
+
+  const merged = mergeKeyedDraftRows(
+    toTypedRows(prevCommands, prevStreams),
+    toTypedRows(serverCommands, serverStreams),
+    toTypedRows(localCommands, localStreams),
+    {
+      getLocalId: (row) => row.cmd.localId,
+      getKey: (row) => row.cmd.stream.trim(),
+      isEqual: (a, b) =>
+        serializeSingleCommandState(a.cmd, a.targetType)
+        === serializeSingleCommandState(b.cmd, b.targetType),
+    },
+  );
 
   const usedIds = new Set<string>();
   return merged.map(
     /** Bảo đảm `localId` duy nhất cho React key khi gộp dòng giữ lại từ server và dòng cục bộ. */
-    (cmd, idx) => {
+    ({ cmd }, idx) => {
       let localId = cmd.localId;
       if (usedIds.has(localId)) {
         localId = `live-cmd-rebased-${idx}-${cmd.stream.trim() || 'cmd'}`;
@@ -705,6 +788,9 @@ export function rebaseLocalDraftOntoServerRoot(
     localDefaults,
   );
   const mergedCommands = mergeCommandsForRebase(
+    prevForm.streams,
+    serverForm.streams,
+    localForm.streams,
     prevForm.commands,
     serverForm.commands,
     localForm.commands,

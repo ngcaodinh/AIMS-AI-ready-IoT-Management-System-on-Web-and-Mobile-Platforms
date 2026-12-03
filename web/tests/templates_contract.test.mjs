@@ -1446,5 +1446,160 @@ test('PR18-004: rebaseLocalDraftOntoServerRoot merges commands and streams by ro
     assert.equal(mixedPatch.streams?.find((s) => s.key === 'b')?.default, false);
     assert.equal(mixedPatch.streams?.find((s) => s.key === 'c')?.unit, 'C');
     assert.equal(mixedPatch.streams?.find((s) => s.key === 'd')?.default, 10);
+
+    // Chiều ngược lại của PR18-004: base A là BOOLEAN true; local đổi A sang ENUM ['true','false'] giữ safeValue "true" + sửa B; remote đổi boolean safeValue A true -> false.
+    const boolPrevRoot = parseTemplateDto({
+      ...prevRoot,
+      streams: [
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE' },
+        { key: 'b', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE' },
+      ],
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: true },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+    });
+    const localBoolToEnumForm = liveDtoToForm(boolPrevRoot);
+    localBoolToEnumForm.streams = localBoolToEnumForm.streams.map((s) => (
+      s.key === 'a'
+        ? { ...s, type: 'ENUM', enumValues: ['true', 'false'] }
+        : s
+    ));
+    localBoolToEnumForm.commands = localBoolToEnumForm.commands.map((cmd) => (
+      cmd.stream === 'b' ? { ...cmd, safeValueText: 'false' } : cmd
+    ));
+    const remoteBoolChangedR2 = parseTemplateDto({
+      ...boolPrevRoot,
+      revision: 2,
+      updatedAt: '2026-11-27T05:03:00Z',
+      commands: [
+        { type: 'SET_VALUE', stream: 'a', safeValue: false },
+        { type: 'SET_VALUE', stream: 'b', safeValue: true },
+      ],
+    });
+
+    const rebasedReverse = rebaseLocalDraftOntoServerRoot(
+      boolPrevRoot,
+      remoteBoolChangedR2,
+      localBoolToEnumForm,
+      extractStreamDefaults(boolPrevRoot),
+    );
+    assert.equal(rebasedReverse.form.streams[0].type, 'ENUM');
+    assert.deepEqual(rebasedReverse.form.streams[0].enumValues, ['true', 'false']);
+    assert.deepEqual(
+      rebasedReverse.form.commands.map((c) => [c.stream, c.safeValueText]),
+      [['a', 'true'], ['b', 'false']],
+    );
+    const reversePatch = buildLiveDraftPatchPayload(
+      remoteBoolChangedR2,
+      rebasedReverse.form,
+      rebasedReverse.streamDefaults,
+    );
+    assert.equal(reversePatch.streams?.[0].type, 'ENUM');
+    assert.deepEqual(reversePatch.commands, [
+      { type: 'SET_VALUE', stream: 'a', safeValue: 'true' },
+      { type: 'SET_VALUE', stream: 'b', safeValue: false },
+    ]);
+    assert.strictEqual(reversePatch.commands?.[0].safeValue, 'true');
+    assert.strictEqual(reversePatch.commands?.[1].safeValue, false);
+  },
+);
+
+test('PR18-005: rebaseLocalDraftOntoServerRoot deduplicates local rename a->b against concurrent remote add b in both [a,b] and [b,a] orders',
+  /** Hồi quy PR18-005: khi local đổi tên a -> b còn remote giữ a và thêm b, merge giữ đúng một intent b bất kể server trả [a, b] hay [b, a] (cho cả stream lẫn command). */
+  () => {
+    const prevReadOnly = parseTemplateDto({
+      id: TEMPLATE_ID,
+      workspaceId: WORKSPACE_ID,
+      status: 'DRAFT',
+      schemaVersion: 1,
+      revision: 1,
+      latestPublishedVersionId: null,
+      name: 'Rename Collision Draft',
+      model: 'SYNTHETIC-ROOM',
+      streams: [
+        { key: 'a', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: 'C' },
+      ],
+      commands: [],
+      createdAt: '2026-11-27T05:00:00Z',
+      updatedAt: '2026-11-27T05:00:00Z',
+    });
+
+    const localRenamed = liveDtoToForm(prevReadOnly);
+    localRenamed.streams = localRenamed.streams.map((s) => (
+      s.key === 'a' ? { ...s, key: 'b', unit: 'K' } : s
+    ));
+    const localDefaults = extractStreamDefaults(prevReadOnly);
+
+    for (const order of [['a', 'b'], ['b', 'a']]) {
+      const serverStreams = order.map((key) => ({
+        key,
+        type: 'NUMBER',
+        channelKind: 'TELEMETRY',
+        direction: 'READ',
+        unit: 'C',
+      }));
+      const serverR2 = parseTemplateDto({
+        ...prevReadOnly,
+        revision: 2,
+        updatedAt: '2026-11-27T05:01:00Z',
+        streams: serverStreams,
+      });
+
+      const rebased = rebaseLocalDraftOntoServerRoot(prevReadOnly, serverR2, localRenamed, localDefaults);
+      assert.deepEqual(rebased.form.streams.map((s) => s.key), ['b']);
+      assert.equal(rebased.form.streams[0].unit, 'K');
+
+      const patch = buildLiveDraftPatchPayload(serverR2, rebased.form, rebased.streamDefaults);
+      assert.deepEqual(patch.streams?.map((s) => [s.key, s.unit]), [['b', 'K']]);
+    }
+
+    // Kiểm tra tương tự cho stream ghi được + command đổi từ a -> b khi remote giữ a và thêm b ở cả hai thứ tự.
+    const prevWritable = parseTemplateDto({
+      ...prevReadOnly,
+      streams: [
+        { key: 'a', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE' },
+      ],
+      commands: [{ type: 'SET_VALUE', stream: 'a', safeValue: false }],
+    });
+    const localWritableRenamed = liveDtoToForm(prevWritable);
+    localWritableRenamed.streams = localWritableRenamed.streams.map((s) => ({ ...s, key: 'b' }));
+    localWritableRenamed.commands = localWritableRenamed.commands.map((c) => ({
+      ...c,
+      stream: 'b',
+      safeValueText: 'true',
+    }));
+
+    for (const order of [['a', 'b'], ['b', 'a']]) {
+      const serverWritableR2 = parseTemplateDto({
+        ...prevWritable,
+        revision: 2,
+        streams: order.map((key) => ({
+          key,
+          type: 'BOOLEAN',
+          channelKind: 'STATE',
+          direction: 'READ_WRITE',
+        })),
+        commands: order.map((stream) => ({ type: 'SET_VALUE', stream, safeValue: false })),
+      });
+      const rebasedWritable = rebaseLocalDraftOntoServerRoot(
+        prevWritable,
+        serverWritableR2,
+        localWritableRenamed,
+        extractStreamDefaults(prevWritable),
+      );
+      assert.deepEqual(rebasedWritable.form.streams.map((s) => s.key), ['b']);
+      assert.deepEqual(
+        rebasedWritable.form.commands.map((c) => [c.stream, c.safeValueText]),
+        [['b', 'true']],
+      );
+      const writablePatch = buildLiveDraftPatchPayload(
+        serverWritableR2,
+        rebasedWritable.form,
+        rebasedWritable.streamDefaults,
+      );
+      assert.deepEqual(writablePatch.streams?.map((s) => s.key), ['b']);
+      assert.deepEqual(writablePatch.commands, [{ type: 'SET_VALUE', stream: 'b', safeValue: true }]);
+    }
   },
 );

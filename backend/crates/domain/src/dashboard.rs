@@ -1,7 +1,6 @@
 //! FEAT-TN-020-B: tên và metadata dashboard do owner quản lý.
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
@@ -15,37 +14,20 @@ pub struct DashboardDetail {
     pub widgets: Vec<ValueWidget>,
 }
 
-/// Widget VALUE sử dụng cùng codec trên HTTP và cột JSONB.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Cấu hình VALUE sau khi adapter đã xác nhận kiểu và cấu trúc wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValueWidget {
     pub id: String,
-    #[serde(rename = "type")]
-    pub kind: ValueWidgetKind,
     pub binding: ValueBinding,
     pub layout: crate::dashboard_candidate::WidgetLayout,
     pub mobile_order: u32,
-    #[serde(default, skip_serializing)]
-    pub config: EmptyWidgetConfig,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ValueWidgetKind {
-    #[serde(rename = "VALUE")]
-    Value,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValueBinding {
     pub device_id: Uuid,
     pub stream: String,
 }
-
-/// VALUE chấp nhận config vắng hoặc object rỗng; null và thuộc tính lạ bị từ chối.
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EmptyWidgetConfig {}
 
 /// Tên canonical được ghi vào cột title hiện có.
 pub struct DashboardName(String);

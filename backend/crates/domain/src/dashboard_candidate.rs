@@ -1,17 +1,13 @@
 //! Các bất biến ngoài JSON Schema của candidate dashboard v1.
 
 use crate::template::{ChannelKind, StreamDirection, StreamDraft, StreamType, StreamValue};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WidgetLayout {
     pub x: u16,
     pub y: u16,
-    #[serde(rename = "w")]
     pub width: u16,
-    #[serde(rename = "h")]
     pub height: u16,
 }
 

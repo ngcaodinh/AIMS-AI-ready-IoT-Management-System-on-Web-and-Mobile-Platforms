@@ -20,11 +20,11 @@ use iot_application::{
 use iot_domain::{
     dashboard::{
         DashboardDetail, DashboardKey, DashboardName, DashboardSummary, MAX_DASHBOARD_REVISION,
-        ValueWidget,
     },
     identity::SessionProof,
     workspace::WorkspaceAdmission,
 };
+use iot_postgres::DashboardWidgetDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -77,7 +77,7 @@ impl From<DashboardSummary> for Metadata {
 struct Detail {
     #[serde(flatten)]
     metadata: Metadata,
-    widgets: Vec<ValueWidget>,
+    widgets: Vec<DashboardWidgetDocument>,
 }
 
 #[derive(Serialize)]
@@ -223,7 +223,11 @@ fn detail_response(status: StatusCode, dashboard: DashboardDetail) -> Result<Res
         status,
         Detail {
             metadata: dashboard.summary.into(),
-            widgets: dashboard.widgets,
+            widgets: dashboard
+                .widgets
+                .into_iter()
+                .map(DashboardWidgetDocument::from)
+                .collect(),
         },
     );
     if status == StatusCode::OK {
@@ -359,18 +363,9 @@ fn parse_patch(mut fields: Map<String, Value>) -> Result<DashboardMutation, Http
     let widgets = fields
         .remove("widgets")
         .map(|value| {
-            let entries = value
-                .as_array()
-                .ok_or_else(|| HttpError::code(422, "WIDGET_INVALID"))?;
-            for widget in entries {
-                let id = widget
-                    .pointer("/binding/deviceId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| HttpError::code(422, "WIDGET_INVALID"))?;
-                templates::exact_uuid(id, "/widgets/binding/deviceId", 422)
-                    .map_err(|_| HttpError::code(422, "WIDGET_INVALID"))?;
-            }
-            serde_json::from_value(value).map_err(|_| HttpError::code(422, "WIDGET_INVALID"))
+            serde_json::from_value::<Vec<DashboardWidgetDocument>>(value)
+                .map(|widgets| widgets.into_iter().map(Into::into).collect())
+                .map_err(|_| HttpError::code(422, "WIDGET_INVALID"))
         })
         .transpose()?;
     Ok(DashboardMutation::Patch { name, widgets })
@@ -572,4 +567,65 @@ fn dashboard_patch_shape() {
         matches!(parse_patch(Map::from_iter([("widgets".to_owned(), json!([]))])),
             Ok(DashboardMutation::Patch { widgets: Some(widgets), .. }) if widgets.is_empty())
     );
+}
+
+/** Xác minh cùng codec HTTP/JSONB từ chối sai kiểu và trường lạ, rồi xuất VALUE canonical. */
+#[test]
+fn dashboard_widget_document_is_strict_and_canonical() {
+    let canonical = json!({
+        "id":"temperature_main", "type":"VALUE",
+        "binding":{"deviceId":"10000000-0000-4000-8000-000000000001", "stream":"temperature"},
+        "layout":{"x":0,"y":1,"w":4,"h":2}, "mobileOrder":2147483647
+    });
+    let mut with_config = canonical.clone();
+    with_config["config"] = json!({});
+    let parsed = parse_patch(Map::from_iter([(
+        "widgets".to_owned(),
+        json!([with_config]),
+    )]));
+    let Ok(DashboardMutation::Patch {
+        widgets: Some(widgets),
+        ..
+    }) = parsed
+    else {
+        panic!("valid VALUE document rejected");
+    };
+    let document = DashboardWidgetDocument::from(widgets.into_iter().next().unwrap());
+    assert_eq!(serde_json::to_value(document).unwrap(), canonical);
+
+    let mut unknown_widget = canonical.clone();
+    unknown_widget["unknown"] = json!(true);
+    let mut unknown_binding = canonical.clone();
+    unknown_binding["binding"]["unknown"] = json!(true);
+    let mut unknown_layout = canonical.clone();
+    unknown_layout["layout"]["width"] = json!(4);
+    let mut invalid_config = canonical.clone();
+    invalid_config["config"] = json!({"unknown": true});
+    let mut null_config = canonical.clone();
+    null_config["config"] = Value::Null;
+    let mut invalid_kind = canonical.clone();
+    invalid_kind["type"] = json!("GAUGE");
+    let mut invalid_uuid = canonical.clone();
+    invalid_uuid["binding"]["deviceId"] = json!("10000000000040008000000000000001");
+
+    for invalid in [
+        unknown_widget,
+        unknown_binding,
+        unknown_layout,
+        invalid_config,
+        null_config,
+        invalid_kind,
+        invalid_uuid,
+    ] {
+        let invalid_array = json!([invalid]);
+        assert!(
+            serde_json::from_str::<Vec<DashboardWidgetDocument>>(&invalid_array.to_string())
+                .is_err()
+        );
+        let Err(error) = parse_patch(Map::from_iter([("widgets".to_owned(), invalid_array)]))
+        else {
+            panic!("invalid VALUE document accepted");
+        };
+        assert_eq!(error.code, "WIDGET_INVALID");
+    }
 }

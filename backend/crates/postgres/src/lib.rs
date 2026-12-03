@@ -6,6 +6,7 @@ mod audit_write;
 mod auth_read;
 pub mod connection;
 mod dashboard;
+mod dashboard_document;
 mod device;
 mod idempotency;
 mod identity;
@@ -33,6 +34,7 @@ mod template_values;
 mod template_version;
 mod workspace;
 
+pub use dashboard_document::DashboardWidgetDocument;
 use iot_application::{
     auth_diagnostics::{AuthDiagnostics, AuthTimingOutcome, AuthTimingSpan},
     error::ApplicationError,

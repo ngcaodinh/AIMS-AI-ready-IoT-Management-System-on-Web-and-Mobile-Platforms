@@ -1,6 +1,6 @@
 //! FEAT-TN-020-B: dashboard rỗng và owner metadata trên bảng platform hiện có.
 
-use crate::{PgUnitOfWork, storage_error};
+use crate::{DashboardWidgetDocument, PgUnitOfWork, storage_error};
 use chrono::{DateTime, Utc};
 use iot_application::{dashboard::DashboardTransaction, error::ApplicationError};
 use iot_domain::{
@@ -69,11 +69,12 @@ impl DashboardTransaction for PgUnitOfWork {
             .fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
         let Some(row) = row else { return Ok(None) };
         let legacy = row.try_get("has_widgets").map_err(storage_error)?;
-        let Json(widgets) = row.try_get("widget_config").map_err(storage_error)?;
+        let Json(widgets): Json<Vec<DashboardWidgetDocument>> =
+            row.try_get("widget_config").map_err(storage_error)?;
         Ok(Some((
             DashboardDetail {
                 summary: summary(&row)?,
-                widgets,
+                widgets: widgets.into_iter().map(ValueWidget::from).collect(),
             },
             legacy,
         )))
@@ -138,6 +139,12 @@ impl DashboardTransaction for PgUnitOfWork {
         deleted: bool,
     ) -> Result<Option<DashboardSummary>, ApplicationError> {
         let old = &dashboard.summary;
+        let widgets: Vec<_> = dashboard
+            .widgets
+            .iter()
+            .cloned()
+            .map(DashboardWidgetDocument::from)
+            .collect();
         // UPDATE giữ điều kiện owner/scope/revision; tombstone không thay cấu hình widget.
         let row = sqlx::query(
             "UPDATE dashboards SET title=$5, revision=revision+1, updated_at=clock_timestamp(),
@@ -147,7 +154,7 @@ impl DashboardTransaction for PgUnitOfWork {
                AND revision=$4 AND lifecycle_status='ACTIVE'
              RETURNING dashboard_id,workspace_id,owner_user_id,title,schema_version,revision,created_at,updated_at",
         ).bind(old.workspace_id).bind(old.id).bind(old.owner_id).bind(old.revision)
-            .bind(&old.name).bind(Json(&dashboard.widgets)).bind(deleted)
+            .bind(&old.name).bind(Json(widgets)).bind(deleted)
             .fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
         let Some(row) = row else { return Ok(None) };
         let saved = summary(&row)?;

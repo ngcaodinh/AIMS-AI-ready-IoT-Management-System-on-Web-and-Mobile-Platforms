@@ -12,7 +12,7 @@ use crate::{
 use iot_domain::audit_write::AuditDetail;
 use iot_domain::{
     idempotency::{IdempotencyKey, workspace_request_bytes},
-    identity::{AuditRecord, SessionProof},
+    identity::{AccessFailure, AuditRecord, SessionProof},
     workspace::{WorkspaceAdmission, WorkspaceDraft, WorkspaceRole, WorkspaceSummary},
 };
 use uuid::Uuid;
@@ -50,18 +50,23 @@ where
         )
         .await
         .map(|created| created.workspace_id)
+        .map_err(|error| match error {
+            ApplicationError::AuthContextMismatch => ApplicationError::Conflict,
+            other => other,
+        })
     }
 
     /**
      * Tạo aggregate workspace với Admin/grant và audit cùng commit; role không lấy từ request.
      * Input
      * Param: proof — session hiện hành cần resolver và domain policy kiểm lại.
-     * Param: name — tên workspace đã được domain NFC/trim và giới hạn1–100 scalar.
-     * Param: description — mô tả tùy chọn tối đa500 scalar; empty và omitted cùng thành None.
+     * Param: name — tên workspace được chuẩn hóa NFC và trim trước khi kiểm giới hạn 1–100 code point.
+     * Param: description — mô tả tùy chọn tối đa 500 code point; chuỗi rỗng và trường vắng cùng thành None.
      * Param: timezone — tên timezone cần catalog adapter kiểm tồn tại.
      * Param: key — intent key ổn định của client, chỉ digest vào receipt; retry phải dùng lại cùng key/body.
      * Param: `correlation_id` — định danh audit không secret.
-     * Output: ID workspace và snapshot detail nguyên bản sau commit, hoặc lỗi validation/quota/quyền/storage.
+     * Output: ID và snapshot nguyên bản sau commit; receipt cũ chỉ có ID trả snapshot None
+     * để HTTP trả lỗi phục hồi sau khi kiểm quyền đọc hiện tại.
      * # Errors
      * Trả lỗi từ chối hoặc lỗi đã mô tả ở trên; không chứa dữ liệu nhạy cảm.
      */
@@ -81,10 +86,13 @@ where
             .ok_or(ApplicationError::InvalidInput)?;
         let mut transaction = self.store.begin().await?;
         let locked = transaction.lock_session(proof).await?;
-        let principal =
-            locked
-                .session
-                .authorize(&locked.account, proof, locked.observed_at, false)?;
+        let principal = locked
+            .session
+            .authorize(&locked.account, proof, locked.observed_at, false)
+            .map_err(|failure| match failure {
+                AccessFailure::ContextMismatch => ApplicationError::AuthContextMismatch,
+                other => other.into(),
+            })?;
         let key_digest = self.security.token_digest(key.expose());
         let request_digest = self.security.request_digest(&workspace_request_bytes(
             &draft.name,

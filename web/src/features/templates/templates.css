@@ -595,6 +595,18 @@
   font-weight: 600;
 }
 
+.tpl-rebase-conflict-list {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 10px;
+}
+
+.tpl-rebase-conflict-item {
+  display: grid;
+  gap: 8px;
+}
+
 /* Bố cục hai cột trên màn hình rộng (form bên trái, preview schema bên phải) và xếp dọc dưới 1024px. */
 .tpl-editor-grid {
   display: grid;

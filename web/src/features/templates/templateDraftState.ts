@@ -16,6 +16,7 @@ import {
   type TemplatePatchInput,
 } from './templateContract.ts';
 import {
+  type FieldErrorItem,
   type TemplateCommandDraft,
   type TemplateDraftForm,
   type TemplateDto as EditorTemplateDto,
@@ -31,17 +32,42 @@ export interface StreamDefaultInputState {
 }
 
 /**
+ * Phân loại xung đột cấp trường/ngữ nghĩa phát sinh khi hòa giải bản nháp 412 mà không được tự động ép kiểu hoặc giữ lệnh mồ côi.
+ */
+export type DraftRebaseConflictKind =
+  | 'safe_value_type_mismatch'
+  | 'safe_value_domain_mismatch'
+  | 'stream_dropped'
+  | 'stream_not_writable';
+
+/**
+ * Mô tả một xung đột cụ thể sau hòa giải 412 để giao diện hiển thị rõ ràng và chặn gửi PATCH không hợp lệ.
+ */
+export interface DraftRebaseConflict {
+  id: string;
+  kind: DraftRebaseConflictKind;
+  streamKey: string;
+  commandLocalId: string | null;
+  sourceStreamType?: DatastreamType;
+  conflictingSafeValueText?: string;
+  mergedStreamType?: DatastreamType;
+  serverSafeValueText?: string;
+  message: string;
+}
+
+/**
  * Kết quả hòa giải bản nháp cục bộ lên revision mới nhất của máy chủ sau phản hồi 412 VERSION_CONFLICT.
  */
 export interface RebasedDraftState {
   form: TemplateDraftForm;
   streamDefaults: Record<string, StreamDefaultInputState>;
   baselineKey: string;
+  conflicts: DraftRebaseConflict[];
 }
 
 /**
  * Chuyển `TemplateDto` chuẩn G1 sang cấu trúc `EditorTemplateDto` của trình chỉnh sửa WB-03
- * mà giữ nguyên kiểu trường, `channelKind`, `direction`, `safeValue` và revision.
+ * mà giữ nguyên kiểu trường, trạng thái gốc (`DRAFT`/`PUBLISHED`/`ARCHIVED`), `channelKind`, `direction`, `safeValue` và revision.
  * Input
  * Param: dto — template nhận từ API thật theo hợp đồng G1.
  * Output: bản ghi tương thích với form state của `TemplateEditor`.
@@ -52,7 +78,7 @@ export function liveTemplateToEditorDto(dto: LiveTemplateDto): EditorTemplateDto
     workspaceId: dto.workspaceId,
     name: dto.name,
     model: dto.model,
-    status: dto.status === 'ARCHIVED' ? 'PUBLISHED' : dto.status,
+    status: dto.status,
     schemaVersion: 1,
     revision: dto.revision,
     publishedVersion: null,
@@ -197,7 +223,7 @@ export function liveDtoToForm(dto: LiveTemplateDto): TemplateDraftForm {
     id: dto.id,
     name: dto.name,
     model: dto.model,
-    status: dto.status === 'ARCHIVED' ? 'PUBLISHED' : dto.status,
+    status: dto.status,
     schemaVersion: 1,
     revision: dto.revision,
     publishedVersion: null,
@@ -402,6 +428,12 @@ export function buildLiveDraftPatchPayload(
   }
   const baselineForm = liveDtoToForm(currentRoot);
   const baselineDefaults = extractStreamDefaults(currentRoot);
+
+  // Chặn tạo payload PATCH nếu còn command mồ côi, trỏ tới kênh chỉ đọc hoặc safeValue chưa hợp lệ.
+  const draftValidationErrors = validateLiveDraftBeforeSubmit(form);
+  if (draftValidationErrors.length > 0) {
+    throw new WorkspaceApiError('STREAM_INVALID', 422, draftValidationErrors);
+  }
 
   const patch: TemplatePatchInput = {};
   if (full.name !== currentRoot.name.normalize('NFC').trim()) {
@@ -677,45 +709,242 @@ function mergeStreamsForRebase(
 }
 
 /**
- * Hòa giải từng dòng `commands[]` theo khóa kênh đích/ý định ổn định và so sánh `safeValue` có xét kiểu kênh nguồn
- * (`prevStreams`/`localStreams`/`serverStreams`) để không làm mất thay đổi kiểu giá trị khi giữ cùng text hiển thị.
+ * Kiểm tra tính hợp lệ của chuỗi `safeValueText` đối chiếu trực tiếp với schema kênh đích (`type`, `enumValues`, `[min, max]`)
+ * và quyền ghi (`WRITE` / `READ_WRITE`, khác `STRING`).
+ * Input
+ * Param: safeValueText — chuỗi `safeValue` trên form capability.
+ * Param: stream — định nghĩa datastream đích sau hòa giải hoặc trên form hiện hành.
+ * Output: `{ valid: true }` hoặc `{ valid: false, message }` mô tả rõ nguyên nhân từ chối.
+ */
+export function validateSafeValueForStreamDraft(
+  safeValueText: string,
+  stream: TemplateStreamDraft,
+): { valid: true } | { valid: false; message: string } {
+  if (stream.type === 'STRING' || stream.direction === 'READ') {
+    return {
+      valid: false,
+      message: `Kênh "${stream.key.trim()}" ở trạng thái chỉ đọc (${stream.type} · ${stream.direction}), không thể gắn capability SET_VALUE.`,
+    };
+  }
+  if (stream.type === 'BOOLEAN') {
+    if (safeValueText === 'true' || safeValueText === 'false') {
+      return { valid: true };
+    }
+    return {
+      valid: false,
+      message: 'Chọn rõ giá trị boolean true hoặc false cho safeValue.',
+    };
+  }
+  if (stream.type === 'ENUM') {
+    if (safeValueText !== '' && stream.enumValues.includes(safeValueText)) {
+      return { valid: true };
+    }
+    return {
+      valid: false,
+      message: 'safeValue của kênh ENUM phải thuộc tập giá trị enumValues của kênh.',
+    };
+  }
+
+  const trimmed = safeValueText.trim();
+  const parsed = Number(trimmed);
+  if (trimmed === '' || canonicalDecimalIdentity(trimmed) === null || !Number.isFinite(parsed)) {
+    return {
+      valid: false,
+      message: 'safeValue của kênh NUMBER phải là số hữu hạn hợp lệ và không được để trống.',
+    };
+  }
+  const minText = stream.minText.trim();
+  if (minText !== '') {
+    const minVal = Number(minText);
+    if (Number.isFinite(minVal) && parsed < minVal) {
+      return {
+        valid: false,
+        message: `safeValue phải lớn hơn hoặc bằng min (${minText}) của kênh.`,
+      };
+    }
+  }
+  const maxText = stream.maxText.trim();
+  if (maxText !== '') {
+    const maxVal = Number(maxText);
+    if (Number.isFinite(maxVal) && parsed > maxVal) {
+      return {
+        valid: false,
+        message: `safeValue phải nhỏ hơn hoặc bằng max (${maxText}) của kênh.`,
+      };
+    }
+  }
+  return { valid: true };
+}
+
+/**
+ * Kiểm tra liên kết `commands[]` <-> `streams[]`, kiểu dữ liệu `safeValue` và các xung đột hòa giải 412 chưa xử lý
+ * trước khi gửi POST/PATCH lên máy chủ để chặn tuyệt đối mọi payload mồ côi hoặc sai kiểu.
+ * Input
+ * Param: form — trạng thái biểu mẫu đang chuẩn bị lưu.
+ * Param: conflicts — danh sách xung đột hòa giải 412 còn tồn đọng nếu có.
+ * Output: danh sách lỗi `FieldErrorItem[]` (rỗng nếu an toàn để gửi lên API).
+ */
+export function validateLiveDraftBeforeSubmit(
+  form: TemplateDraftForm,
+  conflicts: readonly DraftRebaseConflict[] = [],
+): FieldErrorItem[] {
+  const errors: FieldErrorItem[] = [];
+  const streamByKey = new Map<string, TemplateStreamDraft>();
+  for (const stream of form.streams) {
+    const key = stream.key.trim();
+    if (key && !streamByKey.has(key)) {
+      streamByKey.set(key, stream);
+    }
+  }
+
+  const conflictByCommandId = new Map<string, DraftRebaseConflict>();
+  const globalConflicts: DraftRebaseConflict[] = [];
+  for (const conflict of conflicts) {
+    if (conflict.commandLocalId) {
+      conflictByCommandId.set(conflict.commandLocalId, conflict);
+    } else {
+      globalConflicts.push(conflict);
+    }
+  }
+
+  const seenCommandTargets = new Set<string>();
+  const reportedConflictIds = new Set<string>();
+
+  form.commands.forEach(
+    /** Đối chiếu từng capability `SET_VALUE` với kênh đích và xung đột hòa giải gắn theo `localId`. */
+    (cmd, index) => {
+      const cmdPrefix = `/commands/${index}`;
+      const targetKey = cmd.stream.trim();
+      if (!targetKey) {
+        errors.push({
+          path: `${cmdPrefix}/stream`,
+          code: 'COMMAND_STREAM_REQUIRED',
+          message: 'Chọn datastream đích cho capability SET_VALUE.',
+        });
+        return;
+      }
+
+      const targetStream = streamByKey.get(targetKey);
+      if (!targetStream) {
+        errors.push({
+          path: `${cmdPrefix}/stream`,
+          code: 'COMMAND_DANGLING_STREAM',
+          message: `Kênh "${targetKey}" không tồn tại trong danh sách datastream hiện hành.`,
+        });
+        return;
+      }
+      if (targetStream.type === 'STRING') {
+        errors.push({
+          path: `${cmdPrefix}/stream`,
+          code: 'COMMAND_STRING_FORBIDDEN',
+          message: 'Kênh STRING chỉ hiển thị, không thể gắn capability điều khiển SET_VALUE.',
+        });
+        return;
+      }
+      if (targetStream.direction === 'READ') {
+        errors.push({
+          path: `${cmdPrefix}/stream`,
+          code: 'COMMAND_READ_ONLY_FORBIDDEN',
+          message: 'Kênh hướng READ không được gắn capability SET_VALUE.',
+        });
+        return;
+      }
+      if (seenCommandTargets.has(targetKey)) {
+        errors.push({
+          path: `${cmdPrefix}/stream`,
+          code: 'COMMAND_DUPLICATE_STREAM',
+          message: `Mỗi kênh ghi được chỉ có tối đa một capability SET_VALUE ("${targetKey}").`,
+        });
+        return;
+      }
+      seenCommandTargets.add(targetKey);
+
+      const pendingConflict = conflictByCommandId.get(cmd.localId);
+      if (pendingConflict) {
+        reportedConflictIds.add(pendingConflict.id);
+        errors.push({
+          path: `${cmdPrefix}/safeValue`,
+          code: 'REBASE_CONFLICT_UNRESOLVED',
+          message: pendingConflict.message,
+        });
+        return;
+      }
+
+      const safeCheck = validateSafeValueForStreamDraft(cmd.safeValueText, targetStream);
+      if (!safeCheck.valid) {
+        errors.push({
+          path: `${cmdPrefix}/safeValue`,
+          code: 'SAFE_VALUE_INVALID',
+          message: safeCheck.message,
+        });
+      }
+    },
+  );
+
+  for (const conflict of [...conflictByCommandId.values(), ...globalConflicts]) {
+    if (!reportedConflictIds.has(conflict.id)) {
+      errors.push({
+        path: '/commands',
+        code: 'REBASE_CONFLICT_UNRESOLVED',
+        message: conflict.message,
+      });
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * Hòa giải từng dòng `commands[]` theo khóa kênh đích/ý định ổn định có xét kiểu kênh nguồn
+ * và đối chiếu lại với danh sách `mergedStreams`: loại bỏ mọi lệnh trỏ tới kênh đã bị gỡ hoặc chỉ đọc,
+ * đồng thời đánh dấu xung đột tường minh khi kiểu nguồn hoặc miền giá trị của `safeValue` không khớp kênh sau hòa giải.
  * Input
  * Param: prevStreams — danh sách stream ở revision cơ sở.
  * Param: serverStreams — danh sách stream ở revision mới nhất trên máy chủ.
  * Param: localStreams — danh sách stream cục bộ.
+ * Param: mergedStreams — danh sách stream cuối cùng sau bước hòa giải `streams`.
  * Param: prevCommands — danh sách capability ở revision cơ sở.
  * Param: serverCommands — danh sách capability ở revision mới nhất trên máy chủ.
  * Param: localCommands — danh sách capability cục bộ.
- * Output: mảng `TemplateCommandDraft[]` đã hòa giải và không trùng `localId`.
+ * Output: danh sách `commands` nhất quán với `mergedStreams` cùng mảng `conflicts` cần người dùng xác nhận nếu có.
  */
 function mergeCommandsForRebase(
   prevStreams: readonly TemplateStreamDraft[],
   serverStreams: readonly TemplateStreamDraft[],
   localStreams: readonly TemplateStreamDraft[],
+  mergedStreams: readonly TemplateStreamDraft[],
   prevCommands: readonly TemplateCommandDraft[],
   serverCommands: readonly TemplateCommandDraft[],
   localCommands: readonly TemplateCommandDraft[],
-): TemplateCommandDraft[] {
+): { commands: TemplateCommandDraft[]; conflicts: DraftRebaseConflict[] } {
+  type CommandOrigin = 'prev' | 'server' | 'local';
   type TypedCommandRow = {
     cmd: TemplateCommandDraft;
     targetType: DatastreamType | undefined;
+    origin: CommandOrigin;
   };
-  /** Gắn kiểu dữ liệu kênh đích theo đúng nguồn schema của từng snapshot để so sánh typed `safeValue`. */
+  /** Gắn kiểu dữ liệu kênh đích và nguồn gốc snapshot cho từng dòng capability để kiểm tra tương thích sau merge. */
   const toTypedRows = (
     commands: readonly TemplateCommandDraft[],
     streams: readonly TemplateStreamDraft[],
+    origin: CommandOrigin,
   ): TypedCommandRow[] => {
-    const typeByKey = new Map(streams.map((stream) => [stream.key.trim(), stream.type] as const));
+    const typeByKey = new Map(
+      streams
+        .filter((stream) => stream.key.trim() !== '')
+        .map((stream) => [stream.key.trim(), stream.type] as const),
+    );
     return commands.map((cmd) => ({
       cmd,
       targetType: typeByKey.get(cmd.stream.trim()),
+      origin,
     }));
   };
 
   const merged = mergeKeyedDraftRows(
-    toTypedRows(prevCommands, prevStreams),
-    toTypedRows(serverCommands, serverStreams),
-    toTypedRows(localCommands, localStreams),
+    toTypedRows(prevCommands, prevStreams, 'prev'),
+    toTypedRows(serverCommands, serverStreams, 'server'),
+    toTypedRows(localCommands, localStreams, 'local'),
     {
       getLocalId: (row) => row.cmd.localId,
       getKey: (row) => row.cmd.stream.trim(),
@@ -725,30 +954,151 @@ function mergeCommandsForRebase(
     },
   );
 
+  const mergedStreamByKey = new Map(
+    mergedStreams
+      .filter((stream) => stream.key.trim() !== '')
+      .map((stream) => [stream.key.trim(), stream] as const),
+  );
+  const serverStreamByKey = new Map(
+    serverStreams
+      .filter((stream) => stream.key.trim() !== '')
+      .map((stream) => [stream.key.trim(), stream] as const),
+  );
+  const serverCmdByKey = new Map(
+    serverCommands
+      .filter((cmd) => cmd.stream.trim() !== '')
+      .map((cmd) => [cmd.stream.trim(), cmd] as const),
+  );
+
   const usedIds = new Set<string>();
-  return merged.map(
-    /** Bảo đảm `localId` duy nhất cho React key khi gộp dòng giữ lại từ server và dòng cục bộ. */
-    ({ cmd }, idx) => {
-      let localId = cmd.localId;
+  const seenTargetKeys = new Set<string>();
+  const commands: TemplateCommandDraft[] = [];
+  const conflicts: DraftRebaseConflict[] = [];
+
+  merged.forEach(
+    /** Kiểm chứng liên kết command <-> stream và kiểu/miền `safeValue` trên từng dòng sau merge. */
+    (row, idx) => {
+      const streamKey = row.cmd.stream.trim();
+      const mergedStream = streamKey ? mergedStreamByKey.get(streamKey) : undefined;
+
+      if (streamKey && seenTargetKeys.has(streamKey)) {
+        return;
+      }
+      if (streamKey) {
+        seenTargetKeys.add(streamKey);
+      }
+
+      let localId = row.cmd.localId;
       if (usedIds.has(localId)) {
-        localId = `live-cmd-rebased-${idx}-${cmd.stream.trim() || 'cmd'}`;
+        localId = `live-cmd-rebased-${idx}-${streamKey || 'cmd'}`;
       }
       usedIds.add(localId);
-      return localId === cmd.localId ? cmd : { ...cmd, localId };
+
+      const keptRow = localId === row.cmd.localId ? row.cmd : { ...row.cmd, localId };
+
+      if (!mergedStream) {
+        // Giữ dòng capability trên biểu mẫu như một mục xung đột chờ người dùng chủ động gỡ hoặc trỏ lại sang kênh khác; mọi PATCH đều bị chặn cho tới khi xử lý xong.
+        conflicts.push({
+          id: `cmd-conflict-dropped-${streamKey || localId}`,
+          kind: 'stream_dropped',
+          streamKey,
+          commandLocalId: localId,
+          sourceStreamType: row.targetType,
+          conflictingSafeValueText: row.cmd.safeValueText,
+          message: streamKey
+            ? `Capability SET_VALUE (${row.origin === 'server' ? 'từ máy chủ' : 'cục bộ'}) đang trỏ tới kênh "${streamKey}" (safeValue: ${row.cmd.safeValueText || '(trống)'}), nhưng kênh này không còn trong danh sách datastream sau hòa giải. Hãy xóa capability hoặc chọn lại kênh đích hợp lệ trước khi lưu.`
+            : 'Capability SET_VALUE chưa gắn kênh đích hợp lệ; hãy xóa hoặc chọn lại kênh ghi được trước khi lưu.',
+        });
+        commands.push(keptRow);
+        return;
+      }
+
+      if (mergedStream.direction === 'READ' || mergedStream.type === 'STRING') {
+        // Giữ dòng để người dùng tự gỡ, đổi kênh đích hoặc bật lại quyền ghi thay vì âm thầm xóa ý định chỉnh sửa.
+        conflicts.push({
+          id: `cmd-conflict-readonly-${streamKey}`,
+          kind: 'stream_not_writable',
+          streamKey,
+          commandLocalId: localId,
+          sourceStreamType: row.targetType,
+          conflictingSafeValueText: row.cmd.safeValueText,
+          mergedStreamType: mergedStream.type,
+          message: `Capability SET_VALUE cho kênh "${streamKey}" (safeValue: ${row.cmd.safeValueText || '(trống)'}) xung đột vì kênh đích sau hòa giải ở trạng thái chỉ đọc (${mergedStream.type} · ${mergedStream.direction}). Hãy xóa capability, đổi kênh đích hoặc chuyển kênh sang hướng ghi được trước khi lưu.`,
+        });
+        commands.push(keptRow);
+        return;
+      }
+
+      const serverCmd = serverCmdByKey.get(streamKey);
+      const serverSourceStream = serverStreamByKey.get(streamKey);
+      const validServerSafeValue =
+        serverCmd
+        && serverSourceStream?.type === mergedStream.type
+        && validateSafeValueForStreamDraft(serverCmd.safeValueText, mergedStream).valid
+          ? serverCmd.safeValueText
+          : undefined;
+
+      const sourceTypeMismatch =
+        row.targetType !== undefined && row.targetType !== mergedStream.type;
+      const domainCheck = validateSafeValueForStreamDraft(row.cmd.safeValueText, mergedStream);
+
+      if (sourceTypeMismatch) {
+        // Tuyệt đối không ép kiểu ngầm giá trị cục bộ/máy chủ từ kiểu nguồn cũ (ví dụ ENUM "true" -> BOOLEAN true).
+        conflicts.push({
+          id: `cmd-conflict-type-${streamKey}`,
+          kind: 'safe_value_type_mismatch',
+          streamKey,
+          commandLocalId: localId,
+          sourceStreamType: row.targetType,
+          conflictingSafeValueText: row.cmd.safeValueText,
+          mergedStreamType: mergedStream.type,
+          serverSafeValueText: validServerSafeValue,
+          message:
+            `Kênh "${streamKey}" có xung đột kiểu safeValue sau hòa giải: giá trị ${row.origin === 'server' ? 'máy chủ' : 'cục bộ'} `
+            + `"${row.cmd.safeValueText || '(trống)'}" thuộc kiểu ${row.targetType}, không khớp kiểu mới ${mergedStream.type}`
+            + `${validServerSafeValue !== undefined ? ` (máy chủ đang đặt ${validServerSafeValue})` : ''}. Hãy chọn lại safeValue trước khi lưu.`,
+        });
+        commands.push({ ...row.cmd, localId, safeValueText: '' });
+        return;
+      }
+
+      if (!domainCheck.valid && row.cmd.safeValueText !== '') {
+        // Kiểu dữ liệu trùng nhau nhưng tập ENUM hoặc miền [min, max] đã đổi khiến giá trị hiện giữ không còn hợp lệ.
+        conflicts.push({
+          id: `cmd-conflict-domain-${streamKey}`,
+          kind: 'safe_value_domain_mismatch',
+          streamKey,
+          commandLocalId: localId,
+          sourceStreamType: row.targetType,
+          conflictingSafeValueText: row.cmd.safeValueText,
+          mergedStreamType: mergedStream.type,
+          serverSafeValueText: validServerSafeValue,
+          message:
+            `Giá trị safeValue "${row.cmd.safeValueText}" của kênh "${streamKey}" không còn hợp lệ với schema ${mergedStream.type} sau hòa giải`
+            + `${validServerSafeValue !== undefined ? ` (máy chủ đang đặt ${validServerSafeValue})` : ''}. Hãy chọn lại safeValue trước khi lưu.`,
+        });
+        commands.push({ ...row.cmd, localId, safeValueText: '' });
+        return;
+      }
+
+      commands.push(keptRow);
     },
   );
+
+  return { commands, conflicts };
 }
 
 /**
  * Hòa giải thay đổi cục bộ của người dùng lên bản nháp `conflictRoot` mới nhất sau 412 VERSION_CONFLICT:
  * giữ từng phần (`name`, `model`, và từng dòng trong `streams`/`streamDefaults`, `commands`) thực sự bị người dùng sửa
- * so với `prevRoot` sau chuẩn hóa canonical, và giữ nguyên phần/dòng không sửa từ `conflictRoot` để không ghi đè thay đổi hợp lệ của tab khác.
+ * so với `prevRoot` sau chuẩn hóa canonical, giữ nguyên phần/dòng không sửa từ `conflictRoot`,
+ * và phát hiện xung đột liên kết command/stream hoặc lệch kiểu `safeValue` để chặn lưu mù.
  * Input
  * Param: prevRoot — bản ghi template tại revision cơ sở trước khi nhấn lưu.
  * Param: conflictRoot — bản ghi `DRAFT` mới nhất vừa tải lại từ máy chủ sau lỗi 412.
  * Param: localForm — trạng thái biểu mẫu cục bộ người dùng đang giữ.
  * Param: localDefaults — bảng `{ present, text }` của `default` cục bộ theo `localId`.
- * Output: `RebasedDraftState` với `form`, `streamDefaults` và `baselineKey` đã đồng bộ lên revision mới.
+ * Output: `RebasedDraftState` với `form`, `streamDefaults`, `baselineKey` và danh sách `conflicts` nếu cần xử lý.
  */
 export function rebaseLocalDraftOntoServerRoot(
   prevRoot: LiveTemplateDto | null,
@@ -769,6 +1119,7 @@ export function rebaseLocalDraftOntoServerRoot(
       },
       streamDefaults: { ...localDefaults },
       baselineKey,
+      conflicts: [],
     };
   }
 
@@ -791,6 +1142,7 @@ export function rebaseLocalDraftOntoServerRoot(
     prevForm.streams,
     serverForm.streams,
     localForm.streams,
+    mergedStreams.streams,
     prevForm.commands,
     serverForm.commands,
     localForm.commands,
@@ -802,10 +1154,11 @@ export function rebaseLocalDraftOntoServerRoot(
       name: nameChanged ? localForm.name : serverForm.name,
       model: modelChanged ? localForm.model : serverForm.model,
       streams: mergedStreams.streams,
-      commands: mergedCommands,
+      commands: mergedCommands.commands,
     },
     streamDefaults: mergedStreams.streamDefaults,
     baselineKey,
+    conflicts: mergedCommands.conflicts,
   };
 }
 

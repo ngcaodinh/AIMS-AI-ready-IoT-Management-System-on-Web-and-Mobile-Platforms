@@ -15,7 +15,7 @@ export type PreviewScenario =
 export type DatastreamType = 'NUMBER' | 'BOOLEAN' | 'STRING' | 'ENUM';
 export type ChannelKind = 'TELEMETRY' | 'STATE';
 export type StreamDirection = 'READ' | 'WRITE' | 'READ_WRITE';
-export type TemplateStatus = 'DRAFT' | 'PUBLISHED';
+export type TemplateStatus = 'DRAFT' | 'PUBLISHED' | 'ARCHIVED';
 
 export interface WorkspaceFixture {
   id: string;

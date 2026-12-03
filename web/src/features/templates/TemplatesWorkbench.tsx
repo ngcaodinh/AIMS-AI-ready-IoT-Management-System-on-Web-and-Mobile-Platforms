@@ -33,6 +33,9 @@ import {
   serializeCommandsState,
   serializeDraftStateKey,
   serializeStreamsState,
+  validateLiveDraftBeforeSubmit,
+  validateSafeValueForStreamDraft,
+  type DraftRebaseConflict,
 } from './templateDraftState.ts';
 import {
   createEmptyTemplateForm,
@@ -225,6 +228,7 @@ export function TemplatesWorkbench({
     () => serializeDraftStateKey(createEmptyTemplateForm(), {}),
   );
   const [saveOutcome, setSaveOutcome] = useState<TemplateSaveOutcome | null>(null);
+  const [rebaseConflicts, setRebaseConflicts] = useState<DraftRebaseConflict[]>([]);
   const [createRecovery, setCreateRecovery] = useState<CreateRecoveryState>(EMPTY_CREATE_RECOVERY_STATE);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorFocusNonce, setErrorFocusNonce] = useState<number>(0);
@@ -604,6 +608,7 @@ export function TemplatesWorkbench({
     setEditorForm(empty);
     setStreamDefaults({});
     setBaselineKey(serializeDraftStateKey(empty, {}));
+    setRebaseConflicts([]);
     setSaveOutcome(null);
     setPublishOutcome(null);
 
@@ -821,6 +826,7 @@ export function TemplatesWorkbench({
     setEditorForm(nextForm);
     setStreamDefaults(nextDefaults);
     setBaselineKey(serializeDraftStateKey(nextForm, nextDefaults));
+    setRebaseConflicts([]);
     setSaveOutcome(nextSaveOutcome);
     setView('editor');
     void loadVersionsForTemplate(nextScope, dto.id, dto.latestPublishedVersionId);
@@ -850,6 +856,7 @@ export function TemplatesWorkbench({
     setEditorForm(empty);
     setStreamDefaults({});
     setBaselineKey(serializeDraftStateKey(empty, {}));
+    setRebaseConflicts([]);
     setSaveOutcome(null);
     setPublishOutcome(null);
     setView('editor');
@@ -1217,6 +1224,26 @@ export function TemplatesWorkbench({
           message: 'Bản nháp chứa ENUM số lịch sử chỉ cho phép đổi tên; thay đổi schema/capability bị chặn để tránh mất kiểu dữ liệu.',
           fieldErrors: [],
         });
+        return;
+      }
+    }
+
+    if (!isLegacyNumericEnumDraft || rebaseConflicts.length > 0) {
+      // Chặn mọi thao tác gửi POST/PATCH khi còn xung đột hòa giải 412 hoặc capability trỏ kênh thiếu/lệch kiểu.
+      const integrityErrors = validateLiveDraftBeforeSubmit(editorForm, rebaseConflicts);
+      if (integrityErrors.length > 0) {
+        setSaveOutcome({
+          ok: false,
+          kind: 'validation',
+          status: 422,
+          code: rebaseConflicts.length > 0 ? 'REBASE_CONFLICT_UNRESOLVED' : 'STREAM_INVALID',
+          message:
+            rebaseConflicts.length > 0
+              ? 'Còn xung đột hòa giải 412 chưa xử lý. Hãy giải quyết hoặc gỡ capability xung đột trước khi lưu.'
+              : 'Liên kết capability SET_VALUE hoặc giá trị safeValue chưa hợp lệ. Bản nháp chưa được gửi lên máy chủ.',
+          fieldErrors: integrityErrors,
+        });
+        setErrorFocusNonce((prev) => prev + 1);
         return;
       }
     }
@@ -1728,6 +1755,7 @@ export function TemplatesWorkbench({
       setBaselineKey(rebased.baselineKey);
       setEditorForm(rebased.form);
       setStreamDefaults(rebased.streamDefaults);
+      setRebaseConflicts(rebased.conflicts);
       setSaveOutcome(null);
       return;
     }
@@ -1738,7 +1766,109 @@ export function TemplatesWorkbench({
       revision: serverTemplate.revision,
       updatedAt: serverTemplate.updatedAt,
     });
+    setRebaseConflicts([]);
     setSaveOutcome(null);
+  }
+
+  /**
+   * Đối chiếu lại danh sách xung đột hòa giải 412 sau khi người dùng sửa/gỡ/rebind stream hoặc command trên biểu mẫu,
+   * tự động xóa các xung đột đã có lựa chọn đích ghi được và `safeValue` hợp lệ.
+   * Input
+   * Param: conflicts — danh sách xung đột hiện tại.
+   * Param: nextForm — dữ liệu biểu mẫu sau thay đổi của người dùng.
+   * Output: các xung đột còn chưa được giải quyết.
+   */
+  function reconcilePendingRebaseConflicts(
+    conflicts: readonly DraftRebaseConflict[],
+    nextForm: TemplateDraftForm,
+  ): DraftRebaseConflict[] {
+    if (conflicts.length === 0) return [];
+    const streamByKey = new Map(
+      nextForm.streams
+        .filter((stream) => stream.key.trim() !== '')
+        .map((stream) => [stream.key.trim(), stream] as const),
+    );
+    const commandById = new Map(
+      nextForm.commands.map((cmd) => [cmd.localId, cmd] as const),
+    );
+    return conflicts.filter(
+      /** Giữ lại xung đột nếu dòng command gắn kèm vẫn chưa trỏ tới kênh ghi được hoặc `safeValue` chưa hợp lệ. */
+      (conflict) => {
+        if (!conflict.commandLocalId) return true;
+        const cmd = commandById.get(conflict.commandLocalId);
+        if (!cmd) return false;
+        const nextStreamKey = cmd.stream.trim();
+        const targetStream = nextStreamKey ? streamByKey.get(nextStreamKey) : undefined;
+        if (!targetStream) return true;
+        if (
+          (conflict.kind === 'stream_dropped' || conflict.kind === 'stream_not_writable')
+          && nextStreamKey !== conflict.streamKey
+          && targetStream.type !== 'STRING'
+          && targetStream.direction !== 'READ'
+        ) {
+          // Người dùng đã chủ động trỏ sang kênh đích mới hợp lệ; phần kiểm tra `safeValue` tiếp theo vẫn do form/validation đảm nhiệm.
+          return false;
+        }
+        return !validateSafeValueForStreamDraft(cmd.safeValueText, targetStream).valid;
+      },
+    );
+  }
+
+  /**
+   * Xử lý hành động giải quyết xung đột hòa giải 412 từ banner (`use_server`, `remove_command` hoặc `acknowledge`).
+   * Input
+   * Param: conflictId — mã xung đột cần xử lý.
+   * Param: action — lựa chọn xử lý tường minh của người dùng.
+   */
+  function handleResolveRebaseConflict(
+    conflictId: string,
+    action: 'use_server' | 'remove_command' | 'acknowledge',
+  ): void {
+    if (saveOwnerRef.current !== null || isSubmitting) return;
+    const targetConflict = rebaseConflicts.find((item) => item.id === conflictId);
+    if (!targetConflict) return;
+
+    let nextForm = editorForm;
+    if (
+      action === 'use_server'
+      && targetConflict.commandLocalId
+      && targetConflict.serverSafeValueText !== undefined
+    ) {
+      const serverSafeText = targetConflict.serverSafeValueText;
+      nextForm = {
+        ...editorForm,
+        commands: editorForm.commands.map(
+          /** Áp dụng đúng giá trị `safeValue` đã xác nhận từ máy chủ cho dòng đang xung đột. */
+          (cmd) => (cmd.localId === targetConflict.commandLocalId ? { ...cmd, safeValueText: serverSafeText } : cmd),
+        ),
+      };
+      setEditorForm(nextForm);
+    } else if (action === 'remove_command' && targetConflict.commandLocalId) {
+      nextForm = {
+        ...editorForm,
+        commands: editorForm.commands.filter(
+          /** Gỡ dòng capability bị mất kênh đích hoặc không thể ghi theo yêu cầu người dùng. */
+          (cmd) => cmd.localId !== targetConflict.commandLocalId,
+        ),
+      };
+      setEditorForm(nextForm);
+    }
+
+    const remainingConflicts = action === 'acknowledge'
+      ? rebaseConflicts.filter((item) => item.id !== conflictId)
+      : reconcilePendingRebaseConflicts(
+        rebaseConflicts.filter((item) => item.id !== conflictId),
+        nextForm,
+      );
+    setRebaseConflicts(remainingConflicts);
+    if (
+      remainingConflicts.length === 0
+      && saveOutcome
+      && !saveOutcome.ok
+      && saveOutcome.code === 'REBASE_CONFLICT_UNRESOLVED'
+    ) {
+      setSaveOutcome(null);
+    }
   }
 
   /**
@@ -1773,6 +1903,18 @@ export function TemplatesWorkbench({
       return;
     }
     setEditorForm(nextForm);
+    if (rebaseConflicts.length > 0) {
+      const nextConflicts = reconcilePendingRebaseConflicts(rebaseConflicts, nextForm);
+      setRebaseConflicts(nextConflicts);
+      if (
+        nextConflicts.length === 0
+        && saveOutcome
+        && !saveOutcome.ok
+        && saveOutcome.code === 'REBASE_CONFLICT_UNRESOLVED'
+      ) {
+        setSaveOutcome(null);
+      }
+    }
     const activeIds = new Set(nextForm.streams.map(
       /** Thu thập `localId` còn tồn tại trên form. */
       (item) => item.localId,
@@ -1898,7 +2040,7 @@ export function TemplatesWorkbench({
                     <div className="tpl-list-item-main">
                       <div className="tpl-list-item-title">
                         <h3>{item.name}</h3>
-                        <span className={`tpl-badge ${item.status === 'PUBLISHED' ? 'tpl-badge-published' : 'tpl-badge-draft'}`}>
+                        <span className={`tpl-badge ${item.status !== 'DRAFT' ? 'tpl-badge-published' : 'tpl-badge-draft'}`}>
                           {item.status}
                         </span>
                       </div>
@@ -1918,7 +2060,11 @@ export function TemplatesWorkbench({
                       disabled={visibleIsOpeningTemplate}
                       onClick={handleOpenTemplate}
                     >
-                      {item.status === 'PUBLISHED' ? 'Xem & Công bố / Tạo draft' : 'Mở bản nháp'}
+                      {item.status === 'PUBLISHED'
+                        ? 'Xem & Công bố / Tạo draft'
+                        : item.status === 'ARCHIVED'
+                          ? 'Xem chỉ đọc'
+                          : 'Mở bản nháp'}
                     </button>
                   </li>
                 ),
@@ -1981,6 +2127,7 @@ export function TemplatesWorkbench({
               isReplacingListRef.current = true;
               resetMainListDataset(true);
               setCurrentRoot(null);
+              setRebaseConflicts([]);
               setPublishOutcome(null);
               setView('list');
               setReloadNonce((n) => n + 1);
@@ -1991,6 +2138,8 @@ export function TemplatesWorkbench({
           onCreateNewAfterUnknown={handleCreateNewAfterUnknown}
           onReloadFromServer={handleReloadRoot}
           candidatePagination={candidatePagination}
+          rebaseConflicts={rebaseConflicts}
+          onResolveRebaseConflict={handleResolveRebaseConflict}
           publishPanel={currentRoot ? (
             <TemplatePublishPanel
               template={currentRoot}

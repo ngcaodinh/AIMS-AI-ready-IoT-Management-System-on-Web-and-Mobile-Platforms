@@ -1,0 +1,35 @@
+# Batch 3 provider fixture
+
+Run from a feature worktree on the Windows GNU host. The fixture owns a labeled PostgreSQL container, a loopback database relay, and an optional Rust HTTP process. It uses synthetic accounts and rows in that database. Migrations 0041–0043 are candidate migrations tested against the current branch, with catalog registration pending the integrated predecessor.
+
+```powershell
+python ops/database/run_batch3_provider_fixture.py --disposable
+python ops/database/run_batch3_provider_fixture.py --disposable --http-smoke
+python ops/database/run_batch3_provider_fixture.py --disposable --serve
+```
+
+The first command runs the focused HTTP router assertions. The second uses an OS-assigned HTTP port, logs in over real HTTP, checks the provider routes and closes the port. The third starts a fixture you can use for client QA. It requires an interactive terminal. Enter a new disposable password at the hidden prompt. All three synthetic accounts use that password for this run only.
+
+| Persona | Email | Scope |
+| --- | --- | --- |
+| Member | `batch3-member@example.invalid` | Workspace A USER, owns Inbox and rule Events. Workspace B ADMIN. |
+| Admin | `batch3-admin@example.invalid` | Workspace A ADMIN, can access redacted delivery and verified audit projections. |
+| Foreign | `batch3-foreign@example.invalid` | ADMIN of a different workspace and outside A and B. |
+
+Wait for the `BATCH3_HTTP_READY` marker with the URL, Web origin, and workspace IDs. The default serve URL is `http://127.0.0.1:3000`. To use the exact integrated Web tree, run `npm --prefix web run dev` and open `http://localhost:5173`. The checked-in Vite proxy forwards `/api/v1` to port 3000. Stop the fixture with Ctrl+C or let it expire after 45 minutes. If port 3000 is occupied, leave its owner running and use `--port 0` for API-only checks.
+
+For an authorized Android debug emulator, use the existing TLS bridge on a separate interactive terminal. It targets port 3000 and prints the public certificate as `AUTH_LAB_CA_CERT`. Keep normal TLS hostname and certificate checks enabled. Use the member persona for Inbox and Events and the admin persona for delivery diagnostics.
+
+```powershell
+node ops/auth/local_https_proxy.mjs
+```
+
+With that terminal still running, launch from `mobile/` and use the public certificate from its ready output.
+
+```powershell
+flutter run --no-pub -d SERIAL --dart-define=AUTH_API_BASE_URL=https://10.0.2.2:8443 --dart-define=AUTH_LAB_CA_CERT=PUBLIC_DER_FROM_PROXY
+```
+
+Use the normal login screen. Web requires its exact configured Origin, session context, and CSRF. Android uses the returned bearer. Clients select workspaces by ID and send `X-Workspace-Id` on workspace routes. Profile PATCH uses the global context and both preference mutations use quoted `If-Match` revisions. To generate a visible audit entry, change a workspace push preference through the authenticated API in A and read the audit page as its Admin.
+
+The fixture serves existing synthetic Event, Inbox, and delivery records. Audit coverage is identified by `X-Audit-Coverage: verified-batch3-http-v1` and contains only committed records from the supported typed writers. Production Event generation (037), the legacy Audit policy (040), official FCM dispatch and encrypted token custody are external gates. The fixture's ephemeral vault can register synthetic Android installations without sending to FCM.

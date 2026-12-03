@@ -34,6 +34,15 @@ struct TestConfig {
     custodian_password: String,
     observer_username: String,
     observer_password: String,
+    serve: Option<ServeConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServeConfig {
+    port: u16,
+    web_origin: String,
+    password: String,
 }
 
 struct Actor {
@@ -1275,7 +1284,9 @@ async fn provider_batch3_preferences_compare_and_swap() {
     .await;
     assert_pool_identity(&runtime, "iot_repository_probe").await;
     assert_pool_identity(&custodian, &config.custodian_username).await;
-    let key = [41; 32];
+    use rand::{RngCore, rngs::OsRng};
+    let mut key = [0; 32];
+    OsRng.fill_bytes(&mut key);
     let identity = IdentityService::new(
         PgIdentityStore::new(runtime.clone()),
         CryptoService::new(PasswordService::default(), key)
@@ -1287,7 +1298,6 @@ async fn provider_batch3_preferences_compare_and_swap() {
     let workspace_b = sqlx::query_scalar("SELECT workspace_id FROM workspaces WHERE created_by_user_id=$1 AND status='ACTIVE' LIMIT 1")
         .bind(fixtures.actor_a.user_id).fetch_one(&custodian).await.unwrap();
     // Khóa test chỉ sinh trong RAM. Không cấu hình HTTP sender hoặc provider thật.
-    use rand::{RngCore, rngs::OsRng};
     let mut keys = [[0; 32]; 3];
     for key in &mut keys {
         OsRng.fill_bytes(key);
@@ -1300,16 +1310,113 @@ async fn provider_batch3_preferences_compare_and_swap() {
         "owned-pg-fixture".into(),
     )
     .unwrap();
-    let state = HttpState::new(runtime, key, "https://workspace.example.invalid")
+    let origin = config
+        .serve
+        .as_ref()
+        .map_or("https://workspace.example.invalid", |serve| {
+            serve.web_origin.as_str()
+        });
+    let state = HttpState::new(runtime, key, origin)
         .await
         .unwrap()
         .with_push_vault(vault)
         .with_verified_audit_projection();
     let router = auth_router(state);
+    if let Some(serve) = config.serve {
+        serve_batch3(router, &custodian, &fixtures, workspace_b, serve).await;
+        return;
+    }
     let csrf = csrf_token(&router, &fixtures.actor_a).await;
     verify_preferences(&router, &custodian, &fixtures, workspace_b, &csrf).await;
     verify_batch3_reads(&router, &custodian, &fixtures, workspace_b).await;
     verify_installation(&router, &custodian, &fixtures.actor_b).await;
+}
+
+/// Publica somente loopback com login real e credencial sintética recebida por stdin privado.
+async fn serve_batch3(
+    router: Router,
+    owner: &PgPool,
+    fixtures: &Fixtures,
+    workspace_b: Uuid,
+    config: ServeConfig,
+) {
+    use std::io::Write;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let verifier = PasswordService::default()
+        .hash(config.password)
+        .await
+        .unwrap();
+    let workspace = fixtures.user_workspace_id;
+    let personas = [
+        (&fixtures.actor_a, "batch3-member@example.invalid"),
+        (&fixtures.actor_c, "batch3-admin@example.invalid"),
+        (&fixtures.actor_b, "batch3-foreign@example.invalid"),
+    ];
+    // Chỉ đổi tài khoản của fixture dùng chung User, session và policy login thật.
+    for (actor, email) in personas {
+        sqlx::query("UPDATE users SET email_normalized=$2,password_hash=$3 WHERE user_id=$1")
+            .bind(actor.user_id)
+            .bind(email)
+            .bind(&verifier)
+            .execute(owner)
+            .await
+            .unwrap();
+    }
+    seed_batch3_reads(owner, fixtures).await;
+    // Audit lấy provenance từ writer thật, không dựng row audit từ fixture.
+    let mut transaction = owner.begin().await.unwrap();
+    let marker = Uuid::new_v4();
+    sqlx::query("INSERT INTO workspaces(workspace_id,name,created_by_user_id) VALUES($1,'Batch 3 foreign workspace',$2)")
+        .bind(marker).bind(fixtures.actor_b.user_id).execute(&mut *transaction).await.unwrap();
+    sqlx::query("INSERT INTO memberships(workspace_id,user_id,role,current_grant_generation) VALUES($1,$2,'ADMIN',1)")
+        .bind(marker).bind(fixtures.actor_b.user_id).execute(&mut *transaction).await.unwrap();
+    sqlx::query(
+        "INSERT INTO membership_grants(workspace_id,user_id,grant_generation) VALUES($1,$2,1)",
+    )
+    .bind(marker)
+    .bind(fixtures.actor_b.user_id)
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+
+    let scoped = format!("http://127.0.0.1:{port}");
+    println!(
+        "BATCH3_HTTP_READY {}",
+        json!({
+            "url":scoped,"webOrigin":config.web_origin,"workspaceA":workspace,"workspaceB":workspace_b,
+            "personas":{"member":"batch3-member@example.invalid","admin":"batch3-admin@example.invalid","foreign":"batch3-foreign@example.invalid"},
+        })
+    );
+    std::io::stdout().flush().unwrap();
+    axum::serve(
+        listener,
+        router.layer(axum::middleware::from_fn(restrict_fixture_host)),
+    )
+    .await
+    .unwrap();
+}
+
+/// Từ chối Host ngoài loopback để DNS rebinding không biến fixture thành HTTP công khai.
+async fn restrict_fixture_host(
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let host = request
+        .headers()
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<axum::http::uri::Authority>().ok());
+    if !host.is_some_and(|value| {
+        matches!(value.host(), "localhost" | "127.0.0.1") || value.as_str() == "10.0.2.2:8443"
+    }) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    next.run(request).await
 }
 
 /// Kiểm registration first-create, replay, generation guard và DELETE với Android bearer thật của fixture.
@@ -1472,6 +1579,24 @@ async fn verify_batch3_reads(
     let workspace = fixtures.user_workspace_id;
     let user = &fixtures.actor_a;
     let admin = &fixtures.actor_c;
+    let (event_id, notification_id, delivery_id) = seed_batch3_reads(owner, fixtures).await;
+    verify_batch3_read_projections(
+        router,
+        workspace,
+        other_workspace,
+        user,
+        admin,
+        event_id,
+        notification_id,
+        delivery_id,
+    )
+    .await;
+}
+
+/// Seed bản ghi synthetic có nguồn/quyền rõ ràng, dùng chung cho provider kiểm thử và server loopback.
+async fn seed_batch3_reads(owner: &PgPool, fixtures: &Fixtures) -> (Uuid, Uuid, Uuid) {
+    let workspace = fixtures.user_workspace_id;
+    let user = &fixtures.actor_a;
     let rule_id = Uuid::new_v4();
     let event_id = Uuid::new_v4();
     let notification_id = Uuid::new_v4();
@@ -1502,7 +1627,20 @@ async fn verify_batch3_reads(
           SELECT workspace_id,$3,notification_id,$4,recipient_user_id,1,created_at,created_at+interval '1 hour',1,created_at
           FROM notifications WHERE workspace_id=$1 AND notification_id=$2")
         .bind(workspace).bind(notification_id).bind(delivery_id).bind(installation_id).execute(owner).await.unwrap();
+    (event_id, notification_id, delivery_id)
+}
 
+/// Kiểm quyền, cursor và wire từ cùng các bản ghi fixture đã commit.
+async fn verify_batch3_read_projections(
+    router: &Router,
+    workspace: Uuid,
+    other_workspace: Uuid,
+    user: &Actor,
+    admin: &Actor,
+    event_id: Uuid,
+    notification_id: Uuid,
+    delivery_id: Uuid,
+) {
     let inbox = scoped_get(router, user, workspace, "/api/v1/notifications?limit=1").await;
     assert_eq!(inbox.0, StatusCode::OK);
     let cursor = inbox.2["nextCursor"].as_str().unwrap();

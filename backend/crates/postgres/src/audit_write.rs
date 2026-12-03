@@ -43,6 +43,23 @@ fn status_value(status: MembershipStatus) -> &'static str {
  */
 pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String {
     let fields = match detail {
+        AuditDetail::DashboardChanged {
+            revision,
+            deleted,
+            name_changed,
+            widgets_changed,
+            ..
+        } => {
+            let changed_fields = match (*deleted, *name_changed, *widgets_changed) {
+                (true, _, _) => r#"["lifecycleStatus"]"#,
+                (false, true, true) => r#"["name","widgets"]"#,
+                (false, true, false) => r#"["name"]"#,
+                (false, false, true) => r#"["widgets"]"#,
+                (false, false, false) => "[]",
+            };
+            let no_op = !deleted && !name_changed && !widgets_changed;
+            format!(r#", "revision":{revision},"noOp":{no_op},"changedFields":{changed_fields}"#)
+        }
         AuditDetail::TelemetryExportPrepared(export) => {
             let resolution = match export.resolution {
                 Resolution::Raw => "RAW",

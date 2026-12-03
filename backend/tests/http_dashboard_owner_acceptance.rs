@@ -40,6 +40,8 @@ struct TestInput {
     owner: ActorInput,
     same_workspace_admin: ActorInput,
     cross_workspace_admin: ActorInput,
+    cas_device_id: Option<Uuid>,
+    cas_foreign_device_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +157,19 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> Response {
+    call_with_revision(router, actor, workspace_id, method, path, body, None).await
+}
+
+/** Thêm precondition tùy chọn để quan sát retry cùng revision qua router thật. */
+async fn call_with_revision(
+    router: &Router,
+    actor: &ActorInput,
+    workspace_id: Uuid,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    revision: Option<&str>,
+) -> Response {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
@@ -163,6 +178,9 @@ async fn call(
             format!("Bearer {}", actor.bearer_token),
         )
         .header("x-workspace-id", workspace_id.to_string());
+    if let Some(revision) = revision {
+        request = request.header(header::IF_MATCH, revision);
+    }
     let body = if let Some(value) = body {
         request = request.header(header::CONTENT_TYPE, "application/json");
         Body::from(value.to_string())
@@ -233,6 +251,170 @@ fn assert_metadata(item: &Value, detail: &Value) {
     let mut expected = detail.clone();
     expected.as_object_mut().unwrap().remove("widgets");
     assert_eq!(*item, expected);
+}
+
+/** Kiểm race và đối soát sau mất response, cùng rollback khi một binding không hợp lệ. */
+async fn verify_dashboard_cas(router: &Router, input: &TestInput, path: &str, device_id: Uuid) {
+    let owner = &input.owner;
+    let workspace = input.workspace_id;
+    let widget = json!({"id":"temperature_main","type":"VALUE","binding":{"deviceId":device_id,"stream":"temperature"},
+        "layout":{"x":0,"y":0,"w":4,"h":2},"mobileOrder":2147483647});
+    let patch = |body, revision| {
+        call_with_revision(
+            router,
+            owner,
+            workspace,
+            Method::PATCH,
+            path,
+            Some(body),
+            revision,
+        )
+    };
+    for (revision, status, code) in [
+        (
+            None,
+            StatusCode::PRECONDITION_REQUIRED,
+            "PRECONDITION_REQUIRED",
+        ),
+        (Some("W/\"1\""), StatusCode::BAD_REQUEST, "INVALID_IF_MATCH"),
+    ] {
+        let (_, error) = expect_json(
+            patch(json!({"widgets":[widget]}), revision).await,
+            status,
+            "no-store",
+        )
+        .await;
+        assert_eq!(error["error"]["code"], code);
+    }
+    let denied = call_with_revision(
+        router,
+        &input.same_workspace_admin,
+        workspace,
+        Method::PATCH,
+        path,
+        Some(json!({"name":"Hidden"})),
+        None,
+    )
+    .await;
+    let (_, denied) = expect_json(denied, StatusCode::NOT_FOUND, "no-store").await;
+    assert_eq!(denied["error"]["code"], "DASHBOARD_NOT_FOUND");
+    let (first, second) = tokio::join!(
+        patch(
+            json!({"name":"First writer","widgets":[widget]}),
+            Some("\"1\"")
+        ),
+        patch(
+            json!({"name":"Second writer","widgets":[widget]}),
+            Some("\"1\"")
+        ),
+    );
+    let (winner, loser) = if first.status() == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let (headers, winner) = expect_json(winner, StatusCode::OK, "private, no-store").await;
+    assert_eq!(headers[header::ETAG], "\"2\"");
+    assert_eq!(winner["widgets"], json!([widget]));
+    let (_, loser) = expect_json(loser, StatusCode::PRECONDITION_FAILED, "no-store").await;
+    assert_eq!(loser["error"]["code"], "VERSION_CONFLICT");
+    assert_eq!(loser["error"]["details"], json!({"currentRevision":2}));
+
+    let mut invalid = widget.clone();
+    invalid["id"] = json!("unavailable");
+    invalid["mobileOrder"] = json!(5);
+    invalid["layout"]["x"] = json!(4);
+    invalid["binding"]["deviceId"] = json!(input.cas_foreign_device_id.unwrap_or_else(Uuid::nil));
+    let (_, invalid) = expect_json(
+        patch(
+            json!({"name":"Must roll back","widgets":[widget,invalid]}),
+            Some("\"2\""),
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "no-store",
+    )
+    .await;
+    assert_eq!(invalid["error"]["code"], "WIDGET_INVALID");
+    assert_eq!(
+        invalid["error"]["details"]["fieldErrors"][0],
+        json!({"path":"/widgets/1/binding","code":"BINDING_UNAVAILABLE"})
+    );
+    let (_, reload) = expect_json(
+        call(router, owner, workspace, Method::GET, path, None).await,
+        StatusCode::OK,
+        "private, no-store",
+    )
+    .await;
+    assert_eq!(reload, winner);
+
+    // Fixture PostgreSQL làm lỗi INSERT outbox sau UPDATE, buộc toàn giao dịch rollback.
+    let forced = patch(json!({"name":"CAS forced outbox rollback"}), Some("\"2\"")).await;
+    assert_eq!(forced.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let (_, reload) = expect_json(
+        call(router, owner, workspace, Method::GET, path, None).await,
+        StatusCode::OK,
+        "private, no-store",
+    )
+    .await;
+    assert_eq!(reload, winner);
+
+    // Mất ACK của một no-op vẫn tiêu thụ revision; retry cùng base phải 412.
+    let noop = json!({"name":winner["name"]});
+    let response = patch(noop.clone(), Some("\"2\"")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    let (_, retry) = expect_json(
+        patch(noop, Some("\"2\"")).await,
+        StatusCode::PRECONDITION_FAILED,
+        "no-store",
+    )
+    .await;
+    assert_eq!(retry["error"]["details"], json!({"currentRevision":3}));
+    let (headers, reload) = expect_json(
+        call(router, owner, workspace, Method::GET, path, None).await,
+        StatusCode::OK,
+        "private, no-store",
+    )
+    .await;
+    assert_eq!(headers[header::ETAG], "\"3\"");
+    assert_eq!(reload["widgets"], winner["widgets"]);
+
+    // Fixture chuyển Device sang ARCHIVED sau no-op; PATCH toàn candidate vẫn phải kiểm binding.
+    let (_, unavailable) = expect_json(
+        patch(json!({"name":"Still carries old binding"}), Some("\"3\"")).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "no-store",
+    )
+    .await;
+    assert_eq!(unavailable["error"]["code"], "WIDGET_INVALID");
+
+    let delete = || {
+        call_with_revision(
+            router,
+            owner,
+            workspace,
+            Method::DELETE,
+            path,
+            None,
+            Some("\"3\""),
+        )
+    };
+    let response = delete().await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(to_bytes(response.into_body(), 1).await.unwrap().is_empty());
+    assert_eq!(delete().await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        patch(json!({"widgets":[]}), Some("\"3\"")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(router, owner, workspace, Method::GET, path, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    println!("DASHBOARD_022_STAGE_CAS_RELOAD_AND_TOMBSTONE");
 }
 
 /** Chạy nghiệm thu owner create/list/detail trên PostgreSQL disposable; runner sở hữu cleanup bên ngoài test. */
@@ -389,6 +571,10 @@ async fn dashboard_owner_create_read_and_lost_response_recovery() {
     );
     assert_metadata(recovered, &detail);
     println!("DASHBOARD_020B_STAGE_LOST_POST_RECOVERED");
+
+    if let Some(device_id) = input.cas_device_id {
+        verify_dashboard_cas(&router, &input, &path, device_id).await;
+    }
 
     drop(router);
     pool.close().await;

@@ -13,13 +13,20 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
-use iot_application::{dashboard::DashboardPageError, error::ApplicationError};
+use iot_application::{
+    dashboard::{DashboardMutation, DashboardMutationError, DashboardPageError},
+    error::ApplicationError,
+};
 use iot_domain::{
-    dashboard::{DashboardKey, DashboardName, DashboardSummary},
+    dashboard::{
+        DashboardDetail, DashboardKey, DashboardName, DashboardSummary, MAX_DASHBOARD_REVISION,
+        ValueWidget,
+    },
     identity::SessionProof,
     workspace::WorkspaceAdmission,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 /// Hạn cursor theo FEAT-TN-067 §8.4, tính bằng giây từ DB clock sau khóa.
@@ -27,11 +34,14 @@ const CURSOR_TTL_SECONDS: i64 = 600;
 const CURSOR_PURPOSE: &[u8] = b"dashboard-owner-list-v1:";
 const CURSOR_SORT: &str = "createdAt:desc,id:desc";
 
-/** Routes chỉ dành cho B: create/list/detail; không mount PATCH hoặc DELETE. */
+/** Gắn PATCH/DELETE CAS trên cùng resource owner-scoped đã dùng cho GET. */
 pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/dashboards", get(list).post(create))
-        .route("/api/v1/dashboards/{id}", get(detail))
+        .route(
+            "/api/v1/dashboards/{id}",
+            get(detail).patch(patch).delete(delete),
+        )
 }
 
 #[derive(Serialize)]
@@ -67,7 +77,7 @@ impl From<DashboardSummary> for Metadata {
 struct Detail {
     #[serde(flatten)]
     metadata: Metadata,
-    widgets: [(); 0],
+    widgets: Vec<ValueWidget>,
 }
 
 #[derive(Serialize)]
@@ -206,14 +216,14 @@ fn response<T: Serialize>(status: StatusCode, body: T) -> Response {
     response
 }
 
-/** Trả detail canonical của B; ETag chỉ phát từ revision do DB trả. */
-fn detail_response(status: StatusCode, metadata: DashboardSummary) -> Result<Response, HttpError> {
-    let revision = metadata.revision;
+/** Trả document canonical; ETag chỉ phát từ revision do DB trả. */
+fn detail_response(status: StatusCode, dashboard: DashboardDetail) -> Result<Response, HttpError> {
+    let revision = dashboard.summary.revision;
     let mut result = response(
         status,
         Detail {
-            metadata: metadata.into(),
-            widgets: [],
+            metadata: dashboard.summary.into(),
+            widgets: dashboard.widgets,
         },
     );
     if status == StatusCode::OK {
@@ -254,7 +264,13 @@ async fn create(State(state): State<HttpState>, request: Request) -> Result<Resp
         .create_empty(&proof, workspace_id, &name, correlation_id)
         .await
         .map_err(|error| templates::api_error(error).correlated(correlation_id))?;
-    detail_response(StatusCode::CREATED, summary)
+    detail_response(
+        StatusCode::CREATED,
+        DashboardDetail {
+            summary,
+            widgets: Vec::new(),
+        },
+    )
 }
 
 /** Scoped GET detail với 404 thống nhất cho dashboard không tồn tại hoặc không thuộc owner. */
@@ -265,7 +281,7 @@ async fn detail(
 ) -> Result<Response, HttpError> {
     let (proof, workspace_id) = session_scope(&state, &headers, false).await?;
     let id = templates::exact_uuid(&id, "/id", 400)?;
-    let summary = state
+    let dashboard = state
         .dashboards
         .detail(&proof, workspace_id, id)
         .await
@@ -276,7 +292,130 @@ async fn detail(
                 templates::api_error(error)
             }
         })?;
-    detail_response(StatusCode::OK, summary)
+    detail_response(StatusCode::OK, dashboard)
+}
+
+impl From<DashboardMutationError> for HttpError {
+    /** Chỉ công bố currentRevision khi application đã kiểm quyền và scope. */
+    fn from(error: DashboardMutationError) -> Self {
+        match error {
+            DashboardMutationError::Application(ApplicationError::ResourceNotFound) => {
+                Self::code(404, "DASHBOARD_NOT_FOUND")
+            }
+            DashboardMutationError::Application(error) => templates::api_error(error),
+            DashboardMutationError::VersionConflict(revision) => Self {
+                details: json!({"currentRevision": revision}),
+                ..Self::code(412, "VERSION_CONFLICT")
+            },
+            DashboardMutationError::RevisionLimit => Self::code(409, "REVISION_LIMIT_REACHED"),
+            DashboardMutationError::InvalidPlacement => Self::code(422, "WIDGET_INVALID"),
+            DashboardMutationError::BindingUnavailable(index) => Self {
+                details: json!({"fieldErrors":[{"path":format!("/widgets/{index}/binding"),"code":"BINDING_UNAVAILABLE"}]}),
+                ..Self::code(422, "WIDGET_INVALID")
+            },
+        }
+    }
+}
+
+/** Đọc duy nhất một strong ETag dương trong miền số nguyên an toàn của client. */
+fn dashboard_if_match(headers: &HeaderMap) -> Result<i64, HttpError> {
+    let invalid = || HttpError::code(400, "INVALID_IF_MATCH");
+    let value = security::single_header(headers, "if-match")
+        .map_err(|_| invalid())?
+        .ok_or_else(|| HttpError::code(428, "PRECONDITION_REQUIRED"))?;
+    value
+        .trim_matches([' ', '\t'])
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|digits| {
+            !digits.starts_with('0') && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .and_then(|digits| digits.parse::<i64>().ok())
+        .filter(|revision| (1..=MAX_DASHBOARD_REVISION).contains(revision))
+        .ok_or_else(invalid)
+}
+
+/** Parse PATCH từng phần; field vắng giữ dữ liệu cũ và null không thay thế được document. */
+fn parse_patch(mut fields: Map<String, Value>) -> Result<DashboardMutation, HttpError> {
+    super::allowed_fields(&fields, &["name", "schemaVersion", "widgets"])?;
+    if fields.is_empty() {
+        return Err(HttpError::validation(422, "/", "EMPTY_PATCH"));
+    }
+    if fields
+        .get("schemaVersion")
+        .is_some_and(|version| version.as_u64() != Some(1))
+    {
+        return Err(HttpError::validation(422, "/schemaVersion", "ENUM"));
+    }
+    let name = fields
+        .get("name")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(DashboardName::new)
+                .ok_or_else(|| HttpError::validation(422, "/name", "FORMAT"))
+        })
+        .transpose()?;
+    let widgets = fields
+        .remove("widgets")
+        .map(|value| {
+            let entries = value
+                .as_array()
+                .ok_or_else(|| HttpError::code(422, "WIDGET_INVALID"))?;
+            for widget in entries {
+                let id = widget
+                    .pointer("/binding/deviceId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| HttpError::code(422, "WIDGET_INVALID"))?;
+                templates::exact_uuid(id, "/widgets/binding/deviceId", 422)
+                    .map_err(|_| HttpError::code(422, "WIDGET_INVALID"))?;
+            }
+            serde_json::from_value(value).map_err(|_| HttpError::code(422, "WIDGET_INVALID"))
+        })
+        .transpose()?;
+    Ok(DashboardMutation::Patch { name, widgets })
+}
+
+/** Ghi toàn bộ candidate dưới session/CSRF/workspace fence và trả revision đã commit. */
+async fn patch(
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, HttpError> {
+    let headers = request.headers().clone();
+    let fields = read_json(request).await?;
+    let (proof, workspace_id) = session_scope(&state, &headers, true).await?;
+    let id = templates::exact_uuid(&id, "/id", 400)?;
+    let correlation_id = Uuid::new_v4();
+    let dashboard = state
+        .dashboards
+        .mutate(&proof, workspace_id, id, correlation_id, || {
+            Ok((dashboard_if_match(&headers)?, parse_patch(fields)?))
+        })
+        .await
+        .map_err(|error: HttpError| error.correlated(correlation_id))?;
+    detail_response(StatusCode::OK, dashboard)
+}
+
+/** Xóa mềm bằng CAS; retry sau tombstone trả 404 và không đụng binding cũ. */
+async fn delete(
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, HttpError> {
+    let headers = request.headers().clone();
+    super::require_empty_body(request).await?;
+    let (proof, workspace_id) = session_scope(&state, &headers, true).await?;
+    let id = templates::exact_uuid(&id, "/id", 400)?;
+    let correlation_id = Uuid::new_v4();
+    state
+        .dashboards
+        .mutate(&proof, workspace_id, id, correlation_id, || {
+            Ok((dashboard_if_match(&headers)?, DashboardMutation::Delete))
+        })
+        .await
+        .map_err(|error: HttpError| error.correlated(correlation_id))?;
+    Ok(response(StatusCode::NO_CONTENT, ()).map(|_| axum::body::Body::empty()))
 }
 
 /** Scoped GET list; parse query, recheck IAM và ký continuation từ tuple cuối đã trả. */
@@ -369,4 +508,68 @@ mod tests {
             Err(DashboardPageError::InvalidCursor)
         ));
     }
+}
+/** Giữ profile strong ETag hẹp, bao gồm OWS và cận số nguyên của client. */
+#[test]
+fn dashboard_if_match_profile() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(
+        dashboard_if_match(&headers).unwrap_err().code,
+        "PRECONDITION_REQUIRED"
+    );
+    for value in [
+        "*",
+        "W/\"1\"",
+        "1",
+        "\"01\"",
+        "\"0\"",
+        "\"+1\"",
+        "\"-1\"",
+        "\"1.0\"",
+        "\"9007199254740992\"",
+        "\"1\",\"2\"",
+        "\"\"",
+    ] {
+        headers.insert("if-match", HeaderValue::from_static(value));
+        assert_eq!(
+            dashboard_if_match(&headers).unwrap_err().code,
+            "INVALID_IF_MATCH",
+            "{value}"
+        );
+    }
+    headers.insert(
+        "if-match",
+        HeaderValue::from_static(" \t\"9007199254740991\" "),
+    );
+    assert_eq!(
+        dashboard_if_match(&headers).ok(),
+        Some(MAX_DASHBOARD_REVISION)
+    );
+    headers.append("if-match", HeaderValue::from_static("\"1\""));
+    assert_eq!(
+        dashboard_if_match(&headers).unwrap_err().code,
+        "INVALID_IF_MATCH"
+    );
+}
+
+/** Từ chối field server-owned và phân biệt mảng rỗng với null hoặc field vắng. */
+#[test]
+fn dashboard_patch_shape() {
+    for input in [
+        json!({}),
+        json!({"name":null}),
+        json!({"revision":1}),
+        json!({"schemaVersion":2}),
+        json!({"widgets":null}),
+    ] {
+        assert!(parse_patch(input.as_object().unwrap().clone()).is_err());
+    }
+    assert!(matches!(
+        parse_patch(Map::from_iter([("name".to_owned(), json!("Room"))])),
+        Ok(DashboardMutation::Patch { widgets: None, .. })
+    ));
+    assert!(
+        matches!(parse_patch(Map::from_iter([("widgets".to_owned(), json!([]))])),
+            Ok(DashboardMutation::Patch { widgets: Some(widgets), .. }) if widgets.is_empty())
+    );
 }

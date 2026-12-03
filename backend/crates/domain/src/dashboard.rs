@@ -1,8 +1,51 @@
 //! FEAT-TN-020-B: tên và metadata dashboard do owner quản lý.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+/// Revision lớn nhất biểu diễn chính xác trong mọi client.
+pub const MAX_DASHBOARD_REVISION: i64 = 9_007_199_254_740_991;
+
+/// Document cấu hình canonical của lát cắt VALUE 020-C1.
+#[derive(Debug)]
+pub struct DashboardDetail {
+    pub summary: DashboardSummary,
+    pub widgets: Vec<ValueWidget>,
+}
+
+/// Widget VALUE sử dụng cùng codec trên HTTP và cột JSONB.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ValueWidget {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: ValueWidgetKind,
+    pub binding: ValueBinding,
+    pub layout: crate::dashboard_candidate::WidgetLayout,
+    pub mobile_order: u32,
+    #[serde(default, skip_serializing)]
+    pub config: EmptyWidgetConfig,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueWidgetKind {
+    #[serde(rename = "VALUE")]
+    Value,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ValueBinding {
+    pub device_id: Uuid,
+    pub stream: String,
+}
+
+/// VALUE chấp nhận config vắng hoặc object rỗng; null và thuộc tính lạ bị từ chối.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyWidgetConfig {}
 
 /// Tên canonical được ghi vào cột title hiện có.
 pub struct DashboardName(String);

@@ -177,8 +177,9 @@ class BatchOneContractTests(unittest.TestCase):
             for operation, status, code in fixture["httpErrors"]:
                 response = operations[operation]["responses"][str(status)]
                 rule = response["content"]["application/json"]["schema"]
+                details = {"currentRevision": 5} if operation in ("patchDashboard", "deleteDashboard") and status == 412 else {}
                 payload = {"error": {
-                    "code": code, "message": "Synthetic", "details": {}, "correlationId": "synthetic",
+                    "code": code, "message": "Synthetic", "details": details, "correlationId": "synthetic",
                 }}
                 with self.subTest(operation=operation, status=status, code=code):
                     self.assertTrue(accepts(payload, rule, OPENAPI))
@@ -256,6 +257,28 @@ class BatchOneContractTests(unittest.TestCase):
                     self.assertEqual(point["value"], 0 if case["expected"] == "VALUE_ZERO" else None)
                 else:
                     self.assertEqual(points, [])
+
+    def test_dashboard_cas_conflict_and_retry_contract(self):
+        """Ràng buộc lỗi header, revision giới hạn và nội dung 412 không làm lộ draft."""
+        dashboard = load(OPENAPI)["paths"]["/api/v1/dashboards/{id}"]
+        for method in ("patch", "delete"):
+            with self.subTest(method=method):
+                operation = dashboard[method]
+                header = next(parameter for parameter in operation["parameters"] if parameter.get("name") == "If-Match")
+                self.assertTrue(header["required"])
+                responses = operation["responses"]
+                for status, code in (("400", "INVALID_IF_MATCH"), ("409", "REVISION_LIMIT_REACHED"),
+                                     ("428", "PRECONDITION_REQUIRED")):
+                    error = responses[status]["content"]["application/json"]["schema"]
+                    self.assertIn(code, error["properties"]["error"]["properties"]["code"]["enum"])
+                stale = responses["412"]["content"]["application/json"]["schema"]
+                details = stale["properties"]["error"]["properties"]["details"]
+                self.assertTrue(accepts({"currentRevision": 5}, details, OPENAPI))
+                for payload in ({}, {"currentRevision": 0}, {"currentRevision": 9007199254740992},
+                                {"currentRevision": 5, "widgets": []}):
+                    self.assertFalse(accepts(payload, details, OPENAPI))
+        self.assertIn("same If-Match can return 412", dashboard["patch"]["description"])
+        self.assertIn("replay can return 404", dashboard["delete"]["description"])
 
     def test_dashboard_lost_create_and_cursor_scope(self):
         """Khôi phục qua list/get chỉ thấy dashboard còn hiệu lực của đúng owner."""

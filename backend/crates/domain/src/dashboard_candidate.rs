@@ -1,13 +1,17 @@
 //! Các bất biến ngoài JSON Schema của candidate dashboard v1.
 
 use crate::template::{ChannelKind, StreamDirection, StreamDraft, StreamType, StreamValue};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WidgetLayout {
     pub x: u16,
     pub y: u16,
+    #[serde(rename = "w")]
     pub width: u16,
+    #[serde(rename = "h")]
     pub height: u16,
 }
 
@@ -110,38 +114,12 @@ fn compatible(widget: &WidgetCandidate<'_>) -> bool {
 
 /// Kiểm toàn bộ candidate trước CAS để một widget sai không ghi một phần dashboard.
 pub fn validate_candidate(widgets: &[WidgetCandidate<'_>]) -> Result<(), WidgetIssue> {
-    if widgets.len() > 20 {
-        return Err(WidgetIssue::TooMany);
-    }
-    let mut ids = BTreeSet::new();
-    let mut orders = BTreeSet::new();
-    for (index, widget) in widgets.iter().enumerate() {
-        if !(1..=64).contains(&widget.id.len())
-            || !widget
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(WidgetIssue::InvalidId);
-        }
-        if !ids.insert(widget.id) {
-            return Err(WidgetIssue::DuplicateId);
-        }
-        if widget.mobile_order > i32::MAX as u32 {
-            return Err(WidgetIssue::InvalidOrder);
-        }
-        if !orders.insert(widget.mobile_order) {
-            return Err(WidgetIssue::DuplicateOrder);
-        }
-        if !widget.layout.in_grid() {
-            return Err(WidgetIssue::OutOfGrid);
-        }
-        if widgets[..index]
+    validate_placement(
+        widgets
             .iter()
-            .any(|other| widget.layout.overlaps(other.layout))
-        {
-            return Err(WidgetIssue::Overlap);
-        }
+            .map(|widget| (widget.id, widget.mobile_order, widget.layout)),
+    )?;
+    for widget in widgets {
         if matches!(widget.kind, WidgetKind::Gauge(Some((min, max)))
             if !min.is_finite() || !max.is_finite() || min >= max)
         {
@@ -150,6 +128,44 @@ pub fn validate_candidate(widgets: &[WidgetCandidate<'_>]) -> Result<(), WidgetI
         if !compatible(widget) {
             return Err(WidgetIssue::BindingUnavailable);
         }
+    }
+    Ok(())
+}
+
+/// Kiểm giới hạn chung của aggregate trước khi tra quyền binding trong DB.
+pub fn validate_placement<'a>(
+    widgets: impl ExactSizeIterator<Item = (&'a str, u32, WidgetLayout)>,
+) -> Result<(), WidgetIssue> {
+    if widgets.len() > 20 {
+        return Err(WidgetIssue::TooMany);
+    }
+    let mut ids = BTreeSet::new();
+    let mut orders = BTreeSet::new();
+    let mut layouts = Vec::with_capacity(widgets.len());
+    for (id, order, layout) in widgets {
+        if !(1..=64).contains(&id.len())
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(WidgetIssue::InvalidId);
+        }
+        if !ids.insert(id) {
+            return Err(WidgetIssue::DuplicateId);
+        }
+        if order > i32::MAX as u32 {
+            return Err(WidgetIssue::InvalidOrder);
+        }
+        if !orders.insert(order) {
+            return Err(WidgetIssue::DuplicateOrder);
+        }
+        if !layout.in_grid() {
+            return Err(WidgetIssue::OutOfGrid);
+        }
+        if layouts.iter().any(|other| layout.overlaps(*other)) {
+            return Err(WidgetIssue::Overlap);
+        }
+        layouts.push(layout);
     }
     Ok(())
 }

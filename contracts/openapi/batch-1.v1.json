@@ -2676,7 +2676,7 @@
       },
       "patch": {
         "operationId": "patchDashboard",
-        "description": "Current owner and quoted If-Match. Top-level partial update; widgets replaces the complete array if supplied. Validate the entire candidate. Valid no-op increments revision.",
+        "description": "Current owner and one strong quoted revision in If-Match. Top-level partial update; widgets replaces the complete array if supplied. Validate the entire candidate. Valid no-op increments revision once. On 412, details contains only currentRevision. Keep the draft, fetch the current resource with a scoped GET, and require explicit reapply. After a lost response, reconcile with GET. A replay with the same If-Match can return 412, and equality with the submitted configuration does not prove which request committed.",
         "parameters": [
           {
             "in": "header",
@@ -2740,7 +2740,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -2773,7 +2773,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -2803,7 +2803,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -2835,7 +2835,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -2860,12 +2860,12 @@
             }
           },
           "409": {
-            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "description": "AUTH_CONTEXT_MISMATCH for Web or REVISION_LIMIT_REACHED when the current revision cannot advance.",
             "headers": {
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -2878,7 +2878,8 @@
                       "properties": {
                         "code": {
                           "enum": [
-                            "AUTH_CONTEXT_MISMATCH"
+                            "AUTH_CONTEXT_MISMATCH",
+                            "REVISION_LIMIT_REACHED"
                           ]
                         }
                       }
@@ -2894,7 +2895,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -2909,6 +2910,20 @@
                           "enum": [
                             "VERSION_CONFLICT"
                           ]
+                        },
+                        "details": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "currentRevision"
+                          ],
+                          "properties": {
+                            "currentRevision": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            }
+                          }
                         }
                       }
                     }
@@ -2923,7 +2938,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -2952,7 +2967,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -2981,7 +2996,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3011,7 +3026,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3040,7 +3055,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3077,7 +3092,7 @@
       },
       "delete": {
         "operationId": "deleteDashboard",
-        "description": "Current owner and quoted If-Match. Soft-delete without checking stale widget bindings.",
+        "description": "Current owner and one strong quoted revision in If-Match. Soft-delete without checking stale widget bindings. On 412, details contains only currentRevision. After a lost 204, a replay can return 404. Use scoped GET or list to reconcile visibility. A 404 does not prove which request committed the deletion.",
         "parameters": [
           {
             "in": "header",
@@ -3128,7 +3143,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3161,7 +3176,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3191,7 +3206,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3223,7 +3238,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3248,12 +3263,12 @@
             }
           },
           "409": {
-            "description": "AUTH_CONTEXT_MISMATCH for Web; route-specific conflicts are listed where applicable.",
+            "description": "AUTH_CONTEXT_MISMATCH for Web or REVISION_LIMIT_REACHED when the current revision cannot advance.",
             "headers": {
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3266,7 +3281,8 @@
                       "properties": {
                         "code": {
                           "enum": [
-                            "AUTH_CONTEXT_MISMATCH"
+                            "AUTH_CONTEXT_MISMATCH",
+                            "REVISION_LIMIT_REACHED"
                           ]
                         }
                       }
@@ -3282,7 +3298,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3296,6 +3312,107 @@
                         "code": {
                           "enum": [
                             "VERSION_CONFLICT"
+                          ]
+                        },
+                        "details": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "currentRevision"
+                          ],
+                          "properties": {
+                            "currentRevision": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body exceeds 64 KiB.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected application/json.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "DELETE does not accept a JSON body.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchErrorEnvelope",
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "VALIDATION_ERROR"
                           ]
                         }
                       }
@@ -3311,7 +3428,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },
@@ -3340,7 +3457,7 @@
               "Cache-Control": {
                 "required": true,
                 "schema": {
-                  "const": "private, no-store"
+                  "const": "no-store"
                 }
               }
             },

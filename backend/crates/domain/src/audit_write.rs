@@ -89,6 +89,13 @@ pub enum AuditDetail {
     DashboardCreated {
         dashboard_id: Uuid,
     },
+    DashboardChanged {
+        dashboard_id: Uuid,
+        revision: i64,
+        deleted: bool,
+        name_changed: bool,
+        widgets_changed: bool,
+    },
     DeviceRegistered {
         device_id: Uuid,
         template_version_id: Uuid,
@@ -183,6 +190,8 @@ impl AuditDetail {
         match self {
             Self::TelemetryExportPrepared(_) => "DATA_EXPORTED",
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
+            Self::DashboardChanged { deleted: true, .. } => "DASHBOARD_DELETED",
+            Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
             Self::DeviceRegistered { .. } => "DEVICE_REGISTERED",
             Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
             Self::LoginFailed => "LOGIN_FAILED",
@@ -225,6 +234,8 @@ impl AuditDetail {
         match self {
             Self::TelemetryExportPrepared(_) => "EXPORT_PREPARED",
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
+            Self::DashboardChanged { deleted: true, .. } => "DASHBOARD_DELETED",
+            Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
             Self::DeviceRegistered { .. } => "DEVICE_REGISTRY_CREATED",
             Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
             Self::LoginFailed | Self::PasswordChangeFailed { .. } => "INVALID_CREDENTIALS",
@@ -254,7 +265,8 @@ impl AuditDetail {
     pub const fn resource(&self) -> Option<(&'static str, Uuid)> {
         match self {
             Self::TelemetryExportPrepared(export) => Some(("DEVICE", export.device_id)),
-            Self::DashboardCreated { dashboard_id } => Some(("DASHBOARD", *dashboard_id)),
+            Self::DashboardCreated { dashboard_id }
+            | Self::DashboardChanged { dashboard_id, .. } => Some(("DASHBOARD", *dashboard_id)),
             Self::DeviceRegistered { device_id, .. }
             | Self::DeviceMetadataPatched { device_id, .. } => Some(("DEVICE", *device_id)),
             Self::LoginFailed => None,
@@ -291,6 +303,7 @@ impl AuditDetail {
             self,
             Self::WorkspaceCreated { .. }
                 | Self::DashboardCreated { .. }
+                | Self::DashboardChanged { .. }
                 | Self::TelemetryExportPrepared(_)
                 | Self::DeviceRegistered { .. }
                 | Self::DeviceMetadataPatched { .. }

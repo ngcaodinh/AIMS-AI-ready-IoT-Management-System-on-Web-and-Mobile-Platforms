@@ -4,10 +4,12 @@ use crate::{PgUnitOfWork, storage_error};
 use chrono::{DateTime, Utc};
 use iot_application::{dashboard::DashboardTransaction, error::ApplicationError};
 use iot_domain::{
-    dashboard::{DashboardKey, DashboardName, DashboardSummary},
-    workspace::WorkspaceAdmission,
+    dashboard::{DashboardDetail, DashboardKey, DashboardName, DashboardSummary, ValueWidget},
+    template::valid_stream_key,
+    workspace::{WorkspaceAdmission, WorkspaceRole},
 };
-use sqlx::{Row, postgres::PgRow};
+use sqlx::{Row, postgres::PgRow, types::Json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /** Giải mã metadata canonical dùng chung cho create/list/detail; không đọc cấu hình Device. */
@@ -50,15 +52,15 @@ impl DashboardTransaction for PgUnitOfWork {
         summary(&row)
     }
 
-    /** Detail owner-only trả canonical empty config; cấu hình widget chưa có codec phải fail closed. */
-    async fn read_empty_dashboard(
+    /** Đọc cấu hình mới cùng cờ legacy để GET/PATCH không làm mất widget nguồn cũ. */
+    async fn read_dashboard(
         &mut self,
         scope: &WorkspaceAdmission,
         id: Uuid,
-    ) -> Result<Option<DashboardSummary>, ApplicationError> {
+    ) -> Result<Option<(DashboardDetail, bool)>, ApplicationError> {
         // Bind scope/owner/id trước khi kiểm widget; projection không join sang metadata thiết bị.
         let row = sqlx::query(
-            "SELECT d.dashboard_id,d.workspace_id,d.owner_user_id,d.title,d.schema_version,d.revision,d.created_at,d.updated_at,
+            "SELECT d.dashboard_id,d.workspace_id,d.owner_user_id,d.title,d.schema_version,d.revision,d.created_at,d.updated_at,d.widget_config,
                     EXISTS (SELECT 1 FROM dashboard_widgets w
                             WHERE (w.workspace_id,w.dashboard_id)=(d.workspace_id,d.dashboard_id)) AS has_widgets
              FROM dashboards d
@@ -66,13 +68,102 @@ impl DashboardTransaction for PgUnitOfWork {
         ).bind(scope.workspace_id).bind(scope.user_id).bind(id)
             .fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
         let Some(row) = row else { return Ok(None) };
-        if row
-            .try_get::<bool, _>("has_widgets")
-            .map_err(storage_error)?
-        {
-            return Err(ApplicationError::Unavailable);
+        let legacy = row.try_get("has_widgets").map_err(storage_error)?;
+        let Json(widgets) = row.try_get("widget_config").map_err(storage_error)?;
+        Ok(Some((
+            DashboardDetail {
+                summary: summary(&row)?,
+                widgets,
+            },
+            legacy,
+        )))
+    }
+
+    /** Khóa Device theo thứ tự UUID; chỉ stream đọc được trên pin hiện tại được chấp nhận. */
+    async fn first_unavailable_binding(
+        &mut self,
+        scope: &WorkspaceAdmission,
+        widgets: &[ValueWidget],
+    ) -> Result<Option<usize>, ApplicationError> {
+        let mut pins = BTreeMap::new();
+        for widget in widgets {
+            pins.insert(widget.binding.device_id, None::<Uuid>);
         }
-        summary(&row).map(Some)
+        for (device_id, pin) in &mut pins {
+            // Lọc owner hoặc Admin ngay trong scope và giữ trạng thái/pin đến commit.
+            *pin = sqlx::query_scalar(
+                "SELECT template_version_id FROM devices
+                 WHERE workspace_id=$1 AND device_id=$2 AND lifecycle_status<>'ARCHIVED'
+                   AND (owner_user_id=$3 OR $4) FOR SHARE",
+            )
+            .bind(scope.workspace_id)
+            .bind(device_id)
+            .bind(scope.user_id)
+            .bind(scope.role == WorkspaceRole::Admin)
+            .fetch_optional(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?;
+        }
+        for (index, widget) in widgets.iter().enumerate() {
+            let binding = &widget.binding;
+            let Some(pin) = pins[&binding.device_id] else {
+                return Ok(Some(index));
+            };
+            if !valid_stream_key(&binding.stream) {
+                return Ok(Some(index));
+            }
+            // Định nghĩa published bất biến; chỉ lấy kết quả allowlist, không hydrate schema.
+            let readable: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM datastream_definitions
+                 WHERE workspace_id=$1 AND template_version_id=$2 AND stream_key=$3
+                   AND direction IN ('READ','READ_WRITE'))",
+            )
+            .bind(scope.workspace_id)
+            .bind(pin)
+            .bind(&binding.stream)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?;
+            if !readable {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    /** Ghi CAS và đúng một invalidation bền vững; lỗi SQL ở bước nào cũng hủy transaction. */
+    async fn write_dashboard(
+        &mut self,
+        dashboard: &DashboardDetail,
+        deleted: bool,
+    ) -> Result<Option<DashboardSummary>, ApplicationError> {
+        let old = &dashboard.summary;
+        // UPDATE giữ điều kiện owner/scope/revision; tombstone không thay cấu hình widget.
+        let row = sqlx::query(
+            "UPDATE dashboards SET title=$5, revision=revision+1, updated_at=clock_timestamp(),
+                 widget_config=CASE WHEN $7 THEN widget_config ELSE $6 END,
+                 lifecycle_status=CASE WHEN $7 THEN 'ARCHIVED' ELSE lifecycle_status END
+             WHERE workspace_id=$1 AND dashboard_id=$2 AND owner_user_id=$3
+               AND revision=$4 AND lifecycle_status='ACTIVE'
+             RETURNING dashboard_id,workspace_id,owner_user_id,title,schema_version,revision,created_at,updated_at",
+        ).bind(old.workspace_id).bind(old.id).bind(old.owner_id).bind(old.revision)
+            .bind(&old.name).bind(Json(&dashboard.widgets)).bind(deleted)
+            .fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
+        let Some(row) = row else { return Ok(None) };
+        let saved = summary(&row)?;
+        let event_id = Uuid::new_v4();
+        let change = if deleted { "DELETED" } else { "UPDATED" };
+        // Event chỉ mang scope/revision để consumer đọc quyền hiện hành sau commit.
+        sqlx::query(
+            "INSERT INTO outbox_events(outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload,created_at)
+             VALUES ($1,$2,$3,'config.updated',1,jsonb_build_object(
+                 'eventId',$1::uuid,'type','config.updated','workspaceId',$2::uuid,
+                 'resourceId',$4::uuid,'revision',$5::bigint,'occurredAt',$6::timestamptz,
+                 'data',jsonb_build_object('resourceType','DASHBOARD','changeKind',$7::text)), $6)",
+        ).bind(event_id).bind(saved.workspace_id).bind(format!("dashboard:{}:{}", saved.id, saved.revision))
+            .bind(saved.id).bind(saved.revision).bind(saved.updated_at).bind(change)
+            .execute(&mut *self.transaction).await.map_err(storage_error)?;
+        Ok(Some(saved))
     }
 
     /** Chuỗi trang owner ổn định: UUID được PostgreSQL so sánh theo giá trị khi created_at trùng. */

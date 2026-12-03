@@ -4,6 +4,7 @@ import json
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unicodedata import normalize
 from uuid import UUID
 
 try:
@@ -86,8 +87,11 @@ class WorkspaceContractTests(unittest.TestCase):
         self.assertEqual(set(schema["properties"]), set(baseline["properties"]))
         self.assertEqual(schema["required"], baseline["required"])
         self.assertFalse(schema["additionalProperties"])
-        self.assertEqual(schema["properties"]["name"]["minLength"], 1)
-        self.assertEqual(schema["properties"]["name"]["maxLength"], 100)
+        for field in ("type", "minLength", "maxLength"):
+            self.assertEqual(
+                schema["properties"]["name"].get(field),
+                baseline["properties"]["name"].get(field),
+            )
         self.assertEqual(schema["properties"]["description"]["maxLength"], 500)
         self.assertFalse(
             {"creatorId", "role", "status", "workspaceId"}
@@ -127,6 +131,37 @@ class WorkspaceContractTests(unittest.TestCase):
         self.assertTrue(idempotency["required"])
         self.assertEqual(idempotency["schema"]["minLength"], 16)
         self.assertEqual(idempotency["schema"]["maxLength"], 128)
+
+    def test_create_name_length_is_semantic_after_nfc_and_trim(self):
+        """Giới hạn tên áp sau canonicalization ở provider; wire schema nhận tên thô."""
+        schema = self.openapi["components"]["schemas"]["WorkspaceCreateRequest"]
+        name_description = schema["properties"]["name"]["description"]
+        self.assertIn("NFC and trim", name_description)
+        self.assertIn("1–100 Unicode code point", name_description)
+
+        for count, accepted in ((100, True), (101, False)):
+            with self.subTest(normalized_code_points=count):
+                raw = " " + "e\u0301" * count + " "
+                body = {"name": raw, "defaultTimezone": "Asia/Bangkok"}
+                self.assertGreater(len(raw), 100)
+                self.assertTrue(matches_schema(body, schema, OPENAPI_PATH))
+                normalized = normalize("NFC", raw).strip()
+                self.assertEqual(normalized, "é" * count)
+                self.assertEqual(1 <= len(normalized) <= 100, accepted)
+
+    def test_create_text_rejects_nul_in_timezone_and_description(self):
+        """Từ chối NUL trong hai trường text, giữ null và xuống dòng ở mô tả."""
+        schema = self.openapi["components"]["schemas"]["WorkspaceCreateRequest"]
+        body = {"name": "Lab", "defaultTimezone": "Asia/Bangkok"}
+        self.assertTrue(matches_schema(dict(body, description="room\nnotes"), schema, OPENAPI_PATH))
+        self.assertTrue(matches_schema(dict(body, description=None), schema, OPENAPI_PATH))
+        for field, invalid in (
+            ("defaultTimezone", "Asia/Bangkok\0"),
+            ("description", "room\0notes"),
+        ):
+            with self.subTest(field=field):
+                request = dict(body, **{field: invalid})
+                self.assertFalse(matches_schema(request, schema, OPENAPI_PATH))
 
     def test_active_detail_keeps_the_existing_client_shape(self):
         """Giữ đủ version workspace/membership mà Android detail parser yêu cầu."""

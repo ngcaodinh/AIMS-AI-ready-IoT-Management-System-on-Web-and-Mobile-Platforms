@@ -23,8 +23,8 @@ impl WorkspaceDraft {
      * Chuẩn hóa tên và chặn input ngoài hợp đồng trước khi mở transaction mutation.
      * Input
      * Param: name — tên cần NFC, trim, kiểm1–100 Unicode scalar và loại control character.
-     * Param: description — mô tả plain text tùy chọn tối đa500 scalar; empty được chuẩn hóa thành None.
-     * Param: timezone — tên timezone cần adapter kiểm tồn tại, không SQL interpolation.
+     * Param: description — mô tả plain text tùy chọn tối đa500 scalar, không chứa NUL; empty thành None.
+     * Param: timezone — tên timezone không chứa NUL, cần adapter kiểm tồn tại.
      * Output: draft có shape hợp lệ hoặc None; không nhận creator/role từ request.
      */
     pub fn new(name: &str, description: Option<&str>, timezone: &str) -> Option<Self> {
@@ -33,10 +33,12 @@ impl WorkspaceDraft {
             return None;
         }
         let name = normalized_name.trim();
+        // Chặn NUL trước khi gửi giá trị text sang PostgreSQL.
         if !(1..=100).contains(&name.chars().count())
-            || description.is_some_and(|text| text.chars().count() > 500)
+            || description.is_some_and(|text| text.contains('\0') || text.chars().count() > 500)
             || timezone.is_empty()
             || timezone.len() > 100
+            || timezone.contains('\0')
         {
             return None;
         }
@@ -62,6 +64,25 @@ mod tests {
 
         assert_eq!(draft.name, "Café");
         assert_eq!(draft.description, None);
+    }
+
+    /// Áp giới hạn tên theo số code point sau NFC và trim.
+    #[test]
+    fn workspace_draft_checks_name_length_after_normalizing() {
+        let boundary = format!(" {} ", "e\u{301}".repeat(100));
+        let draft = WorkspaceDraft::new(&boundary, None, "Asia/Bangkok")
+            .expect("100 normalized code points are allowed");
+        assert_eq!(draft.name, "é".repeat(100));
+
+        let over_limit = format!(" {} ", "e\u{301}".repeat(101));
+        assert!(WorkspaceDraft::new(&over_limit, None, "Asia/Bangkok").is_none());
+    }
+
+    /// Từ chối NUL trong từng field text trước khi tra timezone hoặc ghi workspace.
+    #[test]
+    fn workspace_draft_rejects_nul_in_description_and_timezone() {
+        assert!(WorkspaceDraft::new("Lab", Some("room\0notes"), "Asia/Bangkok").is_none());
+        assert!(WorkspaceDraft::new("Lab", None, "Asia/Bangkok\0").is_none());
     }
 
     /// Từ chối whitespace-only và control character dù các chuỗi nằm trong giới hạn độ dài.

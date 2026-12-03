@@ -802,6 +802,41 @@ async fn provider_creates_workspace_atomically_at_creator_quota_boundary() {
     assert_eq!(denied.0, StatusCode::FORBIDDEN);
     assert_eq!(denied.1["error"]["code"], "CSRF_INVALID");
 
+    // Input lỗi phải trả cùng envelope lọc và không ghi workspace, seed, receipt hoặc audit.
+    for (intent_key, body) in [
+        (
+            "workspace-invalid-name-01",
+            json!({"name": format!(" {} ", "e\u{301}".repeat(101)), "defaultTimezone": "Asia/Bangkok"}),
+        ),
+        (
+            "workspace-invalid-text-01",
+            json!({"name": "Lab", "description": "room\0notes", "defaultTimezone": "Asia/Bangkok"}),
+        ),
+        (
+            "workspace-invalid-text-02",
+            json!({"name": "Lab", "defaultTimezone": "Asia/Bangkok\0"}),
+        ),
+    ] {
+        let rejected = create(
+            &router,
+            &fixtures.actor_a,
+            Some(csrf_a.as_str()),
+            intent_key,
+            body,
+        )
+        .await;
+        assert_eq!(rejected.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(rejected.1["error"]["code"], "VALIDATION_ERROR");
+        assert_eq!(
+            rejected.1["error"]["details"],
+            json!({"fieldErrors": [{"path": "/", "code": "FORMAT"}]})
+        );
+    }
+    assert_eq!(
+        owned_counts(&observer, fixtures.actor_a.user_id).await,
+        baseline_a
+    );
+
     let (first, second) = tokio::join!(
         create_with_workspace_selector(
             &router,

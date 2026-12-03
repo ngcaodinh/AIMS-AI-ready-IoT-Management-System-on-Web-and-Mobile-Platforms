@@ -295,8 +295,6 @@
         "properties": {
           "name": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 100,
             "description": "Server applies NFC and trim before validating the 1–100 Unicode code point limit, blank values, and control characters."
           },
           "description": {
@@ -305,12 +303,14 @@
               "null"
             ],
             "maxLength": 500,
-            "description": "Plain text only; omitted or empty input is normalized to null."
+            "pattern": "^[^\\u0000]*$",
+            "description": "Plain text without U+0000; omitted or empty input is normalized to null."
           },
           "defaultTimezone": {
             "type": "string",
             "minLength": 1,
-            "description": "IANA timezone validated against the pinned backend tzdb; no device timezone fallback."
+            "pattern": "^[^\\u0000]*$",
+            "description": "IANA timezone without U+0000, validated against the pinned backend tzdb; no device timezone fallback."
           }
         }
       },

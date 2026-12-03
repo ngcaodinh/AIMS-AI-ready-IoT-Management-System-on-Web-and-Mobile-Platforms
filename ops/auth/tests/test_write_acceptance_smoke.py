@@ -62,6 +62,39 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL",
         )
 
+    def test_sibling_publish_failure_marker_keeps_only_allowlisted_diagnostics(self):
+        """Giữ status/mã lỗi HTTP cho phép và loại message, details cùng mã lạ."""
+        response = {
+            "error": {
+                "code": "SERVICE_UNAVAILABLE",
+                "message": "diagnostic-canary",
+                "details": {"query": "diagnostic-canary"},
+                "correlationId": str(uuid4()),
+            },
+        }
+
+        marker = smoke._sibling_publish_failure_marker(503, response)
+
+        self.assertEqual(
+            marker,
+            "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH_STATUS_503_SERVICE_UNAVAILABLE",
+        )
+        self.assertNotIn("diagnostic-canary", marker)
+        self.assertEqual(
+            integrated._template_acceptance_failure_marker(RuntimeError(marker)),
+            "INTEGRATED_LAB_" + marker,
+        )
+        unlisted = {
+            "error": {
+                **response["error"],
+                "code": "23505",
+            },
+        }
+        self.assertEqual(
+            smoke._sibling_publish_failure_marker(418, unlisted),
+            "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH_STATUS_OTHER_UNKNOWN",
+        )
+
     def test_read_database_projection_binds_scope_and_uses_read_only_transaction(self):
         """Oracle chỉ đọc selector UUID đã chuẩn hóa và xác minh principal/database."""
         workspace_id, actor_id = uuid4(), uuid4()
@@ -599,6 +632,8 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
     def test_numeric_error_correlation_still_reads_post_request_database_snapshot(self):
         """Correlation sai kiểu tạo marker cố định nhưng vẫn chạy projection sau HTTP 422."""
         workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        user_workspace_id = uuid4()
+        self.assertNotEqual(workspace_id, user_workspace_id)
         streams = [
             {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
              "direction": "READ_WRITE", "default": True},
@@ -668,6 +703,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                 "Synthetic-only-Password-42!",
                 {
                     "workspaceId": str(workspace_id),
+                    "userWorkspaceId": str(user_workspace_id),
                     "adminUserId": str(actor_id),
                     "adminEmail": "synthetic@example.invalid",
                 },
@@ -683,6 +719,8 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
     def test_create_201_dto_order_or_typed_mismatch_has_distinct_marker_and_stops(self):
         """201 DTO phải khớp chính xác; sai order hoặc typed value dừng trước negative cases."""
         workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        user_workspace_id = uuid4()
+        self.assertNotEqual(workspace_id, user_workspace_id)
         streams = [
             {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
              "direction": "READ_WRITE", "default": True},
@@ -725,6 +763,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
                         "synthetic-only",
                         {
                             "workspaceId": str(workspace_id),
+                            "userWorkspaceId": str(user_workspace_id),
                             "adminUserId": str(actor_id),
                             "adminEmail": "synthetic@example.invalid",
                         },
@@ -737,6 +776,8 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
     def test_template_runner_checks_all_three_negative_cases_without_db_changes(self):
         """Runner enforces POST validation, matching If-Match PATCH and complete DB equality."""
         workspace_id, actor_id, template_id = uuid4(), uuid4(), uuid4()
+        user_workspace_id = uuid4()
+        self.assertNotEqual(workspace_id, user_workspace_id)
         streams = [
             {"key": "fan", "type": "BOOLEAN", "channelKind": "STATE",
              "direction": "READ_WRITE", "default": True},
@@ -786,27 +827,418 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "outcome": "SUCCESS",
             "reasonCode": "TEMPLATE_CREATED",
         }
-        projection = {
-            "templates": [], "streams": [], "enumValues": [],
-            "capabilities": [], "versions": [], "auditSuccess": [create_audit],
-        }
+        sibling_template_id, version_id, sibling_version_id, second_version_id = (
+            str(uuid4()) for _ in range(4)
+        )
+        device_id, device_audit_id = str(uuid4()), str(uuid4())
+        self.assertNotEqual(str(template_id), sibling_template_id)
+        published_name = "Synthetic 006 acceptance publish"
+        sibling_name = "Synthetic 006 wrong family"
+
+        def make_draft(template_id_value, name, revision, latest_published_version=None):
+            return {
+                **draft,
+                "id": str(template_id_value),
+                "name": name,
+                "revision": revision,
+                "latestPublishedVersionId": latest_published_version,
+            }
+
+        def make_version(version_id_value, template_id_value, name, number, source_revision):
+            return {
+                "id": str(version_id_value),
+                "workspaceId": str(workspace_id),
+                "templateId": str(template_id_value),
+                "version": number,
+                "schemaVersion": 1,
+                "status": "PUBLISHED",
+                "name": name,
+                "model": "G1_TEST_MODEL",
+                "streams": streams,
+                "commands": draft["commands"],
+                "sourceRevision": source_revision,
+                "publishedAt": "2026-12-01T00:00:01Z",
+            }
+
+        def make_published(template_id_value, root_revision, version):
+            return {
+                "templateId": str(template_id_value),
+                "revision": root_revision,
+                "version": version,
+            }
+
+        def template_error(code, details=None):
+            return {"error": {
+                "code": code,
+                "message": "The request is invalid.",
+                "details": {} if details is None else details,
+                "correlationId": str(uuid4()),
+            }}
+
+        template_state = {"roots": {}, "versions": [], "auditSuccess": []}
+
+        def make_root(template_id_value, name, status, revision):
+            return {
+                "templateId": str(template_id_value),
+                "name": name,
+                "model": "G1_TEST_MODEL",
+                "description": None,
+                "status": status,
+                "createdByUserId": str(actor_id),
+                "revision": revision,
+                "createdAt": "2026-12-01T00:00:00Z",
+                "updatedAt": "2026-12-01T00:00:00Z",
+            }
+
+        def add_template_audit(event_type, resource_type, resource_id):
+            template_state["auditSuccess"].append({
+                "eventId": str(uuid4()),
+                "eventType": event_type,
+                "resourceType": resource_type,
+                "resourceId": str(resource_id),
+                "outcome": "SUCCESS",
+                "reasonCode": event_type,
+            })
+
+        def add_version_row(version_id_value, template_id_value, name, number,
+                            source_revision, digest):
+            template_state["versions"].append({
+                "templateId": str(template_id_value),
+                "versionId": str(version_id_value),
+                "version": number,
+                "sourceRevision": source_revision,
+                "name": name,
+                "model": "G1_TEST_MODEL",
+                "publishedByUserId": str(actor_id),
+                "contentDigest": digest,
+                "publishedAt": "2026-12-01T00:00:01Z",
+            })
+
+        def make_template_projection():
+            draft_streams = [
+                {
+                    "templateId": root_id,
+                    "key": stream["key"],
+                    "displayName": stream["key"],
+                    "type": stream["type"],
+                    "direction": stream["direction"],
+                    "channelKind": stream["channelKind"],
+                    "unit": stream.get("unit"),
+                    "min": stream.get("min"),
+                    "max": stream.get("max"),
+                    "stringMaxLength": stream.get("stringMaxLength"),
+                    "defaultValue": stream.get("default"),
+                    "revision": root["revision"],
+                }
+                for root_id, root in template_state["roots"].items()
+                for stream in streams
+            ]
+            draft_capabilities = [
+                {
+                    "templateId": root_id,
+                    "key": command["stream"],
+                    "commandType": command["type"],
+                    "safeValue": command["safeValue"],
+                }
+                for root_id in template_state["roots"]
+                for command in draft["commands"]
+            ]
+            return {
+                "templates": list(template_state["roots"].values()),
+                "streams": draft_streams,
+                "enumValues": [],
+                "capabilities": draft_capabilities,
+                "versions": list(template_state["versions"]),
+                "auditSuccess": list(template_state["auditSuccess"]),
+            }
+
+        device_state = {"registered": False, "serial": None}
+
+        def make_device_projection():
+            capabilities = [{
+                "streamKey": "fan", "commandType": "SET_VALUE", "safeValue": False,
+            }]
+            projection = {
+                "scopeCounts": [
+                    {"workspaceId": str(workspace_id),
+                     "deviceCount": 1 if device_state["registered"] else 0},
+                    {"workspaceId": str(user_workspace_id), "deviceCount": 0},
+                ],
+                "devices": [], "runtimes": [], "actuators": [],
+                "capabilities": capabilities, "auditEvents": [],
+            }
+            if not device_state["registered"]:
+                return projection
+            projection["devices"] = [{
+                "deviceId": device_id,
+                "workspaceId": str(workspace_id),
+                "templateVersionId": version_id,
+                "ownerUserId": str(actor_id),
+                "serial": device_state["serial"],
+                "name": "Synthetic device acceptance race",
+                "model": "G1_TEST_MODEL",
+                "lifecycle": "REGISTERED",
+                "revision": 1,
+                "hardwareRevision": None,
+                "firmwareVersion": None,
+                "firmwareDigest": None,
+                "createdAt": "2026-12-01T00:00:00Z",
+                "updatedAt": "2026-12-01T00:00:00Z",
+            }]
+            projection["runtimes"] = [{
+                "workspaceId": str(workspace_id), "deviceId": device_id,
+                "presenceState": "UNKNOWN", "ingestionSequence": 0,
+                "connectionGeneration": 0, "maintenanceEpoch": 0,
+                "maintenance": "NONE", "lastSeenAt": None, "currentBootId": None,
+            }]
+            projection["actuators"] = [{
+                "workspaceId": str(workspace_id), "deviceId": device_id,
+                "streamKey": "fan", "templateVersionId": version_id,
+                "manualEpoch": 0, "lastReportedValue": None, "lastReportedAt": None,
+                "reportedSource": "NONE", "unresolvedCommandId": None,
+            }]
+            projection["auditEvents"] = [{
+                "eventId": device_audit_id,
+                "workspaceId": str(workspace_id),
+                "actorId": str(actor_id),
+                "eventType": "DEVICE_REGISTERED",
+                "resourceType": "DEVICE",
+                "resourceId": device_id,
+                "outcome": "SUCCESS",
+                "reasonCode": "DEVICE_REGISTRY_CREATED",
+                "redactedDiff": {
+                    "schema_version": 1, "phase": "MUTATION", "result": "COMMITTED",
+                    "actor_type": "USER", "template_version_id": version_id,
+                    "actuator_count": 1,
+                },
+            }]
+            return projection
+
+        template_projection_reads = []
+        device_projection_reads = []
+
+        def read_only_docker(*_args, input_text, check):
+            self.assertFalse(check)
+            if input_text == smoke.READ_ONLY_PROJECTION_SQL:
+                template_projection_reads.append(input_text)
+                projection = make_template_projection()
+            elif input_text == smoke.READ_ONLY_DEVICE_PROJECTION_SQL:
+                device_projection_reads.append(input_text)
+                projection = make_device_projection()
+            else:
+                self.fail("unexpected owner observer query")
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "database": "iot_platform_lab",
+                "role": "iot_lab_owner",
+                "transactionReadOnly": "on",
+                **projection,
+            }))
+
+        legacy_version_id = {"value": None}
+
+        def seed_legacy_snapshot(statement, **kwargs):
+            self.assertEqual(kwargs, {
+                "role": "iot_lab_owner", "database": "iot_platform_lab", "check": False,
+            })
+            marker = "SELECT workspace_id,'"
+            self.assertIn(marker, statement)
+            seeded_id = statement.split(marker, 1)[1][:36]
+            legacy_version_id["value"] = seeded_id
+            add_version_row(seeded_id, template_id, published_name, 3, None, "d" * 64)
+            return SimpleNamespace(returncode=0, stdout="")
+
         database = SimpleNamespace(
             CONTAINER="a" * 64,
             ADMIN="iot_lab_owner",
             DATABASE="iot_platform_lab",
-            docker=MagicMock(return_value=SimpleNamespace(
-                returncode=0,
-                stdout=json.dumps({
-                    "database": "iot_platform_lab",
-                    "role": "iot_lab_owner",
-                    "transactionReadOnly": "on",
-                    **projection,
-                }),
-            )),
+            docker=MagicMock(side_effect=read_only_docker),
+            sql=MagicMock(side_effect=seed_legacy_snapshot),
         )
         opener = object()
         login = MagicMock(return_value="synthetic-bearer")
-        http_json = MagicMock(side_effect=replies)
+        sibling_draft = make_draft(sibling_template_id, sibling_name, 1)
+        first_version = make_version(version_id, template_id, published_name, 1, 2)
+        sibling_version = make_version(
+            sibling_version_id, sibling_template_id, sibling_name, 1, 1,
+        )
+        second_version = make_version(second_version_id, template_id, published_name, 2, 4)
+        initial_stages = [
+            "WRITE_ACCEPTANCE_TEMPLATE_CREATE",
+            "WRITE_ACCEPTANCE_TEMPLATE_READ_BEFORE",
+            "WRITE_ACCEPTANCE_POST_DUPLICATE_KEY",
+            "WRITE_ACCEPTANCE_POST_READ_SET_VALUE",
+            "WRITE_ACCEPTANCE_TEMPLATE_PATCH_READ_BEFORE",
+            "WRITE_ACCEPTANCE_PATCH_MATCHING_REVISION",
+            "WRITE_ACCEPTANCE_TEMPLATE_PATCH_READ_AFTER",
+        ]
+        response_queue = [
+            (stage, status, response)
+            for stage, (status, response) in zip(initial_stages, replies)
+        ]
+        response_queue.extend([
+            ("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_DRAFT_PATCH", 200,
+             make_draft(template_id, published_name, 2)),
+            ("WRITE_ACCEPTANCE_TEMPLATE_SIBLING_CREATE", 201, sibling_draft),
+            ("WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH", 200,
+             make_published(sibling_template_id, 2, sibling_version)),
+            ("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_NO_IF_MATCH", 428,
+             template_error("PRECONDITION_REQUIRED")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_BODY_REJECTED", 422,
+             template_error("VALIDATION_ERROR")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_REGISTER_DEVICE_PINNED_TO_V1", 201, None),
+            ("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_STALE_RETRY", 412,
+             template_error("VERSION_CONFLICT")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_IMMUTABLE_RETRY", 409,
+             template_error("IMMUTABLE_SCHEMA")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_VERSION_EXACT_READ", 200, first_version),
+            ("WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_EXACT", 200,
+             {"items": [first_version], "nextCursor": None}),
+            ("WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_WRONG_FAMILY", 200,
+             {"items": [], "nextCursor": None}),
+            ("WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_MISSING", 200,
+             {"items": [], "nextCursor": None}),
+            ("WRITE_ACCEPTANCE_TEMPLATE_VERSION_WRONG_FAMILY", 404,
+             template_error("RESOURCE_NOT_FOUND")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_USER_LIST_DENIED", 403,
+             template_error("FORBIDDEN")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_USER_EXACT_DENIED", 403,
+             template_error("FORBIDDEN")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_USER_PUBLISH_DENIED", 403,
+             template_error("FORBIDDEN")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_CLONE_PUBLISHED_VERSION", 200,
+             make_draft(template_id, published_name, 4, version_id)),
+            ("WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_SECOND", 200,
+             make_published(template_id, 5, second_version)),
+            ("WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_SECOND", 200,
+             {"items": [second_version], "nextCursor": None}),
+            ("WRITE_ACCEPTANCE_TEMPLATE_RECOVERY_FIRST_AFTER_LATER_PUBLISH", 200,
+             {"items": [first_version], "nextCursor": None}),
+            ("WRITE_ACCEPTANCE_TEMPLATE_VERSIONS_FIRST_PAGE", 200,
+             {"items": [first_version], "nextCursor": "cursor-v1"}),
+            ("WRITE_ACCEPTANCE_TEMPLATE_CURSOR_FILTER_MISMATCH", 422,
+             template_error("CURSOR_INVALID")),
+            ("WRITE_ACCEPTANCE_TEMPLATE_LEGACY_SOURCE_CLONE", 200,
+             make_draft(template_id, published_name, 6, second_version_id)),
+            ("WRITE_ACCEPTANCE_TEMPLATE_LEGACY_EXACT_READ", 200,
+             lambda _request: make_version(
+                 legacy_version_id["value"], template_id, published_name, 3, None,
+             )),
+            ("WRITE_ACCEPTANCE_TEMPLATE_LEGACY_FILTER_EMPTY", 200,
+             {"items": [], "nextCursor": None}),
+        ])
+        race_responses = {
+            "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_A": (
+                200, make_published(template_id, 3, first_version),
+            ),
+            "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_B": (
+                412, template_error("VERSION_CONFLICT"),
+            ),
+        }
+        expected_http_stages = [stage for stage, _status, _response in response_queue]
+        expected_http_stages.extend(race_responses)
+        seen_http_stages = []
+        race_lock = threading.Lock()
+
+        def apply_http_mutation(stage, request):
+            if stage == "WRITE_ACCEPTANCE_TEMPLATE_CREATE":
+                template_state["roots"][str(template_id)] = make_root(
+                    template_id, "Synthetic 005 acceptance draft", "DRAFT", 1,
+                )
+                template_state["auditSuccess"].append(create_audit)
+            elif stage == "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_DRAFT_PATCH":
+                template_state["roots"][str(template_id)] = make_root(
+                    template_id, published_name, "DRAFT", 2,
+                )
+                add_template_audit("TEMPLATE_DRAFT_CHANGED", "TEMPLATE", template_id)
+            elif stage == "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_CREATE":
+                template_state["roots"][sibling_template_id] = make_root(
+                    sibling_template_id, sibling_name, "DRAFT", 1,
+                )
+                add_template_audit("TEMPLATE_CREATED", "TEMPLATE", sibling_template_id)
+            elif stage == "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH":
+                template_state["roots"][sibling_template_id] = make_root(
+                    sibling_template_id, sibling_name, "PUBLISHED", 2,
+                )
+                add_version_row(
+                    sibling_version_id, sibling_template_id, sibling_name, 1, 1, "c" * 64,
+                )
+                add_template_audit("TEMPLATE_PUBLISHED", "TEMPLATE_VERSION", sibling_version_id)
+            elif stage == "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_A":
+                template_state["roots"][str(template_id)] = make_root(
+                    template_id, published_name, "PUBLISHED", 3,
+                )
+                add_version_row(version_id, template_id, published_name, 1, 2, "a" * 64)
+                add_template_audit("TEMPLATE_PUBLISHED", "TEMPLATE_VERSION", version_id)
+            elif stage == "WRITE_ACCEPTANCE_TEMPLATE_REGISTER_DEVICE_PINNED_TO_V1":
+                request_body = json.loads(request.data)
+                self.assertEqual(request_body["templateVersionId"], version_id)
+                device_state["registered"] = True
+                device_state["serial"] = request_body["serial"]
+            elif stage == "WRITE_ACCEPTANCE_TEMPLATE_CLONE_PUBLISHED_VERSION":
+                template_state["roots"][str(template_id)] = make_root(
+                    template_id, published_name, "DRAFT", 4,
+                )
+                add_template_audit("TEMPLATE_DRAFT_CHANGED", "TEMPLATE", template_id)
+            elif stage == "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_SECOND":
+                template_state["roots"][str(template_id)] = make_root(
+                    template_id, published_name, "PUBLISHED", 5,
+                )
+                add_version_row(
+                    second_version_id, template_id, published_name, 2, 4, "b" * 64,
+                )
+                add_template_audit(
+                    "TEMPLATE_PUBLISHED", "TEMPLATE_VERSION", second_version_id,
+                )
+            elif stage == "WRITE_ACCEPTANCE_TEMPLATE_LEGACY_SOURCE_CLONE":
+                template_state["roots"][str(template_id)] = make_root(
+                    template_id, published_name, "DRAFT", 6,
+                )
+                add_template_audit("TEMPLATE_DRAFT_CHANGED", "TEMPLATE", template_id)
+
+        def respond_to_http(_opener, request, stage):
+            seen_http_stages.append(stage)
+            if stage in race_responses:
+                with race_lock:
+                    status, response = race_responses[stage]
+            else:
+                self.assertTrue(response_queue, f"unexpected HTTP stage: {stage}")
+                expected_stage, status, response = response_queue.pop(0)
+                self.assertEqual(stage, expected_stage)
+            if callable(response):
+                response = response(request)
+            if (stage == "WRITE_ACCEPTANCE_TEMPLATE_REGISTER_DEVICE_PINNED_TO_V1"
+                    and response is None):
+                request_body = json.loads(request.data)
+                response = {
+                    "id": device_id,
+                    "workspaceId": str(workspace_id),
+                    "ownerId": str(actor_id),
+                    "templateVersionId": version_id,
+                    "serial": request_body["serial"],
+                    "name": "Synthetic device acceptance race",
+                    "model": "G1_TEST_MODEL",
+                    "room": None,
+                    "tags": [],
+                    "lifecycle": "REGISTERED",
+                    "connectivity": "UNKNOWN",
+                    "lastSeen": None,
+                    "firmwareVersion": None,
+                    "firmwareDigest": None,
+                    "hardwareRevision": None,
+                    "credentialStatus": "PROVISIONING",
+                    "maintenance": "NONE",
+                    "capabilities": [{
+                        "type": "SET_VALUE", "stream": "fan", "safeValue": False,
+                    }],
+                    "revision": 1,
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "updatedAt": "2026-12-01T00:00:00Z",
+                    "nextStep": {"type": "SELECT_SETUP_METHOD", "methods": ["USB", "QR_BLE"]},
+                }
+            apply_http_mutation(stage, request)
+            return status, response
+
+        http_json = MagicMock(side_effect=respond_to_http)
 
         receipt = smoke.run_template_acceptance_smoke(
             database,
@@ -816,6 +1248,7 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
             "Synthetic-only-Password-42!",
             {
                 "workspaceId": str(workspace_id),
+                "userWorkspaceId": str(user_workspace_id),
                 "adminUserId": str(actor_id),
                 "adminEmail": "synthetic@example.invalid",
             },
@@ -824,12 +1257,88 @@ class WriteAcceptanceSmokeTests(unittest.TestCase):
         )
 
         self.assertEqual([case["scenario"] for case in receipt["cases"]], [
-            "POST_DUPLICATE_KEY", "POST_READ_SET_VALUE", "PATCH_MATCHING_REVISION",
+            "POST_DUPLICATE_KEY",
+            "POST_READ_SET_VALUE",
+            "PATCH_MATCHING_REVISION",
+            "PUBLISH_DRAFT_PATCH",
+            "SIBLING_SOURCE_REVISION_FIXTURE",
+            "PUBLISH_NO_IF_MATCH",
+            "PUBLISH_BODY_REJECTED",
+            "PUBLISH_SAME_REVISION_RACE",
+            "PUBLISH_STALE_RETRY",
+            "PUBLISH_IMMUTABLE_RETRY",
+            "VERSION_EXACT_READ",
+            "RECOVERY_EXACT",
+            "RECOVERY_WRONG_FAMILY_EMPTY",
+            "RECOVERY_MISSING_EMPTY",
+            "VERSION_WRONG_FAMILY_DENIED",
+            "USER_LIBRARY_AND_PUBLISH_DENIED",
+            "CLONE_PUBLISHED_VERSION",
+            "PUBLISH_SECOND_RESPONSE",
+            "DEVICE_PIN_AND_SNAPSHOT_STABLE_AFTER_LATER_PUBLISH",
+            "RECOVERY_SECOND",
+            "RECOVERY_FIRST_AFTER_LATER_PUBLISH",
+            "CURSOR_FILTER_MISMATCH_DENIED",
+            "LEGACY_NULL_SOURCE_REVISION_SEEDED",
+            "LEGACY_EXACT_READ_NULL_SOURCE_REVISION",
+            "LEGACY_SOURCE_REVISION_FILTER_EMPTY",
         ])
-        self.assertTrue(all(case["databaseUnchanged"] for case in receipt["cases"]))
+        self.assertTrue(all(case["databaseUnchanged"] for case in receipt["cases"][:3]))
         self.assertEqual(receipt["cases"][2]["revision"], 1)
-        self.assertEqual(receipt["finalDatabase"]["counts"]["auditSuccess"], 1)
-        self.assertEqual(database.docker.call_count, 6)
+        self.assertEqual([case["status"] for case in receipt["cases"][:7]], [
+            422, 422, 422, 200, 200, 428, 422,
+        ])
+        race_case = receipt["cases"][7]
+        self.assertEqual(race_case["winnerStatus"], 200)
+        self.assertEqual(race_case["loser"]["status"], 412)
+        self.assertEqual(race_case["publishSuccessAudits"], 1)
+        self.assertEqual(race_case["loserSuccessAudits"], 0)
+        self.assertEqual([case["status"] for case in receipt["cases"][8:15]], [
+            412, 409, 200, 200, 200, 200, 404,
+        ])
+        self.assertEqual(
+            [request["status"] for request in receipt["cases"][15]["requests"]],
+            [403, 403, 403],
+        )
+        self.assertTrue(receipt["cases"][15]["databaseUnchanged"])
+        self.assertEqual([case["status"] for case in receipt["cases"][16:18]], [200, 200])
+        device_case = receipt["cases"][18]
+        self.assertEqual(device_case["registeredStatus"], 201)
+        self.assertTrue(device_case["devicePinStable"])
+        self.assertTrue(device_case["snapshotUuidStable"])
+        self.assertTrue(device_case["snapshotSourceRevisionStable"])
+        self.assertTrue(device_case["snapshotDigestStable"])
+        self.assertEqual([case["status"] for case in receipt["cases"][19:22]], [
+            200, 200, 422,
+        ])
+        self.assertEqual(receipt["cases"][22]["version"], 3)
+        self.assertIsNone(receipt["cases"][22]["sourceRevision"])
+        self.assertEqual([case["status"] for case in receipt["cases"][23:]], [200, 200])
+        self.assertEqual(receipt["finalDatabase"]["counts"]["auditSuccess"], 8)
+        self.assertEqual(database.docker.call_count, 39)
+        self.assertEqual(len(template_projection_reads), 36)
+        self.assertEqual(len(device_projection_reads), 3)
+        self.assertEqual(database.sql.call_count, 1)
+        self.assertEqual(response_queue, [])
+        self.assertCountEqual(seen_http_stages, expected_http_stages)
+        self.assertEqual(http_json.call_count, 34)
+        requests_by_stage = {
+            call.args[2]: call.args[1] for call in http_json.call_args_list
+        }
+        for stage in (
+                "WRITE_ACCEPTANCE_TEMPLATE_SIBLING_PUBLISH",
+                "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_NO_IF_MATCH",
+                "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_A",
+                "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_RACE_B",
+                "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_STALE_RETRY",
+                "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_IMMUTABLE_RETRY",
+                "WRITE_ACCEPTANCE_TEMPLATE_USER_PUBLISH_DENIED",
+                "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_SECOND"):
+            self.assertEqual(requests_by_stage[stage].method, "POST")
+            self.assertIsNone(requests_by_stage[stage].data)
+        self.assertEqual(json.loads(requests_by_stage[
+            "WRITE_ACCEPTANCE_TEMPLATE_PUBLISH_BODY_REJECTED"
+        ].data), {})
         create_request = http_json.call_args_list[0].args[1]
         self.assertEqual(create_request.method, "POST")
         self.assertEqual(json.loads(create_request.data), {

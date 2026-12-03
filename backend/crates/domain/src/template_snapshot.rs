@@ -111,6 +111,8 @@ pub struct TemplateVersionSnapshot {
     pub template_id: Uuid,
     pub template_version_id: Uuid,
     pub version_number: i32,
+    /// Revision nguồn đã lưu; `None` chỉ dành cho snapshot lịch sử chưa có provenance.
+    pub source_revision: Option<i64>,
     pub published_at: DateTime<Utc>,
     pub published_by_user_id: Uuid,
     pub content_digest: [u8; 32],

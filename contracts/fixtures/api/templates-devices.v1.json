@@ -1026,7 +1026,11 @@
           "sourceRevision": 1,
           "publishedAt": "2026-11-27T05:00:00Z"
         }
-      }
+      },
+      "assertions": [
+        "current-active-admin",
+        "direct-library-read"
+      ]
     },
     {
       "id": "CT-PUBLISH-LEGACY-PROVENANCE",
@@ -1087,7 +1091,9 @@
       },
       "assertions": [
         "known-immutable-version-id",
-        "unknown-legacy-provenance"
+        "unknown-legacy-provenance",
+        "current-active-admin",
+        "direct-library-read"
       ]
     },
     {
@@ -1153,7 +1159,170 @@
           ],
           "nextCursor": null
         }
-      }
+      },
+      "assertions": [
+        "current-active-admin",
+        "exact-source-revision-match"
+      ]
+    },
+    {
+      "id": "CT-PUBLISH-RECOVERY-EMPTY-LEGACY",
+      "operationId": "listTemplateVersions",
+      "request": {
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "pathId": "00000000-0000-4000-8000-000000000002",
+        "query": {
+          "sourceRevision": 3
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "items": [],
+          "nextCursor": null
+        }
+      },
+      "assertions": [
+        "current-active-admin",
+        "legacy-null-source-revision-excluded",
+        "filtered-no-match-empty-page"
+      ]
+    },
+    {
+      "id": "CT-PUBLISH-RECOVERY-EMPTY-WRONG-FAMILY",
+      "operationId": "listTemplateVersions",
+      "request": {
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "pathId": "00000000-0000-4000-8000-000000000002",
+        "query": {
+          "sourceRevision": 3
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "items": [],
+          "nextCursor": null
+        }
+      },
+      "assertions": [
+        "current-active-admin",
+        "other-template-family-excluded",
+        "filtered-no-match-empty-page"
+      ]
+    },
+    {
+      "id": "CT-PUBLISH-USER-LIST-FORBIDDEN",
+      "operationId": "listTemplateVersions",
+      "request": {
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "pathId": "00000000-0000-4000-8000-000000000002"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Synthetic contract error.",
+            "correlationId": "00000000-0000-4000-8000-000000000021",
+            "details": {}
+          }
+        }
+      },
+      "assertions": [
+        "current-active-user",
+        "direct-library-read-denied"
+      ]
+    },
+    {
+      "id": "CT-PUBLISH-USER-GET-FORBIDDEN",
+      "operationId": "getTemplateVersion",
+      "request": {
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "pathId": "00000000-0000-4000-8000-000000000002",
+        "versionId": "00000000-0000-4000-8000-000000000003"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Synthetic contract error.",
+            "correlationId": "00000000-0000-4000-8000-000000000021",
+            "details": {}
+          }
+        }
+      },
+      "assertions": [
+        "current-active-user",
+        "direct-library-read-denied-even-when-device-owner"
+      ]
+    },
+    {
+      "id": "CT-PUBLISH-FOREIGN-WORKSPACE-NOT-FOUND",
+      "operationId": "getTemplateVersion",
+      "request": {
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "pathId": "00000000-0000-4000-8000-000000000022",
+        "versionId": "00000000-0000-4000-8000-000000000019"
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Synthetic contract error.",
+            "correlationId": "00000000-0000-4000-8000-000000000021",
+            "details": {}
+          }
+        }
+      },
+      "assertions": [
+        "current-active-admin",
+        "foreign-workspace-indistinguishable-404"
+      ]
+    },
+    {
+      "id": "CT-PUBLISH-WRONG-PARENT-NOT-FOUND",
+      "operationId": "getTemplateVersion",
+      "request": {
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "pathId": "00000000-0000-4000-8000-000000000002",
+        "versionId": "00000000-0000-4000-8000-000000000019"
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "error": {
+            "code": "RESOURCE_NOT_FOUND",
+            "message": "Synthetic contract error.",
+            "correlationId": "00000000-0000-4000-8000-000000000021",
+            "details": {}
+          }
+        }
+      },
+      "assertions": [
+        "current-active-admin",
+        "wrong-parent-indistinguishable-404"
+      ]
     },
     {
       "id": "CT-DEVICE-REGISTERED",

@@ -28,6 +28,18 @@ import run_local as launcher
 ROOT = launcher.ROOT
 ROLE = launcher.ROLE
 DATABASE = launcher.DATABASE
+TEMPLATE_PUBLISH_DIAGNOSTIC_PREFIX = 'TEMPLATE_PUBLISH_DIAGNOSTIC|'
+TEMPLATE_PUBLISH_DIAGNOSTIC_STAGES = frozenset((
+    'ADMISSION', 'VERSION_ALLOCATION', 'PARENT_INSERT', 'DEFINITION_INSERT',
+    'ENUM_INSERT', 'CAPABILITY_INSERT', 'ROOT_CAS', 'SNAPSHOT_READ',
+    'SNAPSHOT_VERIFY', 'SNAPSHOT_COMPARE', 'AUDIT', 'COMMIT',
+))
+TEMPLATE_PUBLISH_DIAGNOSTIC_SQLSTATE_CLASSES = {
+    '23502': '23', '23503': '23', '23505': '23', '23514': '23',
+    '40001': '40', '40P01': '40', '25P02': '25', '42501': '42',
+    'P0001': 'P0',
+}
+MAX_TEMPLATE_PUBLISH_DIAGNOSTIC_CHARS = 4096
 RUN_LABEL = 'com.iot.integrated-lab-run'
 CONTAINER_PREFIX = 'iot-integrated-lab-'
 FIXTURE_CONTENT_DIGEST = 'a71f5eb9a300535bdea7b8261896ae285f9117dc69e6725707ff5d8398dbc591'
@@ -102,18 +114,27 @@ COLUMN_PRIVILEGES = {
     },
     'template_versions': {
         'SELECT': _columns('workspace_id', 'template_version_id', 'template_id', 'version_number',
-                           'name', 'model', 'published_at', 'published_by_user_id', 'content_digest'),
+                           'name', 'model', 'published_at', 'published_by_user_id', 'content_digest',
+                           'source_revision'),
+        'INSERT': _columns('workspace_id', 'template_version_id', 'template_id', 'version_number',
+                           'name', 'model', 'published_at', 'published_by_user_id', 'content_digest',
+                           'source_revision'),
     },
     'datastream_definitions': {
         'SELECT': _columns('workspace_id', 'template_version_id', 'stream_key', 'display_name',
                            'data_type', 'direction', 'channel_kind', 'unit', 'min_value', 'max_value',
                            'string_max_length', 'default_value'),
+        'INSERT': _columns('workspace_id', 'template_version_id', 'stream_key', 'display_name',
+                           'data_type', 'direction', 'channel_kind', 'unit', 'min_value', 'max_value',
+                           'string_max_length', 'default_value'),
     },
     'datastream_enum_values': {
         'SELECT': _columns('workspace_id', 'template_version_id', 'stream_key', 'enum_value'),
+        'INSERT': _columns('workspace_id', 'template_version_id', 'stream_key', 'enum_value'),
     },
     'datastream_capabilities': {
         'SELECT': _columns('workspace_id', 'template_version_id', 'stream_key', 'command_type', 'safe_value'),
+        'INSERT': _columns('workspace_id', 'template_version_id', 'stream_key', 'command_type', 'safe_value'),
     },
     'devices': {
         'SELECT': _columns('workspace_id', 'device_id', 'owner_user_id', 'template_version_id',
@@ -168,6 +189,11 @@ def integrated_grants_sql():
             )
     for table in sorted(DRAFT_DELETE_TABLES):
         statements.append(f'GRANT DELETE ON TABLE public.{table} TO {ROLE};')
+    # The invoker-context capability trigger calls this pure value validator.
+    statements.append(
+        f'GRANT EXECUTE ON FUNCTION public.assert_stream_value('
+        f'public.datastream_definitions,jsonb,boolean) TO {ROLE};'
+    )
     statements.append('COMMIT;')
     return '\n'.join(statements)
 
@@ -250,7 +276,8 @@ def verify_effective_acl(database):
         "AND acl.privilege_type='EXECUTE' "
         "AND p.oid NOT IN ("
         "to_regprocedure('public.assert_workspace_capable_admin(uuid)'),"
-        "to_regprocedure('public.consume_websocket_ticket(bytea)')))",
+        "to_regprocedure('public.consume_websocket_ticket(bytea)'),"
+        "to_regprocedure('public.assert_stream_value(public.datastream_definitions,jsonb,boolean)')))",
         f"(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         f"WHERE n.nspname='public' AND c.relname IN ({table_names}) AND c.relkind IN ('r','p') "
         f"AND (has_table_privilege('{ROLE}',c.oid,'TRUNCATE') "
@@ -263,9 +290,10 @@ def verify_effective_acl(database):
         f"OR has_sequence_privilege('{ROLE}',c.oid,'UPDATE')))",
         f"has_function_privilege('{ROLE}','public.assert_workspace_capable_admin(uuid)','EXECUTE')",
         f"has_function_privilege('{ROLE}','public.consume_websocket_ticket(bytea)','EXECUTE')",
+        f"has_function_privilege('{ROLE}','public.assert_stream_value(public.datastream_definitions,jsonb,boolean)','EXECUTE')",
     )) + ';'
     boundaries = database.sql(boundary_sql, role=database.ADMIN, database=DATABASE).stdout.strip()
-    if boundaries != 't|f|t|f|f|f|t|t|0|0|0|0|t|t':
+    if boundaries != 't|f|t|f|f|f|t|t|0|0|0|0|t|t|t':
         raise RuntimeError('INTEGRATED_LAB_ACL_BOUNDARY:actual=' + boundaries.replace('|', ','))
     return {
         'principal': ROLE,
@@ -1291,6 +1319,37 @@ def _template_acceptance_failure_marker(error):
     return 'INTEGRATED_LAB_WRITE_ACCEPTANCE_INTERNAL'
 
 
+def _parse_template_publish_diagnostic(stderr):
+    """Chỉ nhận stage và SQLSTATE/class allowlist; không phản chiếu stderr thô.
+
+    Input
+    Param: stderr — chuỗi giới hạn đọc từ pipe của child sau khi backend đã dừng.
+    Output: marker stage tĩnh, có thể kèm SQLSTATE/class CAPABILITY_INSERT, hoặc None.
+    """
+    if type(stderr) is not str:
+        return None
+    if len(stderr.encode('utf-8')) > MAX_TEMPLATE_PUBLISH_DIAGNOSTIC_CHARS:
+        return None
+    lines = stderr.splitlines()
+    if len(lines) != 1 or not lines[0].startswith(TEMPLATE_PUBLISH_DIAGNOSTIC_PREFIX):
+        return None
+    payload = lines[0][len(TEMPLATE_PUBLISH_DIAGNOSTIC_PREFIX):]
+    if payload in TEMPLATE_PUBLISH_DIAGNOSTIC_STAGES:
+        return payload
+    match = re.fullmatch(
+        r'CAPABILITY_INSERT\|SQLSTATE=([A-Z0-9]{5}|UNKNOWN)\|CLASS=([A-Z0-9]{2}|UNKNOWN)',
+        payload,
+    )
+    if match is None:
+        return None
+    sqlstate, sqlstate_class = match.groups()
+    if sqlstate == 'UNKNOWN':
+        return payload if sqlstate_class == 'UNKNOWN' else None
+    if TEMPLATE_PUBLISH_DIAGNOSTIC_SQLSTATE_CLASSES.get(sqlstate) != sqlstate_class:
+        return None
+    return payload
+
+
 def ensure_picker_ports_available(api_port):
     """Từ chối listener loopback có sẵn trước khi tạo DB hoặc seed fixture.
 
@@ -1912,6 +1971,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     Param: write_acceptance_smoke — phase HTTP server-only đã chọn: `template` hoặc `device`.
     Output: 0 sau Ctrl+C và cleanup xác minh; exit backend bất ngờ trả lỗi sau cleanup.
     Errors: lỗi cố định nếu build, ACL, attestation, HTTP probe hoặc cleanup thất bại.
+    Diagnostics: template publish chỉ phát nhãn stage cố định sau khi child backend dừng.
     Side effects: tạo fixture chỉ trong container tạm, không khởi chạy browser, broker hoặc hardware.
     """
     if not 1024 <= port <= 65535:
@@ -1958,6 +2018,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     denial_smoke_complete = False
     acceptance_smoke_complete = False
     acceptance_evidence = None
+    template_publish_diagnostic = None
     with nullcontext(integrated_build_target()) as target_dir:
         print('INTEGRATED_LAB_STAGE_OFFLINE_BUILD', flush=True)
         binary = build_integrated_binary(target_dir)
@@ -2212,6 +2273,21 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                         launcher.stop_lab(backend)
                     except (OSError, subprocess.SubprocessError, RuntimeError):
                         backend_stopped = False
+                    if backend_stopped and write_acceptance_smoke == 'template':
+                        stderr_pipe = getattr(backend, 'stderr', None)
+                        if stderr_pipe is not None:
+                            try:
+                                # Chỉ đọc pipe child đã dừng; không đưa stderr thô vào log hay artifact.
+                                template_publish_diagnostic = _parse_template_publish_diagnostic(
+                                    stderr_pipe.read(MAX_TEMPLATE_PUBLISH_DIAGNOSTIC_CHARS + 1)
+                                )
+                            except (OSError, UnicodeError, ValueError, TypeError):
+                                template_publish_diagnostic = None
+                            finally:
+                                try:
+                                    stderr_pipe.close()
+                                except OSError:
+                                    template_publish_diagnostic = None
                 if server is not None:
                     try:
                         _close_bridge(server)
@@ -2243,6 +2319,12 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 )
                 if not custody['safeToRemove']:
                     raise RuntimeError('INTEGRATED_LAB_CLEANUP_UNVERIFIED')
+                if template_publish_diagnostic is not None:
+                    print(
+                        'INTEGRATED_LAB_TEMPLATE_PUBLISH_DIAGNOSTIC='
+                        + template_publish_diagnostic,
+                        flush=True,
+                    )
             if backend_exit_code is not None:
                 raise RuntimeError('INTEGRATED_LAB_BACKEND_EXITED')
             if verify and not verification_complete:

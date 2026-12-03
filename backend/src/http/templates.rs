@@ -3,7 +3,7 @@
 use super::{
     HttpError, HttpState,
     members::member_if_match,
-    no_store, security, sessions,
+    no_store, require_empty_body, security, sessions,
     template_wire::{self, Configuration, field_error},
 };
 use axum::{
@@ -34,6 +34,7 @@ pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/templates", get(list).post(create))
         .route("/api/v1/templates/{id}", get(read).patch(patch))
+        .route("/api/v1/templates/{id}/publish", post(publish))
         .route("/api/v1/templates/{id}/draft", post(clone_draft))
         .route("/api/v1/templates/{id}/versions", get(versions))
         .route("/api/v1/templates/{id}/versions/{versionId}", get(version))
@@ -222,11 +223,19 @@ impl<'a> VersionDto<'a> {
             schema_version: 1,
             status: "PUBLISHED",
             configuration: template_wire::configuration(snapshot.content.draft())?,
-            // Không suy revision lịch sử từ version sequence hoặc root có thể đã đổi.
-            source_revision: None,
+            // Dùng provenance đã lưu; chỉ snapshot lịch sử chưa biết nguồn mới giữ null.
+            source_revision: snapshot.source_revision,
             published_at: snapshot.published_at,
         })
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplatePublishedDto<'a> {
+    template_id: Uuid,
+    revision: i64,
+    version: VersionDto<'a>,
 }
 
 #[derive(Serialize)]
@@ -664,20 +673,21 @@ async fn list(
 }
 
 /**
- * Liệt kê immutable versions theo family; chỉ provenance filter bị fail-closed đến khi có migration.
+ * Liệt kê immutable versions trong family và lọc exact provenance theo cursor đã ký.
  *
  * # Input
  * Param: state — auth/version read services và signing key cursor.
- * Param: headers — current session/workspace selector.
- * Param: id — family root UUID.
- * Param: query — keyset/limit; sourceRevision không được giả lập khi schema chưa hỗ trợ.
+ * Param: headers — session hiện hành và workspace selector.
+ * Param: id — UUID family root trong path.
+ * Param: query — sourceRevision dương tùy chọn, limit và cursor keyset.
  *
  * # Output
- * Trang snapshot đúng family; mỗi legacy `sourceRevision` được giữ null.
+ * Trang snapshot đúng family; legacy sourceRevision giữ null và exact miss trả trang rỗng.
  *
  * # Errors
- * Invalid query/cursor, foreign UUID, authority, unavailable provenance hoặc storage.
+ * Query/cursor sai, foreign UUID, authority hoặc storage.
  */
+
 async fn versions(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -722,4 +732,52 @@ async fn versions(
         .map(VersionDto::from_snapshot)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json_response(StatusCode::OK, Page { items, next_cursor }))
+}
+
+/**
+ * Publish draft bằng current session/Admin, CSRF, CAS và policy model đã khóa.
+ *
+ * # Input
+ * Param: state — auth, template service và allowlist model của integrated composition.
+ * Param: headers — session, workspace, Origin/CSRF và If-Match chưa được tin cậy.
+ * Param: id — UUID root lấy từ path.
+ * Param: request — body bắt buộc rỗng theo contract.
+ *
+ * # Output
+ * HTTP 200 gồm root revision và snapshot immutable sau commit được xác nhận.
+ *
+ * # Errors
+ * Auth/context/CSRF, workspace, body/media/size, If-Match, model, CAS/lifecycle hoặc storage.
+ */
+async fn publish(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, HttpError> {
+    let scope = scope(&state, &headers, true).await?;
+    let id = exact_uuid(&id, "/id", 400)?;
+    let expected_revision = member_if_match(&headers)?;
+    require_empty_body(request).await?;
+    let correlation = Uuid::new_v4();
+    let result = state
+        .templates
+        .publish_checked_with_snapshot(
+            &scope.proof,
+            scope.workspace_id,
+            id,
+            expected_revision,
+            correlation,
+            |draft| approved_model(&state, &draft.draft().model),
+        )
+        .await
+        .map_err(|error| api_error(error).correlated(correlation))?;
+    Ok(json_response(
+        StatusCode::OK,
+        TemplatePublishedDto {
+            template_id: result.publication.template_id,
+            revision: result.publication.template_revision,
+            version: VersionDto::from_snapshot(&result.snapshot)?,
+        },
+    ))
 }

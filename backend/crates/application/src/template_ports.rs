@@ -37,11 +37,12 @@ pub trait TemplateTransaction: Send {
         after: Option<Uuid>,
         limit: i64,
     ) -> impl Future<Output = Result<Vec<Uuid>, ApplicationError>> + Send;
-    /// Trang versions chỉ trong family đã authorize, dùng UUID keyset của trang lịch sử.
+    /// Trang versions theo tenant/family, provenance dương và UUID keyset; NULL không khớp filter.
     fn list_version_ids(
         &mut self,
         workspace_id: Uuid,
         template_id: Uuid,
+        source_revision: Option<i64>,
         after: Option<Uuid>,
         limit: i64,
     ) -> impl Future<Output = Result<Vec<Uuid>, ApplicationError>> + Send;

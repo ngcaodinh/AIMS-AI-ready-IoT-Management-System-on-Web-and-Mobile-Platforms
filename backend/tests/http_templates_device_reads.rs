@@ -96,7 +96,7 @@ async fn call(
     (status, value)
 }
 
-/// Kiểm status mong đợi, chỉ in mã lỗi và correlation khi có mismatch.
+/// Kiểm tra HTTP publish, snapshot/provenance, recovery theo family, pin và poll trên PostgreSQL dùng một lần.
 fn status(result: &(StatusCode, Value), expected: u16) {
     assert_eq!(
         result.0.as_u16(),
@@ -124,7 +124,7 @@ fn room_draft() -> Value {
     })
 }
 
-/// Kiểm provider mới trên source profile, giữ snapshot pin và poll metadata trong DB test riêng.
+/// Kiểm tra HTTP publish, snapshot/provenance, recovery theo family, pin và poll trên PostgreSQL dùng một lần.
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL iot_g1_contract_test and its loopback port on stdin"]
 async fn provider_preserves_draft_pin_registry_and_poll() {
@@ -155,6 +155,7 @@ async fn provider_preserves_draft_pin_registry_and_poll() {
     let identity = IdentityService::new(store.clone(), crypto.clone());
     let admin = seed(&pool, &identity).await;
     let mut other = seed(&pool, &identity).await;
+    let mut user = seed(&pool, &identity).await;
     let state = HttpState::new(pool.clone(), key, "https://g1.example.invalid")
         .await
         .unwrap()
@@ -221,27 +222,89 @@ async fn provider_preserves_draft_pin_registry_and_poll() {
     status(&unpublished, 422);
     assert_eq!(unpublished.1["error"]["code"], "TEMPLATE_NOT_PUBLISHED");
 
-    // Core publication chạy dưới CAS thật nhưng không mount HTTP publish thiếu provenance.
+    let publish_url = format!("{root}/publish");
+    let missing_precondition = call(&router, &admin, "POST", &publish_url, &[], None).await;
+    status(&missing_precondition, 428);
+    assert_eq!(
+        missing_precondition.1["error"]["code"],
+        "PRECONDITION_REQUIRED"
+    );
+    let body_rejected = call(
+        &router,
+        &admin,
+        "POST",
+        &publish_url,
+        &[("if-match", "\"2\"")],
+        Some(json!({})),
+    )
+    .await;
+    status(&body_rejected, 422);
+    assert_eq!(body_rejected.1["error"]["code"], "VALIDATION_ERROR");
+
+    // Hai family dùng cùng source revision để kiểm tra recovery không lẫn version ngoài parent.
+    let mut sibling_draft = room_draft();
+    sibling_draft["name"] = json!("G1 sibling");
+    let sibling = call(
+        &router,
+        &admin,
+        "POST",
+        "/api/v1/templates",
+        &[],
+        Some(sibling_draft),
+    )
+    .await;
+    status(&sibling, 201);
+    let sibling_template = uuid(&sibling.1["id"]);
+    let sibling_publish = call(
+        &router,
+        &admin,
+        "POST",
+        &format!("/api/v1/templates/{sibling_template}/publish"),
+        &[("if-match", "\"1\"")],
+        None,
+    )
+    .await;
+    status(&sibling_publish, 200);
+    let sibling_version = uuid(&sibling_publish.1["version"]["id"]);
+    assert_eq!(sibling_publish.1["version"]["sourceRevision"], 1);
+
     let publisher = TemplateService::new(store, crypto);
     let proof = identity.session_proof(admin.token.expose(), None);
     let (first, second) = tokio::join!(
-        publisher.publish(&proof, admin.workspace, template, 2, Uuid::new_v4()),
-        publisher.publish(&proof, admin.workspace, template, 2, Uuid::new_v4()),
+        call(
+            &router,
+            &admin,
+            "POST",
+            &publish_url,
+            &[("if-match", "\"2\"")],
+            None,
+        ),
+        call(
+            &router,
+            &admin,
+            "POST",
+            &publish_url,
+            &[("if-match", "\"2\"")],
+            None,
+        ),
     );
-    let (winner, loser) = if first.is_ok() {
+    let (winner, loser) = if first.0 == StatusCode::OK {
         (first, second)
     } else {
         (second, first)
     };
-    let publication = winner.unwrap();
-    assert!(matches!(loser, Err(ApplicationError::StaleRevision)));
-    assert_eq!(publication.template_revision, 3);
-    let version = publication.template_version_id;
+    status(&winner, 200);
+    status(&loser, 412);
+    assert_eq!(loser.1["error"]["code"], "VERSION_CONFLICT");
+    assert_eq!(uuid(&winner.1["templateId"]), template);
+    assert_eq!(winner.1["revision"], 3);
+    let version = uuid(&winner.1["version"]["id"]);
+    assert_eq!(winner.1["version"]["sourceRevision"], 2);
 
     let read_version = format!("{root}/versions/{version}");
     let pinned = call(&router, &admin, "GET", &read_version, &[], None).await;
     status(&pinned, 200);
-    assert_eq!(pinned.1.get("sourceRevision"), Some(&Value::Null));
+    assert_eq!(pinned.1["sourceRevision"], 2);
     assert_eq!(pinned.1["streams"][0]["default"], true);
     assert_eq!(pinned.1["commands"][0]["safeValue"], false);
     let list = call(
@@ -255,6 +318,7 @@ async fn provider_preserves_draft_pin_registry_and_poll() {
     .await;
     status(&list, 200);
     assert_eq!(uuid(&list.1["items"][0]["id"]), version);
+    assert_eq!(list.1["items"][0]["sourceRevision"], 2);
     let recovery = call(
         &router,
         &admin,
@@ -264,7 +328,95 @@ async fn provider_preserves_draft_pin_registry_and_poll() {
         None,
     )
     .await;
-    status(&recovery, 503);
+    status(&recovery, 200);
+    assert_eq!(recovery.1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(uuid(&recovery.1["items"][0]["id"]), version);
+    assert_eq!(recovery.1["items"][0]["sourceRevision"], 2);
+    let wrong_family_recovery = call(
+        &router,
+        &admin,
+        "GET",
+        &format!("{root}/versions?sourceRevision=1"),
+        &[],
+        None,
+    )
+    .await;
+    status(&wrong_family_recovery, 200);
+    assert_eq!(wrong_family_recovery.1["items"], json!([]));
+    assert_eq!(sibling_publish.1["version"]["sourceRevision"], 1);
+    status(
+        &call(
+            &router,
+            &admin,
+            "GET",
+            &format!("{root}/versions/{sibling_version}"),
+            &[],
+            None,
+        )
+        .await,
+        404,
+    );
+    status(
+        &call(&router, &other, "GET", &read_version, &[], None).await,
+        404,
+    );
+
+    // USER không có direct library access, dù sở hữu device gắn chính snapshot này.
+    sqlx::query(
+        "WITH added AS (
+        INSERT INTO memberships(workspace_id,user_id,role,current_grant_generation)
+        VALUES($1,$2,'USER',1) RETURNING workspace_id,user_id,current_grant_generation
+    ) INSERT INTO membership_grants(workspace_id,user_id,grant_generation)
+      SELECT workspace_id,user_id,current_grant_generation FROM added",
+    )
+    .bind(admin.workspace)
+    .bind(user.user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    user.workspace = admin.workspace;
+    let owner_serial = format!("g1-owner-{template}");
+    let owner_device = call(
+        &router,
+        &admin,
+        "POST",
+        "/api/v1/devices",
+        &[],
+        Some(json!({
+            "serial": owner_serial,
+            "name": "G1 owner device",
+            "model": "G1_TEST_MODEL",
+            "ownerId": user.user,
+            "templateVersionId": version,
+        })),
+    )
+    .await;
+    status(&owner_device, 201);
+    let user_list = call(
+        &router,
+        &user,
+        "GET",
+        &format!("{root}/versions"),
+        &[],
+        None,
+    )
+    .await;
+    status(&user_list, 403);
+    assert_eq!(user_list.1["error"]["code"], "FORBIDDEN");
+    let user_get = call(&router, &user, "GET", &read_version, &[], None).await;
+    status(&user_get, 403);
+    assert_eq!(user_get.1["error"]["code"], "FORBIDDEN");
+    let user_publish = call(
+        &router,
+        &user,
+        "POST",
+        &publish_url,
+        &[("if-match", "\"3\"")],
+        None,
+    )
+    .await;
+    status(&user_publish, 403);
+    assert_eq!(user_publish.1["error"]["code"], "FORBIDDEN");
 
     let clone = call(
         &router,
@@ -280,6 +432,82 @@ async fn provider_preserves_draft_pin_registry_and_poll() {
     assert_eq!(uuid(&clone.1["latestPublishedVersionId"]), version);
     assert_eq!(clone.1["streams"][0]["default"], true);
 
+    // Kiểm tra publish lần hai, khôi phục exact và legacy NULL sau khi root đã tiến lên.
+    let second_publish = call(
+        &router,
+        &admin,
+        "POST",
+        &publish_url,
+        &[("if-match", "\"4\"")],
+        None,
+    )
+    .await;
+    status(&second_publish, 200);
+    assert_eq!(second_publish.1["revision"], 5);
+    let version2 = uuid(&second_publish.1["version"]["id"]);
+    assert_eq!(second_publish.1["version"]["sourceRevision"], 4);
+    let source4 = call(
+        &router,
+        &admin,
+        "GET",
+        &format!("{root}/versions?sourceRevision=4"),
+        &[],
+        None,
+    )
+    .await;
+    status(&source4, 200);
+    assert_eq!(uuid(&source4.1["items"][0]["id"]), version2);
+    assert_eq!(source4.1["items"][0]["sourceRevision"], 4);
+    let recovered_v1 = call(
+        &router,
+        &admin,
+        "GET",
+        &format!("{root}/versions?sourceRevision=2"),
+        &[],
+        None,
+    )
+    .await;
+    status(&recovered_v1, 200);
+    assert_eq!(uuid(&recovered_v1.1["items"][0]["id"]), version);
+
+    let next_clone = call(
+        &router,
+        &admin,
+        "POST",
+        &format!("{root}/draft"),
+        &[("if-match", "\"5\"")],
+        Some(json!({"sourceVersionId":version2})),
+    )
+    .await;
+    status(&next_clone, 200);
+    assert_eq!(next_clone.1["revision"], 6);
+    assert_eq!(uuid(&next_clone.1["latestPublishedVersionId"]), version2);
+
+    let legacy_version =
+        seed_legacy_snapshot(&pool, admin.workspace, template, version2, admin.user).await;
+    let legacy_read = call(
+        &router,
+        &admin,
+        "GET",
+        &format!("{root}/versions/{legacy_version}"),
+        &[],
+        None,
+    )
+    .await;
+    status(&legacy_read, 200);
+    assert_eq!(legacy_read.1["sourceRevision"], Value::Null);
+    let legacy_filter = call(
+        &router,
+        &admin,
+        "GET",
+        &format!("{root}/versions?sourceRevision=6"),
+        &[],
+        None,
+    )
+    .await;
+    status(&legacy_filter, 200);
+    assert_eq!(legacy_filter.1["items"], json!([]));
+
     // Legacy replace đi chung invariant model dù transport G1 chỉ cho PATCH trên draft hiện tại.
     let current = publisher
         .get(&proof, admin.workspace, template)
@@ -293,7 +521,7 @@ async fn provider_preserves_draft_pin_registry_and_poll() {
                 &proof,
                 admin.workspace,
                 template,
-                4,
+                6,
                 wrong_model,
                 Uuid::new_v4()
             )
@@ -377,6 +605,67 @@ async fn provider_preserves_draft_pin_registry_and_poll() {
 }
 
 /**
+ * Seed một legacy snapshot NULL provenance và các child cùng transaction trên DB disposable.
+ * Parent mới được tạo trong transaction này nên publication seal cho phép copy content.
+ */
+async fn seed_legacy_snapshot(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    template_id: Uuid,
+    source_version_id: Uuid,
+    publisher_id: Uuid,
+) -> Uuid {
+    let version_id = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO template_versions(workspace_id,template_version_id,template_id,version_number,name,model,published_by_user_id,content_digest) SELECT workspace_id,$3,template_id,coalesce(max(version_number),0)+1,name,model,$4,content_digest FROM template_versions WHERE workspace_id=$1 AND template_id=$2 AND template_version_id=$5 GROUP BY workspace_id,template_id,name,model,content_digest",
+    )
+    .bind(workspace_id)
+    .bind(template_id)
+    .bind(version_id)
+    .bind(publisher_id)
+    .bind(source_version_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for table in [
+        "datastream_definitions",
+        "datastream_enum_values",
+        "datastream_capabilities",
+    ] {
+        let columns = match table {
+            "datastream_definitions" => {
+                "workspace_id,template_version_id,stream_key,display_name,data_type,direction,unit,min_value,max_value,string_max_length,channel_kind,default_value"
+            }
+            "datastream_enum_values" => "workspace_id,template_version_id,stream_key,enum_value",
+            _ => "workspace_id,template_version_id,stream_key,command_type,safe_value",
+        };
+        let select = columns.replace("template_version_id", "$3");
+        let sql = format!(
+            "INSERT INTO {table}({columns}) SELECT {select} FROM {table} WHERE workspace_id=$1 AND template_version_id=$2"
+        );
+        sqlx::query(&sql)
+            .bind(workspace_id)
+            .bind(source_version_id)
+            .bind(version_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let source_revision: Option<i64> = sqlx::query_scalar(
+        "SELECT source_revision FROM template_versions WHERE workspace_id=$1 AND template_version_id=$2",
+    )
+    .bind(workspace_id)
+    .bind(version_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(source_revision, None);
+    tx.commit().await.unwrap();
+    version_id
+}
+
+/**
  * Seed một operation PENDING chỉ để đọc cột metadata trên DB disposable.
  * Input
  * Param: pool — pool fixture đã kiểm database name.
@@ -384,6 +673,7 @@ async fn provider_preserves_draft_pin_registry_and_poll() {
  * Param: device_id — Device REGISTERED được tạo bởi test.
  * Output: UUID operation. Ciphertext/verifier tổng hợp không thể dùng với broker.
  */
+
 async fn seed_pending_poll(pool: &PgPool, admin: &Actor, device_id: Uuid) -> Uuid {
     let operation = Uuid::new_v4();
     let mut tx = pool.begin().await.unwrap();

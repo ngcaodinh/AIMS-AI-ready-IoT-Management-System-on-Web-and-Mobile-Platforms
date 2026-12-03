@@ -1,6 +1,7 @@
 //! Adapter ngoài core; composition root lựa chọn implementation cụ thể.
 
 pub mod auth_diagnostics;
+pub mod command_action_key;
 #[cfg(feature = "provisioning-escrow")]
 pub mod credential_escrow;
 #[cfg(feature = "provisioning-escrow")]

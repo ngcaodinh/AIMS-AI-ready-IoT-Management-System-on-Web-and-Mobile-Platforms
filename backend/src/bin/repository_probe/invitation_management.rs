@@ -98,6 +98,8 @@ pub(super) async fn verify(
     checks.push("PASS: current Admin reads metadata-only invitation pages with stable keyset/status and bounded limits");
     verify_workspace_invitation_create(&context).await?;
     checks.push("PASS: 066 create stores decoded-byte digest, emits one capability and replays current metadata across two pools");
+    verify_expired_create_receipt(&context).await?;
+    checks.push("PASS: expired create receipt rolls back on pending conflict, then reissues once without changing the other route");
     verify_revoke(&context).await?;
     checks.push("PASS: two-pool revoke CAS has one winner, native revision2, one audit and current-revision no-op; revoked token cannot join");
     verify_accept_race(&context).await?;
@@ -247,6 +249,137 @@ async fn verify_workspace_invitation_create(
         || replacement.invitation.metadata.role != role
         || replacement.invitation.metadata.invitation_id == invitation_id
     {
+        return Err(ApplicationError::Conflict);
+    }
+    Ok(())
+}
+
+/**
+ * Kiểm cùng key sau hạn giữ receipt cũ khi create rollback, rồi chỉ một lần phát token khi đủ điều kiện.
+ * Input
+ * Param: context — current Admin và workspace synthetic, hai pool độc lập.
+ * Output: receipt mới cùng ID nội bộ, không động đến receipt route khác cùng actor và key.
+ * Errors: Conflict khi lệch invariant hoặc Unavailable nếu fixture/SQL thất bại.
+ */
+async fn verify_expired_create_receipt(
+    context: &InvitationProbe<'_>,
+) -> Result<(), ApplicationError> {
+    let email = format!("receipt-{}@example.invalid", context.config.run_id.simple());
+    let key = request_key();
+    let key_digest = context.crypto.token_digest(key.expose());
+    let actor = context.config.user_ids[5];
+    let workspace = context.workspace_id;
+    /* Dùng cùng intent key trên hai pool thật để kiểm winner/loser, không đọc raw token. */
+    let create = async |service: &AuthService, role| {
+        service
+            .create_workspace_invitation(
+                context.admin,
+                workspace,
+                &email,
+                role,
+                &key,
+                context.config.run_id,
+            )
+            .await
+    };
+    let old = create(context.first, WorkspaceRole::User).await?;
+    let old_invitation = old.invitation.metadata.invitation_id;
+    // Dời clock receipt của fixture về hết hạn, giữ lời mời cũ còn pending để ép rollback.
+    let (receipt_id, expired_at, old_digest): (Uuid, chrono::DateTime<chrono::Utc>, Vec<u8>) =
+        sqlx::query_as(
+            "UPDATE workspace_idempotency_records
+             SET admitted_at=fixture_clock.now-interval '24 hours',expires_at=fixture_clock.now
+             FROM (SELECT clock_timestamp() AS now) AS fixture_clock
+             WHERE workspace_id=$1 AND user_id=$2 AND key_digest=$3 AND route_key='INVITATION_CREATE_V1'
+             RETURNING idempotency_record_id,expires_at,request_digest",
+        )
+        .bind(workspace).bind(actor).bind(key_digest.as_slice())
+        .fetch_one(context.pool).await.map_err(|_| ApplicationError::Unavailable)?;
+    let other_route_id = Uuid::new_v4();
+    // Cùng workspace/actor/key nhưng khác route để bắt lỗi ghi lan sang receipt 003.
+    sqlx::query(
+        "INSERT INTO workspace_idempotency_records
+            (workspace_id,idempotency_record_id,user_id,route_key,key_digest,
+             request_digest,admitted_at,expires_at,state,response_status,sanitized_result)
+         SELECT workspace_id,$3,user_id,'MEMBER_CREATE_V1',key_digest,
+                request_digest,admitted_at,expires_at,state,response_status,sanitized_result
+         FROM workspace_idempotency_records WHERE workspace_id=$1 AND idempotency_record_id=$2",
+    )
+    .bind(workspace)
+    .bind(receipt_id)
+    .bind(other_route_id)
+    .execute(context.pool)
+    .await
+    .map_err(|_| ApplicationError::Unavailable)?;
+
+    // Với receipt còn hạn, đổi role sẽ báo idempotency conflict. Receipt hết hạn phải tới pending guard.
+    if !matches!(
+        create(context.second, WorkspaceRole::Admin).await,
+        Err(InvitationMutationError::Application(
+            ApplicationError::InvitationExists
+        ))
+    ) {
+        return Err(ApplicationError::Conflict);
+    }
+    let rolled_back: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM workspace_idempotency_records
+           WHERE workspace_id=$1 AND idempotency_record_id=$2 AND expires_at=$3
+             AND request_digest=$4 AND state='COMPLETED' AND response_status=201
+             AND sanitized_result=jsonb_build_object('workspaceId',$1::uuid::text,'invitationId',$5::uuid::text)
+         )",
+    )
+    .bind(workspace).bind(receipt_id).bind(expired_at).bind(old_digest.as_slice()).bind(old_invitation)
+    .fetch_one(context.pool).await.map_err(|_| ApplicationError::Unavailable)?;
+    if !rolled_back {
+        return Err(ApplicationError::Conflict);
+    }
+    context
+        .first
+        .revoke_invitation(
+            context.admin,
+            workspace,
+            old_invitation,
+            1,
+            context.config.run_id,
+        )
+        .await?;
+
+    let (first, second) = tokio::try_join!(
+        create(context.first, WorkspaceRole::Admin),
+        create(context.second, WorkspaceRole::Admin),
+    )?;
+    let issued = first.invitation.metadata;
+    if first.token.is_some() == second.token.is_some()
+        || issued.invitation_id == old_invitation
+        || issued.invitation_id != second.invitation.metadata.invitation_id
+        || issued.role != WorkspaceRole::Admin
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    // Giờ receipt mới khớp DB clock của invitation; route 003 vẫn giữ nguyên receipt synthetic.
+    let isolated: bool = sqlx::query_scalar(
+        "SELECT (
+           SELECT count(*)=1 AND count(*) FILTER (
+             WHERE idempotency_record_id=$4 AND admitted_at=$5 AND expires_at=$6
+               AND request_digest<>$7 AND state='COMPLETED' AND response_status=201
+               AND sanitized_result=jsonb_build_object('workspaceId',$1::uuid::text,'invitationId',$8::uuid::text)
+           )=1
+           FROM workspace_idempotency_records
+           WHERE workspace_id=$1 AND user_id=$2 AND key_digest=$3 AND route_key='INVITATION_CREATE_V1'
+         ) AND EXISTS(
+           SELECT 1 FROM workspace_idempotency_records
+           WHERE workspace_id=$1 AND user_id=$2 AND key_digest=$3 AND route_key='MEMBER_CREATE_V1'
+             AND idempotency_record_id=$9 AND expires_at=$10 AND request_digest=$7
+             AND state='COMPLETED' AND response_status=201
+             AND sanitized_result=jsonb_build_object('workspaceId',$1::uuid::text,'invitationId',$11::uuid::text)
+         )",
+    )
+    .bind(workspace).bind(actor).bind(key_digest.as_slice()).bind(receipt_id)
+    .bind(issued.issued_at).bind(issued.expires_at).bind(old_digest.as_slice()).bind(issued.invitation_id)
+    .bind(other_route_id).bind(expired_at).bind(old_invitation)
+    .fetch_one(context.pool).await.map_err(|_| ApplicationError::Unavailable)?;
+    if !isolated {
         return Err(ApplicationError::Conflict);
     }
     Ok(())

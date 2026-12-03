@@ -405,9 +405,7 @@ class DeviceDetailScreen extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                state.isCachedSnapshot
-                    ? '${state.realtimePhase.label} · Bản lưu tạm ngoại tuyến'
-                    : state.realtimePhase.label,
+                state.realtimePhase.label,
                 style: Theme.of(context).textTheme.titleMedium
                     ?.copyWith(fontWeight: FontWeight.w700),
               ),

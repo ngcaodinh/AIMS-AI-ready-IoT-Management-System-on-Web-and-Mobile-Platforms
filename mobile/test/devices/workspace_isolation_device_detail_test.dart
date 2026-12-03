@@ -1406,6 +1406,8 @@ void main() {
         find.byKey(const ValueKey('device-cached-snapshot-banner')),
         findsOneWidget,
       );
+      // PR29-N01: Nhan "Ban luu tam ngoai tuyen" chi xuat hien dung 1 lan trong the trang thai.
+      expect(find.text('Bản lưu tạm ngoại tuyến'), findsOneWidget);
       final controlButton = tester.widget<FilledButton>(
         find.byKey(const ValueKey('device-control-fan')),
       );
@@ -1417,6 +1419,184 @@ void main() {
       await tester.pump();
     },
   );
+
+  test('PR29-010 unknown POST: device GET 401 terminal cung session khi password POST tra unknown van don credential ma khong sua ket qua POST, va 401 the he cu khong don phien moi', () async {
+    final h = IsolationHarness();
+    addTearDown(h.coordinator.close);
+    await _bootstrapWorkspaceA(h);
+    final sessionGen1 = h.repository.sessionGeneration;
+
+    final observedStates = <AppSessionState>[];
+    final sub = h.repository.changes.listen(observedStates.add);
+    addTearDown(sub.cancel);
+
+    final detailGate = Completer<DeviceDetailSnapshot>();
+    addTearDown(
+      /// Hoan tat detailGate neu test thoat som.
+      () {
+        if (!detailGate.isCompleted) {
+          detailGate.completeError(
+            const AppAuthFailure(AppAuthFailureKind.networkUnavailable),
+          );
+        }
+      },
+    );
+    h.deviceApi.detailGates['$_workspaceA|$_deviceA'] = detailGate;
+    final openFuture = h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+
+    final changeGate = Completer<void>();
+    addTearDown(
+      /// Hoan tat changeGate neu test thoat som.
+      () {
+        if (!changeGate.isCompleted) {
+          changeGate.completeError(
+            const AppAuthFailure(
+              AppAuthFailureKind.networkUnavailable,
+              outcomeUnknown: true,
+            ),
+          );
+        }
+      },
+    );
+    h.workspaceApi.changePasswordGate = changeGate;
+    final changeFuture = h.repository.changePassword(
+      'OldPass123!',
+      'NewPass456!',
+    );
+    expect(h.repository.state.phase, AppSessionPhase.checking);
+
+    // Scoped device GET nhan 401 terminal tren CUNG session trong luc changePassword POST dang active.
+    detailGate.completeError(
+      const AppAuthFailure(AppAuthFailureKind.sessionExpired),
+    );
+    await _flush();
+
+    // Sau do changePassword POST ket thuc voi ket qua chua xac dinh (`outcomeUnknown: true`).
+    changeGate.completeError(
+      const AppAuthFailure(
+        AppAuthFailureKind.networkUnavailable,
+        outcomeUnknown: true,
+      ),
+    );
+    await changeFuture;
+    await openFuture;
+    await _flush();
+
+    // 1) Khong bien ket qua POST thanh da biet: phase `pending` voi `outcomeUnknown: true` phai duoc phat tu POST.
+    expect(
+      observedStates.any(
+        /// Xac nhan phat trang thai `pending` voi `outcomeUnknown == true` tu password POST.
+        (s) =>
+            s.phase == AppSessionPhase.pending &&
+            (s.failure?.outcomeUnknown ?? false),
+      ),
+      isTrue,
+    );
+    // 2) Terminal 401 cung phien van don sach credential khoi store/RAM va dua ve signedOut.
+    expect(h.repository.state.phase, AppSessionPhase.signedOut);
+    expect(h.store.storedSession, isNull);
+    expect(h.repository.sessionGeneration, greaterThan(sessionGen1));
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.idle);
+    expect(h.repository.deviceState.detail, isNull);
+
+    // 3) Kiem tra the he cu: 401 den muon tu session 1 KHONG duoc don credential `pending` cua session 2 moi.
+    final h2 = IsolationHarness();
+    addTearDown(h2.coordinator.close);
+    await _bootstrapWorkspaceA(h2);
+
+    final oldDetailGate = Completer<DeviceDetailSnapshot>();
+    addTearDown(
+      /// Hoan tat oldDetailGate neu test thoat som.
+      () {
+        if (!oldDetailGate.isCompleted) {
+          oldDetailGate.completeError(
+            const AppAuthFailure(AppAuthFailureKind.networkUnavailable),
+          );
+        }
+      },
+    );
+    h2.deviceApi.detailGates['$_workspaceA|$_deviceA'] = oldDetailGate;
+    final oldOpenFuture = h2.repository.openDeviceDetail(_deviceA);
+    await _flush();
+
+    // Logout khoi session 1 va dang nhap session 2 moi.
+    await h2.repository.logout();
+    expect(h2.repository.state.phase, AppSessionPhase.signedOut);
+    h2.auth.result = session.issuedSession(
+      expiry: h2.currentTime.add(const Duration(hours: 2)),
+    );
+    await h2.repository.login(session.sessionEmail, session.privatePassword);
+    expect(h2.repository.state.phase, AppSessionPhase.full);
+    final sessionGen2 = h2.repository.sessionGeneration;
+
+    // Tren session 2, password POST tra unknown outcome -> giu pending va credential tren disk.
+    h2.workspaceApi.changePasswordGate = null;
+    h2.workspaceApi.changePasswordFailure = const AppAuthFailure(
+      AppAuthFailureKind.networkUnavailable,
+      outcomeUnknown: true,
+    );
+    await h2.repository.changePassword('OldPass123!', 'NewPass456!');
+    expect(h2.repository.state.phase, AppSessionPhase.pending);
+    expect(h2.store.storedSession?.token, session.sessionToken);
+
+    // Bay gio 401 muôn tu device GET cua session 1 moi toi -> TUYET DOI KHONG don credential cua session 2!
+    oldDetailGate.completeError(
+      const AppAuthFailure(AppAuthFailureKind.sessionExpired),
+    );
+    await oldOpenFuture;
+    await _flush();
+
+    expect(h2.repository.sessionGeneration, sessionGen2);
+    expect(h2.repository.state.phase, AppSessionPhase.pending);
+    expect(h2.store.storedSession?.token, session.sessionToken);
+  });
+
+  test('PR29-012 reconnect TTL: reconnectDeviceRealtime giu offline label trong 15p va xoa detail o phut 16 duoi cache cap', () async {
+    final h = IsolationHarness();
+    addTearDown(h.coordinator.close);
+    await _bootstrapWorkspaceA(h);
+
+    final snap = DeviceDetailSnapshot.fromJson(
+      contract.sampleDetailPayload({
+        'id': _deviceA,
+        'workspaceId': _workspaceA,
+        'name': 'TTL Reconnect Sensor',
+      }),
+    );
+    h.deviceApi.responsesByWorkspaceDevice['$_workspaceA|$_deviceA'] = snap;
+
+    // Chi nap dung 1 thiet bi (duoi xa cap 32) o phut 0.
+    await h.repository.openDeviceDetail(_deviceA);
+    await _flush();
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    expect(h.repository.deviceState.isCachedSnapshot, isFalse);
+
+    // O phut +10 (con trong TTL 15p), reconnect khi mat mang giu snapshot kem nhan offline.
+    h.currentTime = h.currentTime.add(const Duration(minutes: 10));
+    h.deviceApi.failuresByWorkspaceDevice['$_workspaceA|$_deviceA'] =
+        const AppAuthFailure(AppAuthFailureKind.networkUnavailable);
+    await h.repository.reconnectDeviceRealtime();
+
+    expect(h.repository.deviceState.phase, DeviceDetailPhase.ready);
+    expect(h.repository.deviceState.detail?.name, 'TTL Reconnect Sensor');
+    expect(h.repository.deviceState.isCachedSnapshot, isTrue);
+    expect(
+      h.repository.deviceState.realtimePhase,
+      RealtimeConnectionPhase.failed,
+    );
+
+    // O phut +16 (qua TTL 15p, du chi co 1 muc duoi cap), reconnect khi mat mang phai xoa detail het han.
+    h.currentTime = h.currentTime.add(const Duration(minutes: 6));
+    await h.repository.reconnectDeviceRealtime();
+
+    expect(
+      h.repository.deviceState.phase,
+      DeviceDetailPhase.networkUnavailable,
+    );
+    expect(h.repository.deviceState.detail, isNull);
+    expect(h.repository.deviceState.isCachedSnapshot, isFalse);
+  });
 }
 
 /// Khởi tạo phiên hợp lệ và chọn sẵn workspace A (ADMIN) cho các test hồi quy PR29.

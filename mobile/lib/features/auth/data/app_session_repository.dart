@@ -80,6 +80,7 @@ final class AppSessionRepository {
   bool _logoutServerResolved = false;
   bool _passwordPending = false;
   int? _pendingPasswordChangeSessionGeneration;
+  int? _terminalRevokedSessionGeneration;
   DateTime? _sessionExpiresAt;
   Timer? _logoutRetryTimer;
   final _workspaceCursors = <String>{};
@@ -442,35 +443,24 @@ final class AppSessionRepository {
         );
       }
     } on AppAuthFailure catch (failure) {
-      // Khi mất mạng/dịch vụ gián đoạn và chưa bị từ chối quyền, cho phép rơi về bản lưu tạm có nhãn rõ ràng.
-      if ((failure.kind == AppAuthFailureKind.networkUnavailable ||
+      // Khi mất mạng/dịch vụ gián đoạn và chưa bị từ chối quyền, cho phép rơi về bản lưu tạm còn hạn có nhãn rõ ràng.
+      if (!bypassCache &&
+          (failure.kind == AppAuthFailureKind.networkUnavailable ||
               failure.kind == AppAuthFailureKind.unavailable) &&
-          fallbackEntry != null &&
           _isDeviceScopeCurrent(
             accountId: accountId,
             sessionGeneration: sessionGen,
             workspaceId: workspace.id,
             contextGeneration: contextGen,
             requestId: requestId,
+          ) &&
+          _tryPublishCachedOfflineFallback(
+            accountId: accountId,
+            workspace: _state.selectedWorkspace!,
+            contextGeneration: contextGen,
+            deviceId: deviceId,
           )) {
-        _evictExpiredDeviceCache(_now().toUtc());
-        final stillValid = _deviceCache[cacheKey];
-        if (stillValid != null) {
-          _deviceCache.remove(cacheKey);
-          _deviceCache[cacheKey] = stillValid;
-          _publishDeviceState(
-            DeviceDetailState(
-              contextGeneration: contextGen,
-              workspaceId: workspace.id,
-              deviceId: deviceId,
-              phase: DeviceDetailPhase.ready,
-              detail: stillValid.snapshot,
-              realtimePhase: RealtimeConnectionPhase.failed,
-              isCachedSnapshot: true,
-            ),
-          );
-          return;
-        }
+        return;
       }
       await _handleDeviceFailure(
         failure: failure,
@@ -609,26 +599,28 @@ final class AppSessionRepository {
         token: token,
       );
     } on AppAuthFailure catch (failure) {
-      // Lỗi mất mạng/503 tạm thời giữ nguyên snapshot xem đọc ở trạng thái realtime failed; 401/403/404 phải xóa ngay.
-      if (failure.kind == AppAuthFailureKind.networkUnavailable ||
-          failure.kind == AppAuthFailureKind.unavailable ||
-          failure.kind == AppAuthFailureKind.protocol) {
-        if (_isDeviceScopeCurrent(
+      // PR29-012: Dùng chung TTL 15 phút với reopen; chỉ giữ snapshot offline nếu cache còn hạn, quá hạn phải xóa detail.
+      if ((failure.kind == AppAuthFailureKind.networkUnavailable ||
+              failure.kind == AppAuthFailureKind.unavailable) &&
+          _isDeviceScopeCurrent(
+            accountId: accountId,
+            sessionGeneration: sessionGen,
+            workspaceId: workspace.id,
+            contextGeneration: contextGen,
+            requestId: requestId,
+          )) {
+        final activeWorkspace = _state.selectedWorkspace;
+        if (activeWorkspace != null &&
+            _tryPublishCachedOfflineFallback(
               accountId: accountId,
-              sessionGeneration: sessionGen,
-              workspaceId: workspace.id,
+              workspace: activeWorkspace,
               contextGeneration: contextGen,
-              requestId: requestId,
-            ) &&
-            _deviceState.detail != null) {
-          _publishDeviceState(
-            _deviceState.copyWithRealtime(
-              realtimePhase: RealtimeConnectionPhase.failed,
-              isCachedSnapshot: true,
-            ),
-          );
+              deviceId: deviceId,
+              lastPresenceRevision: _deviceState.lastPresenceRevision,
+              lastRealtimeEventAt: _deviceState.lastRealtimeEventAt,
+            )) {
+          return;
         }
-        return;
       }
       await _handleDeviceFailure(
         failure: failure,
@@ -640,21 +632,23 @@ final class AppSessionRepository {
         deviceId: deviceId,
       );
     } catch (_) {
-      if (_isDeviceScopeCurrent(
-            accountId: accountId,
-            sessionGeneration: sessionGen,
-            workspaceId: workspace.id,
-            contextGeneration: contextGen,
-            requestId: requestId,
-          ) &&
-          _deviceState.detail != null) {
-        _publishDeviceState(
-          _deviceState.copyWithRealtime(
-            realtimePhase: RealtimeConnectionPhase.failed,
-            isCachedSnapshot: true,
-          ),
-        );
+      if (!_isDeviceScopeCurrent(
+        accountId: accountId,
+        sessionGeneration: sessionGen,
+        workspaceId: workspace.id,
+        contextGeneration: contextGen,
+        requestId: requestId,
+      )) {
+        return;
       }
+      _publishDeviceState(
+        DeviceDetailState(
+          contextGeneration: contextGen,
+          workspaceId: workspace.id,
+          deviceId: deviceId,
+          phase: DeviceDetailPhase.protocolError,
+        ),
+      );
     }
   }
 
@@ -994,6 +988,7 @@ final class AppSessionRepository {
     _identity = (candidate.userId, candidate.email);
     _sessionExpiresAt = candidate.expiresAt;
     _pendingPasswordChangeSessionGeneration = null;
+    _terminalRevokedSessionGeneration = null;
     _sessionGeneration++;
     _advanceContextAndPurgeDeviceState();
     _publish(
@@ -1113,6 +1108,11 @@ final class AppSessionRepository {
         return;
       }
       _identity = (profile.userId, profile.email);
+      if (!_logoutPending &&
+          _terminalRevokedSessionGeneration == _sessionGeneration) {
+        await _clearQuarantine(generation);
+        return;
+      }
       if (_passwordPending || (preserveLogoutIntent && _logoutPending)) {
         // /me200 chỉ chứng minh phiên vẫn sống, không hủy ý định logout chưa rõ kết quả.
         _publish(generation, AppSessionPhase.pending);
@@ -1310,6 +1310,7 @@ final class AppSessionRepository {
     _logoutServerResolved = false;
     _passwordPending = false;
     _pendingPasswordChangeSessionGeneration = null;
+    _terminalRevokedSessionGeneration = null;
     _quarantined = false;
     _token = null;
     _identity = null;
@@ -1437,7 +1438,13 @@ final class AppSessionRepository {
   /// Input
   /// Param: generation — intent cleanup/recovery/logout đang sở hữu store.
   Future<void> _clearQuarantine(int generation) async {
-    if ((_logoutPending || _passwordPending) && _token != null) {
+    // PR29-010: Nếu chính session này đã nhận 401 terminal từ máy chủ, dọn credential thay vì giữ pending;
+    // vẫn bảo toàn `_passwordPending` nếu chỉ có POST unknown mà chưa có 401 terminal cùng phiên.
+    final terminalRevokedSameSession =
+        _terminalRevokedSessionGeneration != null &&
+        _terminalRevokedSessionGeneration == _sessionGeneration;
+    if ((_logoutPending || (_passwordPending && !terminalRevokedSameSession)) &&
+        _token != null) {
       // Không dùng delete ACK thay server204/401 hoặc bỏ token cần retry khi logout còn unknown.
       _publish(generation, AppSessionPhase.pending);
       return;
@@ -1456,6 +1463,7 @@ final class AppSessionRepository {
     _logoutServerResolved = false;
     _passwordPending = false;
     _pendingPasswordChangeSessionGeneration = null;
+    _terminalRevokedSessionGeneration = null;
     _quarantined = false;
     _sessionGeneration++;
     _advanceContextAndPurgeDeviceState();
@@ -1977,8 +1985,9 @@ final class AppSessionRepository {
         expectedSessionGeneration != _sessionGeneration) {
       return;
     }
-    // Thu hồi 401 thắng bất kỳ transition `limited` đang xếp hàng nào của cùng phiên.
+    // Thu hồi 401 thắng bất kỳ transition `limited` đang xếp hàng nào của cùng phiên và mở đường dọn credential kể cả khi POST unknown.
     _pendingPasswordChangeSessionGeneration = null;
+    _terminalRevokedSessionGeneration = expectedSessionGeneration;
     if (_canStart) {
       await _start(AppSessionPhase.checking, _clearQuarantine);
       return;
@@ -2087,6 +2096,51 @@ final class AppSessionRepository {
     required String deviceId,
   }) =>
       '${accountId.toLowerCase()}|${workspace.id.toLowerCase()}|${deviceId.toLowerCase()}|${workspace.authzVersion}|${workspace.membershipAuthzVersion}';
+
+  /// Thử phát lại snapshot trong cache nếu vẫn còn hạn TTL 15 phút khi máy chủ tạm gián đoạn mạng.
+  /// Input
+  /// Param: accountId — UUID tài khoản đang đăng nhập.
+  /// Param: workspace — workspace đang hoạt động.
+  /// Param: contextGeneration — thế hệ ngữ cảnh hiện hành.
+  /// Param: deviceId — UUID thiết bị cần đọc.
+  /// Param: lastPresenceRevision — revision WS đã ghi nhận trước đó nếu có.
+  /// Param: lastRealtimeEventAt — thời điểm sự kiện WS gần nhất nếu có.
+  /// Output: true nếu còn bản lưu tạm hợp lệ trong TTL và đã phát trạng thái offline rõ ràng.
+  bool _tryPublishCachedOfflineFallback({
+    required String accountId,
+    required WorkspaceAccessDetail workspace,
+    required int contextGeneration,
+    required String deviceId,
+    int? lastPresenceRevision,
+    DateTime? lastRealtimeEventAt,
+  }) {
+    final cacheKey = _deviceCacheKey(
+      accountId: accountId,
+      workspace: workspace,
+      deviceId: deviceId,
+    );
+    _evictExpiredDeviceCache(_now().toUtc());
+    final stillValid = _deviceCache[cacheKey];
+    if (stillValid == null) {
+      return false;
+    }
+    _deviceCache.remove(cacheKey);
+    _deviceCache[cacheKey] = stillValid;
+    _publishDeviceState(
+      DeviceDetailState(
+        contextGeneration: contextGeneration,
+        workspaceId: workspace.id,
+        deviceId: deviceId,
+        phase: DeviceDetailPhase.ready,
+        detail: stillValid.snapshot,
+        realtimePhase: RealtimeConnectionPhase.failed,
+        lastPresenceRevision: lastPresenceRevision,
+        lastRealtimeEventAt: lastRealtimeEventAt,
+        isCachedSnapshot: true,
+      ),
+    );
+    return true;
+  }
 
   /// Xóa mọi bản ghi cache thiết bị đã quá TTL 15 phút để giải phóng DTO cũ khỏi RAM.
   /// Input

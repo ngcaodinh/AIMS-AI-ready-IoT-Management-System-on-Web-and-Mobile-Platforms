@@ -1,5 +1,6 @@
 /* Adapter v1 cho fixture một binding đã readback; không cấp quyền hoặc chạy ở listener sản phẩm. */
 #define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
 #include <inttypes.h>
 #include <libpq-fe.h>
 #include <mosquitto/broker.h>
@@ -8,13 +9,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+struct stored_receipt {
+    char sequence[21], connection[37], credential[37], boot[37], message[37];
+    char payload[96];
+};
 
 struct fixture {
     const char *slot, *term, *incarnation, *workspace, *device, *principal, *alias, *generation;
-    PGconn *control, *producer;
+    PGconn *control, *producer, *publisher;
     const struct mosquitto *client;
     mosquitto_plugin_id_t *plugin;
     char connection[37], attempt[37], body[8192];
+    char receipt_topic[80];
+    struct stored_receipt receipt;
     uint64_t revision;
     int closed;
 };
@@ -39,6 +48,73 @@ static int uuid4(char id[37])
 static int token(const char *text, const char *shape)
 {
     return text && *text && strlen(text) == strspn(text, shape);
+}
+
+/* Param: f, receipt — recheck lineage qua login publisher; không đọc row thô hoặc đổi authority. */
+static int can_deliver(struct fixture *f, const struct stored_receipt *receipt)
+{
+    if (f->closed || !f->publisher || !f->client || strcmp(f->connection, receipt->connection)
+        || strcmp(f->principal, receipt->credential)) return 0;
+    const char *args[] = {f->slot, f->term, f->incarnation, receipt->sequence,
+        receipt->connection, receipt->credential, receipt->boot, receipt->message};
+    PGresult *result = PQexecParams(f->publisher,
+        "SELECT ingress_delivery_fixture.can_deliver_stored("
+        "$1,$2::bigint,$3::uuid,$4::bigint,$5::uuid,$6::uuid,$7::uuid,$8::uuid)",
+        8, NULL, args, NULL, NULL, 0);
+    int permitted = result && PQresultStatus(result) == PGRES_TUPLES_OK
+        && PQntuples(result) == 1 && !PQgetisnull(result, 0, 0)
+        && strcmp(PQgetvalue(result, 0, 0), "t") == 0;
+    PQclear(result);
+    return permitted;
+}
+
+/* Param: input — chỉ đọc một frame metadata giới hạn; JSON MQTT do broker tạo riêng. */
+static int read_receipt(struct stored_receipt *receipt)
+{
+    static const char path[] = "/run/ingress/stored-receipt";
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    unlink(path);
+    char input[192];
+    ssize_t size = read(fd, input, sizeof(input));
+    close(fd);
+    if (size <= 0 || (size_t)size >= sizeof(input)) return 0;
+    input[size] = '\0';
+    char extra;
+    if (sscanf(input, "%20[0-9] %36[0-9a-f-] %36[0-9a-f-] %36[0-9a-f-] %36[0-9a-f-] %c",
+        receipt->sequence,receipt->connection,receipt->credential,receipt->boot,receipt->message,
+        &extra) != 5 || strlen(receipt->connection) != 36 || strlen(receipt->credential) != 36
+        || strlen(receipt->boot) != 36 || strlen(receipt->message) != 36) return 0;
+    snprintf(receipt->payload, sizeof(receipt->payload),
+        "{\"status\":\"STORED\",\"messageId\":\"%s\"}", receipt->message);
+    return 1;
+}
+
+/* Param: f — tmpfs mode 0700 do fixture sở hữu; thiết bị MQTT không có đường tới handoff. */
+static void publish_stored(struct fixture *f)
+{
+    if (!f->publisher || f->closed || !f->client || f->receipt.payload[0]) return;
+    struct stored_receipt candidate = {0};
+    if (!read_receipt(&candidate)) return;
+    /* Client ID chỉ chọn queue. MESSAGE_OUT mới quyết định tại đúng socket và UUID. */
+    f->receipt = candidate;
+    if (mosquitto_broker_publish_copy(f->alias, f->receipt_topic, (int)strlen(candidate.payload),
+            candidate.payload, 1, false, NULL) != MOSQ_ERR_SUCCESS)
+        f->receipt.payload[0] = '\0';
+}
+
+/* Param: f, m — đối chiếu socket đích, UUID và PostgreSQL ngay trước khi phát packet. */
+static int deliver_stored(struct fixture *f, const struct mosquitto_evt_message *m)
+{
+    if (!f->publisher || !m->topic || strcmp(m->topic, f->receipt_topic)) return MOSQ_ERR_SUCCESS;
+    int matches = f->receipt.payload[0] && m->payload && m->client == f->client
+        && m->qos == 1 && !m->retain && m->payloadlen == strlen(f->receipt.payload)
+        && memcmp(m->payload, f->receipt.payload, m->payloadlen) == 0;
+    int permit = matches && can_deliver(f, &f->receipt);
+    if (matches) f->receipt.payload[0] = '\0';
+    if (permit) return MOSQ_ERR_SUCCESS;
+    mosquitto_log_printf(MOSQ_LOG_NOTICE, "fixture STORED outgoing binding denied");
+    return MOSQ_ERR_ACL_DENIED;
 }
 
 /* Output: DB monotonic budget dùng cho một lần đợi COMMIT; không đi vào receivedAt. */
@@ -172,6 +248,11 @@ static int save_attempt(struct fixture *f, const struct mosquitto_evt_message *m
 static int callback(int event, void *data, void *userdata)
 {
     struct fixture *f = userdata;
+    if (event == MOSQ_EVT_TICK) {
+        publish_stored(f);
+        return MOSQ_ERR_SUCCESS;
+    }
+    if (event == MOSQ_EVT_MESSAGE_OUT) return deliver_stored(f, data);
     if (event == MOSQ_EVT_CONNECT) {
         struct mosquitto *client = ((struct mosquitto_evt_connect *)data)->client;
         const char *principal = mosquitto_client_username(client);
@@ -226,7 +307,8 @@ static PGconn *connect_cert(const char *login)
     return NULL;
 }
 
-static const int events[] = { MOSQ_EVT_CONNECT, MOSQ_EVT_MESSAGE_IN, MOSQ_EVT_DISCONNECT };
+static const int events[] = { MOSQ_EVT_CONNECT, MOSQ_EVT_MESSAGE_IN, MOSQ_EVT_DISCONNECT,
+    MOSQ_EVT_TICK, MOSQ_EVT_MESSAGE_OUT };
 
 /* Param: count, versions — chọn ABI broker v5 đã ghim; từ chối mọi ABI khác. */
 int mosquitto_plugin_version(int count, const int *versions)
@@ -267,9 +349,14 @@ int mosquitto_plugin_init(mosquitto_plugin_id_t *plugin, void **userdata,
     if (ready) {
         f->control = connect_cert("ingress-fixture-control");
         f->producer = connect_cert("ingress-fixture-producer");
+        if (getenv("AIMS_FIXTURE_STORED")) {
+            f->publisher = connect_cert("ingress-fixture-publisher");
+            ready = f->publisher != NULL;
+            snprintf(f->receipt_topic, sizeof(f->receipt_topic), "iot/v1/devices/%s/receipts", f->device);
+        }
     }
     size_t i = 0;
-    if (f->control && f->producer) {
+    if (ready && f->control && f->producer) {
         for (; i < sizeof(events)/sizeof(events[0]); i++)
             if (mosquitto_callback_register(plugin, events[i], callback, NULL, f) != MOSQ_ERR_SUCCESS) break;
         if (i == sizeof(events)/sizeof(events[0])) {
@@ -280,6 +367,7 @@ int mosquitto_plugin_init(mosquitto_plugin_id_t *plugin, void **userdata,
     while (i > 0) mosquitto_callback_unregister(plugin, events[--i], callback, NULL);
     if (f->control) PQfinish(f->control);
     if (f->producer) PQfinish(f->producer);
+    if (f->publisher) PQfinish(f->publisher);
     free(f);
     return MOSQ_ERR_INVAL;
 }
@@ -296,6 +384,7 @@ int mosquitto_plugin_cleanup(void *userdata, struct mosquitto_opt *options, int 
         mosquitto_callback_unregister(f->plugin, events[i], callback, NULL);
     if (f->control) PQfinish(f->control);
     if (f->producer) PQfinish(f->producer);
+    if (f->publisher) PQfinish(f->publisher);
     free(f);
     return MOSQ_ERR_SUCCESS;
 }

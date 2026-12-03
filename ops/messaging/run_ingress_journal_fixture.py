@@ -2,6 +2,7 @@
 
 import hashlib
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 import uuid
 
@@ -49,11 +50,11 @@ def digest():
         + b''.join(b''.join(map(length,[key,name,'TELEMETRY','READ','NUMBER'])) + tail for key,name in streams)).hexdigest()
 
 # Tạo DB riêng, áp bundle canonical, seed registry và luôn dọn container sở hữu.
-def main(iid_file, reject_append, lose_commit):
+def main(iid_file, reject_append, lose_commit, stored):
     secret_env = os.environ.copy()
     secret_env['POSTGRES_PASSWORD'] = secrets.token_hex(32)
     child = run(['docker','run','--detach','--name',container,'--pull','never',
-          '--label',session_label,
+          '--label',session_label,*(['--publish','127.0.0.1::5432'] if stored else []),
           '--env','POSTGRES_PASSWORD','--env','POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256',
           '--tmpfs','/var/lib/postgresql/data','--tmpfs','/var/run/postgresql',image],stage='owned postgres',env=secret_env)
     try:
@@ -63,6 +64,8 @@ def main(iid_file, reject_append, lose_commit):
             time.sleep(1)
         else: raise RuntimeError('Owned postgres did not start')
         sql(f"CREATE ROLE iot_ingress_consumer_fixture LOGIN NOINHERIT; CREATE ROLE iot_ingress_producer_fixture LOGIN NOINHERIT; CREATE ROLE iot_ingress_control_fixture LOGIN NOINHERIT;",'fixture roles','postgres')
+        if stored:
+            sql("CREATE ROLE fixture_receipt_publisher LOGIN NOINHERIT;",'stored publisher login','postgres')
         sql(f"CREATE ROLE iot_migrator NOLOGIN; CREATE ROLE iot_runtime LOGIN NOINHERIT; CREATE DATABASE {db} OWNER iot_migrator;",'bootstrap','postgres')
         migrations=root/'backend/migrations'
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
@@ -103,7 +106,7 @@ COMMIT;
         incarnation, consumer = [str(uuid.uuid4()) for _ in range(2)]
         alias = ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(22))
         native_smoke(child, workspace, device, credential, boot, version, alias, incarnation, consumer,
-                     iid_file, reject_append, lose_commit)
+                     iid_file, reject_append, lose_commit, stored)
     finally:
         run(['docker','rm','-f',child],stage='exact owned cleanup')
         assert not run(['docker','ps','-aq','--filter',f'id={child}'],stage='cleanup assertion')
@@ -111,7 +114,7 @@ COMMIT;
 
 # Các tham số chỉ định DB sở hữu, binding synthetic và boot đã pin trước khi chạy MQTT thật.
 def native_smoke(pg, workspace, device, credential, boot, version, alias, incarnation, consumer,
-                 iid_file, reject_append, lose_commit):
+                 iid_file, reject_append, lose_commit, stored):
     sys.path.insert(0, str(root / 'ops' / 'messaging'))
     from run_device_acl_tls import DeviceTlsAclLab, generate_certificates
     from device_acl import DEFAULT_ACCESS
@@ -122,6 +125,8 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
         raise RuntimeError('invalid fixture image digest')
     server = 'journal-pg'
     roles = ('iot_ingress_control_fixture','iot_ingress_producer_fixture','iot_ingress_consumer_fixture')
+    if stored:
+        roles += ('fixture_receipt_publisher',)
     dock = ['docker']
     with tempfile.TemporaryDirectory(prefix='ao-472-native-') as folder:
         stage = Path(folder)
@@ -139,7 +144,7 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
             pem, req, ext = keys/(name+'.crt'), stage/(name+'.csr'), stage/(name+'.ext')
             certificate('req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+name,
                 '-out',str(req),'-keyout',str(keys/(name+'.key')))
-            ext.write_text('extendedKeyUsage=serverAuth\nsubjectAltName=DNS:journal-pg\n'
+            ext.write_text('extendedKeyUsage=serverAuth\nsubjectAltName=DNS:journal-pg,DNS:localhost\n'
                 if name==server else 'extendedKeyUsage=clientAuth\n',encoding='ascii')
             certificate('x509','-req','-in',str(req),'-CA',str(keys/'ca.crt'),
                 '-CAkey',str(stage/'pg-ca.key'),'-set_serial',str(n),'-days','1',
@@ -148,15 +153,19 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
         bundle.mkdir()
         shutil.copyfile(keys/'ca.crt',bundle/'ca.crt')
         for role in roles:
+            if role == 'iot_ingress_consumer_fixture':
+                continue
             for ext in ('crt','key'):
                 shutil.copyfile(keys/(role+'.'+ext),bundle/(role+'.'+ext))
         service=''
-        for nick,role in zip(('control','producer','consumer'),roles):
+        for nick,role in zip(('control','producer','consumer','publisher'),roles):
             loopback = nick == 'producer' and lose_commit
             port = 15432 if loopback else 5432
             service+=f'[ingress-fixture-{nick}]\nhost={server}\nport={port}\ndbname={db}\nuser={role}\nsslmode=verify-full\nsslrootcert=/run/ingress/ca.crt\nsslcert=/run/ingress/{role}.crt\nsslkey=/run/ingress/{role}.key\n'
             if loopback:
                 service += 'hostaddr=127.0.0.1\n'
+            if nick == 'publisher':
+                service += 'options=-c statement_timeout=500\n'
         (bundle/'services').write_text(service,encoding='ascii')
         hba=stage/'pg_hba.conf'
         hba.write_text('local all postgres trust\n'+''.join(f'hostssl {db} {role} all cert\n' for role in roles)+'host all all all reject\n',encoding='ascii')
@@ -201,6 +210,8 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
             for source,dest in ((mqtt_tls,'/fixture-tls'),(bundle,'/broker-pg'),(profile,'/presence.conf')):
                 args+=['--mount',f'type=bind,src={source},dst={dest},readonly']
             args+=['--env','PGSERVICEFILE=/run/ingress/services']
+            if stored:
+                args+=['--env','AIMS_FIXTURE_STORED=1']
             for k,v in options.items():
                 args+=['--env','AIMS_FIXTURE_'+k+'='+v]
             args+=['--entrypoint','/bin/sh',image,'-c',init]
@@ -230,6 +241,17 @@ INSERT INTO public.ingress_issuer_bindings VALUES ('{workspace}','{device}',1,'{
             if lose_commit:
                 verify_lost_commit(lab, broker_id, pg, keys, credential, alias, device, password,
                                    hello, incarnation)
+                return
+            if stored:
+                stop_renew = Event()
+                renew = Thread(target=renew_fixture_slot, args=(stop_renew, incarnation), daemon=True)
+                renew.start()
+                try:
+                    verify_stored_wire(stored, lab, broker_id, pg, keys, workspace, credential,
+                        alias, device, boot, password, hello, incarnation)
+                finally:
+                    stop_renew.set()
+                    renew.join(timeout=5)
                 return
             result=lab.client_result('mosquitto_pub',credential,password,'-i',alias,'-t',
                 f'iot/v1/devices/{device}/hello','-m',json.dumps(hello),'-d')
@@ -343,11 +365,135 @@ WHERE broker_slot='fixture-slot';
             client.communicate(timeout=5)
 
 
+def verify_stored_wire(binary, lab, broker, pg, keys, workspace, credential, alias, device,
+                       boot, password, hello, incarnation):
+    """Chạy consumer Rust thật, giao metadata riêng và kiểm MQTT trên hai connection cùng client ID."""
+    consumer = 'iot_ingress_consumer_fixture'
+    sql(f"ALTER TABLE public.outbox_events ADD CONSTRAINT fixture_deny_one_event "
+        f"CHECK (payload->>'messageId' <> '{uuid.uuid4()}');", 'fixture validator guard')
+    role_sql = (root/'backend/tests/database/platform/telemetry_ingest_fixture_acl.sql').read_text(encoding='utf-8')
+    sql(role_sql.replace('iot_runtime',consumer), 'fixture validator grant')
+    sql((root/'backend/tests/database/ingress_stored_delivery_fixture.sql').read_text(encoding='utf-8')+"""
+INSERT INTO ingress_delivery_fixture.publisher_slots VALUES ('fixture_receipt_publisher','fixture-slot');
+GRANT USAGE ON SCHEMA ingress_delivery_fixture TO fixture_receipt_publisher;
+GRANT EXECUTE ON FUNCTION ingress_delivery_fixture.can_deliver_stored(text,bigint,uuid,bigint,uuid,uuid,uuid,uuid)
+TO fixture_receipt_publisher;
+GRANT EXECUTE ON FUNCTION public.lock_next_ingress_v1(text,bigint,uuid),
+ public.stage_ingress_presence_v1(text,bigint,uuid,bigint),public.settle_ingress_lifecycle_v1(text,bigint,uuid,bigint),
+ public.decide_ingress_v1(text,bigint,uuid,bigint,text,text) TO iot_ingress_consumer_fixture;
+GRANT SELECT ON workspaces,devices,device_runtime,device_credentials,device_boot_sessions,template_versions,
+ datastream_definitions,datastream_enum_values,datastream_capabilities,telemetry_receipts,telemetry_envelopes,
+ telemetry_points,device_latest_values TO iot_ingress_consumer_fixture;
+GRANT UPDATE (workspace_id) ON workspaces,devices,device_credentials TO iot_ingress_consumer_fixture;
+GRANT UPDATE (ingestion_sequence,last_seen_at) ON device_runtime TO iot_ingress_consumer_fixture;
+GRANT SELECT (workspace_id,device_id,broker_slot,term,incarnation,connection_generation)
+ ON public.ingress_device_authority TO iot_ingress_consumer_fixture;
+GRANT UPDATE (last_source_sequence) ON device_boot_sessions TO iot_ingress_consumer_fixture;
+GRANT INSERT ON telemetry_receipts,telemetry_envelopes,telemetry_points,device_latest_values,outbox_events
+ TO iot_ingress_consumer_fixture;
+GRANT UPDATE (latest_marker_sequence,latest_received_at,latest_value,rule_eligible_marker_sequence,rule_value,eligibility_reason)
+ ON device_latest_values TO iot_ingress_consumer_fixture;
+UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds' WHERE broker_slot='fixture-slot';
+""", 'owned scoped consumer and publisher grants')
+    assert sql("""SELECT NOT has_column_privilege('fixture_receipt_publisher','public.ingress_journal','record','SELECT')
+        AND NOT has_column_privilege('fixture_receipt_publisher','public.ingress_device_authority','binding','SELECT')
+        AND NOT has_table_privilege('fixture_receipt_publisher','public.telemetry_receipts','SELECT')
+        AND NOT has_column_privilege('fixture_receipt_publisher','public.outbox_events','payload','SELECT');""",
+        'publisher raw projections denied') == 't'
+    port = int(run(['docker','port',pg,'5432/tcp'],stage='owned postgres loopback').split(':')[-1])
+    message = str(uuid.uuid4())
+    packet = dict(bootId=boot,messageId=message,seq=1,
+        observedAt=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'),
+        values=[dict(key='temperature',value=0)])
+    script_input = ('\n'.join((password,json.dumps(hello),json.dumps(packet)))+'\n').encode()
+    old_frame = None
+    for replacement, sequence in ((False,3),(True,7)):
+        sql("UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds' "
+            "WHERE broker_slot='fixture-slot';", 'new owned connection lease')
+        client = subprocess.Popen(['docker','exec','-i',broker,'ingress_receipt_client_fixture',
+            credential,alias,device],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            client.stdin.write(script_input)
+            client.stdin.close()
+            client.stdin = None
+            for _ in range(30):
+                connection = sql(f"SELECT record->'binding'->>'connectionId' FROM public.ingress_journal "
+                    f"WHERE broker_slot='fixture-slot' AND sequence={sequence} "
+                    "AND record->>'topic' LIKE '%/telemetry';", 'owned telemetry committed on the wire')
+                if connection:
+                    break
+            assert connection and client.poll() is None
+            fixture = dict(databasePort=port,consumerPassword='',incarnation=incarnation,message=message,
+                invalidMessage=str(uuid.uuid4()),workspace=workspace,device=device,credential=credential,
+                connection=connection,boot=boot,resumed=False,replacement=replacement,
+                wireTls=dict(ca=str(keys/'ca.crt'), certificate=str(keys/(consumer+'.crt')),
+                             key=str(keys/(consumer+'.key'))))
+            try:
+                output = run([str(binary),'--ignored','--exact','resolves_ready_generation_and_settles_telemetry',
+                    '--nocapture'],(json.dumps(fixture)+'\n').encode(), 'ready telemetry acceptance')
+            except RuntimeError:
+                errors = subprocess.run(['docker','logs','--tail','30',pg],capture_output=True, timeout=8)
+                detail = [line.split('ERROR:',1)[1].strip() for line in errors.stderr.decode().splitlines()
+                          if 'ERROR:' in line and ('permission denied' in line or 'consumer fenced' in line)]
+                print('Owned PostgreSQL receipt diagnostics:', detail)
+                raise
+            matches = re.findall(r'^FIXTURE_LINEAGE ([0-9a-f -]+)$',output,re.MULTILINE)
+            assert len(matches) == 1
+            frame = matches[0]
+            if replacement:
+                assert old_frame and frame != old_frame
+                stage_frame(broker, old_frame)
+                lab.expect_event('old lineage denied on replacement',r'.*fixture STORED outgoing binding denied')
+                assert client.poll() is None
+            stage_frame(broker, frame)
+            stdout, _ = client.communicate(timeout=10)
+            events = stdout.decode().splitlines()
+            assert client.returncode == 0 and events.count('FIXTURE_TELEMETRY_PUBACK') == 1, (client.returncode, events)
+            payloads = [json.loads(item.removeprefix('FIXTURE_STORED ')) for item in events
+                        if item.startswith('FIXTURE_STORED ')]
+            assert payloads == [dict(status='STORED',messageId=message)], events
+            old_frame = frame
+        finally:
+            if client.poll() is None:
+                client.kill()
+                client.communicate(timeout=5)
+        # Log format khác nhau theo broker; CLOSE durable mới là điều kiện reconnect.
+        for _ in range(20):
+            closed = sql(f"SELECT EXISTS(SELECT FROM public.ingress_journal WHERE broker_slot='fixture-slot' "
+                         f"AND sequence={sequence+1} AND record->>'type'='CLOSE' AND lifecycle_applied);",
+                         'durable close before reconnect')
+            if closed == 't':
+                break
+        assert closed == 't'
+    assert sql("SELECT count(*) FROM public.telemetry_receipts;",'one durable receipt after wire replay')=='1'
+    print('LIVE_TLS_STORED_REPLAY_CURRENT_AND_OLD_CONNECTION_DENIAL_PASS')
+
+
+def renew_fixture_slot(stop, incarnation):
+    """Chủ fixture gia hạn đúng slot đang live; không mở lại lease cũ hoặc dùng quyền sản phẩm."""
+    while not stop.wait(0.8):
+        updated = sql(f"""UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds'
+            WHERE broker_slot='fixture-slot' AND term=1 AND incarnation='{incarnation}'
+              AND lease_until>clock_timestamp() RETURNING 1;""", 'owned active slot renewal')
+        if updated != '1':
+            return
+
+
+def stage_frame(broker, frame):
+    """Chuyển output đã commit của process Rust qua stdin Docker vào tmpfs riêng, atomic rename."""
+    run(['docker','exec','-i',broker,'/bin/sh','-c',
+        'umask 077; cat > /run/ingress/stored-receipt.next && '
+        'mv /run/ingress/stored-receipt.next /run/ingress/stored-receipt'],
+        (frame+'\n').encode(), 'private publisher frame')
+
+
+
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('iid_file', type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--reject-append', action='store_true')
     mode.add_argument('--lose-commit', action='store_true')
+    mode.add_argument('--stored', type=Path)
     args = parser.parse_args()
-    main(args.iid_file, args.reject_append, args.lose_commit)
+    main(args.iid_file, args.reject_append, args.lose_commit, args.stored)

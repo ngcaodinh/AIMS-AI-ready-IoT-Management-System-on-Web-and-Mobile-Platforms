@@ -31,6 +31,15 @@ struct Fixture {
     resumed: bool,
     #[serde(default)]
     replacement: bool,
+    wire_tls: Option<WireTls>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireTls {
+    ca: String,
+    certificate: String,
+    key: String,
 }
 
 #[derive(Clone)]
@@ -69,17 +78,25 @@ async fn resolves_ready_generation_and_settles_telemetry() {
     let fixture: Fixture =
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("JOURNAL_READY_FIXTURE"));
     drop(line);
+    let options = PgConnectOptions::new_without_pgpass()
+        .port(fixture.database_port)
+        .username("iot_ingress_consumer_fixture")
+        .database("iot_platform_lab");
+    let options = match &fixture.wire_tls {
+        Some(tls) => options
+            .host("localhost")
+            .ssl_mode(PgSslMode::VerifyFull)
+            .ssl_root_cert(&tls.ca)
+            .ssl_client_cert(&tls.certificate)
+            .ssl_client_key(&tls.key),
+        None => options
+            .host("127.0.0.1")
+            .password(&fixture.consumer_password)
+            .ssl_mode(PgSslMode::Disable),
+    };
     let pool = PgPoolOptions::new()
         .max_connections(3)
-        .connect_with(
-            PgConnectOptions::new_without_pgpass()
-                .host("127.0.0.1")
-                .port(fixture.database_port)
-                .username("iot_ingress_consumer_fixture")
-                .password(&fixture.consumer_password)
-                .database("iot_platform_lab")
-                .ssl_mode(PgSslMode::Disable),
-        )
+        .connect_with(options)
         .await
         .unwrap_or_else(|_| panic!("JOURNAL_READY_CONNECT"));
     let restricted:bool=sqlx::query_scalar("SELECT NOT has_column_privilege(session_user,'public.ingress_device_authority','binding','SELECT')
@@ -94,6 +111,51 @@ async fn resolves_ready_generation_and_settles_telemetry() {
         incarnation: fixture.incarnation,
     };
     let budget = NonZeroUsize::new(4096).unwrap();
+    if fixture.wire_tls.is_some() {
+        for _ in 0..4 {
+            match consume_journal_head(&store, &FixtureDigest, &slot, budget)
+                .await
+                .unwrap()
+            {
+                JournalProgress::LifecycleCommitted { .. }
+                | JournalProgress::PresenceCommitted { .. } => {}
+                JournalProgress::TelemetryCommitted {
+                    result,
+                    receipt: Some(receipt),
+                    ..
+                } => {
+                    assert_eq!(
+                        result,
+                        if fixture.replacement {
+                            StagedTelemetry::Replayed {
+                                message_id: fixture.message,
+                            }
+                        } else {
+                            StagedTelemetry::Inserted {
+                                message_id: fixture.message,
+                            }
+                        }
+                    );
+                    assert_receipt_lineage(
+                        &receipt,
+                        &fixture,
+                        if fixture.replacement { 7 } else { 3 },
+                    );
+                    println!(
+                        "FIXTURE_LINEAGE {} {} {} {} {}",
+                        receipt.journal_key.sequence,
+                        receipt.binding.connection_id,
+                        receipt.binding.credential_id,
+                        receipt.boot,
+                        fixture.message
+                    );
+                    return;
+                }
+                _ => panic!("EXPECTED_LIVE_STORED_RECEIPT"),
+            }
+        }
+        panic!("FIXTURE_PREFIX_WITHOUT_TELEMETRY");
+    }
     if fixture.replacement {
         assert!(matches!(
             consume_journal_head(&store, &FixtureDigest, &slot, budget)

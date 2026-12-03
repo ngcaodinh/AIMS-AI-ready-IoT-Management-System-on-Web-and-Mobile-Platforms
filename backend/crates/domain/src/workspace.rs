@@ -128,6 +128,14 @@ pub struct WorkspaceAdmission {
 }
 
 impl WorkspaceSnapshot {
+    /// Áp quyền đọc Command: workspace inactive chỉ cho Admin giữ account, membership và grant hiện hành.
+    pub fn authorize_command_history(
+        &self,
+        principal: &Principal,
+    ) -> Result<WorkspaceAdmission, AccessFailure> {
+        self.authorize_membership(principal, !self.workspace_active)
+    }
+
     /**
      * Giao quyền chỉ khi scope thuộc đúng principal và mọi trạng thái/grant còn hiệu lực.
      * Input

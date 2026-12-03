@@ -1,6 +1,8 @@
 //! HTTP adapter cho IAM; business rule vẫn thuộc application/domain, không mở CORS ambient.
 
 #[cfg(feature = "integrated-lab")]
+mod commands;
+#[cfg(feature = "integrated-lab")]
 mod dashboards;
 #[cfg(feature = "integrated-lab")]
 mod devices;
@@ -63,6 +65,8 @@ type ProvisioningPollService =
 #[derive(Clone)]
 pub struct HttpState {
     pub(super) auth: AuthService,
+    #[cfg(feature = "integrated-lab")]
+    command_read: iot_application::command_read::CommandReadService<PgIdentityStore>,
     #[cfg(feature = "integrated-lab")]
     dashboards: DashboardService,
     #[cfg(feature = "integrated-lab")]
@@ -130,6 +134,8 @@ impl HttpState {
         }
         let crypto = CryptoService::new(passwords, signing_key).await?;
         Ok(Self {
+            #[cfg(feature = "integrated-lab")]
+            command_read: iot_application::command_read::CommandReadService::new(store.clone()),
             #[cfg(feature = "integrated-lab")]
             dashboards: DashboardService::new(store.clone()),
             #[cfg(feature = "integrated-lab")]
@@ -486,6 +492,7 @@ pub fn auth_router(state: HttpState) -> Router {
 #[cfg(feature = "integrated-lab")]
 pub fn integrated_lab_router(state: HttpState) -> Router {
     auth_router(state.clone())
+        .merge(commands::routes().with_state(state.clone()))
         .merge(dashboards::routes().with_state(state.clone()))
         .merge(telemetry::routes().with_state(state.clone()))
         .merge(templates::routes().with_state(state.clone()))

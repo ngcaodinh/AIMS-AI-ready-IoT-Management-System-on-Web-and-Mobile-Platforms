@@ -183,7 +183,12 @@ BATCH_ONE_COLUMN_PRIVILEGES = {
         'UPDATE': _columns('title', 'revision', 'lifecycle_status', 'updated_at', 'widget_config'),
     },
     'dashboard_widgets': {'SELECT': _columns('workspace_id', 'dashboard_id')},
-    'commands': {'SELECT': _columns('workspace_id', 'command_id', 'device_id')},
+    'commands': {'SELECT': _columns('workspace_id', 'command_id', 'device_id', 'stream_key',
+                                    'origin_type', 'state', 'outcome', 'numeric_value', 'boolean_value',
+                                    'text_value', 'admitted_at', 'deadline_at', 'terminal_at', 'revision')},
+    'command_result_receipts': {'SELECT': _columns('workspace_id', 'command_id')},
+    'command_evidence': {'SELECT': _columns('workspace_id', 'command_id')},
+    'command_resolutions': {'SELECT': _columns('workspace_id', 'command_id')},
     'outbox_events': {
         'INSERT': _columns('outbox_event_id', 'workspace_id', 'event_key', 'event_type',
                            'payload_schema_version', 'payload', 'created_at'),

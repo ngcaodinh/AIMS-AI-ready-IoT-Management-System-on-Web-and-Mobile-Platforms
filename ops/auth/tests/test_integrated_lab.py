@@ -82,6 +82,15 @@ class IntegratedAclTests(unittest.TestCase):
         ))
         self.assertIn(reader, combined)
         self.assertIn(
+            'GRANT INSERT (workspace_id) ON TABLE public.workspace_runtime_quotas TO iot_repository_probe;',
+            combined,
+        )
+        self.assertIn(
+            'GRANT INSERT (workspace_id, user_id, enabled, minimum_severity) '
+            'ON TABLE public.workspace_notification_preferences TO iot_repository_probe;',
+            combined,
+        )
+        self.assertIn(
             'GRANT SELECT (workspace_id, device_id, ingestion_sequence) '
             'ON TABLE public.telemetry_receipts TO iot_repository_probe;',
             combined,

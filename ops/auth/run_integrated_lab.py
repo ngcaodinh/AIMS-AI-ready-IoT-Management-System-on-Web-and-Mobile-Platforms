@@ -168,8 +168,12 @@ DRAFT_DELETE_TABLES = frozenset((
 REALTIME_OUTBOX_READER = 'public.read_realtime_outbox_v1(uuid,uuid)'
 BATCH_ONE_ACL_MIGRATION = 'platform-0031-realtime-outbox'
 
-# Cột sử dụng bởi CAS Dashboard 0030, projection WS 0031 và truy vấn lịch sử 014/015.
+# Cột cho seed workspace hiện hành, CAS Dashboard 0030, projection WS 0031 và lịch sử 014/015.
 BATCH_ONE_COLUMN_PRIVILEGES = {
+    'workspace_runtime_quotas': {'INSERT': _columns('workspace_id')},
+    'workspace_notification_preferences': {
+        'INSERT': _columns('workspace_id', 'user_id', 'enabled', 'minimum_severity'),
+    },
     'dashboards': {
         'SELECT': _columns('workspace_id', 'dashboard_id', 'owner_user_id', 'title',
                            'schema_version', 'revision', 'lifecycle_status', 'created_at',

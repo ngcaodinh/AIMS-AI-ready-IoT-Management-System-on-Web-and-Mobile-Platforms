@@ -23,7 +23,11 @@ import verify_database as lab
 import verify_repositories as repository
 from commit_ack_bridge import CommitAckServer
 
-TABLES = "users,sessions,login_attempt_buckets,workspaces,memberships,membership_grants,user_preferences,push_installations,websocket_tickets,outbox_events,outbox_consumptions,global_idempotency_records"
+TABLES = (
+    "users,sessions,login_attempt_buckets,workspaces,memberships,membership_grants,user_preferences,"
+    "push_installations,websocket_tickets,outbox_events,outbox_consumptions,global_idempotency_records,"
+    "public.workspace_runtime_quotas,public.workspace_notification_preferences"
+)
 ROLE = "iot_repository_probe"
 DATABASE = "iot_platform_lab"
 
@@ -50,6 +54,9 @@ ALTER ROLE {ROLE} PASSWORD '{password}' VALID UNTIL '{expiry}';
 GRANT CONNECT ON DATABASE {DATABASE} TO {ROLE};
 GRANT USAGE ON SCHEMA public TO {ROLE};
 GRANT SELECT,INSERT,UPDATE ON users,sessions,login_attempt_buckets,workspaces,memberships,membership_grants,user_preferences,push_installations,websocket_tickets TO {ROLE};
+-- Khi tạo workspace, chỉ cho phép chèn các cột dùng để khởi tạo quota và tùy chọn thông báo mặc định.
+GRANT INSERT (workspace_id) ON TABLE public.workspace_runtime_quotas TO {ROLE};
+GRANT INSERT (workspace_id, user_id, enabled, minimum_severity) ON TABLE public.workspace_notification_preferences TO {ROLE};
 GRANT SELECT,INSERT ON audit_events,outbox_events,outbox_consumptions TO {ROLE};
 GRANT SELECT,INSERT,UPDATE,DELETE ON global_idempotency_records TO {ROLE};
 GRANT EXECUTE ON FUNCTION public.assert_workspace_capable_admin(uuid) TO {ROLE};
@@ -112,6 +119,9 @@ DELETE FROM websocket_tickets WHERE user_id IN ({identities});
 -- Push installation tham chiếu cả user/session; dọn theo owner còn tồn tại trước khi xóa session.
 DELETE FROM push_installations WHERE active_user_id IN ({identities});
 DELETE FROM sessions WHERE user_id IN ({identities});
+-- Xóa preference của user fixture và quota của workspace do fixture tạo trước các khóa ngoại cha.
+DELETE FROM workspace_notification_preferences WHERE user_id IN ({identities});
+DELETE FROM workspace_runtime_quotas WHERE workspace_id IN (SELECT workspace_id FROM workspaces WHERE created_by_user_id IN ({identities}));
 DELETE FROM membership_grants WHERE user_id IN ({identities});
 DELETE FROM memberships WHERE user_id IN ({identities});
 DELETE FROM workspaces WHERE created_by_user_id IN ({identities});

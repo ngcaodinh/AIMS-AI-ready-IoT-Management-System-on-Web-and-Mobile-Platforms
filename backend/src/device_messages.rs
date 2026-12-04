@@ -8,6 +8,7 @@ use iot_domain::{
     template_value::DecimalLiteral,
 };
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
@@ -257,6 +258,26 @@ pub struct SetValueRequest {
     pub value: StreamValue,
 }
 
+/// Khóa ghi/tra cùng ý định FEAT018; workspace và actor lấy từ fence, không từ request body.
+pub struct CommandIntentKey {
+    pub route: String,
+    pub digest: [u8; 32],
+}
+
+impl CommandIntentKey {
+    /// Param: device, key — selector UUID và exact header; không chuẩn hóa chữ hoặc khoảng trắng của key.
+    /// Output: namespace POST v1 và SHA-256 của key; None nếu header không đúng contract.
+    pub fn parse(device: Uuid, key: &str) -> Option<Self> {
+        if !valid_idempotency_key(key) {
+            return None;
+        }
+        Some(Self {
+            route: format!("POST /api/v1/devices/{device}/commands"),
+            digest: Sha256::digest(key.as_bytes()).into(),
+        })
+    }
+}
+
 impl SetValueRequest {
     /** Phân tích command body theo FEAT016; capability được kiểm trong scope của command. */
     pub fn parse(bytes: &[u8]) -> Result<Self, DeviceWireError> {
@@ -424,6 +445,32 @@ pub fn valid_idempotency_key(key: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Giữ route canonical và digest byte-exact cho writer/lookup, không trộn request hash vào khóa.
+    #[test]
+    fn command_intent_key_uses_exact_route_and_header_digest() {
+        let upper = Uuid::parse_str("CAFECAFE-1234-4321-1234-CAFECAFE1234").unwrap();
+        let key = CommandIntentKey::parse(upper, "CaseSensitive-012345").unwrap();
+        assert_eq!(
+            key.route,
+            "POST /api/v1/devices/cafecafe-1234-4321-1234-cafecafe1234/commands"
+        );
+        assert_eq!(
+            key.digest,
+            [
+                0x57, 0xff, 0x04, 0xbb, 0x9f, 0x6c, 0xa1, 0x8a, 0xe9, 0x2e, 0x57, 0xe5, 0x6e, 0x4e,
+                0xef, 0x6e, 0x08, 0xb0, 0xa1, 0x3d, 0xcb, 0xd7, 0xb0, 0x48, 0x06, 0xb1, 0x19, 0x49,
+                0x32, 0x29, 0xdf, 0x24,
+            ]
+        );
+        assert_ne!(
+            key.digest,
+            CommandIntentKey::parse(upper, "casesensitive-012345")
+                .unwrap()
+                .digest
+        );
+        assert!(CommandIntentKey::parse(upper, "CaseSensitive-012345 ").is_none());
+    }
+
     /// Envelope giữ null/zero, từ chối duplicate, dạng nested và số nguyên không an toàn.
     #[test]
     fn strict_telemetry_wire() {
@@ -513,6 +560,14 @@ mod tests {
     fn canonical_intent_body_keeps_replay_identity() {
         let parse = |body: &[u8]| SetValueRequest::parse_with_hash(body).unwrap().1;
         let original = parse(br#"{"type":"SET_VALUE","params":{"key":"fan","value":0}}"#);
+        assert_eq!(
+            original,
+            [
+                0x87, 0x3f, 0x59, 0xcb, 0x0f, 0x9f, 0xe5, 0x0d, 0xdc, 0xd5, 0xa7, 0x57, 0x93, 0x6a,
+                0x7e, 0x51, 0x94, 0x41, 0x4a, 0x09, 0x08, 0xb8, 0x66, 0xed, 0xda, 0xac, 0x7e, 0x78,
+                0x4f, 0x92, 0xb5, 0x57,
+            ]
+        );
         assert_eq!(
             original,
             parse(br#"{"params":{"value":0.0,"key":"fan"},"type":"SET_VALUE"}"#)

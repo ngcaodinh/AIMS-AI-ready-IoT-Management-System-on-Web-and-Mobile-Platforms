@@ -1,0 +1,148 @@
+"""Run Command authority scenarios on an owned PostgreSQL container."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import time
+import uuid
+
+root = Path(__file__).resolve().parents[2]
+image = 'postgres@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27'
+container = 'ao-command-dispatch-' + uuid.uuid4().hex[:12]
+db = 'iot_platform_lab'
+
+def run(args, data=None, stage='fixture', **kwargs):
+    result = subprocess.run(args, input=data, capture_output=True, timeout=90, **kwargs)
+    if result.returncode:
+        # SQL stdin may include disposable credentials. Keep diagnostic text scoped.
+        raise RuntimeError(f'{stage} failed with exit {result.returncode}')
+    return result.stdout.decode().strip()
+
+def sql(text, stage, database=db):
+    return run(['docker','exec','-i','--user','postgres',container,'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d',database],text.encode(), stage)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path, help='compiled pg_command_dispatch_clock test executable')
+    selected = parser.add_mutually_exclusive_group(required=True)
+    selected.add_argument('--results', action='store_true')
+    selected.add_argument('--crash', action='store_true')
+    selected.add_argument('--reconnect', action='store_true')
+    selected.add_argument('--denial', choices=('expired-command', 'stale-clock', 'revoked-actor'))
+    args = parser.parse_args()
+    if not args.binary.is_file():
+        parser.error('test executable does not exist')
+    label = os.environ.get('AO_SESSION_ID', 'command-dispatch-fixture')
+    secret_env = os.environ.copy()
+    secret_env['POSTGRES_PASSWORD'] = secrets.token_hex(32)
+    child = run(['docker','run','--detach','--name',container,'--pull','never',
+          '--label',f'ao.session={label}','--publish','127.0.0.1::5432',
+          '--env','POSTGRES_PASSWORD','--env','POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256',
+          '--tmpfs','/var/lib/postgresql/data','--tmpfs','/var/run/postgresql',image],
+          stage='owned postgres',env=secret_env)
+    try:
+        for _ in range(45):
+            status=subprocess.run(['docker','exec',child,'pg_isready','-h','127.0.0.1','-U','postgres'],capture_output=True,timeout=5)
+            if status.returncode == 0: break
+            time.sleep(1)
+        else: raise RuntimeError('Owned postgres did not start')
+        issuer_password=secrets.token_hex(32)
+        claimant_password=secrets.token_hex(32)
+        consumer_password=secrets.token_hex(32)
+        producer_password=secrets.token_hex(32)
+        sql(f"""CREATE ROLE command_consumer LOGIN NOINHERIT PASSWORD '{consumer_password}';
+            CREATE ROLE command_producer LOGIN NOINHERIT PASSWORD '{producer_password}';
+            CREATE ROLE iot_migrator NOLOGIN; CREATE ROLE iot_runtime NOLOGIN;
+            CREATE ROLE iot_command_lab_owner NOLOGIN NOINHERIT;
+            CREATE ROLE iot_command_lab_issuer LOGIN NOINHERIT PASSWORD '{issuer_password}';
+            CREATE ROLE iot_command_lab_claim LOGIN NOINHERIT PASSWORD '{claimant_password}';
+            CREATE DATABASE {db} OWNER iot_migrator;""",'bootstrap','postgres')
+        migrations=root/'backend/migrations'
+        sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
+        sql('SET ROLE iot_migrator;\n'+(migrations/'platform.sql').read_text(encoding='utf-8'),'platform bundle')
+        assert sql("SELECT count(*) FROM migration_control.applied_migrations;",'migration count')=='35'
+        fixtures=root/'backend/tests/database'
+        sql((fixtures/'command_dispatch_authority_fixture.sql').read_text(encoding='utf-8'),'dispatch authority')
+        denial = args.denial
+        seed='\n'.join((fixtures/name).read_text(encoding='utf-8') for name in
+            ('platform/fixture.sql','platform/domain_fixture.sql','command_dispatch_seed.sql'))
+        if denial=='expired-command':
+            seed=seed.replace("'BOOLEAN',true,now(),now()+interval '10 seconds'",
+                              "'BOOLEAN',true,now()-interval '20 seconds',now()-interval '10 seconds'")
+        sql(seed,'dispatch seed')
+        if denial=='revoked-actor':
+            sql("UPDATE public.sessions SET revoked_at=clock_timestamp()", 'revoke actor')
+        if args.results:
+            sql((fixtures/'command_result_authority_fixture.sql').read_text(encoding='utf-8'),'result authority')
+        port=int(run(['docker','port',child,'5432/tcp'],stage='owned port').split(':')[-1])
+        fixture=dict(port=port,issuer_password=issuer_password,claimant_password=claimant_password,
+                     crash_after_commit=args.crash,denial=denial)
+        command=[str(args.binary.resolve()),'--ignored','--exact','scoped_clock_and_final_claim_are_one_shot','--nocapture']
+        result=subprocess.run(command,input=(json.dumps(fixture)+'\n').encode(),capture_output=True,timeout=60)
+        print(result.stdout.decode(errors='replace'))
+        if result.returncode:
+            raise RuntimeError(f'dispatch test exit {result.returncode}')
+        if denial:
+            untouched=sql("""
+                SELECT NOT EXISTS(SELECT FROM public.command_final_attempts)
+                    AND NOT EXISTS(SELECT FROM public.commands WHERE state<>'ADMITTED' OR revision<>1)
+                    AND NOT EXISTS(SELECT FROM public.outbox_consumptions WHERE state<>'PENDING' OR lease_generation<>0);
+            """,'owner denial readback')
+            if untouched != 't':
+                raise RuntimeError('Denied claim changed durable state')
+            print('COMMAND_DENIAL_NO_WRITES_PASS',denial)
+            return
+        stored=sql("""
+          SELECT (SELECT count(*)=1 FROM public.command_final_attempts WHERE admission_order=1 AND connection_generation=1
+                 AND connection_id='00000000-0000-0000-0000-000000009804' AND boot_id='00000000-0000-0000-0000-000000009805')
+             AND (SELECT count(*)=1 FROM public.commands WHERE state='DISPATCHING' AND revision=2 AND dispatch_intent_at IS NOT NULL)
+             AND (SELECT count(*)=1 FROM public.outbox_consumptions WHERE consumer_code='COMMAND_DISPATCH'
+                  AND state='COMPLETED' AND lease_generation=1)
+             AND (SELECT state='PENDING' AND lease_generation=0 FROM public.outbox_consumptions
+                  WHERE outbox_event_id='00000000-0000-0000-0000-000000009813' AND consumer_code='COMMAND_DISPATCH')
+             AND NOT pg_has_role('iot_command_lab_claim','iot_command_lab_owner','MEMBER')
+             AND NOT pg_has_role('iot_command_lab_issuer','iot_command_lab_owner','MEMBER')
+             AND NOT has_column_privilege('iot_command_lab_owner','public.users','password_hash','SELECT')
+             AND NOT has_column_privilege('iot_command_lab_owner','public.sessions','token_digest','SELECT')
+             AND NOT has_column_privilege('iot_command_lab_owner','public.device_credentials','verifier_digest','SELECT');
+        """,'owner final claim readback')
+        if stored != 't':
+            raise RuntimeError('Unexpected owner final claim readback')
+        print('COMMAND_FINAL_CLAIM_ONE_ATTEMPT_SCOPED_ACL_PASS')
+        if args.reconnect:
+            readback=sql("""
+                CREATE TEMP TABLE attempt_probe AS SELECT attempt_id FROM public.command_final_attempts;
+                GRANT SELECT ON attempt_probe TO iot_command_lab_claim;
+                UPDATE public.ingress_device_authority SET
+                    binding=jsonb_set(binding,'{connectionId}',to_jsonb('00000000-0000-0000-0000-000000009889'::text)),
+                    connection_generation=connection_generation+1,fence_revision=fence_revision+1;
+                SET SESSION AUTHORIZATION iot_command_lab_claim;
+                SELECT NOT command_lab.delivery_current((SELECT attempt_id FROM attempt_probe));
+                RESET SESSION AUTHORIZATION;
+            """,'same client replacement delivery')
+            if readback != 't':
+                raise RuntimeError('Replacement inherited original attempt')
+            print('COMMAND_REPLACEMENT_LINEAGE_DENY_PASS')
+        if args.results:
+            print(sql((fixtures/'command_result_settlement_fixture.sql').read_text(encoding='utf-8'),'result settlement'))
+            readback=run(['docker','exec','-i','--env','PGPASSWORD',child,'psql','-XqAt','-v','ON_ERROR_STOP=1',
+                '-h','127.0.0.1','-U','command_consumer','-d',db],
+                data=b"""SELECT session_user='command_consumer'
+                    AND command_lab.accept_result(1)->>'cursor'='1'
+                    AND NOT has_column_privilege(session_user,'public.command_result_receipts','result_snapshot','SELECT')
+                    AND NOT has_function_privilege(session_user,
+                        'public.decide_ingress_v1(text,bigint,uuid,bigint,text,text)','EXECUTE');""",
+                stage='result consumer login',env=dict(os.environ,PGPASSWORD=consumer_password))
+            if readback != 't':
+                raise RuntimeError('Result consumer login did not retain the scoped ACK and ACL')
+            print('COMMAND_RESULT_ACTUAL_CONSUMER_LOGIN_PASS')
+    finally:
+        run(['docker','rm','-f',child],stage='exact owned cleanup')
+        if run(['docker','ps','-aq','--filter',f'id={child}'],stage='cleanup assertion'):
+            raise RuntimeError('Owned container still exists')
+        print('Verified cleanup for owned PostgreSQL container')
+if __name__=='__main__':
+    main()

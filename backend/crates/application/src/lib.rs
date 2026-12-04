@@ -6,6 +6,7 @@ pub mod auth_diagnostics;
 pub mod auth_read;
 pub mod dashboard;
 pub mod command_admission;
+pub mod command_clock;
 pub mod command_read;
 pub mod device;
 pub mod device_ports;

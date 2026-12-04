@@ -1,6 +1,15 @@
 //! FEAT-TN-017/019: policy chuyển trạng thái dưới lock và so receipt trước khi ghi.
 
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+/// FEAT019 stores a normalized reason separately from machine reason codes and device evidence.
+#[must_use]
+pub fn normalize_manual_resolution_reason(value: &str) -> Option<String> {
+    let normalized: String = value.trim().nfc().collect();
+    (!normalized.contains('\0') && (1..=1000).contains(&normalized.chars().count()))
+        .then_some(normalized)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ActuatorResultDecision {

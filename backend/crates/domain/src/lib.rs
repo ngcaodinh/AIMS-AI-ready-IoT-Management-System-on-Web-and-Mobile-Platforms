@@ -4,6 +4,7 @@ pub mod audit;
 pub mod audit_retention;
 pub mod audit_write;
 pub mod command_admission;
+pub mod command_clock;
 pub mod command_deadline;
 pub mod command_priority;
 pub mod command_result;

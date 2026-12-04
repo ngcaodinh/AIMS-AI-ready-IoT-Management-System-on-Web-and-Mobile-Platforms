@@ -3,6 +3,7 @@
 use crate::{device_canonical, input::StrictValue};
 use chrono::{DateTime, Utc};
 use iot_domain::{
+    command_result::normalize_manual_resolution_reason,
     telemetry_time::{TelemetrySampleTime, classify_new_sample_time},
     template::{StreamDirection, StreamDraft, StreamType, StreamValue, valid_stream_key},
     template_value::DecimalLiteral,
@@ -24,6 +25,47 @@ pub enum DeviceWireError {
     InvalidPoint(usize),
     InvalidCommand,
     InvalidResult,
+    InvalidAcknowledgement,
+}
+
+/// Manual reconciliation input alone carries no actor or Device result authority.
+pub struct AcknowledgeUnknownRequest {
+    pub reason: String,
+    pub observed_value: Option<StreamValue>,
+}
+
+impl AcknowledgeUnknownRequest {
+    /// Parse the exact FEAT019 object and hash the validated original body.
+    pub fn parse_with_hash(bytes: &[u8]) -> Result<(Self, [u8; 32]), DeviceWireError> {
+        let wire = bounded_json(bytes, MAX_COMMAND_BYTES)?;
+        let invalid = || DeviceWireError::InvalidAcknowledgement;
+        let fields = object(&wire, &["reason", "observedValue"]).ok_or_else(invalid)?;
+        let reason = fields
+            .get("reason")
+            .and_then(Value::as_str)
+            .and_then(normalize_manual_resolution_reason)
+            .ok_or_else(invalid)?;
+        let observed_value = fields
+            .get("observedValue")
+            .map(|value| scalar(value).ok_or_else(invalid))
+            .transpose()?;
+        let digest = device_canonical::body_hash(&wire).map_err(|_| invalid())?;
+        Ok((
+            Self {
+                reason,
+                observed_value,
+            },
+            digest,
+        ))
+    }
+
+    /// Check optional manual observation against the current pinned actuator capability.
+    #[must_use]
+    pub fn matches_observation(&self, stream: &StreamDraft) -> bool {
+        self.observed_value
+            .as_ref()
+            .is_none_or(|value| stream.accepts_set_value(value))
+    }
 }
 
 /// Envelope có identity đã parse nhưng chưa có authority hoặc durable receipt.
@@ -441,6 +483,45 @@ pub fn valid_idempotency_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acknowledgement_is_strict_and_keeps_manual_provenance_out_of_wire() {
+        let (ack, hash) = AcknowledgeUnknownRequest::parse_with_hash(
+            br#"{"observedValue":false,"reason":"  e\u0301tat observ\u00e9  "}"#,
+        )
+        .unwrap();
+        assert_eq!(ack.reason, "état observé");
+        assert_eq!(ack.observed_value, Some(StreamValue::Boolean(false)));
+        let (_, reordered) = AcknowledgeUnknownRequest::parse_with_hash(
+            br#"{"reason":"  e\u0301tat observ\u00e9  ","observedValue":false}"#,
+        )
+        .unwrap();
+        assert_eq!(hash, reordered);
+        for rejected in [
+            br#"{"reason":"x","observedValue":null}"#.as_slice(),
+            br#"{"reason":"   "}"#,
+            br#"{"reason":"x","actorId":"client"}"#,
+            br#"{"reason":"x","reason":"y"}"#,
+        ] {
+            assert!(AcknowledgeUnknownRequest::parse_with_hash(rejected).is_err());
+        }
+        assert!(
+            AcknowledgeUnknownRequest::parse_with_hash(
+                serde_json::json!({"reason":"🙂".repeat(1000)})
+                    .to_string()
+                    .as_bytes()
+            )
+            .is_ok()
+        );
+        assert!(
+            AcknowledgeUnknownRequest::parse_with_hash(
+                serde_json::json!({"reason":"🙂".repeat(1001)})
+                    .to_string()
+                    .as_bytes()
+            )
+            .is_err()
+        );
+    }
 
     /// Giữ route canonical và digest byte-exact cho writer/lookup, không trộn request hash vào khóa.
     #[test]

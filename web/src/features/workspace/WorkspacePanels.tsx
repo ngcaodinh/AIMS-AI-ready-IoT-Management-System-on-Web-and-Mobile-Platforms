@@ -574,7 +574,12 @@ export function WorkspaceDetailPanel({
       }
     }
 
-    void loadDetail();
+    queueMicrotask(
+      /** Chờ cleanup đồng bộ của StrictMode trước khi gửi GET để lần effect đã hủy không phát request. */
+      () => {
+        if (!controller.signal.aborted) void loadDetail();
+      },
+    );
     /** Hủy lời gọi mạng ngay khi đổi workspace, đổi context phiên hoặc unmount. */
     return () => {
       controller.abort();

@@ -459,6 +459,38 @@ async function installG1MockApi(page, options = {}) {
 }
 
 test(
+  'workspace summary does not refetch scoped detail on parent rerenders',
+  /** Đổi theme không gọi lại GET chi tiết, còn làm mới chủ động vẫn tải đúng một lần. */
+  async ({ page }) => {
+    const { requests } = await installG1MockApi(page, { mountRuntimeWorkbenches: false });
+
+    /** Đếm GET chi tiết đã tới mạng, không tính GET xác nhận lựa chọn workspace. */
+    function scopedDetailCount() {
+      return requests.filter(
+        /** Chỉ giữ GET chi tiết có header workspace đúng với đường dẫn. */
+        ({ method, path, headers }) => method === 'GET'
+          && path === `/api/v1/workspaces/${WORKSPACE_ID}`
+          && headers['x-workspace-id'] === WORKSPACE_ID,
+      ).length;
+    }
+
+    await page.goto('/login');
+    await page.locator('#email').fill('admin@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: /Chọn workspace Lab Alpha/i }).click();
+
+    const reload = page.getByRole('button', { name: 'Làm mới chi tiết' });
+    await expect(reload).toBeEnabled();
+    await page.getByRole('button', { name: /Chuyển sang giao diện/ }).click();
+    await expect(reload).toBeEnabled();
+    await reload.click();
+    await expect(reload).toBeEnabled();
+    expect(scopedDetailCount()).toBe(2);
+  },
+);
+
+test(
   'preserves dev summary-only AuthPage when template and device runtime routes return 404',
   /** Kiểm tra khi runtime chỉ mount auth routes (404 ở /templates và /devices), UI giữ nguyên thẻ tổng quan tối giản như dev 95d35c0c. */
   async ({ page }) => {

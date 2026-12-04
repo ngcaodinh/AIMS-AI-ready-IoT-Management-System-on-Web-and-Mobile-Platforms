@@ -314,7 +314,25 @@ test(
 
       responseGate = createGenuineResponseGate();
       responseGate.observeBrowserReceipt(page);
-      await page.route(`**/api/v1/workspaces/${workspaceAId}`, responseGate.handleRoute);
+      const scopedDetailRequests = [];
+      await page.route(`**/api/v1/workspaces/{${workspaceAId},${workspaceBId}}`,
+        /** Chỉ giữ GET chọn A không có scope header; đếm riêng mọi lần tải chi tiết của A và B. */
+        async (route) => {
+          const request = route.request();
+          if (request.method() === 'GET') {
+            const workspaceHeader = request.headers()['x-workspace-id'];
+            const path = new URL(request.url()).pathname;
+            if (workspaceHeader === undefined && path === workspaceAUrl) {
+              await responseGate.handleRoute(route);
+              return;
+            }
+            if (workspaceHeader !== undefined) {
+              scopedDetailRequests.push({ path, workspaceHeader });
+            }
+          }
+          await route.continue();
+        },
+      );
 
       await page.getByRole('button', { name: 'Chọn workspace Phòng vận hành A', exact: true }).click();
       expect(await responseGate.waitFetched()).toBe(200);
@@ -332,6 +350,7 @@ test(
         /** Bắt response HTTP 200 của lượt chọn A2 (không bị chốt giữ vì chốt chỉ giữ lượt đầu). */
         (response) => response.request().method() === 'GET'
           && new URL(response.url()).pathname === workspaceAUrl
+          && response.request().headers()['x-workspace-id'] === undefined
           && response.request() !== responseGate.getInterceptedRequest(),
       );
       await page.getByRole('button', { name: 'Chọn workspace Phòng vận hành A', exact: true }).click();
@@ -357,6 +376,10 @@ test(
       await expect(page.getByRole('heading', { name: 'Phòng vận hành A', exact: true })).toBeVisible();
       await expect(page.locator('.auth-notice.auth-error')).toHaveCount(0);
       expect(responseGate.getMatchedCount()).toBe(2);
+      expect(scopedDetailRequests).toEqual([
+        { path: workspaceBUrl, workspaceHeader: workspaceBId },
+        { path: workspaceAUrl, workspaceHeader: workspaceAId },
+      ]);
 
       assertRuntimeClean(observer);
     } finally {

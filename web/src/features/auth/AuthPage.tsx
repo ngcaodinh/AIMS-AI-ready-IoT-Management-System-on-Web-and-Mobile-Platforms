@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AuthCoordinator, type AuthState } from './coordinator';
 import { IconSprite } from '../../IconSprite';
 import { BrandLink } from '../../BrandLink';
@@ -298,6 +298,15 @@ export function AuthPage() {
       ? { contextId: activeContextId, csrfToken: activeCsrfToken }
       : undefined),
     [activeContextId, activeCsrfToken],
+  );
+
+  const handleWorkspaceDetailAuthError = useCallback(
+    /** Đối soát phiên khi panel báo lỗi 401/409 của request còn hiệu lực; giữ callback ổn định để không tải lại chi tiết khi AuthPage render. */
+    () => {
+      coordinator.invalidate();
+      void coordinator.restore();
+    },
+    [coordinator],
   );
 
   /**
@@ -1016,13 +1025,7 @@ export function AuthPage() {
                   workspaceRole={state.selected.role}
                   contextId={activeSession.contextId}
                   displayTimezone={activeDisplayTimezone}
-                  onAuthError={
-                    /** Hủy quyền điều phối cũ và đối soát lại phiên khi GET /workspaces/{id} trả 401/409. */
-                    () => {
-                      coordinator.invalidate();
-                      void coordinator.restore();
-                    }
-                  }
+                  onAuthError={handleWorkspaceDetailAuthError}
                 />
               ) : null}
             </div>

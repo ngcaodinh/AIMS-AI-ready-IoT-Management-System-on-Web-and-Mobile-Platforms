@@ -40,6 +40,10 @@ SOURCE_NAMES = (
     "0027_workspace_ota_quota.sql",
     "0028_device_metadata.sql",
     "0029_invitation_expired_revoke.sql",
+    "0041_profile_preferences_backfill.sql",
+    "0042_push_installation_registration.sql",
+    "0043_batch3_read_provenance.sql",
+    "0044_push_dispatch_fences.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (

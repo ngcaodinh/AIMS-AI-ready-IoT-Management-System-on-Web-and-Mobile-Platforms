@@ -1,6 +1,6 @@
 # Batch 3 provider fixture
 
-Run from a feature worktree on the Windows GNU host. The fixture owns a labeled PostgreSQL container, a loopback database relay, and an optional Rust HTTP process. It uses synthetic accounts and rows in that database. Migrations 0041–0044 are candidate migrations tested against the current branch, with catalog registration pending the integrated predecessor.
+Run from a feature worktree on the Windows GNU host. The fixture owns a labeled PostgreSQL container, a loopback database relay, and an optional Rust HTTP process. It uses synthetic accounts and rows in that database. Migrations 0041–0044 are registered in the canonical platform bundle and exercised against the branch's PostgreSQL baseline.
 
 The runner builds with two GNU jobs. When `C:/ao-cargo-target` exists, it stores the build cache in a child directory specific to the worktree. This keeps simultaneous client fixture runs from reusing each other's path-dependency fingerprints.
 

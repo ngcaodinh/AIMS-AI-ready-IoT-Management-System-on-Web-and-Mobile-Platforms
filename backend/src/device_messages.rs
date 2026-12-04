@@ -420,6 +420,16 @@ pub struct CommandResult {
 }
 
 impl CommandResult {
+    /// Read exact validated optional wire fields for the classifier's stored snapshot.
+    pub(crate) fn receipt_fields(&self) -> (&'static str, Option<&Value>, Option<&Value>) {
+        let phase = match self.kind {
+            ResultKind::Accepted => "ACCEPTED",
+            ResultKind::Succeeded => "SUCCEEDED",
+            ResultKind::Failed => "FAILED",
+        };
+        (phase, self.wire.get("reported"), self.wire.get("appliedAt"))
+    }
+
     /** Kiểm bounded result017 gồm phase/resultCode, one-key read-back và exact millisecond UTC. */
     pub fn parse(bytes: &[u8]) -> Result<Self, DeviceWireError> {
         const FAILURE_CODES: &[&str] = &[

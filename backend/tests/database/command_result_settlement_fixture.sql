@@ -13,12 +13,6 @@ BEGIN
     RETURN false;
 EXCEPTION WHEN insufficient_privilege THEN RETURN true;
 END $$;
-CREATE FUNCTION pg_temp.result_unsupported(sequence_id bigint) RETURNS boolean LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM command_lab.accept_result(sequence_id);
-    RETURN false;
-EXCEPTION WHEN invalid_parameter_value THEN RETURN true;
-END $$;
 CREATE FUNCTION pg_temp.acceptance_attempt(number integer, result_state text DEFAULT 'ACCEPTED') RETURNS bytea LANGUAGE sql AS $$
 SELECT convert_to(jsonb_build_object('schemaVersion',1,'type','INGRESS','appendId',pg_temp.fixture_id(number),
     'binding',jsonb_build_object('workspaceId',pg_temp.fixture_id(101),'deviceId',pg_temp.fixture_id(301),
@@ -26,8 +20,11 @@ SELECT convert_to(jsonb_build_object('schemaVersion',1,'type','INGRESS','appendI
         'clientId','command-lab-device','connectionId',pg_temp.fixture_id(9804)),
     'topic','iot/v1/devices/'||pg_temp.fixture_id(301)||'/results','qos',1,'retain',false,
     'receivedAt',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-    'payloadBase64',replace(encode(convert_to(jsonb_build_object('commandId',pg_temp.fixture_id(9808),
-      'state',result_state,'resultCode',CASE WHEN result_state='ACCEPTED' THEN 'ACCEPTED' ELSE 'APPLY_FAILED' END)::text,
+    'payloadBase64',replace(encode(convert_to((jsonb_build_object('commandId',pg_temp.fixture_id(9808),
+      'state',result_state,'resultCode',CASE result_state WHEN 'ACCEPTED' THEN 'ACCEPTED'
+          WHEN 'SUCCEEDED' THEN 'APPLIED' ELSE 'APPLY_FAILED' END)
+      || CASE WHEN result_state='SUCCEEDED' THEN '{"reported":{"fan":true},"appliedAt":"2026-09-22T03:00:00.000Z"}'::jsonb
+              ELSE '{}'::jsonb END)::text,
       'UTF8'),'base64'),chr(10),''))::text,'UTF8')
 $$;
 
@@ -84,10 +81,32 @@ SELECT pg_temp.check_result('result_terminal_append',public.append_ingress_v1(
     'command-lab',1,pg_temp.fixture_id(9802),pg_temp.acceptance_attempt(9822,'FAILED'))=3);
 RESET SESSION AUTHORIZATION;
 SET SESSION AUTHORIZATION command_consumer;
-SELECT pg_temp.check_result('result_terminal_stays_unsettled',pg_temp.result_unsupported(3));
+SELECT pg_temp.check_result('result_terminal_commits',command_lab.accept_result(3)->>'reason'='APPLIED');
+SELECT pg_temp.check_result('result_terminal_replay',command_lab.accept_result(3)->>'reason'='APPLIED');
 RESET SESSION AUTHORIZATION;
-SELECT pg_temp.check_result('result_terminal_leaves_cursor_and_truth',
-    (SELECT consumer_cursor=2 FROM public.ingress_slots WHERE broker_slot='command-lab')
-    AND (SELECT decision IS NULL FROM public.ingress_journal WHERE broker_slot='command-lab' AND sequence=3)
-    AND (SELECT state='ACCEPTED' AND outcome='PENDING' AND revision=3 FROM public.commands
-         WHERE command_id=pg_temp.fixture_id(9808)));
+SELECT pg_temp.check_result('result_terminal_one_occurrence_and_receipt',
+    (SELECT consumer_cursor=3 FROM public.ingress_slots WHERE broker_slot='command-lab')
+    AND (SELECT state='FAILED' AND outcome='FAILED' AND revision=4 FROM public.commands
+         WHERE command_id=pg_temp.fixture_id(9808))
+    AND (SELECT count(*)=1 FROM public.command_result_receipts WHERE result_phase='FAILED'
+         AND result_snapshot->>'classification'='TIMELY_TERMINAL')
+    AND (SELECT count(*)=1 FROM public.event_occurrences WHERE public_event_type='command.completed'
+         AND immutable_payload->>'outcome'='FAILED'));
+
+SET SESSION AUTHORIZATION command_producer;
+SELECT pg_temp.check_result('result_conflict_append',public.append_ingress_v1(
+    'command-lab',1,pg_temp.fixture_id(9802),pg_temp.acceptance_attempt(9823,'SUCCEEDED'))=4);
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION command_consumer;
+SELECT pg_temp.check_result('result_conflict_settles_without_overwrite',
+    command_lab.accept_result(4)->>'reason'='INELIGIBLE');
+SELECT pg_temp.check_result('result_conflict_ack_replay',
+    command_lab.accept_result(4)->>'decision'='REJECTED');
+RESET SESSION AUTHORIZATION;
+SELECT pg_temp.check_result('result_conflict_one_sanitized_evidence',
+    (SELECT consumer_cursor=4 FROM public.ingress_slots WHERE broker_slot='command-lab')
+    AND (SELECT state='FAILED' AND outcome='FAILED' AND revision=4 FROM public.commands
+         WHERE command_id=pg_temp.fixture_id(9808))
+    AND (SELECT count(*)=1 FROM public.command_evidence WHERE evidence_type='CONFLICTING_RESULT'
+        AND sanitized_payload='{"schemaVersion":1,"phase":"TERMINAL","reason":"RESULT_BODY_CONFLICT"}'::jsonb)
+    AND (SELECT count(*)=1 FROM public.event_occurrences WHERE public_event_type='command.completed'));

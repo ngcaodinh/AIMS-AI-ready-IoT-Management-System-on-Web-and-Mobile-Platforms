@@ -17,6 +17,37 @@ pub enum ReceiptClassification {
     LateTerminal,
 }
 
+/// Encode the storage fields and keep the UID and digest out of the result body.
+pub fn encode_result_snapshot(
+    result: &CommandResult,
+    classification: ReceiptClassification,
+) -> Result<(Value, [u8; 32]), InvalidStoredResult> {
+    let (phase, report, applied_at) = result.receipt_fields();
+    if (classification == ReceiptClassification::Accepted) != (result.kind == ResultKind::Accepted)
+    {
+        return Err(InvalidStoredResult);
+    }
+    let classification = match classification {
+        ReceiptClassification::Accepted => "ACCEPTED",
+        ReceiptClassification::TimelyTerminal => "TIMELY_TERMINAL",
+        ReceiptClassification::LateTerminal => "LATE_TERMINAL",
+    };
+    let digest = result.body_hash().map_err(|_| InvalidStoredResult)?;
+    Ok((
+        serde_json::json!({
+            "schemaVersion": 1,
+            "classification": classification,
+            "result": {
+                "state": phase,
+                "resultCode": result.code,
+                "reported": report,
+                "appliedAt": applied_at
+            }
+        }),
+        digest,
+    ))
+}
+
 /// Kết quả đọc đã kiểm typed; receivedAt lấy từ row, không từ JSON hoặc clock request.
 pub struct StoredCommandResult {
     pub classification: ReceiptClassification,

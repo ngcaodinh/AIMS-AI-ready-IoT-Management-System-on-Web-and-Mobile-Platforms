@@ -75,6 +75,29 @@ fn reads_known_storage_shapes_without_inventing_result_facts() {
     }
 }
 
+#[test]
+fn storage_snapshot_preserves_wire_digest_and_null_optionals() {
+    let wire = CommandResult::parse(br#"{"commandId":"00000000-0000-0000-0000-000000000001","state":"FAILED","resultCode":"READBACK_FAILED"}"#).unwrap();
+    let (snapshot, digest) =
+        encode_result_snapshot(&wire, ReceiptClassification::LateTerminal).unwrap();
+    assert_eq!(digest, wire.body_hash().unwrap());
+    assert_eq!(snapshot["result"]["reported"], Value::Null);
+    assert_eq!(snapshot["result"]["appliedAt"], Value::Null);
+    assert!(snapshot["result"].get("commandId").is_none());
+    let restored = StoredCommandResult::decode(
+        snapshot.to_string().as_bytes(),
+        ReceiptMetadata {
+            digest: &digest,
+            ..receipt("FAILED")
+        },
+        target(),
+    )
+    .unwrap();
+    assert_eq!(restored.classification, ReceiptClassification::LateTerminal);
+    assert_eq!(restored.result.body_hash().unwrap(), digest);
+    assert!(encode_result_snapshot(&wire, ReceiptClassification::Accepted).is_err());
+}
+
 /// Kiểm raw JSON, sai version/phase/actuator/value và digest ngắn không đi qua boundary.
 #[test]
 fn rejects_corrupt_or_misbound_receipts() {

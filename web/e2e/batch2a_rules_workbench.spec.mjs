@@ -185,6 +185,30 @@ async function setupRuleRoutes(page, options = {}) {
       return;
     }
 
+    if (pathname === '/api/v1/me/workspace-notification-preferences' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          workspaceId: workspaceId ?? WS_A_ID,
+          pushEnabled: false,
+          minSeverity: 'INFO',
+          revision: 0,
+          effectiveAt: null,
+        }),
+      });
+      return;
+    }
+
+    if ((pathname === '/api/v1/notifications' || pathname === '/api/v1/events') && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items: [], nextCursor: null }),
+      });
+      return;
+    }
+
     if (pathname === `/api/v1/devices/${DEVICE_A_ID}` && method === 'GET') {
       if (workspaceId !== WS_A_ID) {
         await route.fulfill({

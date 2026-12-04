@@ -10,6 +10,7 @@ export interface DeviceDetailWorkbenchProps {
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
   currentUserId: string;
+  displayTimezone?: string;
   onAuthError: (code: string) => void;
 }
 
@@ -36,6 +37,7 @@ export function DeviceDetailWorkbench({
   workspaceRole,
   session,
   currentUserId,
+  displayTimezone = 'UTC',
   onAuthError,
 }: DeviceDetailWorkbenchProps) {
   const [deviceIdInput, setDeviceIdInput] = useState<string>(readInitialDeviceIdFromLocation);
@@ -141,6 +143,7 @@ export function DeviceDetailWorkbench({
           session={session}
           currentUserId={currentUserId}
           workspaceRole={workspaceRole}
+          displayTimezone={displayTimezone}
           onAuthError={onAuthError}
           onBack={
             /** Đóng bảng chi tiết thiết bị khi người dùng nhấn Quay lại. */

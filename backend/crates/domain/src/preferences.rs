@@ -1,9 +1,13 @@
 //! Preference hiển thị thuộc chính chủ account, độc lập timestamp/schedule hoặc quyền workspace.
 
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 /// Shape timezone exact name; catalog IANA phải được application xác minh qua port trước ghi.
 pub struct DisplayTimezone(String);
+
+// Danh sách tên IANA zone1970.tab phiên bản 2025b và UTC theo ADR-002; v1 không mở alias.
+const DISPLAY_TIMEZONES: &str = include_str!("display-timezones-2025b.txt");
 
 impl DisplayTimezone {
     /**
@@ -14,13 +18,27 @@ impl DisplayTimezone {
      */
     #[must_use]
     pub fn new(value: &str) -> Option<Self> {
-        (!value.trim().is_empty() && !value.contains('\0')).then(|| Self(value.to_owned()))
+        // Chỉ chuẩn hóa alias đã chốt có cùng timezone; Etc/GMT+7 không phải UTC.
+        let canonical = match value {
+            "Asia/Saigon" => "Asia/Ho_Chi_Minh",
+            "Etc/UTC" | "Etc/GMT" | "Etc/GMT0" | "Etc/GMT+0" | "Etc/GMT-0" | "GMT" | "GMT0"
+            | "GMT+0" | "GMT-0" => "UTC",
+            other => other,
+        };
+        (!canonical.trim().is_empty() && !canonical.contains('\0'))
+            .then(|| Self(canonical.to_owned()))
     }
 
     /// Trả exact timezone name để bind lookup catalog, không phải SQL expression.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Kiểm tên canonical trong bản tzdata đã pin để alias riêng của host không lọt vào wire.
+    #[must_use]
+    pub fn is_supported(&self) -> bool {
+        DISPLAY_TIMEZONES.lines().any(|zone| zone == self.0)
     }
 }
 
@@ -80,4 +98,62 @@ impl PreferenceSnapshot {
                 .ok_or(PreferenceFailure::RevisionExhausted)?,
         })
     }
+}
+
+/// Severity cho bộ lọc push; enum này không biểu diễn quyền thông báo của Android.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+impl PushSeverity {
+    /// Chấp nhận literal wire/storage của Event severity, phân biệt hoa thường.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "INFO" => Some(Self::Info),
+            "WARNING" => Some(Self::Warning),
+            "CRITICAL" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+
+    /// Trả literal severity dùng chung trong projection và SQL bind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warning => "WARNING",
+            Self::Critical => "CRITICAL",
+        }
+    }
+}
+
+/// Snapshot riêng của thành viên workspace, gồm cả trạng thái ảo khi chưa có hàng.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePushPreference {
+    pub push_enabled: bool,
+    pub min_severity: PushSeverity,
+    pub revision: i64,
+    pub effective_at: Option<DateTime<Utc>>,
+}
+
+impl Default for WorkspacePushPreference {
+    /// Biểu diễn chưa opt-in bằng revision 0, không hàm ý đã ghi hoặc đã cấp quyền OS.
+    fn default() -> Self {
+        Self {
+            push_enabled: false,
+            min_severity: PushSeverity::Info,
+            revision: 0,
+            effective_at: None,
+        }
+    }
+}
+
+/// Các field có thể chỉnh; adapter chỉ bỏ qua field vắng và từ chối null hoặc object rỗng.
+pub struct WorkspacePushPreferencePatch {
+    pub push_enabled: Option<bool>,
+    pub min_severity: Option<PushSeverity>,
 }

@@ -1,0 +1,170 @@
+import 'package:flutter/material.dart';
+
+import '../../notifications/presentation/notifications_inbox_controller.dart';
+import '../../notifications/presentation/notifications_inbox_screen.dart';
+import '../../notifications/presentation/push_deep_link_coordinator.dart';
+import '../../preferences/presentation/preferences_and_settings_screen.dart';
+import '../../preferences/presentation/preferences_controller.dart';
+import '../../push/presentation/push_installation_coordinator.dart';
+import '../../push/presentation/push_settings_diagnostics_screen.dart';
+import '../../rules_parity/presentation/rule_execution_history_screen.dart';
+import '../../rules_parity/presentation/rule_parity_controller.dart';
+import '../../sync/data/sync_fencing_models.dart';
+import '../../sync/presentation/resume_sync_coordinator.dart';
+
+/// Màn hình trung tâm Batch 3 (`FEAT-TN-041–048` + `065`) hiển thị banner `SYNCING`/`OFFLINE`/`PARTIAL_SYNC` và 4 tab chức năng.
+class Batch3WorkspaceHub extends StatefulWidget {
+  /// Khởi tạo hub gắn chặt với ngữ cảnh auth/workspace hiện hành.
+  const Batch3WorkspaceHub({
+    super.key,
+    required this.workspaceName,
+    required this.syncCoordinator,
+    required this.preferencesController,
+    required this.pushCoordinator,
+    required this.inboxController,
+    required this.deepLinkCoordinator,
+    required this.ruleParityController,
+    required this.onClose,
+    this.onToggleTheme,
+    this.initialTabIndex = 0,
+  });
+
+  final String? workspaceName;
+  final ResumeSyncCoordinator syncCoordinator;
+  final PreferencesController preferencesController;
+  final PushInstallationCoordinator pushCoordinator;
+  final NotificationsInboxController? inboxController;
+  final PushDeepLinkCoordinator deepLinkCoordinator;
+  final RuleParityController? ruleParityController;
+  final VoidCallback onClose;
+  final VoidCallback? onToggleTheme;
+  final int initialTabIndex;
+
+  @override
+  State<Batch3WorkspaceHub> createState() => _Batch3WorkspaceHubState();
+}
+
+class _Batch3WorkspaceHubState extends State<Batch3WorkspaceHub> {
+  late int _tabIndex = widget.initialTabIndex;
+
+  @override
+  Widget build(BuildContext context) {
+    final hasWorkspace =
+        widget.workspaceName != null &&
+        widget.inboxController != null &&
+        widget.ruleParityController != null;
+    final effectiveIndex = hasWorkspace ? _tabIndex : 0;
+
+    return PopScope<Object?>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) widget.onClose();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: IconButton(
+            key: const ValueKey('batch3-hub-back'),
+            tooltip: 'Quay lại',
+            icon: const Icon(Icons.arrow_back),
+            onPressed: widget.onClose,
+          ),
+          title: Text(
+            hasWorkspace
+                ? 'Cài đặt, Hộp thư & Push · ${widget.workspaceName}'
+                : 'Tùy chọn cá nhân (Múi giờ)',
+          ),
+          actions: [
+            if (widget.onToggleTheme != null)
+              IconButton(
+                tooltip: 'Đổi giao diện sáng/tối',
+                icon: const Icon(Icons.brightness_6_outlined),
+                onPressed: widget.onToggleTheme,
+              ),
+          ],
+        ),
+        body: Column(
+          children: [
+            ListenableBuilder(
+              listenable: widget.syncCoordinator,
+              builder: (context, _) {
+                final snap = widget.syncCoordinator.snapshot;
+                if (snap.phase == AppSyncPhase.ready &&
+                    snap.realtimeConnected) {
+                  return const SizedBox.shrink();
+                }
+                final isError =
+                    snap.phase == AppSyncPhase.offline ||
+                    snap.phase == AppSyncPhase.authRequired;
+                return Container(
+                  key: const ValueKey('batch3-sync-banner'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  color: isError
+                      ? Theme.of(context).colorScheme.errorContainer
+                      : Theme.of(context).colorScheme.tertiaryContainer,
+                  child: Text(
+                    snap.statusMessage ??
+                        'Trạng thái đồng bộ: ${snap.phase.name}${snap.lastSyncedAtUtc != null ? ' (đồng bộ: ${snap.lastSyncedAtUtc})' : ''}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                );
+              },
+            ),
+            Expanded(
+              child: switch (effectiveIndex) {
+                0 => PreferencesAndSettingsScreen(
+                  controller: widget.preferencesController,
+                  workspaceName: widget.workspaceName,
+                ),
+                1 => PushSettingsDiagnosticsScreen(
+                  pushCoordinator: widget.pushCoordinator,
+                  preferencesController: widget.preferencesController,
+                  workspaceName: widget.workspaceName ?? '',
+                ),
+                2 => NotificationsInboxScreen(
+                  inboxController: widget.inboxController!,
+                  deepLinkCoordinator: widget.deepLinkCoordinator,
+                  displayTimezone:
+                      widget.preferencesController.activeDisplayTimezone,
+                ),
+                _ => RuleExecutionHistoryScreen(
+                  controller: widget.ruleParityController!,
+                  displayTimezone:
+                      widget.preferencesController.activeDisplayTimezone,
+                ),
+              },
+            ),
+          ],
+        ),
+        bottomNavigationBar: hasWorkspace
+            ? NavigationBar(
+                selectedIndex: effectiveIndex,
+                onDestinationSelected: (index) =>
+                    setState(() => _tabIndex = index),
+                destinations: const [
+                  NavigationDestination(
+                    icon: Icon(Icons.schedule_outlined),
+                    label: 'Múi giờ & WS',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.notifications_active_outlined),
+                    label: 'Push',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.inbox_outlined),
+                    label: 'Hộp thư',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.history_outlined),
+                    label: 'Rule Parity',
+                  ),
+                ],
+              )
+            : null,
+      ),
+    );
+  }
+}

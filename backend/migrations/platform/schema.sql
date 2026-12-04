@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict MAx3otVfTZk6T7bhH9TMg1yeQXlUgERt6dQyEOPx7YpVphOct033IREyFFsbHq2
+\restrict wOv1vO0L1mKB5ue1PcglKGkLZrmIanuiky3N26VGIoGpPOsB3vb1P1hFLCMgaXm
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -7266,6 +7266,9 @@ CREATE TABLE public.events (
     -- Ràng buộc hiện hành events_workspace_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan
     -- hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id)
+    -- Ràng buộc hiện hành events_workspace_id_resolved_by_user_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
+    -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, resolved_by_user_id) REFERENCES memberships(workspace_id, user_id)
     -- Ràng buộc hiện hành events_workspace_id_source_device_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
     -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, source_device_id) REFERENCES devices(workspace_id, device_id)
@@ -7439,6 +7442,55 @@ CREATE TABLE public.events (
     -- CHECK (((status = 'RESOLVED'::text) = (resolved_at IS NOT NULL)))
     resolved_at timestamp with time zone,
 
+    -- Loại Event từ producer đã xác minh, không suy từ source_kind.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_events_wire_provenance: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 0) OR
+    -- ((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 3) AND (btrim(wire_event_type) <>
+    -- ''::text) AND (octet_length(wire_payload_digest) = 32))))
+    wire_event_type text,
+
+    -- Digest của intent bất biến từ producer Event đã xác minh.
+    -- bytea: dãy byte nhị phân; tên digest/ciphertext mô tả mục đích, bản thân kiểu không băm hoặc mã hóa dữ liệu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_events_wire_provenance: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 0) OR
+    -- ((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 3) AND (btrim(wire_event_type) <>
+    -- ''::text) AND (octet_length(wire_payload_digest) = 32))))
+    wire_payload_digest bytea,
+
+    -- Mốc transition Event mà writer ghi, không suy từ thời điểm đọc.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_events_wire_provenance: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 0) OR
+    -- ((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 3) AND (btrim(wire_event_type) <>
+    -- ''::text) AND (octet_length(wire_payload_digest) = 32))))
+    wire_updated_at timestamp with time zone,
+
+    -- Actor resolve đã xác minh, null cho lịch sử chưa có bằng chứng.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành events_workspace_id_resolved_by_user_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
+    -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm
+    -- khi có thành phần NULL; CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, resolved_by_user_id) REFERENCES memberships(workspace_id, user_id)
+    resolved_by_user_id uuid,
+
+    -- Lý do resolve đã validate trước commit, không dựng cho dữ liệu legacy.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    resolution_reason text,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_events_wire_provenance CHECK (((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 0) OR ((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 3) AND (btrim(wire_event_type) <> ''::text) AND (octet_length(wire_payload_digest) = 32)))),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT events_check CHECK ((((source_kind = 'DEVICE'::text) AND (source_device_id IS NOT NULL) AND (source_rule_id IS NULL)) OR ((source_kind = 'RULE'::text) AND (source_rule_id IS NOT NULL) AND (source_device_id IS NULL)))),
 
@@ -7582,6 +7634,41 @@ COMMENT ON COLUMN public.events.acknowledged_at IS 'Thời điểm thành viên 
 --
 
 COMMENT ON COLUMN public.events.resolved_at IS 'Thời điểm Event/resolution được đóng xử lý; ngữ nghĩa theo aggregate, không tự thay command UNKNOWN thành SUCCEEDED.';
+
+
+--
+-- Name: COLUMN events.wire_event_type; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.events.wire_event_type IS 'Loại Event từ producer đã xác minh, không suy từ source_kind.';
+
+
+--
+-- Name: COLUMN events.wire_payload_digest; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.events.wire_payload_digest IS 'Digest của intent bất biến từ producer Event đã xác minh.';
+
+
+--
+-- Name: COLUMN events.wire_updated_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.events.wire_updated_at IS 'Mốc transition Event mà writer ghi, không suy từ thời điểm đọc.';
+
+
+--
+-- Name: COLUMN events.resolved_by_user_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.events.resolved_by_user_id IS 'Actor resolve đã xác minh, null cho lịch sử chưa có bằng chứng.';
+
+
+--
+-- Name: COLUMN events.resolution_reason; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.events.resolution_reason IS 'Lý do resolve đã validate trước commit, không dựng cho dữ liệu legacy.';
 
 
 --
@@ -11400,6 +11487,9 @@ CREATE TABLE public.push_deliveries (
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành push_deliveries_recipient_user_id_active_session_id_snapsh_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (recipient_user_id, active_session_id_snapshot) REFERENCES sessions(user_id, session_id)
     -- Ràng buộc hiện hành push_deliveries_workspace_id_notification_id_recipient_use_fkey: khóa ngoại giữ đúng bản ghi
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, notification_id, recipient_user_id) REFERENCES notifications(workspace_id,
@@ -11473,6 +11563,43 @@ CREATE TABLE public.push_deliveries (
     -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((lease_generation >= 0))
     lease_generation bigint DEFAULT 0 NOT NULL,
+
+    -- Phiên bản projection từ delivery ledger; NULL khi thiếu provenance.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_push_delivery_diagnostic: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(diagnostic_revision, diagnostic_updated_at) = 0) OR ((num_nonnulls(diagnostic_revision,
+    -- diagnostic_updated_at) = 2) AND (diagnostic_revision > 0))))
+    diagnostic_revision bigint,
+
+    -- Mốc transition được delivery writer xác nhận.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_push_delivery_diagnostic: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(diagnostic_revision, diagnostic_updated_at) = 0) OR ((num_nonnulls(diagnostic_revision,
+    -- diagnostic_updated_at) = 2) AND (diagnostic_revision > 0))))
+    diagnostic_updated_at timestamp with time zone,
+
+    -- Mã lý do hữu hạn, API chỉ đọc các mã đã được duyệt.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    diagnostic_reason_code text,
+
+    -- Phiên của recipient tại fanout admission; rebind không retarget delivery.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành push_deliveries_recipient_user_id_active_session_id_snapsh_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc
+    -- định bỏ kiểm khi có thành phần NULL; CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (recipient_user_id, active_session_id_snapshot) REFERENCES sessions(user_id, session_id)
+    active_session_id_snapshot uuid,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_push_delivery_diagnostic CHECK (((num_nonnulls(diagnostic_revision, diagnostic_updated_at) = 0) OR ((num_nonnulls(diagnostic_revision, diagnostic_updated_at) = 2) AND (diagnostic_revision > 0)))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT push_deliveries_binding_generation_check CHECK ((binding_generation > 0)),
@@ -11587,6 +11714,34 @@ COMMENT ON COLUMN public.push_deliveries.lease_generation IS 'Thế hệ lease t
 
 
 --
+-- Name: COLUMN push_deliveries.diagnostic_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_deliveries.diagnostic_revision IS 'Phiên bản projection từ delivery ledger; NULL khi thiếu provenance.';
+
+
+--
+-- Name: COLUMN push_deliveries.diagnostic_updated_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_deliveries.diagnostic_updated_at IS 'Mốc transition được delivery writer xác nhận.';
+
+
+--
+-- Name: COLUMN push_deliveries.diagnostic_reason_code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_deliveries.diagnostic_reason_code IS 'Mã lý do hữu hạn, API chỉ đọc các mã đã được duyệt.';
+
+
+--
+-- Name: COLUMN push_deliveries.active_session_id_snapshot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_deliveries.active_session_id_snapshot IS 'Phiên của recipient tại fanout admission; rebind không retarget delivery.';
+
+
+--
 -- Name: push_delivery_attempts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -11683,8 +11838,74 @@ CREATE TABLE public.push_delivery_attempts (
     -- CHECK ((next_delay_seconds >= 0))
     next_delay_seconds integer,
 
+    -- HTTP status provider đã quan sát, NULL khi chưa xác nhận.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành push_delivery_attempts_diagnostic_http_status_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((diagnostic_http_status >= 100) AND (diagnostic_http_status <= 599)))
+    diagnostic_http_status integer,
+
+    -- Mã lỗi đã chuẩn hóa, API chỉ đọc các mã đã được duyệt.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    diagnostic_error_code text,
+
+    -- Độ trễ provider đã đo thực, tính bằng mili giây.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành push_delivery_attempts_diagnostic_latency_ms_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((diagnostic_latency_ms >= 0))
+    diagnostic_latency_ms bigint,
+
+    -- Lease epoch đã commit khi tạo send intent; response cũ không thay parent.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_push_dispatch_attempt_fence: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((dispatch_lease_generation IS NULL) = (dispatch_token_digest IS NULL)))
+    -- Ràng buộc hiện hành push_delivery_attempts_dispatch_lease_generation_check: CHECK chỉ chặn khi biểu thức là
+    -- FALSE; NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((dispatch_lease_generation > 0))
+    dispatch_lease_generation bigint,
+
+    -- Digest equality tại intent để callback UNREGISTERED không hạ token khác.
+    -- bytea: dãy byte nhị phân; tên digest/ciphertext mô tả mục đích, bản thân kiểu không băm hoặc mã hóa dữ liệu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_push_dispatch_attempt_fence: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((dispatch_lease_generation IS NULL) = (dispatch_token_digest IS NULL)))
+    -- Ràng buộc hiện hành push_delivery_attempts_dispatch_token_digest_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((octet_length(dispatch_token_digest) = 32))
+    dispatch_token_digest bytea,
+
+    -- Quan sát provider ACCEPTED tới sau khi lease mất; không ghi đè outcome đã settle hoặc xác nhận banner/read.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    late_accepted_at timestamp with time zone,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_push_dispatch_attempt_fence CHECK (((dispatch_lease_generation IS NULL) = (dispatch_token_digest IS NULL))),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT push_delivery_attempts_attempt_number_check CHECK (((attempt_number >= 1) AND (attempt_number <= 4))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT push_delivery_attempts_diagnostic_http_status_check CHECK (((diagnostic_http_status >= 100) AND (diagnostic_http_status <= 599))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT push_delivery_attempts_diagnostic_latency_ms_check CHECK ((diagnostic_latency_ms >= 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT push_delivery_attempts_dispatch_lease_generation_check CHECK ((dispatch_lease_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT push_delivery_attempts_dispatch_token_digest_check CHECK ((octet_length(dispatch_token_digest) = 32)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT push_delivery_attempts_next_delay_seconds_check CHECK ((next_delay_seconds >= 0)),
@@ -11765,6 +11986,48 @@ COMMENT ON COLUMN public.push_delivery_attempts.observed_at IS 'Thời điểm q
 --
 
 COMMENT ON COLUMN public.push_delivery_attempts.next_delay_seconds IS 'Khoảng chờ retry tiếp theo tính bằng giây đã được adapter/policy chọn; không phải timestamp tuyệt đối.';
+
+
+--
+-- Name: COLUMN push_delivery_attempts.diagnostic_http_status; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_delivery_attempts.diagnostic_http_status IS 'HTTP status provider đã quan sát, NULL khi chưa xác nhận.';
+
+
+--
+-- Name: COLUMN push_delivery_attempts.diagnostic_error_code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_delivery_attempts.diagnostic_error_code IS 'Mã lỗi đã chuẩn hóa, API chỉ đọc các mã đã được duyệt.';
+
+
+--
+-- Name: COLUMN push_delivery_attempts.diagnostic_latency_ms; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_delivery_attempts.diagnostic_latency_ms IS 'Độ trễ provider đã đo thực, tính bằng mili giây.';
+
+
+--
+-- Name: COLUMN push_delivery_attempts.dispatch_lease_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_delivery_attempts.dispatch_lease_generation IS 'Lease epoch đã commit khi tạo send intent; response cũ không thay parent.';
+
+
+--
+-- Name: COLUMN push_delivery_attempts.dispatch_token_digest; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_delivery_attempts.dispatch_token_digest IS 'Digest equality tại intent để callback UNREGISTERED không hạ token khác.';
+
+
+--
+-- Name: COLUMN push_delivery_attempts.late_accepted_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_delivery_attempts.late_accepted_at IS 'Quan sát provider ACCEPTED tới sau khi lease mất; không ghi đè outcome đã settle hoặc xác nhận banner/read.';
 
 
 --
@@ -11905,6 +12168,13 @@ CREATE TABLE public.push_installations (
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_push_installation_registration: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((client_installation_id IS NULL) AND (last_request_digest IS NULL) AND (last_registered_at IS NULL)) OR
+    -- ((client_installation_id IS NOT NULL) AND (client_installation_id <> installation_id) AND (last_request_digest
+    -- IS NOT NULL) AND (octet_length(last_request_digest) = 32) AND (last_registered_at IS NOT NULL) AND (app_version
+    -- IS NOT NULL) AND (permission_state <> 'UNKNOWN'::text) AND ((client_sequence >= 1) AND (client_sequence <=
+    -- '9007199254740991'::bigint)))))
     -- Ràng buộc hiện hành push_installations_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness
     -- áp dụng cho cả tổ hợp.
     -- PRIMARY KEY (installation_id)
@@ -11989,6 +12259,13 @@ CREATE TABLE public.push_installations (
     -- NOT NULL: bắt buộc có giá trị.
     -- DEFAULT 0: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
     -- UPDATE.
+    -- Ràng buộc hiện hành ck_push_installation_registration: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((client_installation_id IS NULL) AND (last_request_digest IS NULL) AND (last_registered_at IS NULL)) OR
+    -- ((client_installation_id IS NOT NULL) AND (client_installation_id <> installation_id) AND (last_request_digest
+    -- IS NOT NULL) AND (octet_length(last_request_digest) = 32) AND (last_registered_at IS NOT NULL) AND (app_version
+    -- IS NOT NULL) AND (permission_state <> 'UNKNOWN'::text) AND ((client_sequence >= 1) AND (client_sequence <=
+    -- '9007199254740991'::bigint)))))
     -- Ràng buộc hiện hành push_installations_client_sequence_check: CHECK chỉ chặn khi biểu thức là FALSE;
     -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((client_sequence >= 0))
@@ -12000,6 +12277,13 @@ CREATE TABLE public.push_installations (
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_push_installation_registration: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((client_installation_id IS NULL) AND (last_request_digest IS NULL) AND (last_registered_at IS NULL)) OR
+    -- ((client_installation_id IS NOT NULL) AND (client_installation_id <> installation_id) AND (last_request_digest
+    -- IS NOT NULL) AND (octet_length(last_request_digest) = 32) AND (last_registered_at IS NOT NULL) AND (app_version
+    -- IS NOT NULL) AND (permission_state <> 'UNKNOWN'::text) AND ((client_sequence >= 1) AND (client_sequence <=
+    -- '9007199254740991'::bigint)))))
     -- Ràng buộc hiện hành push_installations_permission_state_check: CHECK chỉ chặn khi biểu thức là FALSE;
     -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((permission_state = ANY (ARRAY['UNKNOWN'::text, 'GRANTED'::text, 'DENIED'::text,
@@ -12018,6 +12302,13 @@ CREATE TABLE public.push_installations (
     -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
     -- vụ.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_push_installation_registration: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((client_installation_id IS NULL) AND (last_request_digest IS NULL) AND (last_registered_at IS NULL)) OR
+    -- ((client_installation_id IS NOT NULL) AND (client_installation_id <> installation_id) AND (last_request_digest
+    -- IS NOT NULL) AND (octet_length(last_request_digest) = 32) AND (last_registered_at IS NOT NULL) AND (app_version
+    -- IS NOT NULL) AND (permission_state <> 'UNKNOWN'::text) AND ((client_sequence >= 1) AND (client_sequence <=
+    -- '9007199254740991'::bigint)))))
     app_version text,
 
     -- Tài khoản hiện đang gắn với installation push; phải cùng active_session_id hoặc cùng NULL khi chưa bind.
@@ -12050,6 +12341,57 @@ CREATE TABLE public.push_installations (
     -- DEFAULT transaction_timestamp(): thời điểm bắt đầu transaction, giữ nguyên trong transaction; không phải đồng hồ
     -- thay đổi theo từng statement.
     updated_at timestamp with time zone DEFAULT transaction_timestamp() NOT NULL,
+
+    -- UUID client giữ trong cài đặt Android, khác khóa server và không tự cấp quyền.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_push_installation_registration: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((client_installation_id IS NULL) AND (last_request_digest IS NULL) AND (last_registered_at IS NULL)) OR
+    -- ((client_installation_id IS NOT NULL) AND (client_installation_id <> installation_id) AND (last_request_digest
+    -- IS NOT NULL) AND (octet_length(last_request_digest) = 32) AND (last_registered_at IS NOT NULL) AND (app_version
+    -- IS NOT NULL) AND (permission_state <> 'UNKNOWN'::text) AND ((client_sequence >= 1) AND (client_sequence <=
+    -- '9007199254740991'::bigint)))))
+    client_installation_id uuid,
+
+    -- HMAC của intent chuẩn hóa gồm actor/session và payload; chỉ đối chiếu replay cùng sequence.
+    -- bytea: dãy byte nhị phân; tên digest/ciphertext mô tả mục đích, bản thân kiểu không băm hoặc mã hóa dữ liệu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_push_installation_registration: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((client_installation_id IS NULL) AND (last_request_digest IS NULL) AND (last_registered_at IS NULL)) OR
+    -- ((client_installation_id IS NOT NULL) AND (client_installation_id <> installation_id) AND (last_request_digest
+    -- IS NOT NULL) AND (octet_length(last_request_digest) = 32) AND (last_registered_at IS NOT NULL) AND (app_version
+    -- IS NOT NULL) AND (permission_state <> 'UNKNOWN'::text) AND ((client_sequence >= 1) AND (client_sequence <=
+    -- '9007199254740991'::bigint)))))
+    last_request_digest bytea,
+
+    -- Thời điểm server chấp nhận lần đăng ký/đồng bộ mới nhất.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_push_installation_registration: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((client_installation_id IS NULL) AND (last_request_digest IS NULL) AND (last_registered_at IS NULL)) OR
+    -- ((client_installation_id IS NOT NULL) AND (client_installation_id <> installation_id) AND (last_request_digest
+    -- IS NOT NULL) AND (octet_length(last_request_digest) = 32) AND (last_registered_at IS NOT NULL) AND (app_version
+    -- IS NOT NULL) AND (permission_state <> 'UNKNOWN'::text) AND ((client_sequence >= 1) AND (client_sequence <=
+    -- '9007199254740991'::bigint)))))
+    last_registered_at timestamp with time zone,
+
+    -- Mốc token hiện hành bị provider đánh dấu không đăng ký; giữ digest để chặn hồi sinh cùng token.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    token_invalidated_at timestamp with time zone,
+
+    -- DELETE chính chủ tắt cài đặt cho binding hiện hành; replay cùng sequence không bật lại.
+    -- boolean: cờ logic true/false; NULL là trạng thái riêng nếu cột cho phép.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT false: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    registration_disabled boolean DEFAULT false NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_push_installation_registration CHECK ((((client_installation_id IS NULL) AND (last_request_digest IS NULL) AND (last_registered_at IS NULL)) OR ((client_installation_id IS NOT NULL) AND (client_installation_id <> installation_id) AND (last_request_digest IS NOT NULL) AND (octet_length(last_request_digest) = 32) AND (last_registered_at IS NOT NULL) AND (app_version IS NOT NULL) AND (permission_state <> 'UNKNOWN'::text) AND ((client_sequence >= 1) AND (client_sequence <= '9007199254740991'::bigint))))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT push_installations_binding_generation_check CHECK ((binding_generation >= 0)),
@@ -12190,6 +12532,41 @@ COMMENT ON COLUMN public.push_installations.active_session_id IS 'Phiên đang s
 --
 
 COMMENT ON COLUMN public.push_installations.updated_at IS 'Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng.';
+
+
+--
+-- Name: COLUMN push_installations.client_installation_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_installations.client_installation_id IS 'UUID client giữ trong cài đặt Android, khác khóa server và không tự cấp quyền.';
+
+
+--
+-- Name: COLUMN push_installations.last_request_digest; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_installations.last_request_digest IS 'HMAC của intent chuẩn hóa gồm actor/session và payload; chỉ đối chiếu replay cùng sequence.';
+
+
+--
+-- Name: COLUMN push_installations.last_registered_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_installations.last_registered_at IS 'Thời điểm server chấp nhận lần đăng ký/đồng bộ mới nhất.';
+
+
+--
+-- Name: COLUMN push_installations.token_invalidated_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_installations.token_invalidated_at IS 'Mốc token hiện hành bị provider đánh dấu không đăng ký; giữ digest để chặn hồi sinh cùng token.';
+
+
+--
+-- Name: COLUMN push_installations.registration_disabled; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.push_installations.registration_disabled IS 'DELETE chính chủ tắt cài đặt cho binding hiện hành; replay cùng sequence không bật lại.';
 
 
 --
@@ -18775,9 +19152,9 @@ CREATE TABLE public.workspace_invitations (
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     -- Ràng buộc hiện hành workspace_invitations_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((expires_at = (issued_at + '24:00:00'::interval)))
@@ -18790,9 +19167,9 @@ CREATE TABLE public.workspace_invitations (
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     -- Ràng buộc hiện hành workspace_invitations_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((expires_at = (issued_at + '24:00:00'::interval)))
@@ -18803,9 +19180,9 @@ CREATE TABLE public.workspace_invitations (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     used_at timestamp with time zone,
 
     -- Thời điểm thu hồi quyền/credential; NULL nghĩa chưa ghi nhận thu hồi, không đồng nghĩa mọi điều kiện xác thực
@@ -18814,9 +19191,9 @@ CREATE TABLE public.workspace_invitations (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     revoked_at timestamp with time zone,
 
     -- Thời điểm backend đã đánh dấu lời mời hết hạn để giải phóng pending slot; khác expires_at là deadline gốc.
@@ -18824,9 +19201,9 @@ CREATE TABLE public.workspace_invitations (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     -- Ràng buộc hiện hành ck_invitation_terminal_shape: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK (((num_nonnulls(used_at, revoked_at, expired_at) <= 1) AND ((used_at IS NULL) OR ((used_at >= issued_at)
-    -- AND (used_at < expires_at))) AND ((revoked_at IS NULL) OR (revoked_at >= issued_at)) AND ((expired_at IS NULL)
-    -- OR (expired_at >= expires_at))))
+    -- CHECK ((((used_at IS NULL) OR ((revoked_at IS NULL) AND (expired_at IS NULL) AND (used_at >= issued_at) AND
+    -- (used_at < expires_at))) AND ((revoked_at IS NULL) OR ((revoked_at >= issued_at) AND ((expired_at IS NULL) OR
+    -- (revoked_at >= expired_at)))) AND ((expired_at IS NULL) OR (expired_at >= expires_at))))
     expired_at timestamp with time zone,
 
     -- Revision dương của metadata invitation cho If-Match; mặc định1, engine tự tăng khi row thay đổi, no-op giữ
@@ -20852,6 +21229,13 @@ CREATE INDEX ix_audit_created_retention ON public.audit_events USING btree (crea
 
 
 --
+-- Name: ix_audit_http_projection_page; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_audit_http_projection_page ON public.audit_events USING btree (workspace_id, created_at DESC, audit_event_id DESC) WHERE ((redacted_diff @> '{"http_projection_version": 1}'::jsonb) AND (workspace_id IS NOT NULL));
+
+
+--
 -- Name: ix_audit_retention; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -21629,6 +22013,27 @@ CREATE INDEX ix_push_deliveries_due ON public.push_deliveries USING btree (next_
 
 
 --
+-- Name: ix_push_delivery_diagnostic_page; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_push_delivery_diagnostic_page ON public.push_deliveries USING btree (workspace_id, created_at DESC, push_delivery_id DESC) WHERE (diagnostic_revision IS NOT NULL);
+
+
+--
+-- Name: ix_push_delivery_expired_leases; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_push_delivery_expired_leases ON public.push_deliveries USING btree (lease_until, workspace_id, push_delivery_id) WHERE ((state = 'SENDING'::text) AND (active_session_id_snapshot IS NOT NULL));
+
+
+--
+-- Name: ix_push_test_account_cap; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_push_test_account_cap ON public.workspace_idempotency_records USING btree (user_id, admitted_at DESC) WHERE ((route_key = 'PUSH_TEST_ADMIT_V1'::text) AND (state = 'COMPLETED'::text) AND (user_id IS NOT NULL));
+
+
+--
 -- Name: ix_rate_limit_key; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -21815,6 +22220,13 @@ CREATE UNIQUE INDEX uq_outbox_global_key ON public.outbox_events USING btree (ev
 --
 
 CREATE UNIQUE INDEX uq_outbox_workspace_key ON public.outbox_events USING btree (workspace_id, event_key) WHERE (workspace_id IS NOT NULL);
+
+
+--
+-- Name: uq_push_installations_client_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_push_installations_client_id ON public.push_installations USING btree (client_installation_id) WHERE (client_installation_id IS NOT NULL);
 
 
 --
@@ -24262,6 +24674,14 @@ ALTER TABLE ONLY public.events
 
 
 --
+-- Name: events events_workspace_id_resolved_by_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.events
+    ADD CONSTRAINT events_workspace_id_resolved_by_user_id_fkey FOREIGN KEY (workspace_id, resolved_by_user_id) REFERENCES public.memberships(workspace_id, user_id);
+
+
+--
 -- Name: events events_workspace_id_source_device_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -24587,6 +25007,14 @@ ALTER TABLE ONLY public.provisioning_operations
 
 ALTER TABLE ONLY public.push_deliveries
     ADD CONSTRAINT push_deliveries_installation_id_fkey FOREIGN KEY (installation_id) REFERENCES public.push_installations(installation_id);
+
+
+--
+-- Name: push_deliveries push_deliveries_recipient_user_id_active_session_id_snapsh_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.push_deliveries
+    ADD CONSTRAINT push_deliveries_recipient_user_id_active_session_id_snapsh_fkey FOREIGN KEY (recipient_user_id, active_session_id_snapshot) REFERENCES public.sessions(user_id, session_id);
 
 
 --
@@ -27564,6 +27992,41 @@ GRANT SELECT(resolved_at) ON TABLE public.events TO iot_dbeaver_reader;
 
 
 --
+-- Name: COLUMN events.wire_event_type; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(wire_event_type) ON TABLE public.events TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN events.wire_payload_digest; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(wire_payload_digest) ON TABLE public.events TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN events.wire_updated_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(wire_updated_at) ON TABLE public.events TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN events.resolved_by_user_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(resolved_by_user_id) ON TABLE public.events TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN events.resolution_reason; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(resolution_reason) ON TABLE public.events TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN execution_actuator_snapshots.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -28929,6 +29392,27 @@ GRANT SELECT(lease_generation) ON TABLE public.push_deliveries TO iot_dbeaver_re
 
 
 --
+-- Name: COLUMN push_deliveries.diagnostic_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(diagnostic_revision) ON TABLE public.push_deliveries TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_deliveries.diagnostic_updated_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(diagnostic_updated_at) ON TABLE public.push_deliveries TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_deliveries.diagnostic_reason_code; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(diagnostic_reason_code) ON TABLE public.push_deliveries TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN push_delivery_attempts.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -28989,6 +29473,41 @@ GRANT SELECT(observed_at) ON TABLE public.push_delivery_attempts TO iot_dbeaver_
 --
 
 GRANT SELECT(next_delay_seconds) ON TABLE public.push_delivery_attempts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_delivery_attempts.diagnostic_http_status; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(diagnostic_http_status) ON TABLE public.push_delivery_attempts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_delivery_attempts.diagnostic_error_code; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(diagnostic_error_code) ON TABLE public.push_delivery_attempts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_delivery_attempts.diagnostic_latency_ms; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(diagnostic_latency_ms) ON TABLE public.push_delivery_attempts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_delivery_attempts.dispatch_lease_generation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(dispatch_lease_generation) ON TABLE public.push_delivery_attempts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_delivery_attempts.late_accepted_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(late_accepted_at) ON TABLE public.push_delivery_attempts TO iot_dbeaver_reader;
 
 
 --
@@ -29164,6 +29683,34 @@ GRANT SELECT(active_session_id) ON TABLE public.push_installations TO iot_dbeave
 --
 
 GRANT SELECT(updated_at) ON TABLE public.push_installations TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_installations.client_installation_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(client_installation_id) ON TABLE public.push_installations TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_installations.last_registered_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_registered_at) ON TABLE public.push_installations TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_installations.token_invalidated_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(token_invalidated_at) ON TABLE public.push_installations TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN push_installations.registration_disabled; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(registration_disabled) ON TABLE public.push_installations TO iot_dbeaver_reader;
 
 
 --
@@ -31652,7 +32199,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict MAx3otVfTZk6T7bhH9TMg1yeQXlUgERt6dQyEOPx7YpVphOct033IREyFFsbHq2
+\unrestrict wOv1vO0L1mKB5ue1PcglKGkLZrmIanuiky3N26VGIoGpPOsB3vb1P1hFLCMgaXm
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */

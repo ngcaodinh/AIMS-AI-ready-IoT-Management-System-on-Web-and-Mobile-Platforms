@@ -178,9 +178,10 @@ class ProbeDatabase:
         )
 
     # initdb và pg_ctl chạy dưới postgres trên tmpfs; chỉ file HBA do runner dựng được nhận qua stdin.
-    async def bootstrap(self, directory):
+    async def bootstrap(self, directory, *, before_migration=None):
         """Input
         Param: directory — thư mục migration từ checkout đã chọn để chạy probe.
+        Param: before_migration — hook fixture tùy chọn, chạy trước từng version trên cùng cluster sở hữu.
         Side effects: tạo cluster mới và áp từng migration/ledger trong database thuộc run.
         """
         self.container.prove(running=True)
@@ -232,6 +233,8 @@ REVOKE ALL ON DATABASE postgres,template0,template1,{DATABASE} FROM PUBLIC;
         for filename, version, checksum, body in sources:
             # Mỗi migration và ledger commit cùng nhau; checkpoint trước version kế tiếp.
             await asyncio.sleep(0)
+            if before_migration is not None:
+                before_migration(filename)
             script = template.replace('{{ledger_sql}}', ledger).replace('{{migration_sql}}', body)
             result = self.sql('MIGRATION_' + filename[:4], f'SET ROLE {OWNER};\n' + script,
                               variables=(('migration_version', version), ('migration_checksum', checksum)))

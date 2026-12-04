@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import '../../../core/validation/uuid_validation.dart';
+import '../../batch3/data/batch3_http_transport.dart';
 import '../../devices/data/device_detail_snapshot.dart';
 import '../../devices/data/device_realtime_client.dart';
 import '../../devices/presentation/device_detail_state.dart';
@@ -3104,6 +3105,72 @@ final class AppSessionRepository {
           : null,
     );
     _events.add(_state);
+  }
+
+  /// Thực thi yêu cầu Batch 3 bằng bearer hiện hành bên trong ranh giới repository (`FEAT-TN-041–048`).
+  /// Input
+  /// Param: sender — adapter HTTP nhận token nội bộ để gọi API đã kiểm định.
+  /// Param: request — mô tả method, path, header và body của endpoint Batch 3.
+  /// Param: isCurrent — callback kiểm tra generation bổ sung từ caller.
+  /// Output: `Batch3HttpResponse` sau khi xác nhận phiên và ngữ cảnh vẫn hợp lệ.
+  Future<Batch3HttpResponse> executeBatch3Request(
+    Future<Batch3HttpResponse> Function(
+      String token,
+      Batch3HttpRequest request, {
+      bool Function()? isCurrent,
+    })
+    sender,
+    Batch3HttpRequest request, {
+    bool Function()? isCurrent,
+  }) async {
+    final snapshot = _state;
+    final token = _token;
+    if (!_canUseCapabilities ||
+        token == null ||
+        snapshot.phase != AppSessionPhase.full) {
+      throw const Batch3ApiException(
+        code: 'SESSION_EXPIRED',
+        message: 'Phiên đăng nhập chưa sẵn sàng hoặc đã hết hạn.',
+        status: 401,
+      );
+    }
+    try {
+      final response = await sender(
+        token,
+        request,
+        isCurrent: () =>
+            identical(snapshot, _state) &&
+            _canUseCapabilities &&
+            (isCurrent?.call() ?? true),
+      );
+      if (!identical(snapshot, _state) || !_canUseCapabilities) {
+        throw const Batch3ApiException(
+          code: 'CONTEXT_CHANGED',
+          message: 'Ngữ cảnh phiên hoặc workspace đã thay đổi.',
+        );
+      }
+      return response;
+    } on Batch3ApiException catch (e) {
+      if (!identical(snapshot, _state) || !_canUseCapabilities) {
+        throw const Batch3ApiException(
+          code: 'CONTEXT_CHANGED',
+          message: 'Ngữ cảnh phiên hoặc workspace đã thay đổi.',
+        );
+      }
+      if (e.status == 401 || e.code == 'PASSWORD_CHANGE_REQUIRED') {
+        final generation = ++_generation;
+        await _workspaceFailure(
+          generation,
+          AppAuthFailure(
+            e.code == 'PASSWORD_CHANGE_REQUIRED'
+                ? AppAuthFailureKind.passwordChangeRequired
+                : AppAuthFailureKind.sessionExpired,
+          ),
+          snapshot.profile,
+        );
+      }
+      rethrow;
+    }
   }
 }
 

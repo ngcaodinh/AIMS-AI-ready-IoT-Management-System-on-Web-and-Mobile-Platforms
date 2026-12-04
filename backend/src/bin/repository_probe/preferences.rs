@@ -111,8 +111,18 @@ async fn verify_cas(
         first.update_preferences(proof, &local, 1, config.run_id),
         second.update_preferences(proof, &utc, 1, config.run_id)
     );
-    let ((Ok(winner), Err(ApplicationError::StaleRevision))
-    | (Err(ApplicationError::StaleRevision), Ok(winner))) = (left, right)
+    let ((
+        Ok(winner),
+        Err(ApplicationError::PreferenceRevisionConflict {
+            current_revision: 2,
+        }),
+    )
+    | (
+        Err(ApplicationError::PreferenceRevisionConflict {
+            current_revision: 2,
+        }),
+        Ok(winner),
+    )) = (left, right)
     else {
         return Err(ApplicationError::Conflict);
     };
@@ -170,7 +180,9 @@ async fn verify_denials(
         service
             .update_preferences(other, &utc, 2, config.run_id)
             .await,
-        Err(ApplicationError::StaleRevision)
+        Err(ApplicationError::PreferenceRevisionConflict {
+            current_revision: 1
+        })
     ) {
         return Err(ApplicationError::Conflict);
     }
@@ -225,7 +237,7 @@ pub(super) async fn verify_failure(
             service
                 .update_preferences(current, &timezone, before.revision, config.run_id)
                 .await,
-            Err(ApplicationError::Unavailable)
+            Err(ApplicationError::AuditUnavailable)
         ) || service.get_preferences(current).await? != before
         {
             return Err(ApplicationError::Conflict);

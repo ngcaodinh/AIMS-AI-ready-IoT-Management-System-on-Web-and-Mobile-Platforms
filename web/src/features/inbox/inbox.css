@@ -1,0 +1,186 @@
+/* Kiểu dáng cho màn hình WB-11 (hộp thư Notification.readAt và Event ACK/Resolve) theo token Nexa. */
+.inbox-stack {
+  display: grid;
+  gap: 16px;
+}
+
+.inbox-panel {
+  display: grid;
+  gap: 16px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--surface-2) 84%, transparent);
+  text-align: left;
+  min-width: 0;
+}
+
+.inbox-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.inbox-head h2,
+.inbox-subsection h3 {
+  margin: 6px 0 0;
+  font-family: var(--ff-display);
+  font-size: 1.04rem;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.inbox-subsection {
+  display: grid;
+  gap: 10px;
+}
+
+.inbox-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: .72rem;
+  font-weight: 700;
+}
+
+.inbox-badge-info {
+  background: var(--teal-soft);
+  border-color: color-mix(in srgb, var(--teal) 38%, var(--line));
+  color: var(--teal-deep);
+}
+
+.inbox-badge-blocked {
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 48%, var(--line));
+  color: var(--ink);
+}
+
+.inbox-notice {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  font-size: .8125rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.inbox-notice-info {
+  background: color-mix(in srgb, var(--teal-soft) 50%, var(--surface));
+  border-color: color-mix(in srgb, var(--teal) 30%, var(--line));
+}
+
+.inbox-notice-success {
+  background: var(--teal-soft);
+  border-color: color-mix(in srgb, var(--teal) 48%, var(--line));
+}
+
+.inbox-notice-blocked {
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 48%, var(--line));
+}
+
+.inbox-notice-error {
+  background: var(--coral-soft);
+  border-color: color-mix(in srgb, var(--coral) 45%, var(--line));
+}
+
+.inbox-list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.inbox-item {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.inbox-item-head,
+.inbox-actions,
+.inbox-resolve-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.inbox-item-text {
+  margin: 0;
+  font-size: .88rem;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.inbox-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--muted);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: .86rem;
+}
+
+.inbox-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line);
+  font: inherit;
+  font-size: .85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inbox-btn-primary {
+  background: var(--grad);
+  border-color: transparent;
+  color: #05221C;
+}
+
+.inbox-btn-secondary,
+.inbox-btn-ghost {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.inbox-btn-secondary:hover:enabled,
+.inbox-btn-ghost:hover:enabled {
+  background: var(--teal-soft);
+  border-color: var(--teal);
+}
+
+.inbox-btn:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.inbox-hint {
+  margin: 0;
+  font-size: .79rem;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.inbox-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: .8em;
+}

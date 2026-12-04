@@ -4,23 +4,21 @@
  */
 GRANT USAGE ON SCHEMA public,migration_control TO iot_dbeaver_reader;
 REVOKE ALL ON ALL TABLES IN SCHEMA public,migration_control FROM iot_dbeaver_reader;
--- Guard riêng đã có ACL owner-only; migrator chỉ có SET, không có quyền thu hồi ambient.
+-- Migrator chỉ thu hồi quyền trên hàm mình sở hữu; với owner riêng phải kiểm ACL hiệu lực.
 DO $$
 DECLARE routine record;
 BEGIN
  FOR routine IN
-   SELECT procedure.oid::regprocedure AS signature
+   SELECT procedure.oid::regprocedure AS signature, procedure.proowner=current_user::regrole AS owned
    FROM pg_catalog.pg_proc AS procedure
    WHERE procedure.pronamespace = 'public'::regnamespace AND procedure.prokind IN ('f', 'w', 'a')
-     AND procedure.oid IS DISTINCT FROM pg_catalog.to_regprocedure('public.enforce_template_published_child_insert()')
  LOOP
-   EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM iot_dbeaver_reader', routine.signature);
+   IF routine.owned THEN
+    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM iot_dbeaver_reader', routine.signature);
+   ELSIF pg_catalog.has_function_privilege('iot_dbeaver_reader',routine.signature,'EXECUTE') THEN
+    RAISE EXCEPTION 'Inspection reader can execute a separately owned function: %', routine.signature;
+   END IF;
  END LOOP;
-
- IF pg_catalog.has_function_privilege('iot_dbeaver_reader',
-    pg_catalog.to_regprocedure('public.enforce_template_published_child_insert()'), 'EXECUTE') THEN
-   RAISE EXCEPTION 'Inspection reader can execute the private template guard';
- END IF;
 END $$;
 DO $$ DECLARE relation_row record; safe_columns text; BEGIN
  FOR relation_row IN SELECT namespace.nspname AS schema_name,relation.relname AS relation_name
@@ -30,7 +28,9 @@ DO $$ DECLARE relation_row record; safe_columns text; BEGIN
   SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) INTO safe_columns
   FROM information_schema.columns
   WHERE table_schema=relation_row.schema_name AND table_name=relation_row.relation_name
-    AND column_name !~ '(password|verifier|token_digest|ticket_digest|proof_digest|ciphertext|raw_body|sanitized_result)';
+    AND column_name !~ '(password|verifier|token_digest|ticket_digest|proof_digest|ciphertext|raw_body|sanitized_result)'
+    -- Receipt HMAC và snapshot phiên chỉ dùng ở đường ghi/dispatch, không cấp cho role inspection.
+    AND column_name NOT IN ('last_request_digest','active_session_id_snapshot');
   IF safe_columns IS NOT NULL THEN
    EXECUTE format('GRANT SELECT (%s) ON TABLE %I.%I TO iot_dbeaver_reader',safe_columns,relation_row.schema_name,relation_row.relation_name);
   END IF;

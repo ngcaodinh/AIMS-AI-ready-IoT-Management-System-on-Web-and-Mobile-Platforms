@@ -182,12 +182,12 @@ export async function listAuditLogsApi(request: ListAuditLogsRequest): Promise<A
 
 /**
  * Thăm dò không gây mutation xem endpoint toàn cục `PATCH /api/v1/me/preferences` có được mount trên backend hay không.
- * Backend Axum gắn `.route("/api/v1/me/preferences", patch(...))` trả `405 Method Not Allowed` cho `GET`,
- * còn fallback khi chưa gắn route trả `404 RESOURCE_NOT_FOUND`. Tuyệt đối không gửi `X-Workspace-Id`.
+ * Backend Axum gắn route chỉ cho PATCH trả `405 Method Not Allowed` kèm `Allow: PATCH` cho `GET`.
+ * Không dùng PATCH để thăm dò và không gửi `X-Workspace-Id` cho route toàn cục.
  * Input
  * Param: session — metadata phiên hiện hành (`contextId`, `csrfToken`).
  * Param: signal — tín hiệu hủy khi đổi scope hoặc phiên bị khóa.
- * Output: true khi `/api/v1/me/preferences` tồn tại (`200` hoặc `405`), false khi `404`/`503`/mạng.
+ * Output: true khi GET trả 405 và Allow có đúng phương thức PATCH; chỉ đọc được dữ liệu không chứng minh khả năng ghi.
  * Errors: ném `WorkspaceApiError` khi gặp `401`/`409` hoặc thiếu metadata phiên, và `AbortError` khi caller hủy.
  */
 export async function probeProfilePreferencesCapabilityApi(
@@ -226,8 +226,11 @@ export async function probeProfilePreferencesCapabilityApi(
       cache: 'no-store',
       signal: controller.signal,
     });
-    if (response.status === 200 || response.status === 405) {
-      return true;
+    if (response.status === 405) {
+      return response.headers.get('Allow')?.split(',').some(
+        /** So khớp cả tên phương thức để không nhận nhầm phương thức như X-PATCH. */
+        (method) => method.trim().toUpperCase() === 'PATCH',
+      ) ?? false;
     }
     if ([401, 409].includes(response.status)) {
       let errorBody: unknown;

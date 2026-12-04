@@ -24,6 +24,7 @@ async function installBatch3MockApi(page, options = {}) {
   const {
     mountBatch3 = true,
     revokeOnWorkspaceBProbe = false,
+    projectPreferences = true,
     onCustomRoute = null,
   } = options;
   let loggedIn = false;
@@ -77,8 +78,7 @@ async function installBatch3MockApi(page, options = {}) {
           id: USER_ID,
           email: 'batch3@nexa.local',
           mustChangePassword: false,
-          displayTimezone,
-          preferencesRevision,
+          ...(projectPreferences ? { displayTimezone, preferencesRevision } : {}),
         }),
       });
       return;
@@ -170,18 +170,7 @@ async function installBatch3MockApi(page, options = {}) {
     }
 
     if (path === '/api/v1/me/preferences' && method === 'GET') {
-      await route.fulfill({
-        status: 405,
-        headers: AUTH_HEADERS,
-        body: JSON.stringify({
-          error: {
-            code: 'METHOD_NOT_ALLOWED',
-            message: 'Method not allowed',
-            details: {},
-            correlationId: '55555555-5555-4555-8555-555555555555',
-          },
-        }),
-      });
+      await route.fulfill({ status: 405, headers: { allow: 'PATCH' } });
       return;
     }
 
@@ -431,74 +420,115 @@ test('DEMO40-01 USER detail-only with failing dashboard exposes WB-06 via GET /d
   await expect(page.getByRole('heading', { name: 'Mở chi tiết thiết bị theo UUID' })).toBeVisible();
 });
 
-test('DEMO40-02 USER WB-12 profile stays accessible via /me + PATCH /me/preferences (405 probe) when Push/Inbox/Events return 404', async ({ page }) => {
-  await installBatch3MockApi(page, {
-    mountBatch3: false,
-    onCustomRoute: async ({ route, req, path, method }) => {
-      if (path === '/api/v1/me/preferences' && method === 'GET') {
-        await route.fulfill({ status: 405, headers: AUTH_HEADERS, body: '{}' });
-        return true;
-      }
-      if (path === '/api/v1/me/preferences' && method === 'PATCH') {
-        const body = req.postDataJSON();
-        await route.fulfill({
-          status: 200,
-          headers: AUTH_HEADERS,
-          body: JSON.stringify({ displayTimezone: body.displayTimezone, preferencesRevision: 2 }),
-        });
-        return true;
-      }
-      return false;
-    },
+test('DEMO40-02 USER WB-12 profile stays accessible via /me + PATCH /me/preferences (405 probe) when Push/Inbox/Events return 404',
+  /** Giữ WB-12 độc lập với Push/Inbox và chỉ ghi sau thao tác lưu của người dùng. */
+  async ({ page }) => {
+    let patchCount = 0;
+    await installBatch3MockApi(page, {
+      mountBatch3: false,
+      /** Mô phỏng route Axum chỉ cho phép PATCH và ghi nhận số lần cập nhật. */
+      onCustomRoute: async ({ route, req, path, method }) => {
+        if (path === '/api/v1/me/preferences' && method === 'GET') {
+          await route.fulfill({ status: 405, headers: { allow: 'PATCH' } });
+          return true;
+        }
+        if (path === '/api/v1/me/preferences' && method === 'PATCH') {
+          patchCount += 1;
+          const body = req.postDataJSON();
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({ displayTimezone: body.displayTimezone, preferencesRevision: 2 }),
+          });
+          return true;
+        }
+        return false;
+      },
+    });
+
+    await page.goto('/login');
+    await page.locator('#email').fill('batch3@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: 'Chọn workspace Workspace Beta' }).click();
+
+    const userNav = page.getByRole('navigation', { name: 'Chức năng workspace' });
+    await expect(userNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Chi tiết thiết bị (WB-06)' })).toHaveCount(0);
+
+    await userNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
+    await page.getByLabel(/Múi giờ hiển thị IANA/).fill('UTC');
+    expect(patchCount).toBe(0);
+    await page.getByRole('button', { name: 'Lưu múi giờ' }).click();
+    await expect(page.locator('.auth-session-summary')).toContainText('UTC');
+    expect(patchCount).toBe(1);
   });
 
-  await page.goto('/login');
-  await page.locator('#email').fill('batch3@nexa.local');
-  await page.locator('#password').fill('TestPassword123!');
-  await page.getByRole('button', { name: 'Đăng nhập' }).click();
-  await page.getByRole('button', { name: 'Chọn workspace Workspace Beta' }).click();
+test('DEMO40-02 ADMIN audit-only runtime keeps WB-12 accessible with read-only preferences',
+  /** Giữ audit cho Admin trong khi phản hồi chỉ đọc không được phép mở quyền lưu. */
+  async ({ page }) => {
+    let patchCount = 0;
+    await installBatch3MockApi(page, {
+      mountBatch3: false,
+      /** Cung cấp audit và phản hồi chỉ đọc; từ chối mọi yêu cầu ghi tùy chọn. */
+      onCustomRoute: async ({ route, path, method }) => {
+        if (path === '/api/v1/me/preferences' && method === 'GET') {
+          await route.fulfill({ json: { displayTimezone: 'Asia/Ho_Chi_Minh', preferencesRevision: 1 } });
+          return true;
+        }
+        if (path === '/api/v1/me/preferences' && method === 'PATCH') {
+          patchCount += 1;
+          await route.fulfill({ status: 405, headers: { allow: 'GET' } });
+          return true;
+        }
+        if (path === '/api/v1/audit-logs' && method === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({ items: [], nextCursor: null }),
+          });
+          return true;
+        }
+        return false;
+      },
+    });
 
-  const userNav = page.getByRole('navigation', { name: 'Chức năng workspace' });
-  await expect(userNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Chi tiết thiết bị (WB-06)' })).toHaveCount(0);
+    await page.goto('/login');
+    await page.locator('#email').fill('batch3@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+    await page.getByRole('button', { name: 'Chọn workspace Workspace Alpha' }).click();
 
-  await userNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
-  await page.getByLabel(/Múi giờ hiển thị IANA/).fill('UTC');
-  await page.getByRole('button', { name: 'Lưu múi giờ' }).click();
-  await expect(page.locator('.auth-session-summary')).toContainText('UTC');
-});
+    const adminNav = page.getByRole('navigation', { name: 'Chức năng quản trị workspace' });
+    await expect(adminNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' })).toHaveCount(0);
+    await adminNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
+    await expect(page.getByRole('heading', { name: 'Nhật ký kiểm toán workspace (Workspace Alpha)' })).toBeVisible();
+    await expect(page.getByText('Không có bản ghi kiểm toán nào khớp bộ lọc', { exact: false })).toBeVisible();
 
-test('DEMO40-02 ADMIN audit-only runtime keeps WB-12 tab accessible independently of preferences/push/inbox', async ({ page }) => {
-  await installBatch3MockApi(page, {
-    mountBatch3: false,
-    onCustomRoute: async ({ route, path, method }) => {
-      if (path === '/api/v1/audit-logs' && method === 'GET') {
-        await route.fulfill({
-          status: 200,
-          headers: AUTH_HEADERS,
-          body: JSON.stringify({ items: [], nextCursor: null }),
-        });
-        return true;
-      }
-      return false;
-    },
+    await expect(page.getByLabel(/Múi giờ hiển thị IANA/)).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Lưu múi giờ' })).toBeDisabled();
+    expect(patchCount).toBe(0);
   });
 
-  await page.goto('/login');
-  await page.locator('#email').fill('batch3@nexa.local');
-  await page.locator('#password').fill('TestPassword123!');
-  await page.getByRole('button', { name: 'Đăng nhập' }).click();
-  await page.getByRole('button', { name: 'Chọn workspace Workspace Alpha' }).click();
+test('DEMO40-02 missing /me preferences projection keeps WB-12 nav and stage closed',
+  /** Giữ kiểm tra DTO /me; phản hồi thiếu tùy chọn không được mở workspace hay panel audit. */
+  async ({ page }) => {
+    await installBatch3MockApi(page, { projectPreferences: false });
 
-  const adminNav = page.getByRole('navigation', { name: 'Chức năng quản trị workspace' });
-  await expect(adminNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' })).toHaveCount(0);
-  await adminNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
-  await expect(page.getByRole('heading', { name: 'Nhật ký kiểm toán workspace (Workspace Alpha)' })).toBeVisible();
-});
+    await page.goto('/login');
+    await page.locator('#email').fill('batch3@nexa.local');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: 'Đăng nhập' }).click();
+
+    await expect(page.getByRole('alert')).toContainText('Phản hồi chưa hợp lệ');
+    await expect(page.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: /Nhật ký kiểm toán workspace/ })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Lưu múi giờ' })).toHaveCount(0);
+  });
 
 test('true Rules-only runtime exposes WB-09 while Dashboard and Batch 3 routes return 404', async ({ page }) => {
   await installBatch3MockApi(page, {

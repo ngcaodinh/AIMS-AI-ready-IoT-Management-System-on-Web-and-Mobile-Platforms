@@ -116,6 +116,7 @@ interface RuntimeAvailability {
   operations: boolean;
   dashboards: boolean;
   profile: boolean;
+  profilePreferencesWrite: boolean;
   push: boolean;
   inbox: boolean;
   rules: boolean;
@@ -128,6 +129,7 @@ const INITIAL_RUNTIME_AVAILABILITY: RuntimeAvailability = {
   operations: false,
   dashboards: false,
   profile: false,
+  profilePreferencesWrite: false,
   push: false,
   inbox: false,
   rules: false,
@@ -426,14 +428,15 @@ export function AuthPage() {
       const pushReady = pushPreferenceResult.status === 'fulfilled';
       const inboxReady = notificationsResult.status === 'fulfilled' || eventsResult.status === 'fulfilled';
       const auditReady = isAdmin && auditLogsResult.status === 'fulfilled';
-      const profileReady = preferencesReady || auditReady;
       const nextAvailability: RuntimeAvailability = {
         templates: templatesReady,
         devices: devicesReady,
         deviceDetail: deviceDetailReady,
         operations: operationsReady,
         dashboards: dashboardsReady,
-        profile: profileReady,
+        // Tab và panel WB-12 cùng cần dữ liệu /me; chỉ riêng audit không cấp khả năng ghi.
+        profile: hasProfilePreferences && (preferencesReady || auditReady),
+        profilePreferencesWrite: preferencesReady,
         push: pushReady,
         inbox: inboxReady,
         rules: rulesReady,
@@ -825,6 +828,7 @@ export function AuthPage() {
               <LazyProfilePreferencesPanel
                 profile={state.profile}
                 preferences={state.profilePreferences}
+                canEditPreferences
                 session={activeSession}
                 offline={offline}
                 onPreferencesUpdated={
@@ -1128,6 +1132,7 @@ export function AuthPage() {
                 <LazyProfilePreferencesPanel
                   profile={state.profile}
                   preferences={state.profilePreferences}
+                  canEditPreferences={runtimeAvailability.profilePreferencesWrite}
                   session={activeSession}
                   workspaceId={state.selected.id}
                   workspaceName={state.selected.name}

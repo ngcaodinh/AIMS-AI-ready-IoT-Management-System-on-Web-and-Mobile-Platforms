@@ -79,7 +79,11 @@ pub fn settle_push_attempt(
     let nominal = first_attempt + TimeDelta::seconds(nominal_seconds);
     let jitter = i64::from(jitter_ms).min(backoff_seconds * 100);
     let next = backoff.max(nominal).max(retry_after.unwrap_or(backoff));
-    PushSettlement::RetryAt(next + TimeDelta::milliseconds(jitter))
+    // Nếu jitter vượt miền timestamp thì giữ mốc muộn nhất, không panic hoặc thử sớm hơn Retry-After.
+    PushSettlement::RetryAt(
+        next.checked_add_signed(TimeDelta::milliseconds(jitter))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC),
+    )
 }
 
 /**

@@ -13,6 +13,18 @@ fn respects_attempt_budget_retry_after_and_original_ttl() {
     let after_expiry = expires + TimeDelta::seconds(120);
     assert_eq!(remaining_push_ttl(start, expires), Some(3600));
     assert_eq!(
+        settle_push_attempt(
+            PushObservation::Quota,
+            1,
+            start,
+            start,
+            expires,
+            Some(DateTime::<Utc>::MAX_UTC),
+            1,
+        ),
+        PushSettlement::RetryAt(DateTime::<Utc>::MAX_UTC)
+    );
+    assert_eq!(
         remaining_push_ttl(expires - TimeDelta::milliseconds(999), expires),
         None
     );

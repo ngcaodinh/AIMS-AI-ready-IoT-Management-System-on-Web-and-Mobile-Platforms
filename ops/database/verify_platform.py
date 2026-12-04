@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS = ROOT / "backend/migrations/platform"
 TEST_ROOT = ROOT / "backend/tests/database/platform"
 TEMPLATE_GUARD_MIGRATION_NAME = "0026_template_publication_guard.sql"
+RULE_PROJECTION_MIGRATION_NAME = "0038_rule_realtime_projection.sql"
 SOURCE_NAMES = (
     "0001_identity.sql", "0002_devices.sql", "0003_automation.sql", "0004_events.sql",
     "0005_mobile.sql", "0006_integrations.sql", "0007_guards.sql",
@@ -47,6 +48,8 @@ SOURCE_NAMES = (
     "0034_ingress_presence_activity.sql",
     "0035_rule_publication_metadata.sql",
     "0036_command_final_attempt.sql",
+    "0037_rule_threshold_receipts.sql",
+    RULE_PROJECTION_MIGRATION_NAME,
     "0041_profile_preferences_backfill.sql",
     "0042_push_installation_registration.sql",
     "0043_batch3_read_provenance.sql",
@@ -81,6 +84,12 @@ TEMPLATE_GUARD_OWNER_HANDOFF = """
 GRANT CREATE ON SCHEMA public TO iot_template_guard_owner;
 ALTER FUNCTION public.enforce_template_published_child_insert() OWNER TO iot_template_guard_owner;
 REVOKE CREATE ON SCHEMA public FROM iot_template_guard_owner;
+"""
+# Khôi phục đúng owner và grantor của routine SECURITY DEFINER khi dump bỏ owner.
+RULE_PROJECTION_OWNER_HANDOFF = """
+GRANT CREATE ON SCHEMA public TO iot_rule_projection_owner;
+ALTER FUNCTION public.read_rule_realtime_outbox_v1(uuid,uuid) OWNER TO iot_rule_projection_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_rule_projection_owner;
 """
 EMPTY_GUARD = """
 /* Chỉ kiểm có hàng; không đọc/in verifier, token hoặc dữ liệu người dùng. */
@@ -495,11 +504,23 @@ def template_guard_assertion(block_name):
     Param: block_name — tên dollar quote cố định của khối assertion trong migration.
     Output: SQL có thể chạy trong transaction. Errors: RuntimeError nếu thiếu khối nguồn.
     """
-    migration = (MIGRATIONS / TEMPLATE_GUARD_MIGRATION_NAME).read_text(encoding="utf-8")
+    return migration_assertion(TEMPLATE_GUARD_MIGRATION_NAME, block_name)
+
+
+def migration_assertion(migration_name, block_name):
+    """Dùng lại rào quyền của migration khi snapshot dựng schema mà không áp ledger.
+
+    Input
+    Param: migration_name — tệp migration nguồn đã đăng ký.
+    Param: block_name — dollar quote cố định của rào quyền.
+    Output: khối SQL cùng rào quyền gốc.
+    Errors: RuntimeError nếu khối nguồn không tồn tại.
+    """
+    migration = (MIGRATIONS / migration_name).read_text(encoding="utf-8")
     tag = re.escape(f"${block_name}$")
     match = re.search(rf"(?ms)^DO {tag}\n.*?^END {tag};$", migration)
     if not match:
-        raise RuntimeError(f"Template guard assertion missing from migration: {block_name}")
+        raise RuntimeError(f"Assertion missing from {migration_name}: {block_name}")
     return match[0] + "\n"
 
 
@@ -523,7 +544,10 @@ def snapshot_sql():
     return (snapshot + "\n/* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */\n"
             "GRANT USAGE ON SCHEMA public TO PUBLIC;\n" + TEMPLATE_GUARD_OWNER_HANDOFF
             + template_guard_assertion("template_guard_function_acl") + "\n"
-            + template_guard_assertion("template_guard_parent_acl"))
+            + template_guard_assertion("template_guard_parent_acl") + "\n"
+            + migration_assertion(RULE_PROJECTION_MIGRATION_NAME, "rule_projection_owner")
+            + RULE_PROJECTION_OWNER_HANDOFF
+            + migration_assertion(RULE_PROJECTION_MIGRATION_NAME, "rule_projection_acl"))
 
 
 # Restore metadata kiểm cùng DB trống trong transaction, rollback khôi phục ledger và schema gốc.
@@ -763,6 +787,10 @@ def main():
     documentation_coverage = documentation.verify_native_comments(sql, manifest)
     sql(template_guard_catalog_check())
     checks = verify_sql() + verify_runner() + verify_permissions()
+    projection_acl = (TEST_ROOT.parent / "rule_realtime_projection_acl.sql").read_text(encoding="utf-8")
+    if sql(projection_acl).stdout.strip() != "t":
+        raise RuntimeError("Rule projection ACL differs")
+    checks.append("PASS:rule_projection_owner_and_effective_acl")
     checks.append("PASS:template_guard_owner_acl_and_bindings")
     checks.append("PASS:command_attempt_owner_and_protected_acl")
     checks.append("PASS:all_native_table_view_and_column_comments_match_dictionary")

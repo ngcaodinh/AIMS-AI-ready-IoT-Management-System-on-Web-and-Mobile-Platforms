@@ -266,6 +266,13 @@ pub struct RealtimeOutboxRow {
     pub data: String,
 }
 
+pub struct RuleRealtimeOutboxRow {
+    pub event_id: Uuid,
+    pub rule_id: Uuid,
+    pub revision: i64,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+}
+
 impl PgIdentityStore {
     /**
      * Kiểm binding hiện hành và quyền đọc toàn bộ batch theo một snapshot SQL.
@@ -283,11 +290,11 @@ impl PgIdentityStore {
         kinds: &[&str],
         ids: &[Uuid],
         allow_archived_dashboard: bool,
+        rule_projection_enabled: bool,
     ) -> Result<Option<bool>, ApplicationError> {
         // Kiểm cùng fence như consume_websocket_ticket; UUID và phiên bản đều lấy từ binding server.
         // Resource được join cùng workspace, áp policy owner dashboard và Admin/owner Device.
-        sqlx::query_scalar(
-            "WITH authority AS (
+        let query = "WITH authority AS (
                 SELECT m.role FROM public.sessions s
                 JOIN public.users u ON u.user_id=s.user_id
                 JOIN public.workspaces w ON w.workspace_id=$3
@@ -320,20 +327,77 @@ impl PgIdentityStore {
                     WHERE command.workspace_id=$3 AND command.command_id=requested.id
                       AND (authority.role='ADMIN' OR device.owner_user_id=$2))
                   ELSE FALSE END
-             ) FROM authority",
-        )
-        .bind(binding.session_id)
-        .bind(binding.user_id)
-        .bind(binding.workspace_id)
-        .bind(binding.workspace_authorization_version)
-        .bind(binding.membership_authorization_version)
-        .bind(binding.grant_generation)
-        .bind(kinds)
-        .bind(ids)
-        .bind(allow_archived_dashboard)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage_error)
+             ) FROM authority";
+        // Legacy không tham chiếu bảng rules, nên quyền của launcher cũ vẫn giữ nguyên.
+        let query = if rule_projection_enabled && kinds.contains(&"RULE") {
+            std::borrow::Cow::Owned(query.replace("ELSE FALSE END", "WHEN 'RULE' THEN EXISTS (
+                    SELECT 1 FROM public.rules rule WHERE rule.workspace_id=$3 AND rule.rule_id=requested.id
+                      AND rule.owner_user_id=$2) ELSE FALSE END"))
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
+        sqlx::query_scalar(&query)
+            .bind(binding.session_id)
+            .bind(binding.user_id)
+            .bind(binding.workspace_id)
+            .bind(binding.workspace_authorization_version)
+            .bind(binding.membership_authorization_version)
+            .bind(binding.grant_generation)
+            .bind(kinds)
+            .bind(ids)
+            .bind(allow_archived_dashboard)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage_error)
+    }
+
+    /// Đọc projection RULE riêng đã lọc metadata; caller vẫn phải kiểm current owner trước khi gửi.
+    pub async fn rule_realtime_outbox_event(
+        &self,
+        workspace: Uuid,
+        event: Uuid,
+    ) -> Result<Option<RuleRealtimeOutboxRow>, ApplicationError> {
+        self.read_rule_outbox_projection(workspace, event, false)
+            .await
+    }
+
+    /// Đọc SQL v2 riêng cho publication fixture; caller giữ cùng quyền owner trước khi gửi.
+    pub async fn rule_publication_outbox_event(
+        &self,
+        workspace: Uuid,
+        event: Uuid,
+    ) -> Result<Option<RuleRealtimeOutboxRow>, ApplicationError> {
+        self.read_rule_outbox_projection(workspace, event, true)
+            .await
+    }
+
+    /// Chọn một routine cố định theo phiên bản source; bind scope từ ticket và UUID của notice.
+    async fn read_rule_outbox_projection(
+        &self,
+        workspace: Uuid,
+        event: Uuid,
+        publication: bool,
+    ) -> Result<Option<RuleRealtimeOutboxRow>, ApplicationError> {
+        let statement = if publication {
+            "SELECT event_id,rule_id,revision,occurred_at FROM public.read_rule_publication_outbox_fixture_v2($1,$2)"
+        } else {
+            "SELECT event_id,rule_id,revision,occurred_at FROM public.read_rule_realtime_outbox_v1($1,$2)"
+        };
+        let row: Option<(Uuid, Uuid, i64, chrono::DateTime<chrono::Utc>)> =
+            sqlx::query_as(statement)
+                .bind(workspace)
+                .bind(event)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(storage_error)?;
+        Ok(row.map(
+            |(event_id, rule_id, revision, occurred_at)| RuleRealtimeOutboxRow {
+                event_id,
+                rule_id,
+                revision,
+                occurred_at,
+            },
+        ))
     }
 
     /**

@@ -12,9 +12,18 @@ pub mod connection;
 mod dashboard;
 mod dashboard_document;
 mod device;
+mod device_archive;
+mod device_suspend;
 mod idempotency;
 mod identity;
 mod ingress_journal;
+mod rule_condition_trace;
+mod rule_connectivity;
+mod rule_draft;
+mod rule_evaluation;
+mod rule_source_decision;
+mod rule_threshold_producer;
+mod rule_threshold_source;
 pub use ingress_journal::{IngressDecision, JournalHead, JournalSlot};
 mod invitation;
 mod invitation_management;
@@ -35,7 +44,7 @@ mod push_dispatch;
 mod push_installations;
 mod push_test;
 mod realtime;
-pub use realtime::RealtimeOutboxRow;
+pub use realtime::{RealtimeOutboxRow, RuleRealtimeOutboxRow};
 mod session;
 mod subjects;
 mod telemetry_history;
@@ -54,6 +63,11 @@ use iot_application::{
     error::ApplicationError,
 };
 pub use observability::AuditFailureCounts;
+pub use rule_condition_trace::ConditionTraceDocument;
+pub use rule_connectivity::{CommittedConnectivitySource, ConnectivitySourceReason};
+pub use rule_draft::RuleDraftDefinition;
+pub use rule_source_decision::{RuleSourceDecision, RuleSourceKind, RuleSourceLease};
+pub use rule_threshold_producer::ThresholdProduction;
 pub use workspace_reads::PgProjectionPayload;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
@@ -62,6 +76,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct PgIdentityStore {
     pool: PgPool,
+    threshold_point_provenance: bool,
     audit_failure_counters: Arc<observability::AuditFailureCounters>,
     diagnostics: Option<Arc<dyn AuthDiagnostics>>,
 }
@@ -77,9 +92,17 @@ impl PgIdentityStore {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
+            threshold_point_provenance: false,
             audit_failure_counters: Arc::default(),
             diagnostics: None,
         }
+    }
+
+    /// Chọn ingest có provenance 025 trên pool đã provision; mặc định tắt.
+    #[must_use]
+    pub fn with_threshold_point_provenance(mut self) -> Self {
+        self.threshold_point_provenance = true;
+        self
     }
 
     /**
@@ -104,6 +127,7 @@ impl PgIdentityStore {
 /// Handle chỉ adapter thấy `SQLx`; Drop trước commit được `SQLx` rollback, không lộ ra application.
 pub struct PgUnitOfWork {
     transaction: Transaction<'static, Postgres>,
+    threshold_point_provenance: bool,
     diagnostics: Option<Arc<dyn AuthDiagnostics>>,
     // Guard kết thúc trước commit chỉ ghi Abandoned; không xác nhận server đã xử lý rollback/nhả lock.
     fenced_work: Option<AuthTimingSpan>,

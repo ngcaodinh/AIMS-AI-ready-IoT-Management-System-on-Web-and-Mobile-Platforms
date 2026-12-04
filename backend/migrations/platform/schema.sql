@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict KZlnNeSMDi58JL6eCZNaDq9WEWfwgupGXlmZpIEOdsABx5ccaN8bgK2j8tZ5PSu
+\restrict XXdcctdP9ITegKag9wKKGxcYzq9cNPekKVhdRS6IONb5hGXQoU7ohGw84juXqXU
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -1382,6 +1382,37 @@ WHERE workspace_id = target_workspace AND outbox_event_id = target_event
   AND event_type IN ('device.updated', 'device.presence.changed', 'telemetry.stored',
                      'config.updated', 'command.updated')
 $$;
+
+
+--
+-- Name: read_rule_realtime_outbox_v1(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.read_rule_realtime_outbox_v1(target_workspace uuid, target_event uuid) RETURNS TABLE(event_id uuid, rule_id uuid, revision bigint, occurred_at timestamp with time zone)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $_$
+    WITH candidate AS (
+        SELECT e.workspace_id,e.outbox_event_id,e.event_key,e.payload,e.created_at,
+            CASE WHEN (e.payload->>'resourceId') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                        THEN (e.payload->>'resourceId')::uuid END AS rule_id,
+            CASE WHEN (e.payload->>'revision') ~ '^[1-9][0-9]{0,15}$' THEN (e.payload->>'revision')::bigint END AS revision,
+            CASE WHEN (e.payload->>'correlationId') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->>'correlationId')::uuid END AS correlation
+        FROM public.outbox_events e
+        WHERE e.workspace_id=target_workspace AND e.outbox_event_id=target_event
+          AND e.event_type='config.updated' AND e.payload_schema_version=1
+    )
+    SELECT outbox_event_id, rule_id, revision, created_at FROM candidate
+    WHERE rule_id <> '00000000-0000-0000-0000-000000000000'
+      AND correlation <> '00000000-0000-0000-0000-000000000000'
+      AND revision BETWEEN 1 AND 9007199254740991
+      AND event_key='rule:' || rule_id::text || ':' || revision::text
+      AND payload=jsonb_build_object('eventId',outbox_event_id,'type','config.updated','workspaceId',workspace_id,
+        'resourceId',rule_id,'revision',revision,
+        'occurredAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+        'data',jsonb_build_object('resourceType','RULE','changeKind','UPDATED'),'correlationId',correlation)
+$_$;
 
 
 --
@@ -15561,6 +15592,14 @@ CREATE TABLE public.rule_runtime (
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành fk_rule_runtime_cooldown_episode: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id
+    -- giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) REFERENCES
+    -- rule_trigger_receipts(workspace_id, rule_version_id, trigger_key, generation)
+    -- Ràng buộc hiện hành fk_rule_runtime_cooldown_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id
+    -- giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, cooldown_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id)
     -- Ràng buộc hiện hành rule_runtime_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp
     -- dụng cho cả tổ hợp.
     -- PRIMARY KEY (workspace_id, rule_id)
@@ -15577,6 +15616,10 @@ CREATE TABLE public.rule_runtime (
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành fk_rule_runtime_cooldown_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id
+    -- giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, cooldown_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id)
     -- Ràng buộc hiện hành rule_runtime_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp
     -- dụng cho cả tổ hợp.
     -- PRIMARY KEY (workspace_id, rule_id)
@@ -15594,6 +15637,11 @@ CREATE TABLE public.rule_runtime (
     -- giá trị.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_rule_runtime_cooldown_owner: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 0) OR
+    -- ((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 3) AND (cooldown_until IS
+    -- NOT NULL) AND ((cooldown_generation >= 1) AND (cooldown_generation <= active_generation)))))
     -- Ràng buộc hiện hành rule_runtime_active_generation_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
     -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((active_generation > 0))
@@ -15602,6 +15650,11 @@ CREATE TABLE public.rule_runtime (
     -- Mốc UTC kết thúc cooldown đang có hiệu lực; restart không được reset mốc để lách giới hạn.
     -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_runtime_cooldown_owner: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 0) OR
+    -- ((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 3) AND (cooldown_until IS
+    -- NOT NULL) AND ((cooldown_generation >= 1) AND (cooldown_generation <= active_generation)))))
     cooldown_until timestamp with time zone,
 
     -- Nguyên nhân rule bị tắt do lỗi/rate policy, đã chuẩn hóa để hiển thị và yêu cầu thao tác phục hồi phù hợp.
@@ -15620,8 +15673,77 @@ CREATE TABLE public.rule_runtime (
     -- rule_version_id)
     current_rule_version_id uuid,
 
+    -- Revision dương dùng CAS khi cập nhật runtime của rule.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT 1: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    -- Ràng buộc hiện hành rule_runtime_runtime_revision_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((runtime_revision > 0))
+    runtime_revision bigint DEFAULT 1 NOT NULL,
+
+    -- Phiên bản rule đã giữ khoảng nghỉ, giữ nguyên khi active version đổi.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_runtime_cooldown_owner: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 0) OR
+    -- ((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 3) AND (cooldown_until IS
+    -- NOT NULL) AND ((cooldown_generation >= 1) AND (cooldown_generation <= active_generation)))))
+    -- Ràng buộc hiện hành fk_rule_runtime_cooldown_episode: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id
+    -- giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành
+    -- phần NULL; CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) REFERENCES
+    -- rule_trigger_receipts(workspace_id, rule_version_id, trigger_key, generation)
+    -- Ràng buộc hiện hành fk_rule_runtime_cooldown_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id
+    -- giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành
+    -- phần NULL; CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, rule_id, cooldown_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id)
+    cooldown_rule_version_id uuid,
+
+    -- Khóa receipt của episode đã giữ khoảng nghỉ.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_runtime_cooldown_owner: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 0) OR
+    -- ((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 3) AND (cooldown_until IS
+    -- NOT NULL) AND ((cooldown_generation >= 1) AND (cooldown_generation <= active_generation)))))
+    -- Ràng buộc hiện hành fk_rule_runtime_cooldown_episode: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id
+    -- giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành
+    -- phần NULL; CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) REFERENCES
+    -- rule_trigger_receipts(workspace_id, rule_version_id, trigger_key, generation)
+    cooldown_trigger_key text,
+
+    -- Generation của episode đã giữ khoảng nghỉ, có thể cũ hơn active_generation sau restart hoặc publish.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_runtime_cooldown_owner: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 0) OR
+    -- ((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 3) AND (cooldown_until IS
+    -- NOT NULL) AND ((cooldown_generation >= 1) AND (cooldown_generation <= active_generation)))))
+    -- Ràng buộc hiện hành fk_rule_runtime_cooldown_episode: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id
+    -- giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành
+    -- phần NULL; CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) REFERENCES
+    -- rule_trigger_receipts(workspace_id, rule_version_id, trigger_key, generation)
+    cooldown_generation bigint,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
-    CONSTRAINT rule_runtime_active_generation_check CHECK ((active_generation > 0))
+    CONSTRAINT ck_rule_runtime_cooldown_owner CHECK (((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 0) OR ((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 3) AND (cooldown_until IS NOT NULL) AND ((cooldown_generation >= 1) AND (cooldown_generation <= active_generation))))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_runtime_active_generation_check CHECK ((active_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_runtime_runtime_revision_check CHECK ((runtime_revision > 0))
 );
 
 
@@ -15675,6 +15797,34 @@ COMMENT ON COLUMN public.rule_runtime.current_rule_version_id IS 'Rule version r
 
 
 --
+-- Name: COLUMN rule_runtime.runtime_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_runtime.runtime_revision IS 'Revision dương dùng CAS khi cập nhật runtime của rule.';
+
+
+--
+-- Name: COLUMN rule_runtime.cooldown_rule_version_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_runtime.cooldown_rule_version_id IS 'Phiên bản rule đã giữ khoảng nghỉ, giữ nguyên khi active version đổi.';
+
+
+--
+-- Name: COLUMN rule_runtime.cooldown_trigger_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_runtime.cooldown_trigger_key IS 'Khóa receipt của episode đã giữ khoảng nghỉ.';
+
+
+--
+-- Name: COLUMN rule_runtime.cooldown_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_runtime.cooldown_generation IS 'Generation của episode đã giữ khoảng nghỉ, có thể cũ hơn active_generation sau restart hoặc publish.';
+
+
+--
 -- Name: rule_trigger_receipts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -15700,12 +15850,35 @@ CREATE TABLE public.rule_trigger_receipts (
     -- Ràng buộc hiện hành rule_trigger_receipts_workspace_id_rule_version_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ
     -- hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_version_id) REFERENCES rule_versions(workspace_id, rule_version_id)
+    -- Ràng buộc hiện hành uq_rule_trigger_receipt_episode: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, episode_id)
+    -- Ràng buộc hiện hành uq_rule_trigger_receipt_fence: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có
+    -- thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_version_id, trigger_key, generation)
     workspace_id uuid NOT NULL,
 
     -- Identity rule snapshot đã publish, dùng pin trigger/action/execution thay vì đọc draft hiện hành.
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
     -- Ràng buộc hiện hành rule_trigger_receipts_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
     -- uniqueness áp dụng cho cả tổ hợp.
     -- PRIMARY KEY (workspace_id, rule_version_id, trigger_key)
@@ -15716,6 +15889,9 @@ CREATE TABLE public.rule_trigger_receipts (
     -- Ràng buộc hiện hành rule_trigger_receipts_workspace_id_rule_version_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ
     -- hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_version_id) REFERENCES rule_versions(workspace_id, rule_version_id)
+    -- Ràng buộc hiện hành uq_rule_trigger_receipt_fence: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có
+    -- thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_version_id, trigger_key, generation)
     rule_version_id uuid NOT NULL,
 
     -- Identity ổn định của trigger/episode/occurrence theo version; dùng dedupe, không sinh key mới chỉ vì worker
@@ -15724,36 +15900,445 @@ CREATE TABLE public.rule_trigger_receipts (
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
     -- Ràng buộc hiện hành rule_trigger_receipts_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
     -- uniqueness áp dụng cho cả tổ hợp.
     -- PRIMARY KEY (workspace_id, rule_version_id, trigger_key)
+    -- Ràng buộc hiện hành uq_rule_trigger_receipt_fence: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có
+    -- thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_version_id, trigger_key, generation)
     trigger_key text NOT NULL,
 
     -- Quyết định đã xử lý trigger: ADMITTED/NO_MATCH/SUPPRESSED/REJECTED, phục vụ chống lặp admission.
     -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
     -- vụ.
-    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
-    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_phase: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE phase     WHEN 'PENDING'::text THEN ((decision IS NULL) AND (decided_at IS NULL) AND
+    -- (rule_execution_id IS NULL))     WHEN 'FINAL'::text THEN ((decision IS NOT NULL) AND (decided_at IS NOT NULL)
+    -- AND (decided_at >= triggered_at) AND ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text])) =
+    -- (rule_execution_id IS NOT NULL)))     ELSE ((phase IS NULL) AND (decision IS NOT NULL) AND (decided_at IS NOT
+    -- NULL)) END)
     -- Ràng buộc hiện hành rule_trigger_receipts_decision_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
     -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text, 'SUPPRESSED'::text, 'REJECTED'::text])))
-    decision text NOT NULL,
+    decision text,
 
     -- Thời điểm quyết định trigger được ghi bền vững, không dùng thời điểm worker đọc lại làm lần trigger mới.
     -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
-    -- NOT NULL: bắt buộc có giá trị.
-    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
-    decided_at timestamp with time zone NOT NULL,
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_phase: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE phase     WHEN 'PENDING'::text THEN ((decision IS NULL) AND (decided_at IS NULL) AND
+    -- (rule_execution_id IS NULL))     WHEN 'FINAL'::text THEN ((decision IS NOT NULL) AND (decided_at IS NOT NULL)
+    -- AND (decided_at >= triggered_at) AND ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text])) =
+    -- (rule_execution_id IS NOT NULL)))     ELSE ((phase IS NULL) AND (decision IS NOT NULL) AND (decided_at IS NOT
+    -- NULL)) END)
+    decided_at timestamp with time zone,
 
     -- Identity một lần quyết định/chạy rule version, dùng quota, history, action chain và notification target.
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_phase: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE phase     WHEN 'PENDING'::text THEN ((decision IS NULL) AND (decided_at IS NULL) AND
+    -- (rule_execution_id IS NULL))     WHEN 'FINAL'::text THEN ((decision IS NOT NULL) AND (decided_at IS NOT NULL)
+    -- AND (decided_at >= triggered_at) AND ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text])) =
+    -- (rule_execution_id IS NOT NULL)))     ELSE ((phase IS NULL) AND (decision IS NOT NULL) AND (decided_at IS NOT
+    -- NULL)) END)
     -- Ràng buộc hiện hành rule_trigger_receipts_workspace_id_rule_execution_id_rule__fkey: khóa ngoại giữ đúng bản ghi
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc
     -- định bỏ kiểm khi có thành phần NULL; CHECK shape riêng vẫn phải đạt.
     -- FOREIGN KEY (workspace_id, rule_execution_id, rule_version_id) REFERENCES rule_executions(workspace_id,
     -- rule_execution_id, rule_version_id)
     rule_execution_id uuid,
+
+    -- NULL cho quyết định lịch sử, PENDING cho episode threshold chưa quyết định, FINAL cho kết quả bền vững.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_phase: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE phase     WHEN 'PENDING'::text THEN ((decision IS NULL) AND (decided_at IS NULL) AND
+    -- (rule_execution_id IS NULL))     WHEN 'FINAL'::text THEN ((decision IS NOT NULL) AND (decided_at IS NOT NULL)
+    -- AND (decided_at >= triggered_at) AND ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text])) =
+    -- (rule_execution_id IS NOT NULL)))     ELSE ((phase IS NULL) AND (decision IS NOT NULL) AND (decided_at IS NOT
+    -- NULL)) END)
+    phase text,
+
+    -- Định danh episode threshold duy nhất trong workspace; NULL với receipt lịch sử.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    -- Ràng buộc hiện hành uq_rule_trigger_receipt_episode: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, episode_id)
+    episode_id uuid,
+
+    -- Thiết bị của điểm nguồn đã xác nhận khi mở episode threshold.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    source_device_id uuid,
+
+    -- Khóa stream nguồn đã xác nhận cho episode threshold.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    source_stream_key text,
+
+    -- Thời điểm server nhận mẫu mở đầu hold của episode này.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    first_sample_received_at timestamp with time zone,
+
+    -- Envelope của mẫu mở đầu hold đã ghim vào receipt.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    first_sample_envelope_id uuid,
+
+    -- Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope đã ghim.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    first_sample_point_index integer,
+
+    -- Thời điểm server nhận mẫu chốt episode, khác thời điểm trigger.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    last_sample_received_at timestamp with time zone,
+
+    -- Envelope chứa mẫu chốt episode, tham gia khóa chống replay.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    last_sample_envelope_id uuid,
+
+    -- Vị trí từ 0 đến 9 của mẫu chốt episode trong envelope.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    last_sample_point_index integer,
+
+    -- Thời điểm trigger được ghi nhận sau mẫu chốt episode.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_phase: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE phase     WHEN 'PENDING'::text THEN ((decision IS NULL) AND (decided_at IS NULL) AND
+    -- (rule_execution_id IS NULL))     WHEN 'FINAL'::text THEN ((decision IS NOT NULL) AND (decided_at IS NOT NULL)
+    -- AND (decided_at >= triggered_at) AND ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text])) =
+    -- (rule_execution_id IS NOT NULL)))     ELSE ((phase IS NULL) AND (decision IS NOT NULL) AND (decided_at IS NOT
+    -- NULL)) END)
+    triggered_at timestamp with time zone,
+
+    -- Revision runtime tại lúc giữ episode, dùng để đối soát quyết định.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    runtime_revision bigint,
+
+    -- Thế hệ runtime đã giữ episode, tham gia khóa nhận diện fence.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    -- Ràng buộc hiện hành uq_rule_trigger_receipt_fence: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có
+    -- thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, rule_version_id, trigger_key, generation)
+    generation bigint,
+
+    -- Deadline cooldown của episode tại thời điểm giữ chỗ.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    cooldown_until timestamp with time zone,
+
+    -- Mã nguyên nhân hữu hạn của trạng thái threshold, không chứa dữ liệu thô.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_receipt_episode: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key,
+    -- first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at,
+    -- last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until,
+    -- reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))     ELSE ((num_nonnulls(episode_id,
+    -- source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id,
+    -- first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index,
+    -- triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key)
+    -- >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64))
+    -- AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0)
+    -- AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND
+    -- (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <=
+    -- triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) ||
+    -- (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <>
+    -- 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at)))) END)
+    reason_code text,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_trigger_receipt_episode CHECK (
+CASE
+    WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))
+    ELSE ((num_nonnulls(episode_id, source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key) >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64)) AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0) AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <= ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <= triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) || (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <> 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at))))
+END),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_trigger_receipt_phase CHECK (
+CASE phase
+    WHEN 'PENDING'::text THEN ((decision IS NULL) AND (decided_at IS NULL) AND (rule_execution_id IS NULL))
+    WHEN 'FINAL'::text THEN ((decision IS NOT NULL) AND (decided_at IS NOT NULL) AND (decided_at >= triggered_at) AND ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text])) = (rule_execution_id IS NOT NULL)))
+    ELSE ((phase IS NULL) AND (decision IS NOT NULL) AND (decided_at IS NOT NULL))
+END),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT rule_trigger_receipts_decision_check CHECK ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text, 'SUPPRESSED'::text, 'REJECTED'::text])))
@@ -15810,6 +16395,111 @@ COMMENT ON COLUMN public.rule_trigger_receipts.rule_execution_id IS 'Identity m�
 
 
 --
+-- Name: COLUMN rule_trigger_receipts.phase; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.phase IS 'NULL cho quyết định lịch sử, PENDING cho episode threshold chưa quyết định, FINAL cho kết quả bền vững.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.episode_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.episode_id IS 'Định danh episode threshold duy nhất trong workspace; NULL với receipt lịch sử.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.source_device_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.source_device_id IS 'Thiết bị của điểm nguồn đã xác nhận khi mở episode threshold.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.source_stream_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.source_stream_key IS 'Khóa stream nguồn đã xác nhận cho episode threshold.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.first_sample_received_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_received_at IS 'Thời điểm server nhận mẫu mở đầu hold của episode này.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.first_sample_envelope_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_envelope_id IS 'Envelope của mẫu mở đầu hold đã ghim vào receipt.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.first_sample_point_index; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_point_index IS 'Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope đã ghim.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.last_sample_received_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_received_at IS 'Thời điểm server nhận mẫu chốt episode, khác thời điểm trigger.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.last_sample_envelope_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_envelope_id IS 'Envelope chứa mẫu chốt episode, tham gia khóa chống replay.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.last_sample_point_index; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_point_index IS 'Vị trí từ 0 đến 9 của mẫu chốt episode trong envelope.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.triggered_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.triggered_at IS 'Thời điểm trigger được ghi nhận sau mẫu chốt episode.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.runtime_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.runtime_revision IS 'Revision runtime tại lúc giữ episode, dùng để đối soát quyết định.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.generation IS 'Thế hệ runtime đã giữ episode, tham gia khóa nhận diện fence.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.cooldown_until; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.cooldown_until IS 'Deadline cooldown của episode tại thời điểm giữ chỗ.';
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.reason_code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_receipts.reason_code IS 'Mã nguyên nhân hữu hạn của trạng thái threshold, không chứa dữ liệu thô.';
+
+
+--
 -- Name: rule_trigger_states; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -15861,12 +16551,26 @@ CREATE TABLE public.rule_trigger_states (
     -- boolean: cờ logic true/false; NULL là trạng thái riêng nếu cột cho phép.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_rule_trigger_first_point: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR
+    -- ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND
+    -- (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS
+    -- NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)))))
     is_armed boolean NOT NULL,
 
     -- Mốc bắt đầu hold liên tục đủ điều kiện; stale/restart phải xử lý theo policy, không cộng thời gian mất dữ liệu
     -- như hold hợp lệ.
     -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_first_point: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR
+    -- ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND
+    -- (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS
+    -- NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)))))
     hold_started_at timestamp with time zone,
 
     -- Thời điểm input/trigger gần nhất còn đủ fresh, dùng reset hold hoặc xác định episode không còn tin cậy.
@@ -15893,6 +16597,87 @@ CREATE TABLE public.rule_trigger_states (
     -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((last_marker_sequence > 0))
     last_marker_sequence bigint,
+
+    -- Envelope của mẫu mở đầu hold đang theo dõi; NULL khi chưa có hold có provenance.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_first_point: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR
+    -- ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND
+    -- (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS
+    -- NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)))))
+    first_sample_envelope_id uuid,
+
+    -- Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_first_point: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR
+    -- ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND
+    -- (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS
+    -- NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)))))
+    first_sample_point_index integer,
+
+    -- Thời điểm server nhận mẫu gần nhất đã đưa vào watermark của trigger.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_first_point: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR
+    -- ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND
+    -- (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS
+    -- NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)))))
+    -- Ràng buộc hiện hành ck_rule_trigger_watermark: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(last_sample_received_at, last_sample_envelope_id, last_sample_point_index) = ANY (ARRAY[0,
+    -- 3])) AND ((last_sample_point_index IS NULL) OR ((last_sample_point_index >= 0) AND (last_sample_point_index <=
+    -- 9)))))
+    last_sample_received_at timestamp with time zone,
+
+    -- Envelope của mẫu gần nhất đã đưa vào watermark của trigger.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_first_point: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR
+    -- ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND
+    -- (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS
+    -- NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)))))
+    -- Ràng buộc hiện hành ck_rule_trigger_watermark: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(last_sample_received_at, last_sample_envelope_id, last_sample_point_index) = ANY (ARRAY[0,
+    -- 3])) AND ((last_sample_point_index IS NULL) OR ((last_sample_point_index >= 0) AND (last_sample_point_index <=
+    -- 9)))))
+    last_sample_envelope_id uuid,
+
+    -- Vị trí từ 0 đến 9 của mẫu cuối trong watermark.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_trigger_first_point: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR
+    -- ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND
+    -- (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS
+    -- NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <=
+    -- ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)))))
+    -- Ràng buộc hiện hành ck_rule_trigger_watermark: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(last_sample_received_at, last_sample_envelope_id, last_sample_point_index) = ANY (ARRAY[0,
+    -- 3])) AND ((last_sample_point_index IS NULL) OR ((last_sample_point_index >= 0) AND (last_sample_point_index <=
+    -- 9)))))
+    last_sample_point_index integer,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_trigger_first_point CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <= ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index))))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_trigger_watermark CHECK (((num_nonnulls(last_sample_received_at, last_sample_envelope_id, last_sample_point_index) = ANY (ARRAY[0, 3])) AND ((last_sample_point_index IS NULL) OR ((last_sample_point_index >= 0) AND (last_sample_point_index <= 9))))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT rule_trigger_states_episode_sequence_check CHECK ((episode_sequence >= 0)),
@@ -15963,6 +16748,41 @@ COMMENT ON COLUMN public.rule_trigger_states.episode_sequence IS 'Sequence episo
 --
 
 COMMENT ON COLUMN public.rule_trigger_states.last_marker_sequence IS 'Marker dữ liệu cuối đã xử lý cho trigger state, tránh mẫu lặp làm tăng hold hoặc fire lại.';
+
+
+--
+-- Name: COLUMN rule_trigger_states.first_sample_envelope_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_states.first_sample_envelope_id IS 'Envelope của mẫu mở đầu hold đang theo dõi; NULL khi chưa có hold có provenance.';
+
+
+--
+-- Name: COLUMN rule_trigger_states.first_sample_point_index; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_states.first_sample_point_index IS 'Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope.';
+
+
+--
+-- Name: COLUMN rule_trigger_states.last_sample_received_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_received_at IS 'Thời điểm server nhận mẫu gần nhất đã đưa vào watermark của trigger.';
+
+
+--
+-- Name: COLUMN rule_trigger_states.last_sample_envelope_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_envelope_id IS 'Envelope của mẫu gần nhất đã đưa vào watermark của trigger.';
+
+
+--
+-- Name: COLUMN rule_trigger_states.last_sample_point_index; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_point_index IS 'Vị trí từ 0 đến 9 của mẫu cuối trong watermark.';
 
 
 --
@@ -23344,6 +24164,22 @@ ALTER TABLE ONLY public.rule_draft_actions
 
 
 --
+-- Name: rule_trigger_receipts uq_rule_trigger_receipt_episode; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_trigger_receipts
+    ADD CONSTRAINT uq_rule_trigger_receipt_episode UNIQUE (workspace_id, episode_id);
+
+
+--
+-- Name: rule_trigger_receipts uq_rule_trigger_receipt_fence; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_trigger_receipts
+    ADD CONSTRAINT uq_rule_trigger_receipt_fence UNIQUE (workspace_id, rule_version_id, trigger_key, generation);
+
+
+--
 -- Name: rule_version_actions uq_rule_version_action_definition; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -27153,6 +27989,22 @@ ALTER TABLE ONLY public.rate_limit_admissions
 
 
 --
+-- Name: rule_runtime fk_rule_runtime_cooldown_episode; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_runtime
+    ADD CONSTRAINT fk_rule_runtime_cooldown_episode FOREIGN KEY (workspace_id, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) REFERENCES public.rule_trigger_receipts(workspace_id, rule_version_id, trigger_key, generation);
+
+
+--
+-- Name: rule_runtime fk_rule_runtime_cooldown_version; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_runtime
+    ADD CONSTRAINT fk_rule_runtime_cooldown_version FOREIGN KEY (workspace_id, rule_id, cooldown_rule_version_id) REFERENCES public.rule_versions(workspace_id, rule_id, rule_version_id);
+
+
+--
 -- Name: rules fk_rules_active_version; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -27948,6 +28800,7 @@ GRANT USAGE ON SCHEMA migration_control TO iot_dbeaver_reader;
 --
 
 GRANT USAGE ON SCHEMA public TO iot_template_guard_owner;
+GRANT USAGE ON SCHEMA public TO iot_rule_projection_owner;
 GRANT USAGE ON SCHEMA public TO iot_dbeaver_reader;
 
 
@@ -28269,6 +29122,14 @@ REVOKE ALL ON FUNCTION public.purge_expired_telemetry(batch_limit integer) FROM 
 
 REVOKE ALL ON FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) TO iot_runtime;
+
+
+--
+-- Name: FUNCTION read_rule_realtime_outbox_v1(target_workspace uuid, target_event uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.read_rule_realtime_outbox_v1(target_workspace uuid, target_event uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.read_rule_realtime_outbox_v1(target_workspace uuid, target_event uuid) TO iot_runtime;
 
 
 --
@@ -31870,6 +32731,7 @@ GRANT SELECT(completed_at) ON TABLE public.outbox_consumptions TO iot_dbeaver_re
 --
 
 GRANT INSERT(outbox_event_id) ON TABLE public.outbox_events TO iot_runtime;
+GRANT SELECT(outbox_event_id) ON TABLE public.outbox_events TO iot_rule_projection_owner;
 GRANT SELECT(outbox_event_id) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -31878,6 +32740,7 @@ GRANT SELECT(outbox_event_id) ON TABLE public.outbox_events TO iot_dbeaver_reade
 --
 
 GRANT INSERT(workspace_id) ON TABLE public.outbox_events TO iot_runtime;
+GRANT SELECT(workspace_id) ON TABLE public.outbox_events TO iot_rule_projection_owner;
 GRANT SELECT(workspace_id) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -31886,6 +32749,7 @@ GRANT SELECT(workspace_id) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 --
 
 GRANT INSERT(event_key) ON TABLE public.outbox_events TO iot_runtime;
+GRANT SELECT(event_key) ON TABLE public.outbox_events TO iot_rule_projection_owner;
 GRANT SELECT(event_key) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -31894,6 +32758,7 @@ GRANT SELECT(event_key) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 --
 
 GRANT INSERT(event_type) ON TABLE public.outbox_events TO iot_runtime;
+GRANT SELECT(event_type) ON TABLE public.outbox_events TO iot_rule_projection_owner;
 GRANT SELECT(event_type) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -31902,6 +32767,7 @@ GRANT SELECT(event_type) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 --
 
 GRANT INSERT(payload_schema_version) ON TABLE public.outbox_events TO iot_runtime;
+GRANT SELECT(payload_schema_version) ON TABLE public.outbox_events TO iot_rule_projection_owner;
 GRANT SELECT(payload_schema_version) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -31910,6 +32776,7 @@ GRANT SELECT(payload_schema_version) ON TABLE public.outbox_events TO iot_dbeave
 --
 
 GRANT INSERT(payload) ON TABLE public.outbox_events TO iot_runtime;
+GRANT SELECT(payload) ON TABLE public.outbox_events TO iot_rule_projection_owner;
 GRANT SELECT(payload) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -31918,6 +32785,7 @@ GRANT SELECT(payload) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 --
 
 GRANT INSERT(created_at) ON TABLE public.outbox_events TO iot_runtime;
+GRANT SELECT(created_at) ON TABLE public.outbox_events TO iot_rule_projection_owner;
 GRANT SELECT(created_at) ON TABLE public.outbox_events TO iot_dbeaver_reader;
 
 
@@ -32811,6 +33679,34 @@ GRANT SELECT(current_rule_version_id) ON TABLE public.rule_runtime TO iot_dbeave
 
 
 --
+-- Name: COLUMN rule_runtime.runtime_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(runtime_revision) ON TABLE public.rule_runtime TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_runtime.cooldown_rule_version_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(cooldown_rule_version_id) ON TABLE public.rule_runtime TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_runtime.cooldown_trigger_key; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(cooldown_trigger_key) ON TABLE public.rule_runtime TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_runtime.cooldown_generation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(cooldown_generation) ON TABLE public.rule_runtime TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN rule_trigger_receipts.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -32850,6 +33746,111 @@ GRANT SELECT(decided_at) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_re
 --
 
 GRANT SELECT(rule_execution_id) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.phase; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(phase) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.episode_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(episode_id) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.source_device_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(source_device_id) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.source_stream_key; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(source_stream_key) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.first_sample_received_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(first_sample_received_at) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.first_sample_envelope_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(first_sample_envelope_id) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.first_sample_point_index; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(first_sample_point_index) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.last_sample_received_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_sample_received_at) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.last_sample_envelope_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_sample_envelope_id) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.last_sample_point_index; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_sample_point_index) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.triggered_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(triggered_at) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.runtime_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(runtime_revision) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.generation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(generation) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.cooldown_until; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(cooldown_until) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_receipts.reason_code; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(reason_code) ON TABLE public.rule_trigger_receipts TO iot_dbeaver_reader;
 
 
 --
@@ -32906,6 +33907,41 @@ GRANT SELECT(episode_sequence) ON TABLE public.rule_trigger_states TO iot_dbeave
 --
 
 GRANT SELECT(last_marker_sequence) ON TABLE public.rule_trigger_states TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_states.first_sample_envelope_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(first_sample_envelope_id) ON TABLE public.rule_trigger_states TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_states.first_sample_point_index; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(first_sample_point_index) ON TABLE public.rule_trigger_states TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_states.last_sample_received_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_sample_received_at) ON TABLE public.rule_trigger_states TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_states.last_sample_envelope_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_sample_envelope_id) ON TABLE public.rule_trigger_states TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_trigger_states.last_sample_point_index; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_sample_point_index) ON TABLE public.rule_trigger_states TO iot_dbeaver_reader;
 
 
 --
@@ -33150,6 +34186,7 @@ GRANT SELECT(source_draft_revision) ON TABLE public.rule_versions TO iot_dbeaver
 -- Name: COLUMN rules.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.rules TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.rules TO iot_dbeaver_reader;
 
 
@@ -33157,6 +34194,7 @@ GRANT SELECT(workspace_id) ON TABLE public.rules TO iot_dbeaver_reader;
 -- Name: COLUMN rules.rule_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(rule_id) ON TABLE public.rules TO iot_runtime;
 GRANT SELECT(rule_id) ON TABLE public.rules TO iot_dbeaver_reader;
 
 
@@ -33164,6 +34202,7 @@ GRANT SELECT(rule_id) ON TABLE public.rules TO iot_dbeaver_reader;
 -- Name: COLUMN rules.owner_user_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(owner_user_id) ON TABLE public.rules TO iot_runtime;
 GRANT SELECT(owner_user_id) ON TABLE public.rules TO iot_dbeaver_reader;
 
 
@@ -35009,7 +36048,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict KZlnNeSMDi58JL6eCZNaDq9WEWfwgupGXlmZpIEOdsABx5ccaN8bgK2j8tZ5PSu
+\unrestrict XXdcctdP9ITegKag9wKKGxcYzq9cNPekKVhdRS6IONb5hGXQoU7ohGw84juXqXU
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */
@@ -35048,3 +36087,58 @@ BEGIN
         RAISE EXCEPTION 'Template publication guard has unexpected readable parent columns';
     END IF;
 END $template_guard_parent_acl$;
+
+DO $rule_projection_owner$
+DECLARE
+    projection_owner oid := pg_catalog.to_regrole('iot_rule_projection_owner');
+BEGIN
+    IF current_user <> 'iot_migrator' OR projection_owner IS NULL
+       OR EXISTS (SELECT FROM pg_catalog.pg_roles WHERE oid=projection_owner
+                  AND (rolcanlogin OR rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole
+                       OR rolreplication OR rolbypassrls))
+       OR EXISTS (SELECT FROM pg_catalog.pg_db_role_setting WHERE setrole=projection_owner)
+       OR (SELECT count(*) FROM pg_catalog.pg_auth_members WHERE roleid=projection_owner) <> 1
+       OR NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE roleid=projection_owner
+                      AND member='iot_migrator'::regrole AND set_option AND NOT inherit_option AND NOT admin_option)
+       OR EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=projection_owner)
+       OR pg_catalog.pg_has_role('iot_runtime',projection_owner,'MEMBER')
+       OR pg_catalog.has_schema_privilege(projection_owner,'public','CREATE') THEN
+        RAISE EXCEPTION 'Rule projection owner is missing or has unexpected authority';
+    END IF;
+END $rule_projection_owner$;
+
+GRANT CREATE ON SCHEMA public TO iot_rule_projection_owner;
+ALTER FUNCTION public.read_rule_realtime_outbox_v1(uuid,uuid) OWNER TO iot_rule_projection_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_rule_projection_owner;
+DO $rule_projection_acl$
+DECLARE
+    owner_role oid := 'iot_rule_projection_owner'::regrole;
+    runtime_role oid := 'iot_runtime'::regrole;
+BEGIN
+    IF pg_catalog.has_schema_privilege(owner_role,'public','CREATE')
+       OR pg_catalog.has_schema_privilege(owner_role,'public','USAGE WITH GRANT OPTION')
+       OR NOT EXISTS (
+           SELECT FROM pg_catalog.pg_proc p
+           CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a
+           WHERE p.oid='public.read_rule_realtime_outbox_v1(uuid,uuid)'::regprocedure
+             AND p.proowner=owner_role AND p.prosecdef AND p.provolatile='s'
+             AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+           GROUP BY p.oid
+           HAVING count(*)=2 AND bool_and(a.grantee IN (owner_role,runtime_role)
+               AND a.grantor=owner_role AND a.privilege_type='EXECUTE' AND NOT a.is_grantable)
+       ) OR (
+           SELECT array_agg(attname::text ORDER BY attname) FROM pg_catalog.pg_attribute
+           WHERE attrelid='public.outbox_events'::regclass AND attnum>0 AND NOT attisdropped
+             AND pg_catalog.has_column_privilege(owner_role,attrelid,attnum,'SELECT')
+       ) IS DISTINCT FROM ARRAY['created_at','event_key','event_type','outbox_event_id',
+                                'payload','payload_schema_version','workspace_id']
+       OR EXISTS (
+           SELECT FROM pg_catalog.pg_attribute
+           WHERE attrelid='public.outbox_events'::regclass AND attnum>0 AND NOT attisdropped
+             AND (pg_catalog.has_column_privilege(runtime_role,attrelid,attnum,'SELECT')
+                  OR pg_catalog.has_column_privilege(owner_role,attrelid,attnum,
+                       'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION'))
+       ) THEN
+        RAISE EXCEPTION 'Rule projection privileges do not match the allowlist';
+    END IF;
+END $rule_projection_acl$;

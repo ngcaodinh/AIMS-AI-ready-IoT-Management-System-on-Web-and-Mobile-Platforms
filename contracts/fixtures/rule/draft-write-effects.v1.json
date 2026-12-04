@@ -1,0 +1,402 @@
+{
+  "contractVersion": "1.0.0",
+  "fixtureKind": "synthetic-contract-example",
+  "committed": [
+    {
+      "id": "023-OWNER-CREATE",
+      "method": "POST",
+      "audit": {
+        "auditEventId": "00000000-0000-4000-8000-000000000151",
+        "workspaceId": "00000000-0000-4000-8000-000000000140",
+        "resourceId": "00000000-0000-4000-8000-000000000141",
+        "actorUserId": "00000000-0000-4000-8000-000000000142",
+        "sessionId": "00000000-0000-4000-8000-000000000143",
+        "clientType": "WEB",
+        "eventType": "RULE_DRAFT_CREATED",
+        "reasonCode": "RULE_DRAFT_CREATED",
+        "outcome": "SUCCESS",
+        "resourceType": "RULE",
+        "correlationId": "00000000-0000-4000-8000-000000000152",
+        "occurredAt": "2026-12-03T01:00:00Z",
+        "redactedDiff": {
+          "schema_version": 1,
+          "phase": "MUTATION",
+          "result": "COMMITTED",
+          "actor_type": "USER",
+          "revision_before": null,
+          "revision_after": 1,
+          "draft_revision_before": null,
+          "draft_revision_after": 1,
+          "noOp": false,
+          "diff": [
+            "name",
+            "trigger",
+            "conditions",
+            "actions",
+            "policy"
+          ]
+        }
+      },
+      "outbox": {
+        "eventKey": "rule:00000000-0000-4000-8000-000000000141:1",
+        "payloadSchemaVersion": 1,
+        "payload": {
+          "eventId": "00000000-0000-4000-8000-000000000150",
+          "type": "config.updated",
+          "workspaceId": "00000000-0000-4000-8000-000000000140",
+          "resourceId": "00000000-0000-4000-8000-000000000141",
+          "revision": 1,
+          "occurredAt": "2026-12-03T01:00:00Z",
+          "data": {
+            "resourceType": "RULE",
+            "changeKind": "UPDATED"
+          },
+          "correlationId": "00000000-0000-4000-8000-000000000152"
+        }
+      },
+      "frame": {
+        "eventId": "00000000-0000-4000-8000-000000000150",
+        "type": "config.updated",
+        "workspaceId": "00000000-0000-4000-8000-000000000140",
+        "resourceId": "00000000-0000-4000-8000-000000000141",
+        "revision": 1,
+        "occurredAt": "2026-12-03T01:00:00Z",
+        "data": {
+          "resourceType": "RULE",
+          "changeKind": "UPDATED"
+        }
+      },
+      "expected": {
+        "auditRows": 1,
+        "outboxRows": 1,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "RC-RULE-001-EDIT-ENABLED",
+      "method": "PATCH",
+      "audit": {
+        "auditEventId": "00000000-0000-4000-8000-000000000154",
+        "workspaceId": "00000000-0000-4000-8000-000000000140",
+        "resourceId": "00000000-0000-4000-8000-000000000141",
+        "actorUserId": "00000000-0000-4000-8000-000000000142",
+        "sessionId": "00000000-0000-4000-8000-000000000143",
+        "clientType": "WEB",
+        "eventType": "RULE_DRAFT_CHANGED",
+        "reasonCode": "RULE_DRAFT_CHANGED",
+        "outcome": "SUCCESS",
+        "resourceType": "RULE",
+        "correlationId": "00000000-0000-4000-8000-000000000155",
+        "occurredAt": "2026-12-03T01:00:00Z",
+        "redactedDiff": {
+          "schema_version": 1,
+          "phase": "MUTATION",
+          "result": "COMMITTED",
+          "actor_type": "USER",
+          "revision_before": 7,
+          "revision_after": 8,
+          "draft_revision_before": 4,
+          "draft_revision_after": 5,
+          "noOp": false,
+          "diff": [
+            "name",
+            "actions"
+          ]
+        }
+      },
+      "outbox": {
+        "eventKey": "rule:00000000-0000-4000-8000-000000000141:8",
+        "payloadSchemaVersion": 1,
+        "payload": {
+          "eventId": "00000000-0000-4000-8000-000000000153",
+          "type": "config.updated",
+          "workspaceId": "00000000-0000-4000-8000-000000000140",
+          "resourceId": "00000000-0000-4000-8000-000000000141",
+          "revision": 8,
+          "occurredAt": "2026-12-03T01:00:00Z",
+          "data": {
+            "resourceType": "RULE",
+            "changeKind": "UPDATED"
+          },
+          "correlationId": "00000000-0000-4000-8000-000000000155"
+        }
+      },
+      "frame": {
+        "eventId": "00000000-0000-4000-8000-000000000153",
+        "type": "config.updated",
+        "workspaceId": "00000000-0000-4000-8000-000000000140",
+        "resourceId": "00000000-0000-4000-8000-000000000141",
+        "revision": 8,
+        "occurredAt": "2026-12-03T01:00:00Z",
+        "data": {
+          "resourceType": "RULE",
+          "changeKind": "UPDATED"
+        }
+      },
+      "expected": {
+        "auditRows": 1,
+        "outboxRows": 1,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "RC-CAS-002-VALID-NO-OP",
+      "method": "PATCH",
+      "audit": {
+        "auditEventId": "00000000-0000-4000-8000-000000000157",
+        "workspaceId": "00000000-0000-4000-8000-000000000140",
+        "resourceId": "00000000-0000-4000-8000-000000000141",
+        "actorUserId": "00000000-0000-4000-8000-000000000142",
+        "sessionId": "00000000-0000-4000-8000-000000000143",
+        "clientType": "WEB",
+        "eventType": "RULE_DRAFT_CHANGED",
+        "reasonCode": "RULE_DRAFT_CHANGED",
+        "outcome": "SUCCESS",
+        "resourceType": "RULE",
+        "correlationId": "00000000-0000-4000-8000-000000000158",
+        "occurredAt": "2026-12-03T01:00:00Z",
+        "redactedDiff": {
+          "schema_version": 1,
+          "phase": "MUTATION",
+          "result": "COMMITTED",
+          "actor_type": "USER",
+          "revision_before": 8,
+          "revision_after": 9,
+          "draft_revision_before": 5,
+          "draft_revision_after": 6,
+          "noOp": true,
+          "diff": []
+        }
+      },
+      "outbox": {
+        "eventKey": "rule:00000000-0000-4000-8000-000000000141:9",
+        "payloadSchemaVersion": 1,
+        "payload": {
+          "eventId": "00000000-0000-4000-8000-000000000156",
+          "type": "config.updated",
+          "workspaceId": "00000000-0000-4000-8000-000000000140",
+          "resourceId": "00000000-0000-4000-8000-000000000141",
+          "revision": 9,
+          "occurredAt": "2026-12-03T01:00:00Z",
+          "data": {
+            "resourceType": "RULE",
+            "changeKind": "UPDATED"
+          },
+          "correlationId": "00000000-0000-4000-8000-000000000158"
+        }
+      },
+      "frame": {
+        "eventId": "00000000-0000-4000-8000-000000000156",
+        "type": "config.updated",
+        "workspaceId": "00000000-0000-4000-8000-000000000140",
+        "resourceId": "00000000-0000-4000-8000-000000000141",
+        "revision": 9,
+        "occurredAt": "2026-12-03T01:00:00Z",
+        "data": {
+          "resourceType": "RULE",
+          "changeKind": "UPDATED"
+        }
+      },
+      "expected": {
+        "auditRows": 1,
+        "outboxRows": 1,
+        "runtimeEffects": 0
+      }
+    }
+  ],
+  "cases": [
+    {
+      "id": "023-NON-OWNER-USER",
+      "given": {
+        "sameWorkspace": true,
+        "currentRole": "USER",
+        "isOwner": false
+      },
+      "expect": {
+        "restStatus": 404,
+        "restCode": "RULE_NOT_FOUND",
+        "subscribeError": "RESOURCE_NOT_FOUND",
+        "registerAnyPair": false,
+        "deliver": false,
+        "successAuditRows": 0,
+        "outboxRows": 0,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "023-NON-OWNER-ADMIN",
+      "given": {
+        "sameWorkspace": true,
+        "currentRole": "ADMIN",
+        "isOwner": false
+      },
+      "expect": {
+        "restStatus": 404,
+        "restCode": "RULE_NOT_FOUND",
+        "subscribeError": "RESOURCE_NOT_FOUND",
+        "registerAnyPair": false,
+        "deliver": false,
+        "successAuditRows": 0,
+        "outboxRows": 0,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "023-FOREIGN-WORKSPACE",
+      "given": {
+        "sameWorkspace": false,
+        "currentRole": "ADMIN",
+        "isOwner": false
+      },
+      "expect": {
+        "restStatus": 404,
+        "restCode": "RULE_NOT_FOUND",
+        "subscribeError": "RESOURCE_NOT_FOUND",
+        "registerAnyPair": false,
+        "deliver": false,
+        "successAuditRows": 0,
+        "outboxRows": 0,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "067-REVOKE-BEFORE-SEND",
+      "given": {
+        "subscribed": true,
+        "queued": true,
+        "authorizationCurrent": false
+      },
+      "expect": {
+        "deliver": false,
+        "closePolicyCode": 1008
+      }
+    },
+    {
+      "id": "023-REVOKE-BEFORE-SAVE",
+      "given": {
+        "isOwner": true,
+        "authorizationCurrent": false
+      },
+      "expect": {
+        "save": false,
+        "successAuditRows": 0,
+        "outboxRows": 0,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "RC-RULE-002-STALE",
+      "given": {
+        "isOwner": true,
+        "ifMatch": 7,
+        "currentRevision": 8,
+        "currentDraftRevision": 5
+      },
+      "expect": {
+        "restStatus": 412,
+        "details": {
+          "currentRevision": 8
+        },
+        "successAuditRows": 0,
+        "outboxRows": 0,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "023-AUDIT-ROLLBACK",
+      "given": {
+        "isOwner": true,
+        "auditInsertFailed": true
+      },
+      "expect": {
+        "restStatus": 503,
+        "restCode": "AUDIT_UNAVAILABLE",
+        "revisionAdvanced": false,
+        "successAuditRows": 0,
+        "outboxRows": 0,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "023-OUTBOX-ROLLBACK",
+      "given": {
+        "isOwner": true,
+        "outboxInsertFailed": true
+      },
+      "expect": {
+        "revisionAdvanced": false,
+        "successAuditRows": 0,
+        "outboxRows": 0,
+        "runtimeEffects": 0
+      }
+    },
+    {
+      "id": "067-DASHBOARD-ID-COLLISION",
+      "given": {
+        "dashboardId": "00000000-0000-4000-8000-000000000141",
+        "ruleId": "00000000-0000-4000-8000-000000000141",
+        "dashboardOwnerId": "00000000-0000-4000-8000-000000000144",
+        "ruleOwnerId": "00000000-0000-4000-8000-000000000142",
+        "subscriberType": "DASHBOARD",
+        "dashboardFrame": {
+          "eventId": "00000000-0000-4000-8000-000000000160",
+          "type": "config.updated",
+          "workspaceId": "00000000-0000-4000-8000-000000000140",
+          "resourceId": "00000000-0000-4000-8000-000000000141",
+          "revision": 11,
+          "occurredAt": "2026-12-03T01:00:00Z",
+          "data": {
+            "resourceType": "DASHBOARD",
+            "changeKind": "DELETED"
+          }
+        }
+      },
+      "expect": {
+        "deliverRuleFrame": false,
+        "legacyReadFoundRule": false,
+        "dashboardFramePreserved": true
+      }
+    },
+    {
+      "id": "067-OLD-RULE-SUBSCRIBE",
+      "given": {
+        "legacyRuntime": true,
+        "resourceType": "RULE"
+      },
+      "expect": {
+        "subscribeError": "INVALID_SUBSCRIPTION",
+        "deliver": false
+      }
+    },
+    {
+      "id": "067-OWNER-SUBSCRIBE",
+      "given": {
+        "sameWorkspace": true,
+        "isOwner": true,
+        "authorizationCurrent": true,
+        "resourceType": "RULE"
+      },
+      "expect": {
+        "ackType": "subscribe.ack",
+        "deliver": true,
+        "refetchAfterAck": true
+      }
+    },
+    {
+      "id": "RC-RULE-008-BINDING-REVOKED-BEFORE-SAVE",
+      "given": {
+        "isOwner": true,
+        "ruleReadStillAllowed": true,
+        "bindingAuthorizedAtSave": false
+      },
+      "expect": {
+        "restStatus": 422,
+        "restCode": "RULE_BINDING_INVALID",
+        "reason": "BINDING_UNAVAILABLE",
+        "successAuditRows": 0,
+        "outboxRows": 0,
+        "runtimeEffects": 0
+      }
+    }
+  ]
+}

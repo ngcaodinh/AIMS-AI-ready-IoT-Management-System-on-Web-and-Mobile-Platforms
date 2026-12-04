@@ -1,0 +1,10 @@
+[
+  {
+    "sha256": "3564b6b294ee913994cb6843e4f9ab713d58bd51831cc7ace1a477d4941343e5",
+    "canonical": "[\"aims/rule-version-content/v1\",{\"actions\":[{\"id\":\"00000000-0000-4000-8000-000000000001\",\"message\":\"{{rule.name}}\",\"type\":\"NOTIFY\"}],\"conditions\":{\"children\":[],\"op\":\"AND\"},\"name\":\"Synthetic rule\",\"policy\":{\"cooldownSeconds\":60,\"executionDeadlineSeconds\":900,\"onFailure\":\"STOP\",\"priority\":\"NORMAL\"},\"schemaVersion\":1,\"trigger\":{\"type\":\"MANUAL\"}},[],null]"
+  },
+  {
+    "sha256": "70305f700a19fd93bfaea14c194abd3c66d15ec4fa34fd151fe2632a60cb86ed",
+    "canonical": "[\"aims/rule-version-content/v1\",{\"actions\":[{\"id\":\"00000000-0000-4000-8000-000000000001\",\"seconds\":20,\"type\":\"WAIT\"}],\"conditions\":{\"children\":[],\"op\":\"AND\"},\"name\":\"Synthetic rule\",\"policy\":{\"cooldownSeconds\":60,\"executionDeadlineSeconds\":900,\"onFailure\":\"STOP\",\"priority\":\"NORMAL\"},\"schemaVersion\":1,\"trigger\":{\"clearOperator\":\"LTE\",\"clearValue\":[\"NUMBER\",\"3e1\"],\"deviceId\":\"00000000-0000-4000-8000-000000000005\",\"holdSeconds\":20,\"operator\":\"GT\",\"stream\":\"temperature\",\"type\":\"THRESHOLD\",\"value\":[\"NUMBER\",\"32\"]}},[[\"/trigger\",\"TRIGGER\",\"00000000-0000-4000-8000-000000000005\",\"00000000-0000-4000-8000-000000000010\",\"temperature\"]],null]"
+  }
+]

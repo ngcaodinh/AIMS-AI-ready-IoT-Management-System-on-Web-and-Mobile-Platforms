@@ -1,0 +1,950 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aims:rule-draft:v1",
+  "title": "RuleDraft v1 request body",
+  "description": "Structural schema. Provider validation covers resolved stream types and rights, aggregate limits, canonical names, template tokens, calendar mapping and predicate feasibility.",
+  "x-schema-version": 1,
+  "$ref": "#/$defs/Create",
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "Time": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 5,
+      "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+    },
+    "Weekdays": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 6
+      },
+      "minItems": 1,
+      "maxItems": 7,
+      "uniqueItems": true
+    },
+    "Operator": {
+      "enum": [
+        "EQ",
+        "NE",
+        "GT",
+        "GTE",
+        "LT",
+        "LTE"
+      ]
+    },
+    "Literal": {
+      "type": [
+        "number",
+        "string",
+        "boolean"
+      ]
+    },
+    "Trigger": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Threshold"
+        },
+        {
+          "$ref": "#/$defs/Once"
+        },
+        {
+          "$ref": "#/$defs/Daily"
+        },
+        {
+          "$ref": "#/$defs/Weekly"
+        },
+        {
+          "$ref": "#/$defs/Connectivity"
+        },
+        {
+          "$ref": "#/$defs/Manual"
+        }
+      ]
+    },
+    "Threshold": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "THRESHOLD"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "stream": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operator": {
+          "$ref": "#/$defs/Operator"
+        },
+        "value": {
+          "$ref": "#/$defs/Literal"
+        },
+        "clearOperator": {
+          "$ref": "#/$defs/Operator"
+        },
+        "clearValue": {
+          "$ref": "#/$defs/Literal"
+        },
+        "holdSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "deviceId",
+        "stream",
+        "operator",
+        "value",
+        "clearOperator",
+        "clearValue",
+        "holdSeconds"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "value",
+              "operator"
+            ],
+            "properties": {
+              "value": {
+                "type": [
+                  "string",
+                  "boolean"
+                ]
+              },
+              "operator": {
+                "enum": [
+                  "GT",
+                  "GTE",
+                  "LT",
+                  "LTE"
+                ]
+              }
+            }
+          },
+          {
+            "required": [
+              "clearValue",
+              "clearOperator"
+            ],
+            "properties": {
+              "clearValue": {
+                "type": [
+                  "string",
+                  "boolean"
+                ]
+              },
+              "clearOperator": {
+                "enum": [
+                  "GT",
+                  "GTE",
+                  "LT",
+                  "LTE"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "Once": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "SCHEDULE"
+        },
+        "mode": {
+          "const": "ONCE"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "localTime": {
+          "$ref": "#/$defs/Time"
+        },
+        "date": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "minLength": 10,
+          "maxLength": 10
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "mode",
+        "timezone",
+        "localTime",
+        "date"
+      ]
+    },
+    "Daily": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "SCHEDULE"
+        },
+        "mode": {
+          "const": "DAILY"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "localTime": {
+          "$ref": "#/$defs/Time"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "mode",
+        "timezone",
+        "localTime"
+      ]
+    },
+    "Weekly": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "SCHEDULE"
+        },
+        "mode": {
+          "const": "WEEKLY"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "localTime": {
+          "$ref": "#/$defs/Time"
+        },
+        "weekdays": {
+          "$ref": "#/$defs/Weekdays"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "mode",
+        "timezone",
+        "localTime",
+        "weekdays"
+      ]
+    },
+    "Connectivity": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "CONNECTIVITY"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "transition": {
+          "enum": [
+            "ONLINE_TO_OFFLINE",
+            "OFFLINE_TO_ONLINE"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "deviceId",
+        "transition"
+      ]
+    },
+    "Manual": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "MANUAL"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "And": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "AND"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/Leaf"
+              },
+              {
+                "$ref": "#/$defs/Nested"
+              }
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 8
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "children"
+      ]
+    },
+    "Or": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "OR"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/Leaf"
+              },
+              {
+                "$ref": "#/$defs/Nested"
+              }
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 8
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "children"
+      ]
+    },
+    "Nested": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "enum": [
+            "AND",
+            "OR"
+          ]
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Leaf"
+          },
+          "minItems": 1,
+          "maxItems": 8
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "children"
+      ]
+    },
+    "Leaf": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Value"
+        },
+        {
+          "$ref": "#/$defs/DeviceState"
+        },
+        {
+          "$ref": "#/$defs/TimeWindow"
+        }
+      ]
+    },
+    "Value": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "VALUE"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "stream": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operator": {
+          "$ref": "#/$defs/Operator"
+        },
+        "value": {
+          "$ref": "#/$defs/Literal"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "deviceId",
+        "stream",
+        "operator",
+        "value"
+      ],
+      "not": {
+        "required": [
+          "value",
+          "operator"
+        ],
+        "properties": {
+          "value": {
+            "type": [
+              "string",
+              "boolean"
+            ]
+          },
+          "operator": {
+            "enum": [
+              "GT",
+              "GTE",
+              "LT",
+              "LTE"
+            ]
+          }
+        }
+      }
+    },
+    "DeviceState": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "DEVICE_STATE"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "operator": {
+          "enum": [
+            "EQ",
+            "NE"
+          ]
+        },
+        "value": {
+          "enum": [
+            "ONLINE",
+            "OFFLINE"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "deviceId",
+        "operator",
+        "value"
+      ]
+    },
+    "TimeWindow": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "TIME_WINDOW"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "start": {
+          "$ref": "#/$defs/Time"
+        },
+        "end": {
+          "$ref": "#/$defs/Time"
+        },
+        "weekdays": {
+          "$ref": "#/$defs/Weekdays"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "timezone",
+        "start",
+        "end",
+        "weekdays"
+      ]
+    },
+    "SetValue": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "type": {
+          "const": "SET_VALUE"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "stream": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "$ref": "#/$defs/Literal"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "deviceId",
+        "stream",
+        "value"
+      ]
+    },
+    "Wait": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "type": {
+          "const": "WAIT"
+        },
+        "seconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 600
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "seconds"
+      ]
+    },
+    "Notify": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "type": {
+          "const": "NOTIFY"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "message"
+      ]
+    },
+    "Policy": {
+      "type": "object",
+      "properties": {
+        "priority": {
+          "enum": [
+            "HIGH",
+            "NORMAL",
+            "LOW"
+          ]
+        },
+        "cooldownSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 3600
+        },
+        "onFailure": {
+          "enum": [
+            "STOP",
+            "CONTINUE"
+          ]
+        },
+        "executionDeadlineSeconds": {
+          "const": 900
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "priority",
+        "cooldownSeconds",
+        "onFailure",
+        "executionDeadlineSeconds"
+      ]
+    },
+    "Create": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "trigger": {
+          "$ref": "#/$defs/Trigger"
+        },
+        "conditions": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/And"
+            },
+            {
+              "$ref": "#/$defs/Or"
+            }
+          ]
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/SetValue"
+              },
+              {
+                "$ref": "#/$defs/Wait"
+              },
+              {
+                "$ref": "#/$defs/Notify"
+              }
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 5
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "schemaVersion",
+        "trigger",
+        "conditions",
+        "actions",
+        "policy"
+      ]
+    },
+    "Patch": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "trigger": {
+          "$ref": "#/$defs/Trigger"
+        },
+        "conditions": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/And"
+            },
+            {
+              "$ref": "#/$defs/Or"
+            }
+          ]
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/SetValue"
+              },
+              {
+                "$ref": "#/$defs/Wait"
+              },
+              {
+                "$ref": "#/$defs/Notify"
+              }
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 5
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy"
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "Summary": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "ownerId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "status": {
+          "enum": [
+            "DRAFT",
+            "DISABLED",
+            "ENABLED",
+            "ERROR_DISABLED",
+            "ARCHIVED"
+          ]
+        },
+        "publishedVersionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "activeVersionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nextRunAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "draftRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "workspaceId",
+        "ownerId",
+        "name",
+        "status",
+        "publishedVersionId",
+        "activeVersionId",
+        "nextRunAt",
+        "revision",
+        "draftRevision",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Draft": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "ownerId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "\\S"
+        },
+        "status": {
+          "enum": [
+            "DRAFT",
+            "DISABLED",
+            "ENABLED",
+            "ERROR_DISABLED",
+            "ARCHIVED"
+          ]
+        },
+        "publishedVersionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "activeVersionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nextRunAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "draftRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "trigger": {
+          "$ref": "#/$defs/Trigger"
+        },
+        "conditions": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/And"
+            },
+            {
+              "$ref": "#/$defs/Or"
+            }
+          ]
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/SetValue"
+              },
+              {
+                "$ref": "#/$defs/Wait"
+              },
+              {
+                "$ref": "#/$defs/Notify"
+              }
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 5
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "workspaceId",
+        "ownerId",
+        "name",
+        "status",
+        "publishedVersionId",
+        "activeVersionId",
+        "nextRunAt",
+        "revision",
+        "draftRevision",
+        "createdAt",
+        "updatedAt",
+        "schemaVersion",
+        "trigger",
+        "conditions",
+        "actions",
+        "policy"
+      ]
+    },
+    "Page": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "$ref": "#/$defs/Summary"
+          }
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "items",
+        "nextCursor"
+      ]
+    }
+  }
+}

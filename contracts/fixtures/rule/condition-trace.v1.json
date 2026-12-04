@@ -1,0 +1,58 @@
+{
+  "mixedOr": {
+    "traceVersion": 1,
+    "evaluationAt": "2027-01-15T08:00:00Z",
+    "rootTruth": "TRUE",
+    "nodes": [
+      {
+        "path": "/conditions",
+        "kind": "OR",
+        "truth": "TRUE",
+        "reasonCode": "OR_TRUE"
+      },
+      {
+        "path": "/conditions/children/0",
+        "kind": "VALUE",
+        "truth": "TRUE",
+        "reasonCode": "COMPARISON_TRUE",
+        "inputRef": {
+          "kind": "STREAM",
+          "deviceId": "00000000-0000-0000-0000-000000000004",
+          "stream": "fan"
+        }
+      },
+      {
+        "path": "/conditions/children/1",
+        "kind": "VALUE",
+        "truth": "UNKNOWN",
+        "reasonCode": "MISSING",
+        "inputRef": {
+          "kind": "STREAM",
+          "deviceId": "00000000-0000-0000-0000-000000000004",
+          "stream": "absent"
+        }
+      },
+      {
+        "path": "/conditions/children/2",
+        "kind": "DEVICE_STATE",
+        "truth": "UNKNOWN",
+        "reasonCode": "PRESENCE_UNKNOWN",
+        "inputRef": {
+          "kind": "DEVICE",
+          "deviceId": "00000000-0000-0000-0000-000000000004"
+        }
+      },
+      {
+        "path": "/conditions/children/3",
+        "kind": "VALUE",
+        "truth": "TRUE",
+        "reasonCode": "COMPARISON_TRUE",
+        "inputRef": {
+          "kind": "STREAM",
+          "deviceId": "00000000-0000-0000-0000-000000000004",
+          "stream": "fan"
+        }
+      }
+    ]
+  }
+}

@@ -177,7 +177,8 @@ final class HttpAppAuthApi
     _RequestBudget budget,
     bool Function()? isCurrent,
   ) async {
-    final request = await client.openUrl(bytes == null ? 'GET' : 'POST', uri);
+    final method = operation.method ?? (bytes == null ? 'GET' : 'POST');
+    final request = await client.openUrl(method, uri);
     budget.check();
     // Kiểm scope sau openUrl để request cũ không bắt đầu gửi khi app đã khóa.
     if (isCurrent?.call() == false) {
@@ -281,10 +282,14 @@ final class HttpAppAuthApi
       final revision = details is Map<String, Object?>
           ? details['currentRevision']
           : null;
+      final fieldErrors = _parseFieldErrors(
+        details is Map<String, Object?> ? details['fieldErrors'] : null,
+      );
       throw WorkspaceFailure(
         code is String ? code : 'PROTOCOL_ERROR',
         status: status,
         currentRevision: revision is int && revision > 0 ? revision : null,
+        fieldErrors: fieldErrors,
       );
     }
     budget.check();
@@ -815,4 +820,23 @@ ContentType _contentType(HttpHeaders headers) {
   } on HttpException {
     throw const FormatException('PROTOCOL_ERROR');
   }
+}
+
+/// Trích xuất danh sách `fieldErrors` có cấu trúc `{path, code}` từ error details, bỏ qua phần tử lạ.
+/// Input
+/// Param: raw — giá trị `details['fieldErrors']` từ envelope lỗi backend.
+/// Output: danh sách `WorkspaceFieldError` bất biến giới hạn tối đa 50 mục.
+List<WorkspaceFieldError> _parseFieldErrors(Object? raw) {
+  if (raw is! List<Object?>) return const [];
+  final parsed = <WorkspaceFieldError>[];
+  for (final item in raw) {
+    if (parsed.length >= 50) break;
+    if (item is! Map<String, Object?>) continue;
+    final path = item['path'];
+    final code = item['code'];
+    if (path is String && code is String && code.isNotEmpty) {
+      parsed.add(WorkspaceFieldError(path: path, code: code));
+    }
+  }
+  return List<WorkspaceFieldError>.unmodifiable(parsed);
 }

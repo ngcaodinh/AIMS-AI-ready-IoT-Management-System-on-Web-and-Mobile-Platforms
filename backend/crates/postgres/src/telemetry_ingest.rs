@@ -165,6 +165,9 @@ impl TelemetryTransaction for PgUnitOfWork {
         .map_err(storage_error)?;
         let mut all_ids = Vec::with_capacity(points.len());
         let mut eligible_ids = Vec::new();
+        let mut classifications = self
+            .threshold_point_provenance
+            .then(|| Vec::with_capacity(points.len()));
         for (index, point) in points.iter().enumerate() {
             let index = i32::try_from(index).map_err(|_| ApplicationError::InvalidInput)?;
             let (numeric, boolean, text) = match &point.value {
@@ -195,7 +198,7 @@ impl TelemetryTransaction for PgUnitOfWork {
                 .bind(numeric).bind(boolean).bind(text)
                 .fetch_one(&mut *self.transaction).await.map_err(storage_error)?;
             all_ids.push(point_id);
-            if effective <= ingress.received_at {
+            let advanced = if effective <= ingress.received_at {
                 let eligibility = if point.time.initially_rule_eligible {
                     "ELIGIBLE"
                 } else if quality == "GOOD" {
@@ -205,7 +208,7 @@ impl TelemetryTransaction for PgUnitOfWork {
                 };
                 // Dùng mẫu đang giữ để so effectiveAt; bằng nhau giữ winner commit đầu.
                 // Định kiểu bind ngay trong SELECT để marker/timestamp cũng có kiểu ở nhánh conflict.
-                let advanced = sqlx::query(
+                sqlx::query(
                     "INSERT INTO device_latest_values AS latest(workspace_id,device_id,template_version_id,
                        stream_key,latest_marker_sequence,latest_received_at,latest_value,
                        rule_eligible_marker_sequence,rule_value,eligibility_reason)
@@ -224,11 +227,37 @@ impl TelemetryTransaction for PgUnitOfWork {
                 ).bind(ingress.workspace).bind(ingress.device).bind(fence.template_version).bind(&point.key)
                     .bind(sequence).bind(ingress.received_at).bind(numeric).bind(boolean).bind(text)
                     .bind(eligibility).bind(effective)
-                    .execute(&mut *self.transaction).await.map_err(storage_error)?.rows_affected() == 1;
-                if advanced && point.time.initially_rule_eligible {
-                    eligible_ids.push(point_id);
-                }
+                    .execute(&mut *self.transaction).await.map_err(storage_error)?.rows_affected() == 1
+            } else {
+                false
+            };
+            let eligible = advanced && point.time.initially_rule_eligible;
+            if eligible {
+                eligible_ids.push(point_id);
             }
+            if let Some(classifications) = &mut classifications {
+                classifications.push(match (advanced, eligible) {
+                    (true, true) => "ELIGIBLE",
+                    (true, false) => "UNUSABLE_MARKER",
+                    (false, _) => "HISTORY_ONLY",
+                });
+            }
+        }
+        if let Some(classifications) = classifications {
+            // Chốt kết quả UPDATE gốc; reader không suy luận lại từ latest đã thay đổi.
+            sqlx::query(
+                "INSERT INTO public.rule_threshold_point_provenance
+                    (workspace_id,device_id,envelope_id,point_index,schema_version,classification)
+                 SELECT $1,$2,$3,(p.position-1)::integer,1,p.classification
+                 FROM unnest($4::text[]) WITH ORDINALITY AS p(classification,position)",
+            )
+            .bind(ingress.workspace)
+            .bind(ingress.device)
+            .bind(envelope)
+            .bind(&classifications)
+            .execute(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?;
         }
         sqlx::query(
             "UPDATE device_boot_sessions SET last_source_sequence=greatest(last_source_sequence,$4)

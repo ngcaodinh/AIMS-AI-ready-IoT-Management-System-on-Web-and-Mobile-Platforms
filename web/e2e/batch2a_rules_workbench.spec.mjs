@@ -1,0 +1,512 @@
+/**
+ * Kiểm thử trình duyệt Chrome (Playwright) cho luồng Web RuleDraft 023-B..F + CAS 022 trên route `/login` -> `AuthPage`.
+ * Dùng route giả lập cho các endpoint auth + rules + devices; xác nhận UI thật, a11y, mobile 320px, không lỗi console và không mở WS RULE.
+ */
+import { expect, test } from '@playwright/test';
+
+const USER_ID = '11111111-1111-4111-8111-111111111111';
+const WS_A_ID = '33333333-3333-4333-8333-333333333333';
+const WS_B_ID = '44444444-4444-4444-8444-444444444444';
+const DEVICE_A_ID = '55555555-5555-4555-8555-555555555555';
+const TEMPLATE_VER_ID = '66666666-6666-4666-8666-666666666666';
+const RULE_ID = '77777777-7777-4777-8777-777777777777';
+const PUB_VER_ID = '88888888-8888-4888-8888-888888888888';
+const ACT_VER_ID = '99999999-9999-4999-8999-999999999999';
+const CONTEXT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+/** Tạo bản ghi chi tiết thiết bị chuẩn `device-detail.v1.json` cho catalog RuleDraft. */
+function makeDeviceDetail(workspaceId) {
+  const freshLastSeen = new Date(Date.now() - 4000).toISOString();
+  return {
+    id: DEVICE_A_ID,
+    workspaceId,
+    ownerId: USER_ID,
+    templateVersionId: TEMPLATE_VER_ID,
+    serial: 'SN-RULE-001',
+    name: 'Cảm biến & Quạt A1',
+    model: 'NX-CTRL-1',
+    room: 'Nhà kính 1',
+    tags: ['rule'],
+    lifecycle: 'ACTIVE',
+    connectivity: 'ONLINE',
+    lastSeen: freshLastSeen,
+    firmwareVersion: '1.0.0',
+    firmwareDigest: 'sha256:0123456789abcdef',
+    hardwareRevision: 'rev-a',
+    credentialStatus: 'ACTIVE',
+    maintenance: 'NONE',
+    capabilities: [{ type: 'SET_VALUE', stream: 'fan', safeValue: false }],
+    revision: 2,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: freshLastSeen,
+    snapshotAt: freshLastSeen,
+    templateSnapshot: {
+      id: TEMPLATE_VER_ID,
+      schemaVersion: 1,
+      model: 'NX-CTRL-1',
+      streams: [
+        { key: 'temperature', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: '°C', min: 0, max: 60 },
+        { key: 'fan', type: 'BOOLEAN', channelKind: 'STATE', direction: 'READ_WRITE', default: false },
+      ],
+      commands: [{ type: 'SET_VALUE', stream: 'fan', safeValue: false }],
+    },
+  };
+}
+
+/** Thiết lập route giả lập cho luồng login/picker và API `/rules`, `/devices`; chặn tạo WS RULE. */
+async function setupRuleRoutes(page, options = {}) {
+  let loggedIn = false;
+  let rulesById = new Map();
+  let wsAttempted = 0;
+
+  await page.route('https://fonts.googleapis.com/**', (route) => route.fulfill({ status: 200, contentType: 'text/css', body: '' }));
+  await page.route('https://fonts.gstatic.com/**', (route) => route.fulfill({ status: 200, contentType: 'font/woff2', body: '' }));
+
+  await page.routeWebSocket('**/api/v1/realtime*', (ws) => {
+    ws.onMessage((raw) => {
+      try {
+        const frame = JSON.parse(String(raw));
+        if (Array.isArray(frame.resources) && frame.resources.some((r) => r.resourceType === 'RULE')) {
+          wsAttempted += 1;
+        }
+      } catch {
+        // Bỏ qua frame auth hex ban đầu.
+      }
+    });
+  });
+
+  await page.route('**/api/v1/**', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const pathname = url.pathname;
+    const method = req.method();
+    const workspaceId = req.headers()['x-workspace-id'];
+
+    if (pathname === '/api/v1/auth/login' && method === 'POST') {
+      loggedIn = true;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Auth-Context-Id': CONTEXT_ID,
+          'X-CSRF-Token': 'csrf-rule-test',
+        },
+        body: JSON.stringify({
+          me: {
+            id: USER_ID,
+            email: 'owner@nexa.local',
+            mustChangePassword: false,
+          },
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          limited: false,
+        }),
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/me' && method === 'GET') {
+      if (!loggedIn) {
+        await route.fulfill({
+          status: 401,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: { code: 'SESSION_EXPIRED', message: 'unauth', details: {}, correlationId: USER_ID },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Auth-Context-Id': CONTEXT_ID,
+          'X-CSRF-Token': 'synthetic-csrf-token',
+        },
+        body: JSON.stringify({
+          id: USER_ID,
+          email: 'owner@nexa.local',
+          mustChangePassword: false,
+          displayTimezone: 'Asia/Bangkok',
+          preferencesRevision: 1,
+        }),
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/workspaces' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'Cache-Control': 'no-store' },
+        body: JSON.stringify({
+          items: [
+            { id: WS_A_ID, name: 'Nhà kính A', status: 'ACTIVE', role: 'USER', revision: 1 },
+            { id: WS_B_ID, name: 'Kho B', status: 'ACTIVE', role: 'USER', revision: 1 },
+          ],
+          nextCursor: null,
+        }),
+      });
+      return;
+    }
+
+    if (pathname === `/api/v1/workspaces/${WS_A_ID}` || pathname === `/api/v1/workspaces/${WS_B_ID}`) {
+      const id = pathname.endsWith(WS_B_ID) ? WS_B_ID : WS_A_ID;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id,
+          name: id === WS_B_ID ? 'Kho B' : 'Nhà kính A',
+          description: null,
+          defaultTimezone: 'Asia/Bangkok',
+          status: 'ACTIVE',
+          revision: 1,
+          role: 'USER',
+          creatorId: USER_ID,
+          membershipStatus: 'ACTIVE',
+          authzVersion: 1,
+          membershipRevision: 1,
+          membershipAuthzVersion: 1,
+          createdAt: '2026-12-01T00:00:00Z',
+          archivedAt: null,
+        }),
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/dashboards') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items: [], nextCursor: null }),
+      });
+      return;
+    }
+
+    if (pathname === `/api/v1/devices/${DEVICE_A_ID}` && method === 'GET') {
+      if (workspaceId !== WS_A_ID) {
+        await route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'RESOURCE_NOT_FOUND', message: 'not found', details: {}, correlationId: USER_ID } }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(makeDeviceDetail(WS_A_ID)),
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/rules' && method === 'GET') {
+      const items = Array.from(rulesById.values())
+        .filter((rule) => rule.workspaceId === workspaceId)
+        .map(({ schemaVersion, trigger, conditions, actions, policy, ...summary }) => summary);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items, nextCursor: null }),
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/rules' && method === 'POST') {
+      const body = req.postDataJSON();
+      const created = {
+        id: RULE_ID,
+        workspaceId,
+        ownerId: USER_ID,
+        name: body.name,
+        status: options.initialStatus ?? 'DRAFT',
+        publishedVersionId: options.initialStatus === 'ENABLED' ? PUB_VER_ID : null,
+        activeVersionId: options.initialStatus === 'ENABLED' ? ACT_VER_ID : null,
+        nextRunAt: options.initialStatus === 'ENABLED' ? '2026-12-04T09:00:00Z' : null,
+        revision: 1,
+        draftRevision: 1,
+        createdAt: '2026-12-03T10:00:00Z',
+        updatedAt: '2026-12-03T10:00:00Z',
+        schemaVersion: body.schemaVersion,
+        trigger: body.trigger,
+        conditions: body.conditions,
+        actions: body.actions,
+        policy: body.policy,
+      };
+      rulesById.set(RULE_ID, created);
+      await route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        headers: { ETag: '"1"' },
+        body: JSON.stringify(created),
+      });
+      return;
+    }
+
+    if (pathname === `/api/v1/rules/${RULE_ID}/draft` && method === 'GET') {
+      const rule = rulesById.get(RULE_ID);
+      if (!rule || rule.workspaceId !== workspaceId) {
+        await route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'RULE_NOT_FOUND', message: 'not found', details: {}, correlationId: RULE_ID } }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { ETag: `"${rule.revision}"` },
+        body: JSON.stringify(rule),
+      });
+      return;
+    }
+
+    if (pathname === `/api/v1/rules/${RULE_ID}/draft` && method === 'PATCH') {
+      const rule = rulesById.get(RULE_ID);
+      if (!rule || rule.workspaceId !== workspaceId) {
+        await route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'RULE_NOT_FOUND', message: 'not found', details: {}, correlationId: RULE_ID } }),
+        });
+        return;
+      }
+      const ifMatch = req.headers()['if-match'];
+      if (!ifMatch) {
+        await route.fulfill({
+          status: 428,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'PRECONDITION_REQUIRED', message: 'missing', details: {}, correlationId: RULE_ID } }),
+        });
+        return;
+      }
+      if (ifMatch !== `"${rule.revision}"`) {
+        await route.fulfill({
+          status: 412,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: {
+              code: 'VERSION_CONFLICT',
+              message: 'stale',
+              details: { currentRevision: rule.revision },
+              correlationId: RULE_ID,
+            },
+          }),
+        });
+        return;
+      }
+      if (options.onPatch) {
+        const override = options.onPatch(rule, req.postDataJSON());
+        if (override) {
+          await route.fulfill({
+            status: override.status,
+            contentType: 'application/json',
+            body: JSON.stringify(override.body),
+          });
+          return;
+        }
+      }
+      const patch = req.postDataJSON();
+      const updated = {
+        ...rule,
+        ...patch,
+        revision: rule.revision + 1,
+        draftRevision: rule.draftRevision + 1,
+        updatedAt: '2026-12-03T10:05:00Z',
+      };
+      rulesById.set(RULE_ID, updated);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { ETag: `"${updated.revision}"` },
+        body: JSON.stringify(updated),
+      });
+      return;
+    }
+
+    await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'NOT_FOUND', message: 'unmapped', details: {}, correlationId: USER_ID } }) });
+  });
+
+  return {
+    simulateRemoteEdit: (patch) => {
+      const current = rulesById.get(RULE_ID);
+      if (!current) return;
+      rulesById.set(RULE_ID, {
+        ...current,
+        ...patch,
+        revision: current.revision + 1,
+        draftRevision: current.draftRevision + 1,
+      });
+    },
+    getWsRuleAttempts: () => wsAttempted,
+  };
+}
+
+test('023-B..F Web RuleDraft create, threshold+AST+actions edit, no-op, 412 compare/reapply, and workspace purge in Chrome', async ({ page }) => {
+  const consoleErrors = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      if (!/^Failed to load resource: the server responded with a status of (401|412)\b/.test(text)) {
+        consoleErrors.push(text);
+      }
+    }
+  });
+  page.on('pageerror', (err) => consoleErrors.push(String(err)));
+
+  const harness = await setupRuleRoutes(page, { initialStatus: 'ENABLED' });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/login');
+
+  await page.getByRole('textbox', { name: 'Email' }).fill('owner@nexa.local');
+  await page.getByRole('textbox', { name: 'Mật khẩu' }).fill('ValidPass!2026');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+
+  await page.getByRole('button', { name: 'Chọn workspace Nhà kính A' }).click();
+  await page.getByRole('button', { name: 'Luật tự động (WB-09)' }).click();
+
+  // 023-B: tạo mới Rule với MANUAL + NOTIFY mặc định.
+  await page.getByLabel('Tên Rule').fill('Rule Nhà kính A');
+  await page.getByRole('button', { name: 'Tạo Rule mới (POST)' }).click();
+  await expect(page.getByText(/Đã tạo mới Rule "Rule Nhà kính A"/)).toBeVisible();
+  await expect(page.getByText(ACT_VER_ID)).toBeVisible();
+
+  // Nạp thiết bị theo UUID và nâng cấp lên THRESHOLD + lá VALUE + SET_VALUE -> WAIT -> NOTIFY.
+  await page.getByLabel('UUID thiết bị cần nạp').fill(DEVICE_A_ID);
+  await page.getByRole('button', { name: 'Nạp UUID' }).click();
+  await expect(page.getByText(/Cảm biến & Quạt A1/)).toBeVisible();
+
+  await page.getByLabel('Loại trigger').selectOption('THRESHOLD');
+  // Kiểm tra xác nhận khi chuyển từ trigger đã có cấu hình (THRESHOLD) sang loại khác rồi hủy giữ nguyên.
+  await page.getByLabel('Loại trigger').selectOption('SCHEDULE');
+  await page.getByRole('button', { name: 'Giữ trigger hiện tại' }).click();
+  await expect(page.getByLabel('Loại trigger')).toHaveValue('THRESHOLD');
+
+  await page.getByRole('button', { name: '+ Lá VALUE' }).click();
+  await page.getByRole('button', { name: '+ SET_VALUE' }).click();
+  await page.getByRole('button', { name: '+ WAIT' }).click();
+
+  await page.getByRole('button', { name: /Lưu nháp \(PATCH If-Match "1"\)/ }).click();
+  await expect(page.getByText(/revision 2, draftRevision 2/)).toBeVisible();
+  // Kiểm tra activeVersionId vẫn giữ nguyên khi lưu nháp trên Rule ENABLED.
+  await expect(page.getByText(ACT_VER_ID)).toBeVisible();
+
+  // Lưu no-op hợp lệ (revision 2 -> 3).
+  await page.getByRole('button', { name: /Lưu nháp \(PATCH If-Match "2"\)/ }).click();
+  await expect(page.getByText(/revision 3, draftRevision 3/)).toBeVisible();
+
+  // Mô phỏng tab khác lưu revision 4 -> tab hiện tại sửa và gặp 412 -> giữ draft, so sánh, reapply -> lưu rev 5.
+  harness.simulateRemoteEdit({ name: 'Rule Nhà kính A (Server Rev 4)' });
+  await page.getByLabel('Tên Rule').fill('Rule Nhà kính A (Local Draft)');
+  await page.getByRole('button', { name: /Lưu nháp \(PATCH If-Match "3"\)/ }).click();
+
+  await expect(page.getByRole('region', { name: 'Đối chiếu xung đột revision 412' })).toBeVisible();
+  await expect(page.getByLabel('Tên Rule')).toHaveValue('Rule Nhà kính A (Local Draft)');
+  await page.getByRole('button', { name: 'Áp dụng bản nháp lên revision 4' }).click();
+  await page.getByRole('button', { name: /Lưu nháp \(PATCH If-Match "4"\)/ }).click();
+  await expect(page.getByText(/revision 5, draftRevision 5/)).toBeVisible();
+
+  // Kiểm tra responsive tại 320px không tràn ngang.
+  await page.setViewportSize({ width: 320, height: 800 });
+  const hasHorizontalOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+  );
+  expect(hasHorizontalOverflow).toBe(false);
+
+  // Chuyển workspace sang Kho B -> danh sách/bản nháp Nhà kính A bị xóa sạch khỏi màn hình.
+  await page.getByRole('button', { name: 'Chuyển workspace' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Kho B' }).click();
+  await page.getByRole('button', { name: 'Luật tự động (WB-09)' }).click();
+  await expect(page.getByText('Chưa có Rule nào thuộc quyền sở hữu của bạn trong workspace này.')).toBeVisible();
+  await expect(page.getByLabel('Tên Rule')).not.toHaveValue('Rule Nhà kính A (Local Draft)');
+
+  expect(harness.getWsRuleAttempts()).toBe(0);
+  expect(consoleErrors).toEqual([]);
+});
+
+test('023-E/F SCHEDULE/CONNECTIVITY, nested OR group, 422 invalid binding, 409 ARCHIVED read-only, and dark theme in Chrome', async ({ page }) => {
+  const consoleErrors = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      if (!/^Failed to load resource: the server responded with a status of (401|409|422)\b/.test(text)) {
+        consoleErrors.push(text);
+      }
+    }
+  });
+  page.on('pageerror', (err) => consoleErrors.push(String(err)));
+
+  let patchStage = 0;
+  const harness = await setupRuleRoutes(page, {
+    initialStatus: 'DISABLED',
+    onPatch: (rule) => {
+      patchStage += 1;
+      if (patchStage === 1) {
+        return {
+          status: 422,
+          body: {
+            error: {
+              code: 'RULE_BINDING_INVALID',
+              message: 'binding unavailable',
+              details: { fieldErrors: [{ path: '/trigger', code: 'BINDING_UNAVAILABLE' }] },
+              correlationId: RULE_ID,
+            },
+          },
+        };
+      }
+      if (patchStage === 2) {
+        rule.status = 'ARCHIVED';
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: 'RULE_STATE_CONFLICT',
+              message: 'archived',
+              details: {},
+              correlationId: RULE_ID,
+            },
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/login');
+  await page.getByRole('textbox', { name: 'Email' }).fill('owner@nexa.local');
+  await page.getByRole('textbox', { name: 'Mật khẩu' }).fill('ValidPass!2026');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+
+  await page.getByRole('button', { name: 'Chọn workspace Nhà kính A' }).click();
+  await page.getByRole('button', { name: 'Luật tự động (WB-09)' }).click();
+
+  await page.getByLabel('Tên Rule').fill('Rule Lịch & Kết nối');
+  await page.getByRole('button', { name: 'Tạo Rule mới (POST)' }).click();
+  await expect(page.getByText(/Đã tạo mới Rule "Rule Lịch & Kết nối"/)).toBeVisible();
+
+  await page.getByLabel('Loại trigger').selectOption('SCHEDULE');
+  await page.getByLabel('Chế độ lịch SCHEDULE').selectOption('WEEKLY');
+  await page.getByRole('button', { name: '+ Nhóm con (tầng 2)' }).click();
+  await page.getByRole('button', { name: '+ Lá TIME_WINDOW' }).first().click();
+
+  // Lưu lần 1: nhận 422 RULE_BINDING_INVALID -> giữ nguyên draft và hiện lỗi rõ ràng.
+  await page.getByRole('button', { name: /Lưu nháp \(PATCH If-Match "1"\)/ }).click();
+  await expect(page.getByText(/422 RULE_BINDING_INVALID/)).toBeVisible();
+  await expect(page.getByLabel('Tên Rule')).toHaveValue('Rule Lịch & Kết nối');
+
+  // Lưu lần 2: server chuyển ARCHIVED trả 409 RULE_STATE_CONFLICT -> tự chuyển chế độ chỉ đọc an toàn.
+  await page.getByRole('button', { name: /Lưu nháp \(PATCH If-Match "1"\)/ }).click();
+  await expect(page.getByText(/Rule đã ARCHIVED/)).toBeVisible();
+  await expect(page.getByLabel('Tên Rule')).toBeDisabled();
+
+  // Bật dark theme để xác nhận tương thích token sáng/tối.
+  await page.getByRole('button', { name: 'Chuyển sang giao diện tối' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+  expect(harness.getWsRuleAttempts()).toBe(0);
+  expect(consoleErrors).toEqual([]);
+});

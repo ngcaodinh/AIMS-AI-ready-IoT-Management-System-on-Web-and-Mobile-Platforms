@@ -196,6 +196,8 @@ pub trait AuditReadTransaction: WorkspaceTransaction {
         &mut self,
         workspace_id: Uuid,
         cutoff: DateTime<Utc>,
+        window: Option<iot_domain::audit::AuditReadWindow>,
+        filters: crate::audit::AuditFilters<'_>,
         before: Option<&iot_domain::audit::AuditCursor>,
         limit: i64,
     ) -> impl Future<Output = Result<Vec<iot_domain::audit::AuditEntry>, ApplicationError>> + Send;

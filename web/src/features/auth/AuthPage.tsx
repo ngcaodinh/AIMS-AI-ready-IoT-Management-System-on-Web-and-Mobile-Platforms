@@ -9,6 +9,7 @@ import { WorkspaceCreatePanel, WorkspaceDetailPanel } from '../workspace/Workspa
 import { listTemplatesApi } from '../templates/templateApi';
 import { recoverDeviceBySerialApi } from '../devices/deviceApi';
 import { listDashboardsApi } from '../dashboards/dashboardApi';
+import { listRulesApi } from '../rules/ruleApi';
 import './auth.css';
 
 /** Nạp lười workbench Templates WB-03 khi phiên đã chọn workspace hợp lệ. */
@@ -59,6 +60,12 @@ const LazyPushSettingsDiagnosticsPanel = lazy(
 const LazyInboxEventsPanel = lazy(
   /** Tải module InboxEventsPanel sau khi đã chọn workspace hợp lệ. */
   async () => ({ default: (await import('../inbox/InboxEventsPanel')).InboxEventsPanel }),
+);
+
+/** Nạp lười workbench RuleDraft FEAT-TN-023 (023-B..F) theo phạm vi owner + workspace hiện hành. */
+const LazyRuleWorkbench = lazy(
+  /** Tải module RuleWorkbench chỉ sau khi route GET /api/v1/rules được xác minh khả dụng. */
+  async () => ({ default: (await import('../rules/RuleWorkbench')).RuleWorkbench }),
 );
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -139,18 +146,20 @@ export function AuthPage() {
   const [showCreateWorkspace, setShowCreateWorkspace] = useState(false);
   const [showProfileOnPicker, setShowProfileOnPicker] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<
-    'summary' | 'templates' | 'devices' | 'deviceDetail' | 'operations' | 'dashboards' | 'profile' | 'push' | 'inbox'
+    'summary' | 'templates' | 'devices' | 'deviceDetail' | 'operations' | 'dashboards' | 'profile' | 'push' | 'inbox' | 'rules'
   >('summary');
   const [runtimeAvailability, setRuntimeAvailability] = useState<{
     templates: boolean;
     devices: boolean;
     operations: boolean;
     dashboards: boolean;
+    rules: boolean;
   }>({
     templates: false,
     devices: false,
     operations: false,
     dashboards: false,
+    rules: false,
   });
   const wasLogoutPendingRef = useRef(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -246,7 +255,13 @@ export function AuthPage() {
    * Side effects: cập nhật `runtimeAvailability`, giữ UI tối giản khi route trả 404 và khóa phiên nếu gặp 401/409.
    */
   useEffect(() => {
-    setRuntimeAvailability({ templates: false, devices: false, operations: false, dashboards: false });
+    setRuntimeAvailability({
+      templates: false,
+      devices: false,
+      operations: false,
+      dashboards: false,
+      rules: false,
+    });
     if (state.phase !== 'selected' || !selectedWorkspaceId || !activeSession) {
       return;
     }
@@ -258,7 +273,7 @@ export function AuthPage() {
     /** Chạy cặp GET thăm dò chỉ đọc cho quyền/route khả dụng trong phạm vi workspace hiện hành. */
     async function probeRuntimeWorkbenches(): Promise<void> {
       const isAdmin = selectedWorkspaceRole === 'ADMIN';
-      const [templatesResult, devicesResult, dashboardsResult] = await Promise.allSettled([
+      const [templatesResult, devicesResult, dashboardsResult, rulesResult] = await Promise.allSettled([
         isAdmin
           ? listTemplatesApi(ctx, { limit: 1, signal: controller.signal })
           : Promise.reject(new Error('NON_ADMIN')),
@@ -266,10 +281,11 @@ export function AuthPage() {
           ? recoverDeviceBySerialApi(ctx, 'runtime-availability-probe', controller.signal)
           : Promise.reject(new Error('NON_ADMIN')),
         listDashboardsApi(ctx, { limit: 1, signal: controller.signal }),
+        listRulesApi(ctx, { limit: 1, signal: controller.signal }),
       ]);
       if (!active || controller.signal.aborted) return;
 
-      const results = [templatesResult, devicesResult, dashboardsResult];
+      const results = [templatesResult, devicesResult, dashboardsResult, rulesResult];
       for (const result of results) {
         if (result.status === 'rejected' && result.reason instanceof WorkspaceApiError
           && [401, 409].includes(result.reason.status)
@@ -284,17 +300,20 @@ export function AuthPage() {
       const devicesReady = isAdmin && devicesResult.status === 'fulfilled';
       const dashboardsReady = dashboardsResult.status === 'fulfilled';
       const operationsReady = devicesReady || dashboardsReady;
+      const rulesReady = rulesResult.status === 'fulfilled';
       setRuntimeAvailability({
         templates: templatesReady,
         devices: devicesReady,
         operations: operationsReady,
         dashboards: dashboardsReady,
+        rules: rulesReady,
       });
       setWorkspaceTab((prev) => {
         if (prev === 'templates' && !templatesReady) return 'summary';
         if (prev === 'devices' && !devicesReady) return 'summary';
         if (prev === 'operations' && !operationsReady) return 'summary';
         if (prev === 'dashboards' && !dashboardsReady) return 'summary';
+        if (prev === 'rules' && !rulesReady) return 'summary';
         return prev;
       });
     }
@@ -800,6 +819,19 @@ export function AuthPage() {
                   >
                     Hộp thư &amp; Sự kiện (WB-11)
                   </button>
+                  {runtimeAvailability.rules ? (
+                    <button
+                      type="button"
+                      className={`auth-secondary ${workspaceTab === 'rules' ? 'auth-tab-active' : ''}`}
+                      aria-pressed={workspaceTab === 'rules'}
+                      onClick={
+                        /** Mở workbench soạn thảo bản nháp RuleDraft FEAT-TN-023 (023-B..F). */
+                        () => setWorkspaceTab('rules')
+                      }
+                    >
+                      Luật tự động (WB-09)
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -865,6 +897,7 @@ export function AuthPage() {
             || workspaceTab === 'deviceDetail'
             || (workspaceTab === 'operations' && runtimeAvailability.operations)
             || (workspaceTab === 'dashboards' && runtimeAvailability.dashboards)
+            || (workspaceTab === 'rules' && runtimeAvailability.rules)
             || workspaceTab === 'profile'
             || workspaceTab === 'push'
             || workspaceTab === 'inbox') ? (
@@ -989,6 +1022,19 @@ export function AuthPage() {
                   offline={offline}
                   onAuthError={
                     /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp lỗi auth/CSRF. */
+                    () => {
+                      coordinator.invalidate();
+                      void coordinator.restore();
+                    }
+                  }
+                />
+              ) : workspaceTab === 'rules' ? (
+                <LazyRuleWorkbench
+                  workspaceId={state.selected.id}
+                  workspaceRole={state.selected.role}
+                  session={activeSession}
+                  onSessionExpired={
+                    /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp lỗi 401/409 từ API RuleDraft. */
                     () => {
                       coordinator.invalidate();
                       void coordinator.restore();

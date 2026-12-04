@@ -1,6 +1,7 @@
 """Endpoint PostgreSQL loopback dành riêng cho DBeaver reader, không thay container hoặc mở owner TCP."""
 
 import argparse
+import errno
 import getpass
 import json
 import socket
@@ -95,6 +96,7 @@ class InspectionHandler(socketserver.BaseRequestHandler):
         Errors: connection/protocol errors chỉ đóng kết nối, không ghi dữ liệu nhạy cảm vào log.
         """
         relay = None
+        downstream = None
         try:
             self.request.settimeout(10)
             for _ in range(3):
@@ -113,9 +115,8 @@ class InspectionHandler(socketserver.BaseRequestHandler):
                 raise ValueError("Repeated encryption negotiation")
             # Dùng config CLI rỗng của Auth Lab để Docker không mở credential mặc định của người chạy.
             relay = subprocess.Popen(lab.docker_argv("exec","-i",lab.CONTAINER,"perl","-e",SOCKET_RELAY),
-                                     stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-            relay.stdin.write(startup)
-            relay.stdin.flush()
+                                     stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0)
+            self.write_relay(relay, startup)
             self.request.settimeout(None)
             # Windows select chỉ hỗ trợ socket; thread riêng chuyển stdout pipe mà không busy polling.
             downstream = threading.Thread(target=self.copy_to_client,args=(relay,),daemon=True)
@@ -124,18 +125,44 @@ class InspectionHandler(socketserver.BaseRequestHandler):
                 chunk = self.request.recv(65536)
                 if not chunk:
                     break
-                relay.stdin.write(chunk)
-                relay.stdin.flush()
-        except (OSError,ConnectionError,ValueError,UnicodeError):
+                self.write_relay(relay, chunk)
+        except (ConnectionError, TimeoutError, ValueError, UnicodeError):
             pass
         finally:
             if relay is not None:
-                relay.terminate()
-                relay.wait(timeout=5)
+                # FileIO không giữ byte chờ flush; đóng stdin trước khi dừng child.
                 relay.stdin.close()
+                try:
+                    status = relay.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    relay.terminate()
+                    relay.wait(timeout=5)
+                    status = 0
+                if downstream is not None:
+                    downstream.join(timeout=5)
+                    if downstream.is_alive():
+                        raise RuntimeError("PostgreSQL relay reader did not stop")
                 relay.stdout.close()
+                if status:
+                    raise RuntimeError(f"PostgreSQL relay exited with code {status}")
 
-    # Đọc pipe nhị phân với read1 để không chờ đủ buffer khi PostgreSQL chỉ gửi ít byte.
+    # FileIO có thể ghi một phần packet; không ghi lại phần đã chuyển thành công.
+    def write_relay(self, relay, packet):
+        """Chuyển đúng byte sang relay, chỉ coi pipe đã đóng sau child exit sạch là disconnect."""
+        remaining = memoryview(packet)
+        while remaining:
+            try:
+                written = relay.stdin.write(remaining)
+            except OSError as failure:
+                # Windows có thể báo EINVAL thay cho EPIPE khi child đã đóng đầu đọc.
+                if failure.errno in (errno.EPIPE, errno.EINVAL) and relay.poll() == 0:
+                    raise ConnectionError("PostgreSQL relay disconnected") from failure
+                raise
+            if not written:
+                raise RuntimeError("PostgreSQL relay pipe made no progress")
+            remaining = remaining[written:]
+
+    # FileIO đọc một lần từ pipe để không đợi buffer đầy.
     def copy_to_client(self, relay):
         """Input
         Param: relay — process docker-exec thuộc đúng session đang xử lý.
@@ -143,11 +170,11 @@ class InspectionHandler(socketserver.BaseRequestHandler):
         """
         try:
             while True:
-                chunk = relay.stdout.read1(65536)
+                chunk = relay.stdout.read(65536)
                 if not chunk:
                     break
                 self.request.sendall(chunk)
-        except (OSError,ValueError):
+        except ConnectionError:
             pass
         finally:
             try:

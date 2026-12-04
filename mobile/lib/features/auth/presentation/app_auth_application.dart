@@ -23,12 +23,14 @@ class AppAuthApplication extends StatefulWidget {
   /// Param: onOpenDashboards — callback tùy chọn mở luồng dashboard khi workspace đã xác minh.
   /// Param: workspaceBuilder — dựng luồng dashboard trong workspace hiện hành.
   /// Param: batch3Builder — dựng cài đặt, hộp thư và push trong phiên đã xác minh.
+  /// Param: rulesBuilder — callback tùy chọn dựng trình soạn thảo RuleDraft (FEAT-TN-023-G).
   const AppAuthApplication({
     super.key,
     required this.coordinator,
     this.onOpenDashboards,
     this.workspaceBuilder,
     this.batch3Builder,
+    this.rulesBuilder,
   });
   final AppAuthCoordinator coordinator;
   final void Function(BuildContext context, AppSessionState session)?
@@ -37,23 +39,28 @@ class AppAuthApplication extends StatefulWidget {
   workspaceBuilder;
   final Widget Function(AppSessionState state, VoidCallback close)?
   batch3Builder;
+  final Widget Function(AppSessionState session, VoidCallback close)?
+  rulesBuilder;
 
   /// Output: host lifecycle/theming, không tái tạo repository khi rebuild.
   @override
   State<AppAuthApplication> createState() => _AppAuthApplicationState();
 }
 
+/// Định danh duy nhất của panel đang mở trong workspace đã xác minh.
+enum _WorkspacePanel { dashboards, rules, batch3 }
+
 class _AppAuthApplicationState extends State<AppAuthApplication>
     with WidgetsBindingObserver {
   ThemeMode _themeMode = ThemeMode.system;
-  ({int epoch, bool dashboards})? _workspacePanel;
-  ({String account, String workspace})? _resumeDashboards;
+  ({int epoch, _WorkspacePanel target})? _workspacePanel;
+  ({String account, String workspace, _WorkspacePanel target})? _resumeSubflow;
 
   /// Đóng panel về summary mà không giữ route chứa dữ liệu workspace.
   void _closeWorkspacePanel() {
     setState(() {
       _workspacePanel = null;
-      _resumeDashboards = null;
+      _resumeSubflow = null;
     });
   }
 
@@ -100,29 +107,32 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
       unawaited(_resumeWorkspace());
     } else {
       final session = _coordinator.session;
-      if (_workspacePanel ==
-              (epoch: _coordinator.generation, dashboards: true) &&
+      final panel = _workspacePanel;
+      if (panel != null &&
+          panel.epoch == _coordinator.generation &&
+          panel.target != _WorkspacePanel.batch3 &&
           session.profile != null &&
           session.selectedWorkspace != null) {
-        _resumeDashboards = (
+        _resumeSubflow = (
           account: session.profile!.userId,
           workspace: session.selectedWorkspace!.id,
+          target: panel.target,
         );
       }
       _coordinator.suspend();
     }
   }
 
-  /// Recheck phiên và workspace trước khi mở danh sách dashboard khi quay lại foreground.
+  /// Recheck phiên và workspace trước khi mở lại luồng dashboard hoặc rule khi quay lại foreground.
   Future<void> _resumeWorkspace() async {
-    final previous = _resumeDashboards;
+    final previous = _resumeSubflow;
     await _coordinator.resume();
     if (!mounted ||
         previous == null ||
-        _resumeDashboards != previous ||
+        _resumeSubflow != previous ||
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)
       return;
-    _resumeDashboards = null;
+    _resumeSubflow = null;
     if (_coordinator.session.profile?.userId != previous.account ||
         _coordinator.page != AppAuthPage.workspaces)
       return;
@@ -136,10 +146,12 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
         _coordinator.session.profile?.userId != previous.account ||
         _coordinator.session.selectedWorkspace?.id != previous.workspace)
       return;
-    setState(
-      () =>
-          _workspacePanel = (epoch: _coordinator.generation, dashboards: true),
-    );
+    setState(() {
+      _workspacePanel = (
+        epoch: _coordinator.generation,
+        target: previous.target,
+      );
+    });
   }
 
   /// Đổi sáng/tối trong RAM theo Nexa, không thay session hoặc giữ cấu hình account.
@@ -179,9 +191,11 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
     final state = _coordinator.session;
     final panel = _workspacePanel;
     if (page == AppAuthPage.summary && panel != null && panel.epoch == epoch) {
-      final builder = panel.dashboards
-          ? widget.workspaceBuilder
-          : widget.batch3Builder;
+      final builder = switch (panel.target) {
+        _WorkspacePanel.dashboards => widget.workspaceBuilder,
+        _WorkspacePanel.rules => widget.rulesBuilder,
+        _WorkspacePanel.batch3 => widget.batch3Builder,
+      };
       if (builder != null) return builder(state, _closeWorkspacePanel);
     }
     // Phân nhánh recovery của thao tác đăng xuất từ trạng thái pending của coordinator để giữ ngữ cảnh qua recover/resume và outbox khôi phục.
@@ -324,7 +338,7 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
                         setState(
                           () => _workspacePanel = (
                             epoch: epoch,
-                            dashboards: true,
+                            target: _WorkspacePanel.dashboards,
                           ),
                         );
                       } else {
@@ -336,6 +350,26 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
                   shape: const StadiumBorder(),
                 ),
                 child: const Text('Mở Dashboard'),
+              ),
+            if (widget.rulesBuilder != null)
+              FilledButton.tonal(
+                key: const ValueKey('session-rules'),
+                onPressed:
+                    /// Chỉ mở trình soạn RuleDraft khi ngữ cảnh auth/workspace còn đúng epoch hiện hành.
+                    () {
+                      if (_coordinator.generation != epoch) return;
+                      setState(() {
+                        _workspacePanel = (
+                          epoch: epoch,
+                          target: _WorkspacePanel.rules,
+                        );
+                      });
+                    },
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  shape: const StadiumBorder(),
+                ),
+                child: const Text('Quy tắc tự động (Rule Draft)'),
               ),
             for (final option in _switchableWorkspaces(state))
               _action(
@@ -355,8 +389,10 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
                     () {
                       if (_coordinator.generation != epoch) return;
                       setState(
-                        () =>
-                            _workspacePanel = (epoch: epoch, dashboards: false),
+                        () => _workspacePanel = (
+                          epoch: epoch,
+                          target: _WorkspacePanel.batch3,
+                        ),
                       );
                     },
                 style: FilledButton.styleFrom(

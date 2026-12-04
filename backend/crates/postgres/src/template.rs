@@ -57,6 +57,7 @@ impl TemplateStore for PgIdentityStore {
      */
     async fn begin_template(&self) -> Result<PgUnitOfWork, ApplicationError> {
         Ok(PgUnitOfWork {
+            threshold_point_provenance: false,
             transaction: self.pool.begin().await.map_err(storage_error)?,
             // Transaction template không sinh auth metrics dù store được composition gắn sink.
             diagnostics: None,

@@ -1,0 +1,459 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FEAT029 dry-run v1 contract candidate",
+  "x-contract-version": "1.0.0",
+  "x-contract-status": "candidate",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Request"
+    },
+    {
+      "$ref": "#/$defs/Result"
+    }
+  ],
+  "$defs": {
+    "Stream": { "type": "string", "minLength": 1 },
+    "Request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "draft": {
+          "$ref": "draft.v1.json#/$defs/Create"
+        },
+        "versionId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "liveSnapshot": {
+          "const": true
+        },
+        "samples": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": {
+            "$ref": "#/$defs/Sample"
+          }
+        },
+        "simulatedClock": {
+          "$ref": "#/$defs/Utc"
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["draft", "samples"]
+        },
+        {
+          "required": ["draft", "liveSnapshot"]
+        },
+        {
+          "required": ["versionId", "samples"]
+        },
+        {
+          "required": ["versionId", "liveSnapshot"]
+        }
+      ]
+    },
+    "Result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "traceVersion",
+        "simulation",
+        "workspaceId",
+        "source",
+        "input",
+        "conditionTrace",
+        "triggerTrace",
+        "actionTimeline",
+        "warnings",
+        "evaluatedAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "traceVersion": {
+          "const": 1
+        },
+        "simulation": {
+          "const": true
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "source": {
+          "$ref": "#/$defs/Source"
+        },
+        "input": {
+          "$ref": "#/$defs/Input"
+        },
+        "conditionTrace": {
+          "$ref": "condition-trace.v1.json#"
+        },
+        "triggerTrace": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "outcome",
+            "reasonCode"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "MANUAL",
+                "THRESHOLD",
+                "SCHEDULE",
+                "CONNECTIVITY"
+              ]
+            },
+            "outcome": {
+              "enum": [
+                "ELIGIBLE",
+                "INELIGIBLE",
+                "UNKNOWN"
+              ]
+            },
+            "reasonCode": {
+              "$ref": "#/$defs/Token"
+            }
+          }
+        },
+        "actionTimeline": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "$ref": "#/$defs/ActionStep"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "severity",
+              "messageKey"
+            ],
+            "properties": {
+              "code": {
+                "$ref": "#/$defs/Token"
+              },
+              "severity": {
+                "enum": [
+                  "INFO",
+                  "WARNING"
+                ]
+              },
+              "messageKey": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            }
+          }
+        },
+        "evaluatedAt": {
+          "$ref": "#/$defs/Utc"
+        }
+      }
+    },
+    "Uuid": {
+      "$ref": "draft.v1.json#/$defs/Uuid"
+    },
+    "Utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z(?![\\s\\S])"
+    },
+    "Token": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}(?![\\s\\S])"
+    },
+    "Sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "deviceId",
+        "stream",
+        "receivedAt",
+        "observedAt",
+        "quality",
+        "timeBasis",
+        "value"
+      ],
+      "properties": {
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "stream": {
+          "$ref": "#/$defs/Stream"
+        },
+        "receivedAt": {
+          "$ref": "#/$defs/Utc"
+        },
+        "observedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Utc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quality": {
+          "enum": [
+            "GOOD",
+            "SERVER_TIME",
+            "NULL"
+          ]
+        },
+        "timeBasis": {
+          "enum": [
+            "DEVICE",
+            "SERVER"
+          ]
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "draft.v1.json#/$defs/Literal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "quality": {
+              "const": "GOOD"
+            },
+            "timeBasis": {
+              "const": "DEVICE"
+            },
+            "observedAt": {
+              "$ref": "#/$defs/Utc"
+            },
+            "value": {
+              "$ref": "draft.v1.json#/$defs/Literal"
+            }
+          }
+        },
+        {
+          "properties": {
+            "quality": {
+              "const": "SERVER_TIME"
+            },
+            "timeBasis": {
+              "const": "SERVER"
+            },
+            "value": {
+              "$ref": "draft.v1.json#/$defs/Literal"
+            }
+          }
+        },
+        {
+          "properties": {
+            "quality": {
+              "const": "NULL"
+            },
+            "value": {
+              "type": "null"
+            }
+          }
+        }
+      ]
+    },
+    "Source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ruleId",
+            "revision"
+          ],
+          "properties": {
+            "kind": {
+              "const": "DRAFT"
+            },
+            "ruleId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ruleId",
+            "versionId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "PUBLISHED"
+            },
+            "ruleId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "versionId": {
+              "$ref": "#/$defs/Uuid"
+            }
+          }
+        }
+      ]
+    },
+    "Input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "snapshotAt",
+        "inputHash",
+        "sampleCount",
+        "pointRefs"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "SAMPLES",
+            "LIVE_SNAPSHOT"
+          ]
+        },
+        "snapshotAt": {
+          "$ref": "#/$defs/Utc"
+        },
+        "inputHash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+        },
+        "sampleCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "pointRefs": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "deviceId",
+              "stream",
+              "envelopeId",
+              "pointIndex",
+              "receivedAt"
+            ],
+            "properties": {
+              "deviceId": {
+                "$ref": "#/$defs/Uuid"
+              },
+              "stream": {
+                "$ref": "#/$defs/Stream"
+              },
+              "envelopeId": {
+                "$ref": "#/$defs/Uuid"
+              },
+              "pointIndex": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9
+              },
+              "receivedAt": {
+                "$ref": "#/$defs/Utc"
+              }
+            }
+          }
+        }
+      }
+    },
+    "ActionStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "type",
+        "plannedAt",
+        "predictedOutcome",
+        "reasonCode"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "type": {
+          "enum": [
+            "SET_VALUE",
+            "WAIT",
+            "NOTIFY"
+          ]
+        },
+        "plannedAt": {
+          "$ref": "#/$defs/Utc"
+        },
+        "predictedOutcome": {
+          "enum": [
+            "WOULD_ADMIT",
+            "WOULD_SKIP",
+            "WOULD_WAIT",
+            "WOULD_FAIL"
+          ]
+        },
+        "reasonCode": {
+          "$ref": "#/$defs/Token"
+        },
+        "waitUntil": {
+          "$ref": "#/$defs/Utc"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "waitUntil"
+          ],
+          "properties": {
+            "type": {
+              "const": "WAIT"
+            },
+            "predictedOutcome": {
+              "const": "WOULD_WAIT"
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "waitUntil"
+            ]
+          },
+          "properties": {
+            "predictedOutcome": {
+              "enum": [
+                "WOULD_ADMIT",
+                "WOULD_SKIP",
+                "WOULD_FAIL"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

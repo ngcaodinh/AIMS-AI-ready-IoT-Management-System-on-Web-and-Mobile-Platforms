@@ -1,0 +1,270 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aims:rule-condition-trace:v1",
+  "title": "FEAT-TN-024 stored condition trace v1",
+  "description": "Internal trace for the same immutable RuleVersion as the stored evaluation snapshot. Nodes are ordered depth-first pre-order. The first node is the root. Inputs are keys into the evaluation snapshot and carry no sample values.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "traceVersion",
+    "evaluationAt",
+    "rootTruth",
+    "nodes"
+  ],
+  "properties": {
+    "traceVersion": {
+      "const": 1
+    },
+    "evaluationAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "rootTruth": {
+      "$ref": "#/$defs/Truth"
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 17,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/And"
+          },
+          {
+            "$ref": "#/$defs/Or"
+          },
+          {
+            "$ref": "#/$defs/Value"
+          },
+          {
+            "$ref": "#/$defs/DeviceState"
+          },
+          {
+            "$ref": "#/$defs/TimeWindow"
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "Truth": {
+      "enum": [
+        "TRUE",
+        "FALSE",
+        "UNKNOWN"
+      ]
+    },
+    "Path": {
+      "type": "string",
+      "pattern": "^/conditions(?:/children/[0-7]){0,2}$"
+    },
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "And": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "truth",
+        "reasonCode"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/Path"
+        },
+        "kind": {
+          "const": "AND"
+        },
+        "truth": {
+          "$ref": "#/$defs/Truth"
+        },
+        "reasonCode": {
+          "enum": [
+            "AND_FALSE",
+            "AND_TRUE",
+            "AND_UNKNOWN",
+            "EMPTY_CONDITIONS_TRUE"
+          ]
+        }
+      }
+    },
+    "Or": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "truth",
+        "reasonCode"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/Path"
+        },
+        "kind": {
+          "const": "OR"
+        },
+        "truth": {
+          "$ref": "#/$defs/Truth"
+        },
+        "reasonCode": {
+          "enum": [
+            "OR_FALSE",
+            "OR_TRUE",
+            "OR_UNKNOWN"
+          ]
+        }
+      }
+    },
+    "Value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "truth",
+        "reasonCode",
+        "inputRef"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/Path"
+        },
+        "kind": {
+          "const": "VALUE"
+        },
+        "truth": {
+          "$ref": "#/$defs/Truth"
+        },
+        "reasonCode": {
+          "enum": [
+            "COMPARISON_TRUE",
+            "COMPARISON_FALSE",
+            "MISSING",
+            "NULL_VALUE",
+            "CLOCK_UNSYNCED",
+            "NOT_RULE_ELIGIBLE",
+            "FUTURE_TIMESTAMP",
+            "STALE"
+          ]
+        },
+        "inputRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "deviceId",
+            "stream"
+          ],
+          "properties": {
+            "kind": {
+              "const": "STREAM"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "stream": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,63}$"
+            }
+          }
+        }
+      }
+    },
+    "DeviceState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "truth",
+        "reasonCode",
+        "inputRef"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/Path"
+        },
+        "kind": {
+          "const": "DEVICE_STATE"
+        },
+        "truth": {
+          "$ref": "#/$defs/Truth"
+        },
+        "reasonCode": {
+          "enum": [
+            "COMPARISON_TRUE",
+            "COMPARISON_FALSE",
+            "PRESENCE_UNKNOWN"
+          ]
+        },
+        "inputRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "deviceId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "DEVICE"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/Uuid"
+            }
+          }
+        }
+      }
+    },
+    "TimeWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "truth",
+        "reasonCode",
+        "inputRef"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/Path"
+        },
+        "kind": {
+          "const": "TIME_WINDOW"
+        },
+        "truth": {
+          "$ref": "#/$defs/Truth"
+        },
+        "reasonCode": {
+          "enum": [
+            "WINDOW_INSIDE",
+            "WINDOW_OUTSIDE"
+          ]
+        },
+        "inputRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "timezone"
+          ],
+          "properties": {
+            "kind": {
+              "const": "TIMEZONE"
+            },
+            "timezone": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  }
+}

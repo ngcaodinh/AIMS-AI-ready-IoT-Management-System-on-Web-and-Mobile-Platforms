@@ -1,6 +1,6 @@
 //! FEAT-TN-020-B HTTP: owner tạo/đọc dashboard rỗng với cursor scoped.
 
-use super::{HttpError, HttpState, read_json, security, sessions, templates};
+use super::{HttpError, HttpState, owner_config, read_json, templates};
 use axum::{
     Router,
     extract::{Path, Query, Request, State, rejection::QueryRejection},
@@ -11,28 +11,20 @@ use axum::{
     response::Response,
     routing::get,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use iot_application::{
     dashboard::{DashboardMutation, DashboardMutationError, DashboardPageError},
     error::ApplicationError,
 };
-use iot_domain::{
-    dashboard::{
-        DashboardDetail, DashboardKey, DashboardName, DashboardSummary, MAX_DASHBOARD_REVISION,
-    },
-    identity::SessionProof,
-    workspace::WorkspaceAdmission,
+use iot_domain::dashboard::{
+    DashboardDetail, DashboardKey, DashboardName, DashboardSummary, MAX_DASHBOARD_REVISION,
 };
 use iot_postgres::DashboardWidgetDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-/// Hạn cursor theo FEAT-TN-067 §8.4, tính bằng giây từ DB clock sau khóa.
-const CURSOR_TTL_SECONDS: i64 = 600;
 const CURSOR_PURPOSE: &[u8] = b"dashboard-owner-list-v1:";
-const CURSOR_SORT: &str = "createdAt:desc,id:desc";
 
 /** Gắn PATCH/DELETE CAS trên cùng resource owner-scoped đã dùng cho GET. */
 pub(super) fn routes() -> Router<HttpState> {
@@ -94,119 +86,6 @@ struct PageQuery {
     cursor: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor {
-    version: u8,
-    actor: Uuid,
-    workspace: Uuid,
-    epochs: [i64; 3],
-    sort: String,
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    last_time: DateTime<Utc>,
-    last_id: Uuid,
-}
-
-/** Lấy các epoch từ admission hiện hành để cursor không sống qua thay đổi quyền. */
-fn epochs(scope: &WorkspaceAdmission) -> [i64; 3] {
-    [
-        scope.grant_generation,
-        scope.workspace_authorization_version,
-        scope.membership_authorization_version,
-    ]
-}
-
-/** Verify chữ ký và route/scope/sort/expiry trước dùng tuple; client không cung cấp authority. */
-fn decode_cursor(
-    key: &[u8; 32],
-    token: Option<&str>,
-    scope: &WorkspaceAdmission,
-    now: DateTime<Utc>,
-) -> Result<Option<DashboardKey>, DashboardPageError> {
-    let Some(token) = token else { return Ok(None) };
-    let invalid = DashboardPageError::InvalidCursor;
-    if token.len() > 1024 {
-        return Err(invalid);
-    }
-    let (data, tag) = token
-        .split_once('.')
-        .ok_or(DashboardPageError::InvalidCursor)?;
-    if !security::verify(key, CURSOR_PURPOSE, data.as_bytes(), tag) {
-        return Err(invalid);
-    }
-    let bytes = URL_SAFE_NO_PAD
-        .decode(data)
-        .map_err(|_| DashboardPageError::InvalidCursor)?;
-    let cursor: Cursor =
-        serde_json::from_slice(&bytes).map_err(|_| DashboardPageError::InvalidCursor)?;
-    if cursor.version != 1
-        || cursor.actor != scope.user_id
-        || cursor.workspace != scope.workspace_id
-        || cursor.epochs != epochs(scope)
-        || cursor.sort != CURSOR_SORT
-        || cursor.issued_at > now
-        || now >= cursor.expires_at
-        || cursor
-            .issued_at
-            .checked_add_signed(TimeDelta::seconds(CURSOR_TTL_SECONDS))
-            != Some(cursor.expires_at)
-    {
-        return Err(invalid);
-    }
-    Ok(Some(DashboardKey {
-        created_at: cursor.last_time,
-        id: cursor.last_id,
-    }))
-}
-
-/** Ký tuple cuối mà không đóng gói DTO, credential hoặc title vào cursor. */
-fn encode_cursor(
-    key: &[u8; 32],
-    last: DashboardKey,
-    scope: &WorkspaceAdmission,
-    now: DateTime<Utc>,
-) -> Result<String, HttpError> {
-    let cursor = Cursor {
-        version: 1,
-        actor: scope.user_id,
-        workspace: scope.workspace_id,
-        epochs: epochs(scope),
-        sort: CURSOR_SORT.to_owned(),
-        issued_at: now,
-        expires_at: now
-            .checked_add_signed(TimeDelta::seconds(CURSOR_TTL_SECONDS))
-            .ok_or_else(HttpError::unavailable)?,
-        last_time: last.created_at,
-        last_id: last.id,
-    };
-    let data =
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).map_err(|_| HttpError::unavailable())?);
-    let tag = security::sign(key, CURSOR_PURPOSE, data.as_bytes());
-    Ok(format!("{data}.{tag}"))
-}
-
-/** Dùng IAM transport hiện có; workspace selector được resolve lại trong transaction. */
-async fn session_scope(
-    state: &HttpState,
-    headers: &HeaderMap,
-    mutation: bool,
-) -> Result<(SessionProof, Uuid), HttpError> {
-    let (proof, transport, session) = sessions::inspect(state, headers, false, false).await?;
-    if session.limited {
-        return Err(HttpError::code(403, "PASSWORD_CHANGE_REQUIRED"));
-    }
-    if mutation {
-        sessions::check_mutation(state, headers, transport, &session)?;
-    }
-    let workspace = security::single_header(headers, "x-workspace-id")
-        .map_err(|_| HttpError::code(400, "INVALID_WORKSPACE_CONTEXT"))?
-        .ok_or_else(|| HttpError::code(400, "WORKSPACE_REQUIRED"))?;
-    let workspace_id = templates::exact_uuid(workspace, "/headers/X-Workspace-Id", 400)
-        .map_err(|_| HttpError::code(400, "INVALID_WORKSPACE_CONTEXT"))?;
-    Ok((proof, workspace_id))
-}
-
 /** Trả output dashboard với cache policy riêng của hợp đồng 020-A. */
 fn response<T: Serialize>(status: StatusCode, body: T) -> Response {
     let mut response = templates::json_response(status, body);
@@ -242,7 +121,8 @@ fn detail_response(status: StatusCode, dashboard: DashboardDetail) -> Result<Res
 
 /** POST B chấp nhận đúng config rỗng, từ chối field server-owned và không bỏ widget một cách âm thầm. */
 async fn create(State(state): State<HttpState>, request: Request) -> Result<Response, HttpError> {
-    let (proof, workspace_id) = session_scope(&state, request.headers(), true).await?;
+    let (proof, workspace_id) =
+        owner_config::session_scope(&state, request.headers(), true).await?;
     let fields = read_json(request).await?;
     super::allowed_fields(&fields, &["name", "schemaVersion", "widgets"])?;
     let name = fields
@@ -283,7 +163,7 @@ async fn detail(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, HttpError> {
-    let (proof, workspace_id) = session_scope(&state, &headers, false).await?;
+    let (proof, workspace_id) = owner_config::session_scope(&state, &headers, false).await?;
     let id = templates::exact_uuid(&id, "/id", 400)?;
     let dashboard = state
         .dashboards
@@ -321,22 +201,9 @@ impl From<DashboardMutationError> for HttpError {
     }
 }
 
-/** Đọc duy nhất một strong ETag dương trong miền số nguyên an toàn của client. */
+/** Dùng profile strong ETag chung, giữ cận revision của DashboardDTO. */
 fn dashboard_if_match(headers: &HeaderMap) -> Result<i64, HttpError> {
-    let invalid = || HttpError::code(400, "INVALID_IF_MATCH");
-    let value = security::single_header(headers, "if-match")
-        .map_err(|_| invalid())?
-        .ok_or_else(|| HttpError::code(428, "PRECONDITION_REQUIRED"))?;
-    value
-        .trim_matches([' ', '\t'])
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .filter(|digits| {
-            !digits.starts_with('0') && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
-        .and_then(|digits| digits.parse::<i64>().ok())
-        .filter(|revision| (1..=MAX_DASHBOARD_REVISION).contains(revision))
-        .ok_or_else(invalid)
+    owner_config::if_match(headers, MAX_DASHBOARD_REVISION)
 }
 
 /** Parse PATCH từng phần; field vắng giữ dữ liệu cũ và null không thay thế được document. */
@@ -379,7 +246,7 @@ async fn patch(
 ) -> Result<Response, HttpError> {
     let headers = request.headers().clone();
     let fields = read_json(request).await?;
-    let (proof, workspace_id) = session_scope(&state, &headers, true).await?;
+    let (proof, workspace_id) = owner_config::session_scope(&state, &headers, true).await?;
     let id = templates::exact_uuid(&id, "/id", 400)?;
     let correlation_id = Uuid::new_v4();
     let dashboard = state
@@ -400,7 +267,7 @@ async fn delete(
 ) -> Result<Response, HttpError> {
     let headers = request.headers().clone();
     super::require_empty_body(request).await?;
-    let (proof, workspace_id) = session_scope(&state, &headers, true).await?;
+    let (proof, workspace_id) = owner_config::session_scope(&state, &headers, true).await?;
     let id = templates::exact_uuid(&id, "/id", 400)?;
     let correlation_id = Uuid::new_v4();
     state
@@ -419,13 +286,21 @@ async fn list(
     headers: HeaderMap,
     query: Result<Query<PageQuery>, QueryRejection>,
 ) -> Result<Response, HttpError> {
-    let (proof, workspace_id) = session_scope(&state, &headers, false).await?;
+    let (proof, workspace_id) = owner_config::session_scope(&state, &headers, false).await?;
     let Query(query) = query.map_err(|_| HttpError::validation(400, "", "FORMAT"))?;
     let limit = query.limit.unwrap_or(20);
     let page = state
         .dashboards
         .list(&proof, workspace_id, limit, |scope, now| {
-            decode_cursor(&state.signing_key, query.cursor.as_deref(), scope, now)
+            owner_config::decode_cursor(
+                &state.signing_key,
+                CURSOR_PURPOSE,
+                query.cursor.as_deref(),
+                scope,
+                now,
+            )
+            .map(|key| key.map(|(created_at, id)| DashboardKey { created_at, id }))
+            .map_err(|_| DashboardPageError::InvalidCursor)
         })
         .await
         .map_err(|error| match error {
@@ -434,7 +309,15 @@ async fn list(
         })?;
     let next_cursor = page
         .next_key
-        .map(|last| encode_cursor(&state.signing_key, last, &page.scope, page.now))
+        .map(|last| {
+            owner_config::encode_cursor(
+                &state.signing_key,
+                CURSOR_PURPOSE,
+                (last.created_at, last.id),
+                &page.scope,
+                page.now,
+            )
+        })
         .transpose()?;
     Ok(response(
         StatusCode::OK,
@@ -447,8 +330,10 @@ async fn list(
 
 #[cfg(test)]
 mod tests {
+    use super::owner_config::{InvalidCursor, decode_cursor, encode_cursor};
     use super::*;
-    use iot_domain::workspace::WorkspaceRole;
+    use chrono::TimeDelta;
+    use iot_domain::workspace::{WorkspaceAdmission, WorkspaceRole};
 
     /** Kiểm tuple chính xác và từ chối token đổi tenant, epoch, chữ ký hoặc vừa hết hạn. */
     #[test]
@@ -467,16 +352,23 @@ mod tests {
             created_at: now,
             id: Uuid::from_u128(3),
         };
-        let token = encode_cursor(&key, last, &scope, now)
-            .unwrap_or_else(|_| panic!("fixture signing failed"));
-        let decoded = decode_cursor(&key, Some(&token), &scope, now)
+        let token = encode_cursor(
+            &key,
+            CURSOR_PURPOSE,
+            (last.created_at, last.id),
+            &scope,
+            now,
+        )
+        .unwrap_or_else(|_| panic!("fixture signing failed"));
+        let decoded = decode_cursor(&key, CURSOR_PURPOSE, Some(&token), &scope, now)
             .unwrap()
             .unwrap();
-        assert_eq!((decoded.created_at, decoded.id), (last.created_at, last.id));
-        let until = now + TimeDelta::seconds(CURSOR_TTL_SECONDS);
+        assert_eq!(decoded, (last.created_at, last.id));
+        let until = now + TimeDelta::seconds(600);
         assert!(
             decode_cursor(
                 &key,
+                CURSOR_PURPOSE,
                 Some(&token),
                 &scope,
                 until - TimeDelta::microseconds(1)
@@ -484,23 +376,23 @@ mod tests {
             .is_ok()
         );
         assert!(matches!(
-            decode_cursor(&key, Some(&token), &scope, until),
-            Err(DashboardPageError::InvalidCursor)
+            decode_cursor(&key, CURSOR_PURPOSE, Some(&token), &scope, until),
+            Err(InvalidCursor)
         ));
         assert!(matches!(
-            decode_cursor(&[8; 32], Some(&token), &scope, now),
-            Err(DashboardPageError::InvalidCursor)
+            decode_cursor(&[8; 32], CURSOR_PURPOSE, Some(&token), &scope, now),
+            Err(InvalidCursor)
         ));
         scope.workspace_id = Uuid::from_u128(4);
         assert!(matches!(
-            decode_cursor(&key, Some(&token), &scope, now),
-            Err(DashboardPageError::InvalidCursor)
+            decode_cursor(&key, CURSOR_PURPOSE, Some(&token), &scope, now),
+            Err(InvalidCursor)
         ));
         scope.workspace_id = Uuid::from_u128(1);
         scope.membership_authorization_version += 1;
         assert!(matches!(
-            decode_cursor(&key, Some(&token), &scope, now),
-            Err(DashboardPageError::InvalidCursor)
+            decode_cursor(&key, CURSOR_PURPOSE, Some(&token), &scope, now),
+            Err(InvalidCursor)
         ));
     }
 }

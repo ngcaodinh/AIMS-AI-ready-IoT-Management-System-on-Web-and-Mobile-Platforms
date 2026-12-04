@@ -78,6 +78,7 @@ def main(iid_file, reject_append, lose_commit, stored, command=False):
         sql(f"CREATE ROLE iot_migrator NOLOGIN; CREATE ROLE iot_runtime LOGIN NOINHERIT; CREATE DATABASE {db} OWNER iot_migrator;",'bootstrap','postgres')
         migrations=root/'backend/migrations'
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
+        sql((migrations/'lab/rule_projection_owner.sql').read_text(encoding='utf-8'),'rule projection owner')
         sql('SET ROLE iot_migrator;\n'+(migrations/'platform.sql').read_text(encoding='utf-8'),'platform bundle')
         assert sql(
             "SELECT count(*) FROM migration_control.applied_migrations WHERE version IN "

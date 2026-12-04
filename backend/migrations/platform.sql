@@ -6225,6 +6225,315 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 COMMIT;
 
+\set migration_version platform-0037-rule-threshold-receipts
+\set migration_checksum e1f70ac6ac6833abc8d6b145794daeb31a6e63412c7f0048d7a9c8a9fa1c2a4e
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* FEAT-TN-025: lưu watermark, provenance episode và reservation trong scope RuleRuntime.
+ * Giữ receipt lịch sử với phase NULL. Không cấp quyền hoặc công bố event mới.
+ */
+ALTER TABLE public.rule_trigger_states
+    ADD COLUMN first_sample_envelope_id uuid,
+    ADD COLUMN first_sample_point_index integer,
+    ADD COLUMN last_sample_received_at timestamptz,
+    ADD COLUMN last_sample_envelope_id uuid,
+    ADD COLUMN last_sample_point_index integer,
+    ADD CONSTRAINT ck_rule_trigger_watermark CHECK (
+        num_nonnulls(last_sample_received_at, last_sample_envelope_id, last_sample_point_index) IN (0, 3)
+        AND (last_sample_point_index IS NULL OR last_sample_point_index BETWEEN 0 AND 9)
+    ),
+    ADD CONSTRAINT ck_rule_trigger_first_point CHECK (
+        num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0
+        OR (num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2
+            AND first_sample_point_index BETWEEN 0 AND 9 AND is_armed AND hold_started_at IS NOT NULL
+            AND last_sample_received_at IS NOT NULL
+            AND (hold_started_at, first_sample_envelope_id, first_sample_point_index)
+                <= (last_sample_received_at, last_sample_envelope_id, last_sample_point_index))
+    );
+
+ALTER TABLE public.rule_trigger_receipts
+    ALTER COLUMN decision DROP NOT NULL,
+    ALTER COLUMN decided_at DROP NOT NULL,
+    ADD COLUMN phase text,
+    ADD COLUMN episode_id uuid,
+    ADD COLUMN source_device_id uuid,
+    ADD COLUMN source_stream_key text,
+    ADD COLUMN first_sample_received_at timestamptz,
+    ADD COLUMN first_sample_envelope_id uuid,
+    ADD COLUMN first_sample_point_index integer,
+    ADD COLUMN last_sample_received_at timestamptz,
+    ADD COLUMN last_sample_envelope_id uuid,
+    ADD COLUMN last_sample_point_index integer,
+    ADD COLUMN triggered_at timestamptz,
+    ADD COLUMN runtime_revision bigint,
+    ADD COLUMN generation bigint,
+    ADD COLUMN cooldown_until timestamptz,
+    ADD COLUMN reason_code text,
+    ADD CONSTRAINT uq_rule_trigger_receipt_episode UNIQUE (workspace_id, episode_id),
+    ADD CONSTRAINT uq_rule_trigger_receipt_fence UNIQUE (workspace_id, rule_version_id, trigger_key, generation),
+    ADD CONSTRAINT ck_rule_trigger_receipt_phase CHECK (
+        CASE phase
+            WHEN 'PENDING' THEN decision IS NULL AND decided_at IS NULL AND rule_execution_id IS NULL
+            WHEN 'FINAL' THEN decision IS NOT NULL AND decided_at IS NOT NULL
+                AND decided_at >= triggered_at
+                AND ((decision IN ('ADMITTED', 'NO_MATCH')) = (rule_execution_id IS NOT NULL))
+            ELSE phase IS NULL AND decision IS NOT NULL AND decided_at IS NOT NULL
+        END
+    ),
+    ADD CONSTRAINT ck_rule_trigger_receipt_episode CHECK (
+        CASE WHEN phase IS NULL THEN
+            num_nonnulls(episode_id, source_device_id, source_stream_key, first_sample_received_at,
+                first_sample_envelope_id, first_sample_point_index, last_sample_received_at, last_sample_envelope_id,
+                last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 0
+            AND trigger_key NOT LIKE 'threshold:v1:%'
+        ELSE
+            num_nonnulls(episode_id, source_device_id, source_stream_key, first_sample_received_at,
+                first_sample_envelope_id, first_sample_point_index, last_sample_received_at, last_sample_envelope_id,
+                last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14
+            AND length(source_stream_key) BETWEEN 1 AND 128 AND length(reason_code) BETWEEN 1 AND 64
+            AND first_sample_point_index BETWEEN 0 AND 9 AND last_sample_point_index BETWEEN 0 AND 9
+            AND runtime_revision > 0 AND generation > 0
+            AND (first_sample_received_at, first_sample_envelope_id, first_sample_point_index)
+                <= (last_sample_received_at, last_sample_envelope_id, last_sample_point_index)
+            AND last_sample_received_at <= triggered_at
+            AND trigger_key = 'threshold:v1:' || rule_version_id::text || ':' || last_sample_envelope_id::text
+                || ':' || last_sample_point_index::text
+            AND (phase <> 'PENDING' OR (reason_code = 'FIRED' AND cooldown_until > triggered_at))
+        END
+    );
+
+ALTER TABLE public.rule_runtime
+    ADD COLUMN runtime_revision bigint NOT NULL DEFAULT 1 CHECK (runtime_revision > 0),
+    ADD COLUMN cooldown_rule_version_id uuid,
+    ADD COLUMN cooldown_trigger_key text,
+    ADD COLUMN cooldown_generation bigint,
+    ADD CONSTRAINT ck_rule_runtime_cooldown_owner CHECK (
+        num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 0
+        OR (num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 3
+            AND cooldown_until IS NOT NULL AND cooldown_generation BETWEEN 1 AND active_generation)
+    ),
+    ADD CONSTRAINT fk_rule_runtime_cooldown_version FOREIGN KEY (workspace_id, rule_id, cooldown_rule_version_id)
+        REFERENCES public.rule_versions (workspace_id, rule_id, rule_version_id),
+    ADD CONSTRAINT fk_rule_runtime_cooldown_episode
+        FOREIGN KEY (workspace_id, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation)
+        REFERENCES public.rule_trigger_receipts (workspace_id, rule_version_id, trigger_key, generation);
+
+COMMENT ON COLUMN public.rule_trigger_states.first_sample_envelope_id IS
+    'Envelope của mẫu mở đầu hold đang theo dõi; NULL khi chưa có hold có provenance.';
+COMMENT ON COLUMN public.rule_trigger_states.first_sample_point_index IS
+    'Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope.';
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_received_at IS
+    'Thời điểm server nhận mẫu gần nhất đã đưa vào watermark của trigger.';
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_envelope_id IS
+    'Envelope của mẫu gần nhất đã đưa vào watermark của trigger.';
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_point_index IS
+    'Vị trí từ 0 đến 9 của mẫu cuối trong watermark.';
+COMMENT ON COLUMN public.rule_trigger_receipts.phase IS
+    'NULL cho quyết định lịch sử, PENDING cho episode threshold chưa quyết định, FINAL cho kết quả bền vững.';
+COMMENT ON COLUMN public.rule_trigger_receipts.episode_id IS
+    'Định danh episode threshold duy nhất trong workspace; NULL với receipt lịch sử.';
+COMMENT ON COLUMN public.rule_trigger_receipts.source_device_id IS
+    'Thiết bị của điểm nguồn đã xác nhận khi mở episode threshold.';
+COMMENT ON COLUMN public.rule_trigger_receipts.source_stream_key IS
+    'Khóa stream nguồn đã xác nhận cho episode threshold.';
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_received_at IS
+    'Thời điểm server nhận mẫu mở đầu hold của episode này.';
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_envelope_id IS
+    'Envelope của mẫu mở đầu hold đã ghim vào receipt.';
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_point_index IS
+    'Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope đã ghim.';
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_received_at IS
+    'Thời điểm server nhận mẫu chốt episode, khác thời điểm trigger.';
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_envelope_id IS
+    'Envelope chứa mẫu chốt episode, tham gia khóa chống replay.';
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_point_index IS
+    'Vị trí từ 0 đến 9 của mẫu chốt episode trong envelope.';
+COMMENT ON COLUMN public.rule_trigger_receipts.triggered_at IS
+    'Thời điểm trigger được ghi nhận sau mẫu chốt episode.';
+COMMENT ON COLUMN public.rule_trigger_receipts.runtime_revision IS
+    'Revision runtime tại lúc giữ episode, dùng để đối soát quyết định.';
+COMMENT ON COLUMN public.rule_trigger_receipts.generation IS
+    'Thế hệ runtime đã giữ episode, tham gia khóa nhận diện fence.';
+COMMENT ON COLUMN public.rule_trigger_receipts.cooldown_until IS
+    'Deadline cooldown của episode tại thời điểm giữ chỗ.';
+COMMENT ON COLUMN public.rule_trigger_receipts.reason_code IS
+    'Mã nguyên nhân hữu hạn của trạng thái threshold, không chứa dữ liệu thô.';
+COMMENT ON COLUMN public.rule_runtime.runtime_revision IS
+    'Revision dương dùng CAS khi cập nhật runtime của rule.';
+COMMENT ON COLUMN public.rule_runtime.cooldown_rule_version_id IS
+    'Phiên bản rule đã giữ khoảng nghỉ, giữ nguyên khi active version đổi.';
+COMMENT ON COLUMN public.rule_runtime.cooldown_trigger_key IS
+    'Khóa receipt của episode đã giữ khoảng nghỉ.';
+COMMENT ON COLUMN public.rule_runtime.cooldown_generation IS
+    'Generation của episode đã giữ khoảng nghỉ, có thể cũ hơn active_generation sau restart hoặc publish.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0038-rule-realtime-projection
+\set migration_checksum 82c261c19fbd070b29a10989d56b614448139446e74e6913736c207bc789fa0c
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Candidate 023 sau 0036 Command và 0037 threshold. Bootstrap role tách riêng trước khi apply. */
+DO $rule_projection_owner$
+DECLARE
+    projection_owner oid := pg_catalog.to_regrole('iot_rule_projection_owner');
+BEGIN
+    IF current_user <> 'iot_migrator' OR projection_owner IS NULL
+       OR EXISTS (SELECT FROM pg_catalog.pg_roles WHERE oid=projection_owner
+                  AND (rolcanlogin OR rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole
+                       OR rolreplication OR rolbypassrls))
+       OR EXISTS (SELECT FROM pg_catalog.pg_db_role_setting WHERE setrole=projection_owner)
+       OR (SELECT count(*) FROM pg_catalog.pg_auth_members WHERE roleid=projection_owner) <> 1
+       OR NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE roleid=projection_owner
+                      AND member='iot_migrator'::regrole AND set_option AND NOT inherit_option AND NOT admin_option)
+       OR EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=projection_owner)
+       OR pg_catalog.pg_has_role('iot_runtime',projection_owner,'MEMBER')
+       OR pg_catalog.has_schema_privilege(projection_owner,'public','CREATE') THEN
+        RAISE EXCEPTION 'Rule projection owner is missing or has unexpected authority';
+    END IF;
+END $rule_projection_owner$;
+
+GRANT USAGE ON SCHEMA public TO iot_rule_projection_owner;
+GRANT SELECT (workspace_id,outbox_event_id,event_type,payload_schema_version,event_key,payload,created_at)
+    ON public.outbox_events TO iot_rule_projection_owner;
+
+CREATE FUNCTION public.read_rule_realtime_outbox_v1(target_workspace uuid, target_event uuid)
+RETURNS TABLE(event_id uuid, rule_id uuid, revision bigint, occurred_at timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+    WITH candidate AS (
+        SELECT e.workspace_id,e.outbox_event_id,e.event_key,e.payload,e.created_at,
+            CASE WHEN (e.payload->>'resourceId') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                        THEN (e.payload->>'resourceId')::uuid END AS rule_id,
+            CASE WHEN (e.payload->>'revision') ~ '^[1-9][0-9]{0,15}$' THEN (e.payload->>'revision')::bigint END AS revision,
+            CASE WHEN (e.payload->>'correlationId') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->>'correlationId')::uuid END AS correlation
+        FROM public.outbox_events e
+        WHERE e.workspace_id=target_workspace AND e.outbox_event_id=target_event
+          AND e.event_type='config.updated' AND e.payload_schema_version=1
+    )
+    SELECT outbox_event_id, rule_id, revision, created_at FROM candidate
+    WHERE rule_id <> '00000000-0000-0000-0000-000000000000'
+      AND correlation <> '00000000-0000-0000-0000-000000000000'
+      AND revision BETWEEN 1 AND 9007199254740991
+      AND event_key='rule:' || rule_id::text || ':' || revision::text
+      AND payload=jsonb_build_object('eventId',outbox_event_id,'type','config.updated','workspaceId',workspace_id,
+        'resourceId',rule_id,'revision',revision,
+        'occurredAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+        'data',jsonb_build_object('resourceType','RULE','changeKind','UPDATED'),'correlationId',correlation)
+$$;
+
+-- Cấp CREATE chỉ trong transaction đổi owner như 0026, không giữ quyền sau migration.
+REVOKE ALL ON FUNCTION public.read_rule_realtime_outbox_v1(uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.read_rule_realtime_outbox_v1(uuid,uuid) TO iot_runtime;
+GRANT CREATE ON SCHEMA public TO iot_rule_projection_owner;
+ALTER FUNCTION public.read_rule_realtime_outbox_v1(uuid,uuid) OWNER TO iot_rule_projection_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_rule_projection_owner;
+
+GRANT SELECT (workspace_id,rule_id,owner_user_id) ON public.rules TO iot_runtime;
+
+DO $rule_projection_acl$
+DECLARE
+    owner_role oid := 'iot_rule_projection_owner'::regrole;
+    runtime_role oid := 'iot_runtime'::regrole;
+BEGIN
+    IF pg_catalog.has_schema_privilege(owner_role,'public','CREATE')
+       OR pg_catalog.has_schema_privilege(owner_role,'public','USAGE WITH GRANT OPTION')
+       OR NOT EXISTS (
+           SELECT FROM pg_catalog.pg_proc p
+           CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a
+           WHERE p.oid='public.read_rule_realtime_outbox_v1(uuid,uuid)'::regprocedure
+             AND p.proowner=owner_role AND p.prosecdef AND p.provolatile='s'
+             AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+           GROUP BY p.oid
+           HAVING count(*)=2 AND bool_and(a.grantee IN (owner_role,runtime_role)
+               AND a.grantor=owner_role AND a.privilege_type='EXECUTE' AND NOT a.is_grantable)
+       ) OR (
+           SELECT array_agg(attname::text ORDER BY attname) FROM pg_catalog.pg_attribute
+           WHERE attrelid='public.outbox_events'::regclass AND attnum>0 AND NOT attisdropped
+             AND pg_catalog.has_column_privilege(owner_role,attrelid,attnum,'SELECT')
+       ) IS DISTINCT FROM ARRAY['created_at','event_key','event_type','outbox_event_id',
+                                'payload','payload_schema_version','workspace_id']
+       OR EXISTS (
+           SELECT FROM pg_catalog.pg_attribute
+           WHERE attrelid='public.outbox_events'::regclass AND attnum>0 AND NOT attisdropped
+             AND (pg_catalog.has_column_privilege(runtime_role,attrelid,attnum,'SELECT')
+                  OR pg_catalog.has_column_privilege(owner_role,attrelid,attnum,
+                       'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION'))
+       ) THEN
+        RAISE EXCEPTION 'Rule projection privileges do not match the allowlist';
+    END IF;
+END $rule_projection_acl$;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
 \set migration_version platform-0041-profile-preferences-backfill
 \set migration_checksum 5603b368bcc5b8a26fc8d6c9fd12bb630d6ad7504f50824ae245db2aa4e2049e
 

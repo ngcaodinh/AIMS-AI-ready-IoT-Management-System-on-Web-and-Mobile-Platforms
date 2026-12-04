@@ -15,6 +15,7 @@ import 'features/batch3/presentation/batch3_host_scope.dart';
 import 'core/workspace_read_cache.dart';
 import 'features/dashboards/presentation/workspace_dashboard_flow.dart';
 import 'features/devices/data/device_realtime_client.dart';
+import 'features/rules/presentation/workspace_rules_flow.dart';
 import 'ui/nexa_auth_theme.dart';
 
 /// Khởi tạo binding trước secure storage; main dùng API thật, không chạy preview/mock.
@@ -155,6 +156,23 @@ class _MainAppState extends State<MainApp> {
     );
   }
 
+  /// Mở luồng RuleDraft owner-only theo đúng account và workspace đã được admission.
+  /// Input
+  /// Param: state — trạng thái phiên đầy đủ đã chọn workspace.
+  /// Param: close — callback quay lại màn tóm tắt workspace.
+  /// Output: `WorkspaceRulesFlow` gắn chặt `state.generation`.
+  Widget _rulesBuilder(AppSessionState state, VoidCallback close) {
+    final workspace = state.selectedWorkspace!;
+    return WorkspaceRulesFlow(
+      key: ValueKey('rules:${state.generation}'),
+      transport: _session!.requestWorkspace,
+      accountId: state.profile!.userId,
+      workspaceId: workspace.id,
+      workspaceName: workspace.name,
+      onClose: close,
+    );
+  }
+
   /// Hiển thị App thật hoặc blocking config page; host chịu dispose/drain coordinator khi bị gỡ.
   /// Input
   /// Param: context — theme/constraints của root, không auth authority.
@@ -166,6 +184,7 @@ class _MainAppState extends State<MainApp> {
         coordinator: coordinator,
         workspaceBuilder: _workspaceBuilder,
         batch3Builder: _batch3Builder,
+        rulesBuilder: _rulesBuilder,
       );
     }
     return MaterialApp(

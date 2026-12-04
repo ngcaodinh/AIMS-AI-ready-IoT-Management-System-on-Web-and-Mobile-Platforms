@@ -148,7 +148,8 @@ static int confirmed_commit(PGconn *db)
 {
     int64_t started = monotonic_ms();
     if (started < 0 || PQsetnonblocking(db, 1) || !PQsendQuery(db, "COMMIT")) return 0;
-    int64_t deadline = started + 1500;
+    /* Fault fixture cần cửa sổ quan sát, không đổi ngân sách của đường smoke thường. */
+    int64_t deadline = started + (getenv("AIMS_FIXTURE_LOSE_COMMIT") ? 4000 : 1500);
     int flush;
     while ((flush = PQflush(db)) == 1)
         if (!wait_commit_socket(db, POLLOUT, deadline)) return 0;
@@ -171,7 +172,9 @@ static int commit_call(PGconn **channel, const char *query, int argc, const char
 {
     PGconn *db = *channel;
     if (!db || PQstatus(db) != CONNECTION_OK) return 0;
-    PGresult *result = PQexec(db, "BEGIN; SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='1200ms';");
+    PGresult *result = PQexec(db, getenv("AIMS_FIXTURE_LOSE_COMMIT")
+        ? "BEGIN; SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3500ms';"
+        : "BEGIN; SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='1200ms';");
     int begun = result && PQresultStatus(result) == PGRES_COMMAND_OK;
     PQclear(result);
     if (!begun) return 0;

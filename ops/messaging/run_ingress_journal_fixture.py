@@ -212,6 +212,8 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
             args+=['--env','PGSERVICEFILE=/run/ingress/services']
             if stored:
                 args+=['--env','AIMS_FIXTURE_STORED=1']
+            if lose_commit:
+                args+=['--env','AIMS_FIXTURE_LOSE_COMMIT=1']
             for k,v in options.items():
                 args+=['--env','AIMS_FIXTURE_'+k+'='+v]
             args+=['--entrypoint','/bin/sh',image,'-c',init]
@@ -313,29 +315,46 @@ def verify_lost_commit(lab, broker, pg, keys, credential, alias, device, passwor
     sql("""
 CREATE FUNCTION public.fixture_pause_commit() RETURNS trigger LANGUAGE plpgsql
 SET search_path=pg_catalog AS $body$
-BEGIN PERFORM pg_sleep(0.8); RETURN NULL; END
+BEGIN PERFORM pg_advisory_xact_lock(62117, 5); RETURN NULL; END
 $body$;
 CREATE CONSTRAINT TRIGGER fixture_pause_commit AFTER INSERT ON public.ingress_journal
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.lifecycle_applied IS NULL)
 EXECUTE FUNCTION public.fixture_pause_commit();
-UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds'
-WHERE broker_slot='fixture-slot';
 """, 'sole fixture deferred COMMIT barrier')
     command = lab.mqtt_command('mosquitto_pub',credential,'-i',alias,'-t',
         f'iot/v1/devices/{device}/hello','-m',json.dumps(hello),'-d')
-    client = subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    gate = subprocess.Popen(['docker','exec','-i','--user','postgres',pg,'psql','-XqAt',
+        '-v','ON_ERROR_STOP=1','-U','postgres','-d',db],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    client = None
+    stop_renew = Event()
+    renew = Thread(target=renew_fixture_slot, args=(stop_renew, incarnation), daemon=True)
     try:
+        gate.stdin.write(b"SELECT pg_advisory_lock(62117,5);\nSELECT 'FIXTURE_GATE_HELD';\n")
+        gate.stdin.flush()
+        for _ in range(25):
+            held = sql("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' "
+                       "AND classid=62117 AND objid=5 AND granted);", 'owned advisory gate held')
+            if held == 't':
+                break
+        assert held == 't'
+        sql("UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds' "
+            "WHERE broker_slot='fixture-slot' AND lease_until>clock_timestamp();", 'live fault slot window')
+        renew.start()
+        client = subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         client.stdin.write((password+'\n').encode())
         client.stdin.close()
         client.stdin = None
         for _ in range(25):
-            waiting = sql("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename="
-                          "'iot_ingress_producer_fixture' AND query='COMMIT' "
-                          "AND wait_event='PgSleep');", 'observer confirms producer COMMIT barrier')
+            waiting = sql("SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_locks l USING(pid) "
+                          "WHERE a.usename='iot_ingress_producer_fixture' AND a.query='COMMIT' "
+                          "AND l.locktype='advisory' AND l.classid=62117 AND l.objid=5 AND NOT l.granted);",
+                          'observer confirms producer COMMIT barrier')
             if waiting == 't':
                 break
         assert waiting == 't'
         run(['docker','exec',broker,'touch','/run/ingress/relay-arm'],stage='arm producer relay')
+        gate.stdin.write(b"SELECT pg_advisory_unlock(62117,5);\n")
+        gate.stdin.flush()
         committed_query = ("SELECT sequence::text||'|'||encode(attempt,'hex')||'|'||(record->>'receivedAt') "
                            "FROM public.ingress_journal WHERE broker_slot='fixture-slot' "
                            "AND record->>'type'='INGRESS';")
@@ -345,9 +364,14 @@ WHERE broker_slot='fixture-slot';
                 break
         expected_sequence, body, received_at = committed.split('|')
         assert received_at
-        run(['docker','exec',broker,'test','-f','/run/ingress/relay-withheld'],
-            stage='relay retained PostgreSQL TLS response')
         assert client.poll() is None, 'MQTT connection ended before durable observation'
+        for _ in range(12):
+            marker = subprocess.run(['docker','exec',broker,'test','-f','/run/ingress/relay-withheld'],
+                                    capture_output=True, timeout=3)
+            if marker.returncode == 0:
+                break
+            time.sleep(.02)
+        assert marker.returncode == 0, 'relay did not observe and withhold PostgreSQL TLS response'
         stdout, _ = client.communicate(timeout=5)
         assert client.returncode != 0 and b'sending PUBLISH' in stdout and b'received PUBACK' not in stdout
         assert re.fullmatch(r'[0-9a-f]+', body)
@@ -360,7 +384,13 @@ WHERE broker_slot='fixture-slot';
         assert sql(committed_query, 'original sequence, bytes and receivedAt remain unique') == committed
         print('NATIVE_DURABLE_LOST_COMMIT_NO_PUBACK_EXACT_REPLAY_PASS')
     finally:
-        if client.poll() is None:
+        stop_renew.set()
+        if renew.ident is not None:
+            renew.join(timeout=5)
+        if gate.poll() is None:
+            gate.stdin.close()
+            gate.wait(timeout=5)
+        if client is not None and client.poll() is None:
             client.kill()
             client.communicate(timeout=5)
 

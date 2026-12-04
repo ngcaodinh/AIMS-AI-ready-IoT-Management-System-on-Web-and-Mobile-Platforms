@@ -8,8 +8,12 @@ import { formatWorkspaceShortId } from '../workspace/workspaceContract';
 import { WorkspaceCreatePanel, WorkspaceDetailPanel } from '../workspace/WorkspacePanels';
 import { listTemplatesApi } from '../templates/templateApi';
 import { recoverDeviceBySerialApi } from '../devices/deviceApi';
+import { probeDeviceDetailCapabilityApi } from '../devices/deviceDetailApi';
 import { listDashboardsApi } from '../dashboards/dashboardApi';
 import { listRulesApi } from '../rules/ruleApi';
+import { listAuditLogsApi, probeProfilePreferencesCapabilityApi } from '../preferences/preferencesApi';
+import { getWorkspacePushPreferenceApi } from '../push/pushApi';
+import { listEventsApi, listNotificationsApi } from '../inbox/inboxApi';
 import './auth.css';
 
 /** Nạp lười workbench Templates WB-03 khi phiên đã chọn workspace hợp lệ. */
@@ -93,6 +97,62 @@ const LOGOUT_SUCCESS_MESSAGE = 'Đã đăng xuất khỏi phiên hiện tại. B
 
 const EMPTY_FIELD_ERRORS: Record<string, string> = {};
 
+type WorkspaceTab =
+  | 'summary'
+  | 'templates'
+  | 'devices'
+  | 'deviceDetail'
+  | 'operations'
+  | 'dashboards'
+  | 'profile'
+  | 'push'
+  | 'inbox'
+  | 'rules';
+
+interface RuntimeAvailability {
+  templates: boolean;
+  devices: boolean;
+  deviceDetail: boolean;
+  operations: boolean;
+  dashboards: boolean;
+  profile: boolean;
+  profilePreferencesWrite: boolean;
+  push: boolean;
+  inbox: boolean;
+  rules: boolean;
+}
+
+const INITIAL_RUNTIME_AVAILABILITY: RuntimeAvailability = {
+  templates: false,
+  devices: false,
+  deviceDetail: false,
+  operations: false,
+  dashboards: false,
+  profile: false,
+  profilePreferencesWrite: false,
+  push: false,
+  inbox: false,
+  rules: false,
+};
+
+/**
+ * Kiểm tra một tab workbench có được phép hiển thị theo role workspace và kết quả thăm dò capability hay không.
+ * Input
+ * Param: tab — tab workbench ngoài màn hình tổng quan.
+ * Param: role — vai trò hiện hành của người dùng trong workspace đã chọn.
+ * Param: availability — cờ khả năng runtime thu được từ các GET thăm dò chỉ đọc.
+ * Output: true khi endpoint và quyền tương ứng khả dụng trong runtime hiện tại.
+ */
+function isWorkbenchTabSupported(
+  tab: Exclude<WorkspaceTab, 'summary'>,
+  role: 'ADMIN' | 'USER' | undefined,
+  availability: RuntimeAvailability,
+): boolean {
+  if (tab === 'templates') return role === 'ADMIN' && availability.templates;
+  if (tab === 'devices') return role === 'ADMIN' && availability.devices;
+  return availability[tab];
+}
+
 const INITIAL_STATE: AuthState = {
   phase: 'loading', busy: true, error: '', retryAt: 0,
   workspaces: [], nextCursor: null, logoutPending: false,
@@ -145,22 +205,10 @@ export function AuthPage() {
   const [logoutSuccess, setLogoutSuccess] = useState(false);
   const [showCreateWorkspace, setShowCreateWorkspace] = useState(false);
   const [showProfileOnPicker, setShowProfileOnPicker] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<
-    'summary' | 'templates' | 'devices' | 'deviceDetail' | 'operations' | 'dashboards' | 'profile' | 'push' | 'inbox' | 'rules'
-  >('summary');
-  const [runtimeAvailability, setRuntimeAvailability] = useState<{
-    templates: boolean;
-    devices: boolean;
-    operations: boolean;
-    dashboards: boolean;
-    rules: boolean;
-  }>({
-    templates: false,
-    devices: false,
-    operations: false,
-    dashboards: false,
-    rules: false,
-  });
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('summary');
+  const [runtimeAvailability, setRuntimeAvailability] = useState<RuntimeAvailability>(
+    INITIAL_RUNTIME_AVAILABILITY,
+  );
   const wasLogoutPendingRef = useRef(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
@@ -235,6 +283,8 @@ export function AuthPage() {
   useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; }, [dark]);
 
   const activeDisplayTimezone = state.profilePreferences?.displayTimezone ?? 'UTC';
+  const activeProfileId = state.profile?.id ?? '';
+  const hasProfilePreferences = Boolean(state.profile && state.profilePreferences);
   const selectedWorkspaceId = state.selected?.id ?? '';
   const selectedWorkspaceRole = state.selected?.role;
   const sessionSnapshot = state.phase === 'selected' || state.phase === 'picker'
@@ -251,71 +301,152 @@ export function AuthPage() {
   );
 
   /**
-   * Thăm dò read-only khi mở workspace để hiển thị WB-03/WB-04 (ADMIN) và Vận hành 014–019 / Dashboards 020 (ADMIN & USER).
+   * Thăm dò read-only khi mở workspace để chỉ hiển thị các tab workbench/Batch 3 khi runtime mở endpoint tương ứng.
    * Side effects: cập nhật `runtimeAvailability`, giữ UI tối giản khi route trả 404 và khóa phiên nếu gặp 401/409.
    */
   useEffect(() => {
-    setRuntimeAvailability({
-      templates: false,
-      devices: false,
-      operations: false,
-      dashboards: false,
-      rules: false,
-    });
+    setRuntimeAvailability(INITIAL_RUNTIME_AVAILABILITY);
     if (state.phase !== 'selected' || !selectedWorkspaceId || !activeSession) {
       return;
     }
 
     const controller = new AbortController();
     let active = true;
-    const ctx = { workspaceId: selectedWorkspaceId, session: activeSession };
+    let authInvalidated = false;
+    const session = activeSession;
+    const ctx = { workspaceId: selectedWorkspaceId, session };
 
-    /** Chạy cặp GET thăm dò chỉ đọc cho quyền/route khả dụng trong phạm vi workspace hiện hành. */
+    /** Xác nhận lỗi thuộc nhóm khóa/thu hồi phiên hoặc sai context để chặn ngay lập tức. */
+    function isSessionLockError(error: unknown): error is WorkspaceApiError {
+      return error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code);
+    }
+
+    /** Hủy toàn bộ sibling probe và khóa phiên đúng một lần cho scope đang hoạt động. */
+    function handleProbeAuthLock(): void {
+      if (!active || authInvalidated || controller.signal.aborted) return;
+      authInvalidated = true;
+      active = false;
+      controller.abort();
+      coordinator.invalidate();
+      void coordinator.restore();
+    }
+
+    /** Bọc từng probe để xử lý 401/409 ngay khi settle mà không chờ các probe chậm hoặc tùy chọn khác. */
+    function trackProbe<T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> {
+      return promise.then(
+        (value) => ({ status: 'fulfilled' as const, value }),
+        (reason: unknown) => {
+          if (isSessionLockError(reason)) {
+            handleProbeAuthLock();
+          }
+          return { status: 'rejected' as const, reason };
+        },
+      );
+    }
+
+    /** Chạy tập GET thăm dò chỉ đọc cho quyền/route khả dụng trong phạm vi workspace hiện hành. */
     async function probeRuntimeWorkbenches(): Promise<void> {
       const isAdmin = selectedWorkspaceRole === 'ADMIN';
-      const [templatesResult, devicesResult, dashboardsResult, rulesResult] = await Promise.allSettled([
-        isAdmin
-          ? listTemplatesApi(ctx, { limit: 1, signal: controller.signal })
-          : Promise.reject(new Error('NON_ADMIN')),
-        isAdmin
-          ? recoverDeviceBySerialApi(ctx, 'runtime-availability-probe', controller.signal)
-          : Promise.reject(new Error('NON_ADMIN')),
-        listDashboardsApi(ctx, { limit: 1, signal: controller.signal }),
-        listRulesApi(ctx, { limit: 1, signal: controller.signal }),
+      const [
+        templatesResult,
+        devicesResult,
+        deviceDetailResult,
+        dashboardsResult,
+        rulesResult,
+        preferencesResult,
+        pushPreferenceResult,
+        notificationsResult,
+        eventsResult,
+        auditLogsResult,
+      ] = await Promise.all([
+        trackProbe(
+          isAdmin
+            ? listTemplatesApi(ctx, { limit: 1, signal: controller.signal })
+            : Promise.reject(new Error('NON_ADMIN')),
+        ),
+        trackProbe(
+          isAdmin
+            ? recoverDeviceBySerialApi(ctx, 'runtime-availability-probe', controller.signal)
+            : Promise.reject(new Error('NON_ADMIN')),
+        ),
+        trackProbe(probeDeviceDetailCapabilityApi(ctx, controller.signal)),
+        trackProbe(listDashboardsApi(ctx, { limit: 1, signal: controller.signal })),
+        trackProbe(listRulesApi(ctx, { limit: 1, signal: controller.signal })),
+        trackProbe(
+          hasProfilePreferences
+            ? probeProfilePreferencesCapabilityApi(session, controller.signal)
+            : Promise.resolve(false),
+        ),
+        trackProbe(
+          getWorkspacePushPreferenceApi({
+            workspaceId: selectedWorkspaceId,
+            session,
+            signal: controller.signal,
+          }),
+        ),
+        trackProbe(
+          listNotificationsApi({
+            workspaceId: selectedWorkspaceId,
+            session,
+            currentUserId: activeProfileId || undefined,
+            limit: 1,
+            signal: controller.signal,
+          }),
+        ),
+        trackProbe(
+          listEventsApi({
+            workspaceId: selectedWorkspaceId,
+            session,
+            limit: 1,
+            signal: controller.signal,
+          }),
+        ),
+        trackProbe(
+          isAdmin
+            ? listAuditLogsApi({
+                workspaceId: selectedWorkspaceId,
+                session,
+                filters: { limit: 1 },
+                signal: controller.signal,
+              })
+            : Promise.reject(new Error('NON_ADMIN')),
+        ),
       ]);
-      if (!active || controller.signal.aborted) return;
-
-      const results = [templatesResult, devicesResult, dashboardsResult, rulesResult];
-      for (const result of results) {
-        if (result.status === 'rejected' && result.reason instanceof WorkspaceApiError
-          && [401, 409].includes(result.reason.status)
-          && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(result.reason.code)) {
-          coordinator.invalidate();
-          void coordinator.restore();
-          return;
-        }
-      }
+      if (!active || authInvalidated || controller.signal.aborted) return;
 
       const templatesReady = isAdmin && templatesResult.status === 'fulfilled';
       const devicesReady = isAdmin && devicesResult.status === 'fulfilled';
+      const deviceDetailReady = deviceDetailResult.status === 'fulfilled' && deviceDetailResult.value;
       const dashboardsReady = dashboardsResult.status === 'fulfilled';
       const operationsReady = devicesReady || dashboardsReady;
       const rulesReady = rulesResult.status === 'fulfilled';
-      setRuntimeAvailability({
+      const preferencesReady = hasProfilePreferences
+        && preferencesResult.status === 'fulfilled'
+        && preferencesResult.value;
+      const pushReady = pushPreferenceResult.status === 'fulfilled';
+      const inboxReady = notificationsResult.status === 'fulfilled' || eventsResult.status === 'fulfilled';
+      const auditReady = isAdmin && auditLogsResult.status === 'fulfilled';
+      const nextAvailability: RuntimeAvailability = {
         templates: templatesReady,
         devices: devicesReady,
+        deviceDetail: deviceDetailReady,
         operations: operationsReady,
         dashboards: dashboardsReady,
+        // Tab và panel WB-12 cùng cần dữ liệu /me; chỉ riêng audit không cấp khả năng ghi.
+        profile: hasProfilePreferences && (preferencesReady || auditReady),
+        profilePreferencesWrite: preferencesReady,
+        push: pushReady,
+        inbox: inboxReady,
         rules: rulesReady,
-      });
-      setWorkspaceTab((prev) => {
-        if (prev === 'templates' && !templatesReady) return 'summary';
-        if (prev === 'devices' && !devicesReady) return 'summary';
-        if (prev === 'operations' && !operationsReady) return 'summary';
-        if (prev === 'dashboards' && !dashboardsReady) return 'summary';
-        if (prev === 'rules' && !rulesReady) return 'summary';
-        return prev;
-      });
+      };
+      setRuntimeAvailability(nextAvailability);
+      setWorkspaceTab((prev) => (
+        prev !== 'summary' && !isWorkbenchTabSupported(prev, selectedWorkspaceRole, nextAvailability)
+          ? 'summary'
+          : prev
+      ));
     }
 
     void probeRuntimeWorkbenches();
@@ -324,7 +455,15 @@ export function AuthPage() {
       active = false;
       controller.abort();
     };
-  }, [coordinator, state.phase, selectedWorkspaceId, selectedWorkspaceRole, activeSession]);
+  }, [
+    coordinator,
+    state.phase,
+    selectedWorkspaceId,
+    selectedWorkspaceRole,
+    activeSession,
+    activeProfileId,
+    hasProfilePreferences,
+  ]);
 
   // Ẩn khung khi rời picker. Ý định chưa rõ vẫn dùng được sau khi đối soát đúng phiên.
   useEffect(() => {
@@ -450,6 +589,20 @@ export function AuthPage() {
     recovery: state.logoutPending ? 'Hoàn tất đăng xuất' : 'Xác nhận trạng thái phiên',
   }[state.phase];
   const stateIcon = { login: 'lock', loading: 'clock', limited: 'key', picker: 'grid', selected: 'check', recovery: 'shield' }[state.phase];
+  const hasWorkbenchTabs = state.phase === 'selected'
+    && Boolean(state.selected && activeSession)
+    && ((state.selected?.role === 'ADMIN' && (runtimeAvailability.templates || runtimeAvailability.devices))
+      || runtimeAvailability.deviceDetail
+      || runtimeAvailability.operations
+      || runtimeAvailability.dashboards
+      || runtimeAvailability.profile
+      || runtimeAvailability.push
+      || runtimeAvailability.inbox
+      || runtimeAvailability.rules);
+  const showWorkbenchStage = state.phase === 'selected'
+    && Boolean(state.selected && activeSession)
+    && workspaceTab !== 'summary'
+    && isWorkbenchTabSupported(workspaceTab, state.selected?.role, runtimeAvailability);
 
   return (
     <div className="auth-page">
@@ -467,7 +620,7 @@ export function AuthPage() {
         </div>
       </header>
       <main className="auth-main" id="main" tabIndex={-1}>
-        <div className={`auth-layout${state.phase === 'selected' && workspaceTab !== 'summary' ? ' auth-layout-wide' : ''}`}>
+        <div className={`auth-layout${showWorkbenchStage ? ' auth-layout-wide' : ''}`}>
         <div className="auth-card" data-state={state.phase}>
           <div className="auth-card-heading"><span className="auth-state-icon"><AuthIcon name={stateIcon} /></span><span className="auth-eyebrow">NEXA WORKSPACE</span></div>
           {state.phase === 'selected' && <nav className="auth-breadcrumb" aria-label="Đường dẫn"><span>Workspaces</span><span aria-hidden="true">/</span><span aria-current="page">{state.selected?.name}</span></nav>}
@@ -675,6 +828,7 @@ export function AuthPage() {
               <LazyProfilePreferencesPanel
                 profile={state.profile}
                 preferences={state.profilePreferences}
+                canEditPreferences
                 session={activeSession}
                 offline={offline}
                 onPreferencesUpdated={
@@ -706,7 +860,7 @@ export function AuthPage() {
                 <div><dt>Múi giờ hiển thị (WB-12)</dt><dd>{activeDisplayTimezone}</dd></div>
               </dl>
 
-              {state.selected && activeSession ? (
+              {hasWorkbenchTabs && state.selected ? (
                 <div
                   className="auth-workbench-nav"
                   role="navigation"
@@ -749,17 +903,19 @@ export function AuthPage() {
                       Thiết bị &amp; USB (WB-04)
                     </button>
                   ) : null}
-                  <button
-                    type="button"
-                    className={`auth-secondary ${workspaceTab === 'deviceDetail' ? 'auth-tab-active' : ''}`}
-                    aria-pressed={workspaceTab === 'deviceDetail'}
-                    onClick={
-                      /** Mở màn hình tra cứu chi tiết thiết bị WB-06 (FEAT-TN-010) cho cả ADMIN và USER. */
-                      () => setWorkspaceTab('deviceDetail')
-                    }
-                  >
-                    Chi tiết thiết bị (WB-06)
-                  </button>
+                  {runtimeAvailability.deviceDetail ? (
+                    <button
+                      type="button"
+                      className={`auth-secondary ${workspaceTab === 'deviceDetail' ? 'auth-tab-active' : ''}`}
+                      aria-pressed={workspaceTab === 'deviceDetail'}
+                      onClick={
+                        /** Mở màn hình tra cứu chi tiết thiết bị WB-06 (FEAT-TN-010) cho cả ADMIN và USER. */
+                        () => setWorkspaceTab('deviceDetail')
+                      }
+                    >
+                      Chi tiết thiết bị (WB-06)
+                    </button>
+                  ) : null}
                   {runtimeAvailability.operations ? (
                     <button
                       type="button"
@@ -786,39 +942,45 @@ export function AuthPage() {
                       Dashboards (WB-08)
                     </button>
                   ) : null}
-                  <button
-                    type="button"
-                    className={`auth-secondary ${workspaceTab === 'profile' ? 'auth-tab-active' : ''}`}
-                    aria-pressed={workspaceTab === 'profile'}
-                    onClick={
-                      /** Mở màn hình Hồ sơ, Múi giờ & Audit WB-12 (FEAT-TN-041 / 040). */
-                      () => setWorkspaceTab('profile')
-                    }
-                  >
-                    Hồ sơ &amp; Audit (WB-12)
-                  </button>
-                  <button
-                    type="button"
-                    className={`auth-secondary ${workspaceTab === 'push' ? 'auth-tab-active' : ''}`}
-                    aria-pressed={workspaceTab === 'push'}
-                    onClick={
-                      /** Mở màn hình Cài đặt & Chẩn đoán Push WB-15 (FEAT-TN-048). */
-                      () => setWorkspaceTab('push')
-                    }
-                  >
-                    Push &amp; Chẩn đoán (WB-15)
-                  </button>
-                  <button
-                    type="button"
-                    className={`auth-secondary ${workspaceTab === 'inbox' ? 'auth-tab-active' : ''}`}
-                    aria-pressed={workspaceTab === 'inbox'}
-                    onClick={
-                      /** Mở màn hình Hộp thư & Sự kiện WB-11 (đọc tách biệt ACK và push). */
-                      () => setWorkspaceTab('inbox')
-                    }
-                  >
-                    Hộp thư &amp; Sự kiện (WB-11)
-                  </button>
+                  {runtimeAvailability.profile ? (
+                    <button
+                      type="button"
+                      className={`auth-secondary ${workspaceTab === 'profile' ? 'auth-tab-active' : ''}`}
+                      aria-pressed={workspaceTab === 'profile'}
+                      onClick={
+                        /** Mở màn hình Hồ sơ, Múi giờ & Audit WB-12 (FEAT-TN-041 / 040). */
+                        () => setWorkspaceTab('profile')
+                      }
+                    >
+                      Hồ sơ &amp; Audit (WB-12)
+                    </button>
+                  ) : null}
+                  {runtimeAvailability.push ? (
+                    <button
+                      type="button"
+                      className={`auth-secondary ${workspaceTab === 'push' ? 'auth-tab-active' : ''}`}
+                      aria-pressed={workspaceTab === 'push'}
+                      onClick={
+                        /** Mở màn hình Cài đặt & Chẩn đoán Push WB-15 (FEAT-TN-048). */
+                        () => setWorkspaceTab('push')
+                      }
+                    >
+                      Push &amp; Chẩn đoán (WB-15)
+                    </button>
+                  ) : null}
+                  {runtimeAvailability.inbox ? (
+                    <button
+                      type="button"
+                      className={`auth-secondary ${workspaceTab === 'inbox' ? 'auth-tab-active' : ''}`}
+                      aria-pressed={workspaceTab === 'inbox'}
+                      onClick={
+                        /** Mở màn hình Hộp thư & Sự kiện WB-11 (đọc tách biệt ACK và push). */
+                        () => setWorkspaceTab('inbox')
+                      }
+                    >
+                      Hộp thư &amp; Sự kiện (WB-11)
+                    </button>
+                  ) : null}
                   {runtimeAvailability.rules ? (
                     <button
                       type="button"
@@ -891,16 +1053,7 @@ export function AuthPage() {
             }>{state.busy && state.logoutPending ? 'Đang đăng xuất…' : 'Đăng xuất'}</button>}
           {state.busy && state.phase !== 'loading' && <p className="auth-progress" role="status"><span className="auth-spinner" aria-hidden="true" />{state.logoutPending ? 'Đang xử lý đăng xuất…' : 'Đang xử lý…'}</p>}
         </div>
-        {state.phase === 'selected' && state.selected && activeSession
-          && ((workspaceTab === 'templates' && runtimeAvailability.templates)
-            || (workspaceTab === 'devices' && runtimeAvailability.devices)
-            || workspaceTab === 'deviceDetail'
-            || (workspaceTab === 'operations' && runtimeAvailability.operations)
-            || (workspaceTab === 'dashboards' && runtimeAvailability.dashboards)
-            || (workspaceTab === 'rules' && runtimeAvailability.rules)
-            || workspaceTab === 'profile'
-            || workspaceTab === 'push'
-            || workspaceTab === 'inbox') ? (
+        {showWorkbenchStage && state.selected && activeSession ? (
           <div className="auth-workbench-stage">
             <Suspense fallback={<p className="auth-hint" role="status">Đang tải màn hình quản trị workspace…</p>}>
               {workspaceTab === 'templates' ? (
@@ -979,6 +1132,7 @@ export function AuthPage() {
                 <LazyProfilePreferencesPanel
                   profile={state.profile}
                   preferences={state.profilePreferences}
+                  canEditPreferences={runtimeAvailability.profilePreferencesWrite}
                   session={activeSession}
                   workspaceId={state.selected.id}
                   workspaceName={state.selected.name}

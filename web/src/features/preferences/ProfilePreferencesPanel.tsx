@@ -16,6 +16,8 @@ import './preferences.css';
 export interface ProfilePreferencesPanelProps {
   profile: Profile;
   preferences: ProfilePreferences;
+  /** Cho phép chỉnh múi giờ; khả năng đọc audit không cấp quyền lưu tùy chọn. */
+  canEditPreferences: boolean;
   session: SessionMetadata;
   workspaceId?: string;
   workspaceName?: string;
@@ -160,12 +162,13 @@ function mapAuditError(error: unknown): { code: string; message: string; blocked
  * cập nhật nhãn thời gian hiển thị từ UTC gốc mà không thay đổi Schedule/DB instants,
  * và cung cấp giao diện Audit Log chỉ dành cho Quản trị viên trong phạm vi workspace.
  * Input
- * Param: props — hồ sơ hiện hành, preferences (`displayTimezone`, `preferencesRevision`), session metadata và ngữ cảnh workspace tùy chọn.
- * Output: giao diện WB-12 với form múi giờ/CAS, bảng xem trước UTC→nhãn và khung Audit dành cho Admin.
+ * Param: props — hồ sơ, tùy chọn cá nhân, cờ cho phép lưu, metadata phiên và ngữ cảnh workspace tùy chọn.
+ * Output: giao diện WB-12 với tùy chọn múi giờ và khung Audit độc lập dành cho Admin.
  */
 export function ProfilePreferencesPanel({
   profile,
   preferences,
+  canEditPreferences,
   session,
   workspaceId,
   workspaceName,
@@ -362,11 +365,11 @@ export function ProfilePreferencesPanel({
    * Gửi `PATCH /api/v1/me/preferences` với `If-Match` revision hiện tại; xử lý 412, mất response và lỗi IANA an toàn.
    * Input
    * Param: event — sự kiện submit biểu mẫu cập nhật múi giờ cá nhân.
-   * Side effects: cập nhật coordinator nếu thành công; đối chiếu GET /me khi 412 hoặc mất response mà không tự resend mù.
+   * Side effects: chỉ ghi khi được phép và có revision; cập nhật coordinator nếu thành công, đối chiếu GET /me khi 412 hoặc mất response.
    */
   async function handleSaveTimezone(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (isSaving || offline) return;
+    if (!canEditPreferences || isSaving || offline) return;
 
     let validated;
     try {
@@ -603,7 +606,7 @@ export function ProfilePreferencesPanel({
                 placeholder="Asia/Ho_Chi_Minh hoặc UTC"
                 aria-invalid={Boolean(fieldError)}
                 aria-describedby={fieldError ? `${tzInputId}-err ${tzHintId}` : tzHintId}
-                disabled={isSaving}
+                disabled={!canEditPreferences || isSaving}
                 onChange={
                   /** Lưu draft trong RAM và xóa lỗi field cũ khi người dùng sửa tiếp. */
                   (event) => {
@@ -616,7 +619,7 @@ export function ProfilePreferencesPanel({
               <button
                 type="submit"
                 className="pref-btn pref-btn-primary"
-                disabled={isSaving || offline}
+                disabled={!canEditPreferences || isSaving || offline}
               >
                 {isSaving ? 'Đang lưu…' : 'Lưu múi giờ'}
               </button>
@@ -624,7 +627,7 @@ export function ProfilePreferencesPanel({
                 <button
                   type="button"
                   className="pref-btn pref-btn-secondary"
-                  disabled={isSaving}
+                  disabled={!canEditPreferences || isSaving}
                   onClick={
                     /** Khôi phục ô nhập về đúng giá trị server đang lưu. */
                     () => {
@@ -646,6 +649,7 @@ export function ProfilePreferencesPanel({
             </datalist>
             <p id={tzHintId} className="pref-hint">
               Phân biệt hoa/thường theo chuẩn IANA (ví dụ <code>Asia/Ho_Chi_Minh</code>, <code>UTC</code>, <code>America/New_York</code>).
+              {!canEditPreferences ? ' Chỉ đọc: máy chủ chưa xác nhận hỗ trợ lưu múi giờ.' : ''}
               {offline ? ' Đang ngoại tuyến: không xếp hàng yêu cầu cập nhật hồ sơ.' : ''}
             </p>
             {fieldError ? (

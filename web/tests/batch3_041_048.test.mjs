@@ -15,6 +15,7 @@ import {
 import {
   listAuditLogsApi,
   patchProfilePreferencesApi,
+  probeProfilePreferencesCapabilityApi,
 } from '../src/features/preferences/preferencesApi.ts';
 import {
   buildPatchWorkspacePushPreferencePayload,
@@ -595,5 +596,44 @@ test('037/038/047/048 Inbox Notification union, readAt isolation, and Event ACK/
     );
     assert.equal(WB11_BLOCKED_CAPABILITIES.notifications.status, 'BLOCKED_DEPENDENCY');
     assert.equal(WB11_BLOCKED_CAPABILITIES.events.status, 'BLOCKED_DEPENDENCY');
+  },
+);
+
+test('041 profile write probe requires an exact PATCH token in 405 Allow and propagates 401/409',
+  /** Xác minh thăm dò chỉ dùng GET toàn cục, phân biệt quyền đọc với khả năng ghi và giữ lỗi phiên. */
+  async () => {
+    const calls = mockFetchQueue([
+      new Response(null, { status: 405, headers: { Allow: 'OPTIONS, pAtCh' } }),
+      jsonResponse({ displayTimezone: 'UTC', preferencesRevision: 1 }, 200),
+      new Response(null, { status: 405 }),
+      new Response(null, { status: 405, headers: { Allow: 'POST, X-PATCH, PATCH-OTHER' } }),
+      jsonResponse({ error: { code: 'RESOURCE_NOT_FOUND', message: 'Not mounted', details: {}, correlationId: 'c404' } }, 404),
+      jsonResponse({ error: { code: 'SESSION_REVOKED', message: 'Revoked', details: {}, correlationId: 'c401' } }, 401),
+      jsonResponse({ error: { code: 'AUTH_CONTEXT_MISMATCH', message: 'Mismatch', details: {}, correlationId: 'c409' } }, 409),
+    ]);
+
+    assert.equal(await probeProfilePreferencesCapabilityApi(SESSION_A), true);
+    assert.equal(await probeProfilePreferencesCapabilityApi(SESSION_A), false, 'GET-only 200');
+    assert.equal(await probeProfilePreferencesCapabilityApi(SESSION_A), false, '405 without Allow');
+    assert.equal(await probeProfilePreferencesCapabilityApi(SESSION_A), false, '405 without an exact PATCH token');
+    assert.equal(await probeProfilePreferencesCapabilityApi(SESSION_A), false);
+
+    await assert.rejects(
+      /** Thăm dò phản hồi bị thu hồi phiên để kiểm tra mã lỗi chuyển lên AuthPage. */
+      () => probeProfilePreferencesCapabilityApi(SESSION_A),
+      /** Chỉ chấp nhận lỗi thu hồi phiên từ backend. */
+      (err) => err instanceof WorkspaceApiError && err.status === 401 && err.code === 'SESSION_REVOKED',
+    );
+    await assert.rejects(
+      () => probeProfilePreferencesCapabilityApi(SESSION_A),
+      (err) => err instanceof WorkspaceApiError && err.status === 409 && err.code === 'AUTH_CONTEXT_MISMATCH',
+    );
+    assert.equal(calls.length, 7);
+    for (const { url, init } of calls) {
+      assert.equal(url, '/api/v1/me/preferences');
+      assert.equal(init.method, 'GET');
+      assert.equal(init.headers['X-Auth-Context-Id'], CONTEXT_A);
+      assert.equal(Object.hasOwn(init.headers, 'X-Workspace-Id'), false);
+    }
   },
 );

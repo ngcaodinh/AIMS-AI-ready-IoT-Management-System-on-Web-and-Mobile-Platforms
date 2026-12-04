@@ -179,3 +179,81 @@ export async function listAuditLogsApi(request: ListAuditLogsRequest): Promise<A
     throw error;
   }
 }
+
+/**
+ * Thăm dò không gây mutation xem endpoint toàn cục `PATCH /api/v1/me/preferences` có được mount trên backend hay không.
+ * Backend Axum gắn route chỉ cho PATCH trả `405 Method Not Allowed` kèm `Allow: PATCH` cho `GET`.
+ * Không dùng PATCH để thăm dò và không gửi `X-Workspace-Id` cho route toàn cục.
+ * Input
+ * Param: session — metadata phiên hiện hành (`contextId`, `csrfToken`).
+ * Param: signal — tín hiệu hủy khi đổi scope hoặc phiên bị khóa.
+ * Output: true khi GET trả 405 và Allow có đúng phương thức PATCH; chỉ đọc được dữ liệu không chứng minh khả năng ghi.
+ * Errors: ném `WorkspaceApiError` khi gặp `401`/`409` hoặc thiếu metadata phiên, và `AbortError` khi caller hủy.
+ */
+export async function probeProfilePreferencesCapabilityApi(
+  session: SessionMetadata,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!isContractUuid(session.contextId) || !session.csrfToken) {
+    throw new WorkspaceApiError('AUTH_CONTEXT_MISMATCH', 409);
+  }
+
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(
+    /** Hủy thăm dò nếu máy chủ không phản hồi kịp thời. */
+    () => controller.abort(),
+    PROFILE_PREF_TIMEOUT_MS,
+  );
+  /** Chuyển tiếp hủy từ caller khi đổi workspace hoặc phiên bị khóa. */
+  function forwardAbort(): void {
+    controller.abort();
+  }
+  if (signal) {
+    if (signal.aborted) {
+      window.clearTimeout(timeoutId);
+      throw new DOMException('Yêu cầu thăm dò hồ sơ đã bị hủy.', 'AbortError');
+    }
+    signal.addEventListener('abort', forwardAbort, { once: true });
+  }
+
+  try {
+    const response = await fetch('/api/v1/me/preferences', {
+      method: 'GET',
+      headers: {
+        'X-Auth-Context-Id': session.contextId,
+      },
+      credentials: 'include',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (response.status === 405) {
+      return response.headers.get('Allow')?.split(',').some(
+        /** So khớp cả tên phương thức để không nhận nhầm phương thức như X-PATCH. */
+        (method) => method.trim().toUpperCase() === 'PATCH',
+      ) ?? false;
+    }
+    if ([401, 409].includes(response.status)) {
+      let errorBody: unknown;
+      try {
+        errorBody = await response.json();
+      } catch {
+        throw new WorkspaceApiError(
+          response.status === 409 ? 'AUTH_CONTEXT_MISMATCH' : 'SESSION_EXPIRED',
+          response.status,
+        );
+      }
+      throw parseErrorEnvelope(response.status, errorBody);
+    }
+    return false;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      if (signal?.aborted) throw error;
+      return false;
+    }
+    if (error instanceof WorkspaceApiError) throw error;
+    return false;
+  } finally {
+    window.clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', forwardAbort);
+  }
+}

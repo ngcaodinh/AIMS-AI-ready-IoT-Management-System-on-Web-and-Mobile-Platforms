@@ -16,7 +16,7 @@ import {
   parseDeviceDetailDto,
   parseDeviceDetailJsonText,
 } from '../src/features/devices/deviceDetailContract.ts';
-import { getDeviceDetailApi } from '../src/features/devices/deviceDetailApi.ts';
+import { getDeviceDetailApi, probeDeviceDetailCapabilityApi } from '../src/features/devices/deviceDetailApi.ts';
 import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const WORKSPACE_A = '00000000-0000-4000-8000-000000000001';
@@ -424,5 +424,45 @@ test('010 getDeviceDetailApi handles 200 OTA/non-owner redaction 404, 401/409 au
     assert.equal(rejectedStaleError.applied, false);
     assert.equal(nextGenState.detail, null);
     assert.equal(nextGenState.generation, 2);
+  },
+);
+
+test('010 probeDeviceDetailCapabilityApi detects mounted 400 VALIDATION_ERROR vs unmounted 404 and propagates 401/409',
+  async () => {
+    globalThis.window = { setTimeout, clearTimeout };
+    const replies = [
+      jsonResponse({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Invalid UUID',
+          details: { fieldErrors: [{ path: '/id', code: 'FORMAT' }] },
+          correlationId: 'corr_dd_probe_400',
+        },
+      }, 400),
+      jsonResponse({
+        error: {
+          code: 'RESOURCE_NOT_FOUND',
+          message: 'Not mounted',
+          details: {},
+          correlationId: 'corr_dd_probe_404',
+        },
+      }, 404),
+      jsonResponse({
+        error: {
+          code: 'SESSION_REVOKED',
+          message: 'Revoked',
+          details: {},
+          correlationId: 'corr_dd_probe_401',
+        },
+      }, 401),
+    ];
+    globalThis.fetch = async () => replies.shift();
+
+    assert.equal(await probeDeviceDetailCapabilityApi(CTX_A), true);
+    assert.equal(await probeDeviceDetailCapabilityApi(CTX_A), false);
+    await assert.rejects(
+      () => probeDeviceDetailCapabilityApi(CTX_A),
+      (err) => err instanceof WorkspaceApiError && err.status === 401 && err.code === 'SESSION_REVOKED',
+    );
   },
 );

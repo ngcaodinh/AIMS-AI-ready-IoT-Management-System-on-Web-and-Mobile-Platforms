@@ -6,7 +6,7 @@
 
 | Artifact | Cách dùng |
 | --- | --- |
-| [../platform.sql](../platform.sql) | Một file psql gồm 39 migration, gồm 0030–0036 và 0041–0044; 0037–0040 chưa có trong registry, có target guard, ledger/checksum và transaction từng version |
+| [../platform.sql](../platform.sql) | Một file psql gồm 41 migration, gồm 0030–0038 và 0041–0044; không đăng ký 0039–0040, có target guard, ledger/checksum và transaction từng version |
 | `0001_identity.sql`…`0026_template_publication_guard.sql`, `0027_workspace_ota_quota.sql`, `0028_device_metadata.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
 | [schema.sql](schema.sql) | Schema-only snapshot có mục đích tiếng Việt trước từng bảng và công dụng từng cột; không chứa row/credential hoặc ledger history; chỉ dựng DB trống thay cho numbered migration |
 | [manifest.json](manifest.json) | 97 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ 88 relation catalog |
@@ -17,7 +17,7 @@ Khi catalog thay đổi, cập nhật cặp tên bảng và grain từ các dòn
 
 Không dùng snapshot auth ở thư mục cha làm baseline này. `platform.sql` là artifact sinh từ source, không sửa tay. Snapshot không có các hàng applied_migrations; không đưa DB dựng từ snapshot vào runner apply nếu chưa có adoption ledger được kiểm chứng.
 
-Batch 3 dùng các bảng đã có ở 0029. Migration 0041 điền preference thiếu, 0042 thêm dữ liệu registration, 0043 thêm provenance cho projection và 0044 thêm ràng buộc dispatch. Batch 1 dùng 0030–0036; các số 0037–0040 dành cho Batch 2A. Khi bổ sung version, kiểm cả dựng sạch và nâng cấp từ ledger hiện có; giữ nguyên checksum đã áp và sinh lại bundle, snapshot, manifest, relations và evidence từ registry.
+Batch 3 dùng các bảng đã có ở 0029. Migration 0041 điền preference thiếu, 0042 thêm dữ liệu registration, 0043 thêm provenance cho projection và 0044 thêm ràng buộc dispatch. Batch 1 dùng 0030–0036; Batch 2A đăng ký 0037–0038. Khi bổ sung version, kiểm cả dựng sạch và nâng cấp từ ledger hiện có; giữ nguyên checksum đã áp và sinh lại bundle, snapshot, manifest, relations và evidence từ registry.
 
 Ngày13/11/2026,0020 đã áp forward trên DB canonical sau khi đối chiếu19version/checksum trước. Migration mở CHECK sessions/audit_events cho IOS và cập nhật metadata comment, không sửa row. Bundle giữ target/transaction/ledger/advisory-lock guards. Snapshot/manifest/relations đã refresh từ catalog20versions, exact native comments đạt92tables/5views. Lượt này không chạy empty-database rebuild suite của CLI verify. [Evidence và giới hạn](../../../docs/test-reports/FEAT-TN-001-ios-provider-and-policy-2026-11-13.md).
 
@@ -60,6 +60,19 @@ Trước khi ghi ledger, 0026 kiểm owner chỉ đọc được đúng bốn c�
 nhận qua `PUBLIC`. Trên lab dùng một lần đã áp tới 0025 và đã bootstrap owner,
 chạy `python ops/database/verify_platform.py verify-template-guard-upgrade-drift`
 để thử quyền SELECT ngoài allowlist qua `PUBLIC` và xác nhận schema, ledger rollback.
+
+### Threshold receipt và Rule realtime (0037–0038)
+
+`0037` lưu watermark, receipt và fence cooldown bền vững; receipt cũ giữ
+`phase=NULL`. Các lệnh ALTER kiểm dữ liệu hiện có và lấy khóa bảng. `0038` thêm
+projection Rule trong scope workspace; role runtime không có SELECT trên outbox thô.
+
+Trước khi áp bundle hoặc restore snapshot, quản trị viên lab chạy
+[`rule_projection_owner.sql`](../lab/rule_projection_owner.sql) trên đích đã chuẩn bị
+`iot_migrator`. Bootstrap chuẩn của runner nạp cả owner Template và owner Rule.
+Role Rule là NOLOGIN, chỉ migrator được SET; snapshot chuyển ownership trong
+transaction và kiểm lại quyền EXECUTE cùng allowlist cột của owner. Không mở
+RuleDraft writer, publication v2 hoặc activate/RunNow mặc định.
 
 ### Quota OTA theo workspace (FEAT-TN-065-B)
 

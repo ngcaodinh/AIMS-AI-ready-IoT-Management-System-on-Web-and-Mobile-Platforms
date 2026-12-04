@@ -71,6 +71,7 @@ def main():
             CREATE DATABASE {db} OWNER iot_migrator;""",'bootstrap','postgres')
         migrations=root/'backend/migrations'
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
+        sql((migrations/'lab/rule_projection_owner.sql').read_text(encoding='utf-8'),'rule projection owner')
         sql('SET ROLE iot_migrator;\n'+(migrations/'platform.sql').read_text(encoding='utf-8'),'platform bundle')
         assert sql("SELECT count(*) FROM migration_control.applied_migrations;",'migration count')=='35'
         fixtures=root/'backend/tests/database'

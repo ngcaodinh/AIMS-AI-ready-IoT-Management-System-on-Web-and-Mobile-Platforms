@@ -87,7 +87,51 @@ ALTER TABLE public.rule_runtime
         FOREIGN KEY (workspace_id, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation)
         REFERENCES public.rule_trigger_receipts (workspace_id, rule_version_id, trigger_key, generation);
 
+COMMENT ON COLUMN public.rule_trigger_states.first_sample_envelope_id IS
+    'Envelope của mẫu mở đầu hold đang theo dõi; NULL khi chưa có hold có provenance.';
+COMMENT ON COLUMN public.rule_trigger_states.first_sample_point_index IS
+    'Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope.';
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_received_at IS
+    'Thời điểm server nhận mẫu gần nhất đã đưa vào watermark của trigger.';
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_envelope_id IS
+    'Envelope của mẫu gần nhất đã đưa vào watermark của trigger.';
+COMMENT ON COLUMN public.rule_trigger_states.last_sample_point_index IS
+    'Vị trí từ 0 đến 9 của mẫu cuối trong watermark.';
 COMMENT ON COLUMN public.rule_trigger_receipts.phase IS
     'NULL cho quyết định lịch sử, PENDING cho episode threshold chưa quyết định, FINAL cho kết quả bền vững.';
+COMMENT ON COLUMN public.rule_trigger_receipts.episode_id IS
+    'Định danh episode threshold duy nhất trong workspace; NULL với receipt lịch sử.';
+COMMENT ON COLUMN public.rule_trigger_receipts.source_device_id IS
+    'Thiết bị của điểm nguồn đã xác nhận khi mở episode threshold.';
+COMMENT ON COLUMN public.rule_trigger_receipts.source_stream_key IS
+    'Khóa stream nguồn đã xác nhận cho episode threshold.';
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_received_at IS
+    'Thời điểm server nhận mẫu mở đầu hold của episode này.';
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_envelope_id IS
+    'Envelope của mẫu mở đầu hold đã ghim vào receipt.';
+COMMENT ON COLUMN public.rule_trigger_receipts.first_sample_point_index IS
+    'Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope đã ghim.';
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_received_at IS
+    'Thời điểm server nhận mẫu chốt episode, khác thời điểm trigger.';
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_envelope_id IS
+    'Envelope chứa mẫu chốt episode, tham gia khóa chống replay.';
+COMMENT ON COLUMN public.rule_trigger_receipts.last_sample_point_index IS
+    'Vị trí từ 0 đến 9 của mẫu chốt episode trong envelope.';
+COMMENT ON COLUMN public.rule_trigger_receipts.triggered_at IS
+    'Thời điểm trigger được ghi nhận sau mẫu chốt episode.';
+COMMENT ON COLUMN public.rule_trigger_receipts.runtime_revision IS
+    'Revision runtime tại lúc giữ episode, dùng để đối soát quyết định.';
+COMMENT ON COLUMN public.rule_trigger_receipts.generation IS
+    'Thế hệ runtime đã giữ episode, tham gia khóa nhận diện fence.';
+COMMENT ON COLUMN public.rule_trigger_receipts.cooldown_until IS
+    'Deadline cooldown của episode tại thời điểm giữ chỗ.';
+COMMENT ON COLUMN public.rule_trigger_receipts.reason_code IS
+    'Mã nguyên nhân hữu hạn của trạng thái threshold, không chứa dữ liệu thô.';
+COMMENT ON COLUMN public.rule_runtime.runtime_revision IS
+    'Revision dương dùng CAS khi cập nhật runtime của rule.';
+COMMENT ON COLUMN public.rule_runtime.cooldown_rule_version_id IS
+    'Phiên bản rule đã giữ khoảng nghỉ, giữ nguyên khi active version đổi.';
+COMMENT ON COLUMN public.rule_runtime.cooldown_trigger_key IS
+    'Khóa receipt của episode đã giữ khoảng nghỉ.';
 COMMENT ON COLUMN public.rule_runtime.cooldown_generation IS
     'Generation của episode đã giữ khoảng nghỉ, có thể cũ hơn active_generation sau restart hoặc publish.';

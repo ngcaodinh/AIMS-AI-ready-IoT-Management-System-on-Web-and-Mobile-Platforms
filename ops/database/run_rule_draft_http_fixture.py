@@ -60,7 +60,12 @@ def fixture_id(number):
 def provision(write, password, tokens, run_id, evaluation=False, threshold_schema=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False):
     """Áp bundle có 0035, reuse IAM role tạm và cấp đúng ACL Rule của fixture đã chọn."""
     lab.bootstrap_database(DATABASE)
-    verifier.sql((lab.MIGRATION_ROOT / "platform.sql").read_text(encoding="utf-8"))
+    if threshold_schema:
+        # Giữ baseline cũ có dữ liệu cho phép thử nâng cấp 0037; các mode khác dùng bundle chuẩn.
+        paths = tuple(path for path in verifier.sources() if path.name[:4] not in ("0037", "0038"))
+        verifier.sql(verifier.bundle_sql(migration_sources=paths))
+    else:
+        verifier.sql((lab.MIGRATION_ROOT / "platform.sql").read_text(encoding="utf-8"))
     applied = verifier.sql("""
         SELECT EXISTS(SELECT 1 FROM migration_control.applied_migrations
             WHERE version='platform-0035-rule-publication-metadata');
@@ -497,8 +502,6 @@ def verify_threshold_provenance(binary, input_data):
 def provision_source_decision():
     """Áp các overlay local và seed dưới quyền migrator, bên ngoài pool worker."""
     from rule_evaluation_fixture import marker_sql
-    migration = verifier.MIGRATIONS / "0037_rule_threshold_receipts.sql"
-    verifier.sql(migration.read_text(encoding="utf-8"))
     for name in ("rule_threshold_point_provenance_schema.sql", "rule_source_lease_fixture.sql",
                  "rule_source_decision_fixture.sql"):
         verifier.sql(source(name))
@@ -822,7 +825,15 @@ def verify_publication_cross_cluster_restore():
         result = verifier.sql(lab.prepare_restore_dump(dump), check=False)
         if result.returncode:
             raise RuntimeError("RULE_PUBLICATION_RESTORE_IMPORT")
-        verifier.sql("GRANT USAGE ON SCHEMA public TO PUBLIC;\n" + verifier.TEMPLATE_GUARD_OWNER_HANDOFF)
+        verifier.sql("GRANT USAGE ON SCHEMA public TO PUBLIC;\n" + verifier.TEMPLATE_GUARD_OWNER_HANDOFF
+                     + verifier.RULE_PROJECTION_OWNER_HANDOFF)
+        # Bỏ grant riêng của fixture trong transaction rollback để kiểm đúng allowlist canonical.
+        check_sql(f"""BEGIN;
+            SET LOCAL ROLE iot_rule_projection_owner;
+            REVOKE EXECUTE ON FUNCTION public.read_rule_realtime_outbox_v1(uuid,uuid) FROM {launcher.ROLE};
+            RESET ROLE;
+            {source("rule_realtime_projection_acl.sql")}
+            ROLLBACK;""", "RULE_PROJECTION_RESTORED_ACL")
         verifier.sql(source("rule_publication_guard_restore.sql"))
         if verifier.sql(cluster, role=lab.ADMIN).stdout.strip() == original_cluster:
             raise RuntimeError("RULE_PUBLICATION_RESTORE_NOT_INDEPENDENT")

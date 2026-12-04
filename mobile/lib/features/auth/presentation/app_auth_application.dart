@@ -47,7 +47,7 @@ class AppAuthApplication extends StatefulWidget {
   State<AppAuthApplication> createState() => _AppAuthApplicationState();
 }
 
-/// ??nh danh duy nh?t c?a panel ?ang m? trong workspace ?? x?c minh.
+/// Định danh duy nhất của panel đang mở trong workspace đã xác minh.
 enum _WorkspacePanel { dashboards, rules, batch3 }
 
 class _AppAuthApplicationState extends State<AppAuthApplication>

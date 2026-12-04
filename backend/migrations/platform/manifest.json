@@ -8815,6 +8815,34 @@
           "default": null,
           "nullable": "YES",
           "description": "Rule version runtime hiện hành của đúng rule, dùng phối hợp active generation/cooldown với coordinator."
+        },
+        {
+          "name": "runtime_revision",
+          "type": "bigint",
+          "default": "1",
+          "nullable": "NO",
+          "description": "Revision dương dùng CAS khi cập nhật runtime của rule."
+        },
+        {
+          "name": "cooldown_rule_version_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Phiên bản rule đã giữ khoảng nghỉ, giữ nguyên khi active version đổi."
+        },
+        {
+          "name": "cooldown_trigger_key",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Khóa receipt của episode đã giữ khoảng nghỉ."
+        },
+        {
+          "name": "cooldown_generation",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Generation của episode đã giữ khoảng nghỉ, có thể cũ hơn active_generation sau restart hoặc publish."
         }
       ],
       "indexes": [
@@ -8829,6 +8857,21 @@
       ],
       "constraints": [
         {
+          "name": "ck_rule_runtime_cooldown_owner",
+          "type": "c",
+          "definition": "CHECK (((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 0) OR ((num_nonnulls(cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) = 3) AND (cooldown_until IS NOT NULL) AND ((cooldown_generation >= 1) AND (cooldown_generation <= active_generation)))))"
+        },
+        {
+          "name": "fk_rule_runtime_cooldown_episode",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation) REFERENCES rule_trigger_receipts(workspace_id, rule_version_id, trigger_key, generation)"
+        },
+        {
+          "name": "fk_rule_runtime_cooldown_version",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, rule_id, cooldown_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id, rule_version_id)"
+        },
+        {
           "name": "rule_runtime_active_generation_check",
           "type": "c",
           "definition": "CHECK ((active_generation > 0))"
@@ -8837,6 +8880,11 @@
           "name": "rule_runtime_pkey",
           "type": "p",
           "definition": "PRIMARY KEY (workspace_id, rule_id)"
+        },
+        {
+          "name": "rule_runtime_runtime_revision_check",
+          "type": "c",
+          "definition": "CHECK ((runtime_revision > 0))"
         },
         {
           "name": "rule_runtime_workspace_id_rule_id_current_rule_version_id_fkey",
@@ -8886,14 +8934,14 @@
           "name": "decision",
           "type": "text",
           "default": null,
-          "nullable": "NO",
+          "nullable": "YES",
           "description": "Quyết định đã xử lý trigger: ADMITTED/NO_MATCH/SUPPRESSED/REJECTED, phục vụ chống lặp admission."
         },
         {
           "name": "decided_at",
           "type": "timestamp with time zone",
           "default": null,
-          "nullable": "NO",
+          "nullable": "YES",
           "description": "Thời điểm quyết định trigger được ghi bền vững, không dùng thời điểm worker đọc lại làm lần trigger mới."
         },
         {
@@ -8902,6 +8950,111 @@
           "default": null,
           "nullable": "YES",
           "description": "Identity một lần quyết định/chạy rule version, dùng quota, history, action chain và notification target."
+        },
+        {
+          "name": "phase",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "NULL cho quyết định lịch sử, PENDING cho episode threshold chưa quyết định, FINAL cho kết quả bền vững."
+        },
+        {
+          "name": "episode_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Định danh episode threshold duy nhất trong workspace; NULL với receipt lịch sử."
+        },
+        {
+          "name": "source_device_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Thiết bị của điểm nguồn đã xác nhận khi mở episode threshold."
+        },
+        {
+          "name": "source_stream_key",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Khóa stream nguồn đã xác nhận cho episode threshold."
+        },
+        {
+          "name": "first_sample_received_at",
+          "type": "timestamp with time zone",
+          "default": null,
+          "nullable": "YES",
+          "description": "Thời điểm server nhận mẫu mở đầu hold của episode này."
+        },
+        {
+          "name": "first_sample_envelope_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Envelope của mẫu mở đầu hold đã ghim vào receipt."
+        },
+        {
+          "name": "first_sample_point_index",
+          "type": "integer",
+          "default": null,
+          "nullable": "YES",
+          "description": "Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope đã ghim."
+        },
+        {
+          "name": "last_sample_received_at",
+          "type": "timestamp with time zone",
+          "default": null,
+          "nullable": "YES",
+          "description": "Thời điểm server nhận mẫu chốt episode, khác thời điểm trigger."
+        },
+        {
+          "name": "last_sample_envelope_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Envelope chứa mẫu chốt episode, tham gia khóa chống replay."
+        },
+        {
+          "name": "last_sample_point_index",
+          "type": "integer",
+          "default": null,
+          "nullable": "YES",
+          "description": "Vị trí từ 0 đến 9 của mẫu chốt episode trong envelope."
+        },
+        {
+          "name": "triggered_at",
+          "type": "timestamp with time zone",
+          "default": null,
+          "nullable": "YES",
+          "description": "Thời điểm trigger được ghi nhận sau mẫu chốt episode."
+        },
+        {
+          "name": "runtime_revision",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Revision runtime tại lúc giữ episode, dùng để đối soát quyết định."
+        },
+        {
+          "name": "generation",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Thế hệ runtime đã giữ episode, tham gia khóa nhận diện fence."
+        },
+        {
+          "name": "cooldown_until",
+          "type": "timestamp with time zone",
+          "default": null,
+          "nullable": "YES",
+          "description": "Deadline cooldown của episode tại thời điểm giữ chỗ."
+        },
+        {
+          "name": "reason_code",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Mã nguyên nhân hữu hạn của trạng thái threshold, không chứa dữ liệu thô."
         }
       ],
       "indexes": [
@@ -8912,9 +9065,27 @@
         {
           "name": "rule_trigger_receipts_pkey",
           "definition": "CREATE UNIQUE INDEX rule_trigger_receipts_pkey ON public.rule_trigger_receipts USING btree (workspace_id, rule_version_id, trigger_key)"
+        },
+        {
+          "name": "uq_rule_trigger_receipt_episode",
+          "definition": "CREATE UNIQUE INDEX uq_rule_trigger_receipt_episode ON public.rule_trigger_receipts USING btree (workspace_id, episode_id)"
+        },
+        {
+          "name": "uq_rule_trigger_receipt_fence",
+          "definition": "CREATE UNIQUE INDEX uq_rule_trigger_receipt_fence ON public.rule_trigger_receipts USING btree (workspace_id, rule_version_id, trigger_key, generation)"
         }
       ],
       "constraints": [
+        {
+          "name": "ck_rule_trigger_receipt_episode",
+          "type": "c",
+          "definition": "CHECK (\nCASE\n    WHEN (phase IS NULL) THEN ((num_nonnulls(episode_id, source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 0) AND (trigger_key !~~ 'threshold:v1:%'::text))\n    ELSE ((num_nonnulls(episode_id, source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until, reason_code) = 14) AND ((length(source_stream_key) >= 1) AND (length(source_stream_key) <= 128)) AND ((length(reason_code) >= 1) AND (length(reason_code) <= 64)) AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND ((last_sample_point_index >= 0) AND (last_sample_point_index <= 9)) AND (runtime_revision > 0) AND (generation > 0) AND (ROW(first_sample_received_at, first_sample_envelope_id, first_sample_point_index) <= ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)) AND (last_sample_received_at <= triggered_at) AND (trigger_key = ((((('threshold:v1:'::text || (rule_version_id)::text) || ':'::text) || (last_sample_envelope_id)::text) || ':'::text) || (last_sample_point_index)::text)) AND ((phase <> 'PENDING'::text) OR ((reason_code = 'FIRED'::text) AND (cooldown_until > triggered_at))))\nEND)"
+        },
+        {
+          "name": "ck_rule_trigger_receipt_phase",
+          "type": "c",
+          "definition": "CHECK (\nCASE phase\n    WHEN 'PENDING'::text THEN ((decision IS NULL) AND (decided_at IS NULL) AND (rule_execution_id IS NULL))\n    WHEN 'FINAL'::text THEN ((decision IS NOT NULL) AND (decided_at IS NOT NULL) AND (decided_at >= triggered_at) AND ((decision = ANY (ARRAY['ADMITTED'::text, 'NO_MATCH'::text])) = (rule_execution_id IS NOT NULL)))\n    ELSE ((phase IS NULL) AND (decision IS NOT NULL) AND (decided_at IS NOT NULL))\nEND)"
+        },
         {
           "name": "rule_trigger_receipts_decision_check",
           "type": "c",
@@ -8934,6 +9105,16 @@
           "name": "rule_trigger_receipts_workspace_id_rule_version_id_fkey",
           "type": "f",
           "definition": "FOREIGN KEY (workspace_id, rule_version_id) REFERENCES rule_versions(workspace_id, rule_version_id)"
+        },
+        {
+          "name": "uq_rule_trigger_receipt_episode",
+          "type": "u",
+          "definition": "UNIQUE (workspace_id, episode_id)"
+        },
+        {
+          "name": "uq_rule_trigger_receipt_fence",
+          "type": "u",
+          "definition": "UNIQUE (workspace_id, rule_version_id, trigger_key, generation)"
         }
       ],
       "description": "Quyết định đã xử lý một trigger identity: nhận chạy, không khớp hoặc bị chặn. Giữ receipt chống replay ngay cả khi payload history execution được purge.",
@@ -9004,6 +9185,41 @@
           "default": null,
           "nullable": "YES",
           "description": "Marker dữ liệu cuối đã xử lý cho trigger state, tránh mẫu lặp làm tăng hold hoặc fire lại."
+        },
+        {
+          "name": "first_sample_envelope_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Envelope của mẫu mở đầu hold đang theo dõi; NULL khi chưa có hold có provenance."
+        },
+        {
+          "name": "first_sample_point_index",
+          "type": "integer",
+          "default": null,
+          "nullable": "YES",
+          "description": "Vị trí từ 0 đến 9 của mẫu mở đầu hold trong envelope."
+        },
+        {
+          "name": "last_sample_received_at",
+          "type": "timestamp with time zone",
+          "default": null,
+          "nullable": "YES",
+          "description": "Thời điểm server nhận mẫu gần nhất đã đưa vào watermark của trigger."
+        },
+        {
+          "name": "last_sample_envelope_id",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Envelope của mẫu gần nhất đã đưa vào watermark của trigger."
+        },
+        {
+          "name": "last_sample_point_index",
+          "type": "integer",
+          "default": null,
+          "nullable": "YES",
+          "description": "Vị trí từ 0 đến 9 của mẫu cuối trong watermark."
         }
       ],
       "indexes": [
@@ -9013,6 +9229,16 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_rule_trigger_first_point",
+          "type": "c",
+          "definition": "CHECK (((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 0) OR ((num_nonnulls(first_sample_envelope_id, first_sample_point_index) = 2) AND ((first_sample_point_index >= 0) AND (first_sample_point_index <= 9)) AND is_armed AND (hold_started_at IS NOT NULL) AND (last_sample_received_at IS NOT NULL) AND (ROW(hold_started_at, first_sample_envelope_id, first_sample_point_index) <= ROW(last_sample_received_at, last_sample_envelope_id, last_sample_point_index)))))"
+        },
+        {
+          "name": "ck_rule_trigger_watermark",
+          "type": "c",
+          "definition": "CHECK (((num_nonnulls(last_sample_received_at, last_sample_envelope_id, last_sample_point_index) = ANY (ARRAY[0, 3])) AND ((last_sample_point_index IS NULL) OR ((last_sample_point_index >= 0) AND (last_sample_point_index <= 9)))))"
+        },
         {
           "name": "rule_trigger_states_episode_sequence_check",
           "type": "c",
@@ -12966,7 +13192,7 @@
     }
   ],
   "trigger_count": 274,
-  "function_count": 52,
+  "function_count": 53,
   "internal_tables": [
     {
       "name": "applied_migrations",

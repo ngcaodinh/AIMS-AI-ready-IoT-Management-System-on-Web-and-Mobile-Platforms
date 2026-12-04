@@ -521,7 +521,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một active rule state.
 Khóa tối thiểu theo constraints: (workspace_id, rule_id).
-Thuộc tính: workspace_id, rule_id, active_generation, cooldown_until, error_disabled_reason, current_rule_version_id.
+Thuộc tính: workspace_id, rule_id, active_generation, cooldown_until, error_disabled_reason, current_rule_version_id, runtime_revision, cooldown_rule_version_id, cooldown_trigger_key, cooldown_generation.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -529,7 +529,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một trigger được quyết định.
 Khóa tối thiểu theo constraints: (workspace_id, rule_version_id, trigger_key).
-Thuộc tính: workspace_id, rule_version_id, trigger_key, decision, decided_at, rule_execution_id.
+Thuộc tính: workspace_id, rule_version_id, trigger_key, decision, decided_at, rule_execution_id, phase, episode_id, source_device_id, source_stream_key, first_sample_received_at, first_sample_envelope_id, first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index, triggered_at, runtime_revision, generation, cooldown_until, reason_code.
 FD/ngoại lệ: execution→version trong cùng workspace; version copy phục vụ FK action/version.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -537,7 +537,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một trigger episode của version.
 Khóa tối thiểu theo constraints: (workspace_id, rule_version_id, trigger_key).
-Thuộc tính: workspace_id, rule_version_id, trigger_key, is_armed, hold_started_at, last_fresh_at, episode_sequence, last_marker_sequence.
+Thuộc tính: workspace_id, rule_version_id, trigger_key, is_armed, hold_started_at, last_fresh_at, episode_sequence, last_marker_sequence, first_sample_envelope_id, first_sample_point_index, last_sample_received_at, last_sample_envelope_id, last_sample_point_index.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

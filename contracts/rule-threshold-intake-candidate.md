@@ -1,6 +1,6 @@
 # FEAT-025 durable intake candidate
 
-**Status** Approved for local implementation and owned verification with source migration `0037` after `0035` and reserved `0036`. FEAT-TN-025 §8.3–8.5 and FEAT-TN-030 §8.3 govern the behavior. The existing FEAT-024 transaction is pinned at `fc5039f4`. Handoff authority and production grants remain open.
+**Status** Approved for local implementation and owned verification with canonical migration `0037` after `0035–0036`. FEAT-TN-025 §8.3–8.5 and FEAT-TN-030 §8.3 govern the behavior. The existing FEAT-024 transaction is pinned at `fc5039f4`. Handoff authority and production grants remain open.
 
 ## Identity and authority
 
@@ -41,7 +41,7 @@ Prefer a single receipt identity if authorized. Changing terminal nullability re
 | Raw envelope or point purged after commit | Copied point tuples and outcome remain available. Availability of the raw sample does not decide replay. |
 | Same version/point input replayed after time passes | An already terminal result remains terminal. A pending row is never returned by a terminal-only reader. |
 
-The domain vectors live in `backend/crates/domain/tests/rule_threshold.rs`. The owned `--threshold-schema` fixture applies source `0037` to the exact through-`0035` bundle and checks legacy upgrade, terminal-only lookup, pending shape, reservation rollback and CAS, restart fencing, and two-session CAS. Its direct SQL exercises storage constraints. End-to-end intake and crash recovery still depend on the producer and lease authority.
+The domain vectors live in `backend/crates/domain/tests/rule_threshold.rs`. The owned `--threshold-schema` fixture applies source `0037` to the seeded canonical baseline without `0037–0038` and checks legacy upgrade, terminal-only lookup, pending shape, reservation rollback and CAS, restart fencing, and two-session CAS. Its direct SQL exercises storage constraints. End-to-end intake and crash recovery still depend on the producer and lease authority.
 
 The existing `telemetry.stored` producer in `telemetry_ingest.rs` writes an envelope occurrence with point IDs. A threshold episode is a separate workspace/version/point occurrence committed later with its reservation. The generic outbox claim and completion functions support leases on existing consumer rows. Production approval must identify who creates the episode event and consumer row and who may claim and settle this exact occurrence. FEAT-024 `TRUE` stays without ACK or execution effects while that handoff and the admission coordinator are gated.
 

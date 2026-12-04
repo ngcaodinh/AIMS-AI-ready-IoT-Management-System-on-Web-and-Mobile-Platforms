@@ -1,8 +1,21 @@
 //! Serialize metadata audit bằng enum/bool/counter; không nhận JSON hoặc chuỗi từ request.
 
 use iot_domain::{
-    audit_write::AuditDetail, membership::MembershipStatus, workspace::WorkspaceRole,
+    audit_write::AuditDetail,
+    membership::MembershipStatus,
+    telemetry_history::{Aggregate, HistoryRange, Resolution},
+    template::valid_stream_key,
+    workspace::WorkspaceRole,
 };
+
+/** Mã hóa các cận timestamp UTC hữu hạn của audit, không lấy raw query từ caller. */
+fn range(value: HistoryRange) -> String {
+    format!(
+        r#"{{"from":"{}","to":"{}"}}"#,
+        value.from().to_rfc3339(),
+        value.to().to_rfc3339()
+    )
+}
 
 /// Ánh xạ role domain sang literal hữu hạn để metadata không chứa chuỗi người dùng cung cấp.
 fn role_value(role: WorkspaceRole) -> &'static str {
@@ -30,6 +43,52 @@ fn status_value(status: MembershipStatus) -> &'static str {
  */
 pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String {
     let fields = match detail {
+        AuditDetail::DashboardChanged {
+            revision,
+            deleted,
+            name_changed,
+            widgets_changed,
+            ..
+        } => {
+            let changed_fields = match (*deleted, *name_changed, *widgets_changed) {
+                (true, _, _) => r#"["lifecycleStatus"]"#,
+                (false, true, true) => r#"["name","widgets"]"#,
+                (false, true, false) => r#"["name"]"#,
+                (false, false, true) => r#"["widgets"]"#,
+                (false, false, false) => "[]",
+            };
+            let no_op = !deleted && !name_changed && !widgets_changed;
+            format!(r#", "revision":{revision},"noOp":{no_op},"changedFields":{changed_fields}"#)
+        }
+        AuditDetail::TelemetryExportPrepared(export) => {
+            let resolution = match export.resolution {
+                Resolution::Raw => "RAW",
+                Resolution::Minute => "MINUTE",
+                Resolution::Hour => "HOUR",
+            };
+            let aggregate = match export.aggregate {
+                None => "null",
+                Some(Aggregate::Min) => r#""min""#,
+                Some(Aggregate::Max) => r#""max""#,
+                Some(Aggregate::Avg) => r#""avg""#,
+                Some(Aggregate::Count) => r#""count""#,
+            };
+            let streams = export
+                .streams
+                .iter()
+                .filter(|key| valid_stream_key(key))
+                .take(64)
+                .map(|key| format!(r#""{key}""#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let coverage = export.coverage.map_or_else(|| "null".to_owned(), range);
+            format!(
+                r#", "export_status":"PREPARED","row_count":{},"byte_count":{},"streams":[{streams}],"resolution":"{resolution}","aggregate":{aggregate},"requested_range":{},"coverage_range":{coverage}"#,
+                export.row_count,
+                export.byte_count,
+                range(export.requested)
+            )
+        }
         AuditDetail::DeviceRegistered {
             template_version_id,
             actuator_count,

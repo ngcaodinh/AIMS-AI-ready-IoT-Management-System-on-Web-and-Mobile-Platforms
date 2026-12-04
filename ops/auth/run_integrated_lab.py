@@ -165,6 +165,63 @@ COLUMN_PRIVILEGES = {
 DRAFT_DELETE_TABLES = frozenset((
     'template_draft_streams', 'template_draft_enum_values', 'template_draft_capabilities',
 ))
+REALTIME_OUTBOX_READER = 'public.read_realtime_outbox_v1(uuid,uuid)'
+BATCH_ONE_ACL_MIGRATION = 'platform-0031-realtime-outbox'
+
+# Cột cho seed workspace hiện hành, CAS Dashboard 0030, projection WS 0031 và lịch sử 014/015.
+BATCH_ONE_COLUMN_PRIVILEGES = {
+    'workspace_runtime_quotas': {'INSERT': _columns('workspace_id')},
+    'workspace_notification_preferences': {
+        'INSERT': _columns('workspace_id', 'user_id', 'enabled', 'minimum_severity'),
+    },
+    'dashboards': {
+        'SELECT': _columns('workspace_id', 'dashboard_id', 'owner_user_id', 'title',
+                           'schema_version', 'revision', 'lifecycle_status', 'created_at',
+                           'updated_at', 'widget_config'),
+        'INSERT': _columns('workspace_id', 'dashboard_id', 'owner_user_id', 'title',
+                           'created_at', 'updated_at'),
+        'UPDATE': _columns('title', 'revision', 'lifecycle_status', 'updated_at', 'widget_config'),
+    },
+    'dashboard_widgets': {'SELECT': _columns('workspace_id', 'dashboard_id')},
+    'commands': {'SELECT': _columns('workspace_id', 'command_id', 'device_id', 'stream_key',
+                                    'origin_type', 'state', 'outcome', 'numeric_value', 'boolean_value',
+                                    'text_value', 'admitted_at', 'deadline_at', 'terminal_at', 'revision')},
+    'command_result_receipts': {'SELECT': _columns('workspace_id', 'command_id')},
+    'command_evidence': {'SELECT': _columns('workspace_id', 'command_id')},
+    'command_resolutions': {'SELECT': _columns('workspace_id', 'command_id')},
+    'outbox_events': {
+        'INSERT': _columns('outbox_event_id', 'workspace_id', 'event_key', 'event_type',
+                           'payload_schema_version', 'payload', 'created_at'),
+    },
+    'telemetry_receipts': {'SELECT': _columns('workspace_id', 'device_id', 'ingestion_sequence')},
+    'telemetry_envelopes': {
+        'SELECT': _columns('workspace_id', 'device_id', 'envelope_id', 'observed_at',
+                           'received_at', 'time_basis', 'ingestion_sequence'),
+    },
+    'telemetry_points': {
+        'SELECT': _columns('workspace_id', 'device_id', 'envelope_id', 'point_index', 'stream_key',
+                           'event_at', 'quality', 'value_type', 'numeric_value',
+                           'boolean_value', 'text_value'),
+    },
+}
+
+
+def batch_one_acl_available(database):
+    """Kiểm ledger và capability 0031 trên DB do runner sở hữu.
+
+    Param: database — PostgreSQL disposable vừa áp và đối chiếu ledger.
+    Output: true khi có cả migration và reader; false ở baseline trước 0031.
+    Errors: không cấp quyền khi chỉ có một trong hai bằng chứng.
+    """
+    status = database.sql(
+        "SELECT EXISTS(SELECT 1 FROM migration_control.applied_migrations "
+        f"WHERE version='{BATCH_ONE_ACL_MIGRATION}'),"
+        f"to_regprocedure('{REALTIME_OUTBOX_READER}') IS NOT NULL;",
+        role=database.ADMIN, database=DATABASE,
+    ).stdout.strip()
+    if status not in ('t|t', 'f|f'):
+        raise RuntimeError('INTEGRATED_LAB_BATCH_ONE_SCHEMA')
+    return status == 't|t'
 
 
 class _LoopbackRedirectBlocker(urllib.request.HTTPRedirectHandler):
@@ -175,15 +232,21 @@ class _LoopbackRedirectBlocker(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def integrated_grants_sql():
+def integrated_grants_sql(batch_one=False):
     """Dựng overlay ACL từ allowlist literal đã duyệt, không nhận identifier bên ngoài.
 
+    Param: batch_one — bật ACL projection sau khi kiểm migration 0031.
     Output: script SQL dùng đúng role, bảng và cột cố định của integrated lab.
     Side effects: không tự chạy; caller thực thi script bằng owner của DB disposable.
     """
     # Raw SQL chỉ nội suy hằng số module; không đưa input người dùng hoặc fixture vào quyền.
     statements = ['BEGIN;']
-    for table, grants in COLUMN_PRIVILEGES.items():
+    columns_by_table = COLUMN_PRIVILEGES
+    if batch_one:
+        # Producer IAM/Device/CAS chỉ INSERT; WebSocket đọc projection, không đọc payload thô.
+        statements.append(f'REVOKE SELECT, INSERT ON TABLE public.outbox_events FROM {ROLE};')
+        columns_by_table = COLUMN_PRIVILEGES | BATCH_ONE_COLUMN_PRIVILEGES
+    for table, grants in columns_by_table.items():
         for privilege, columns in grants.items():
             names = ', '.join(columns)
             statements.append(
@@ -196,19 +259,24 @@ def integrated_grants_sql():
         f'GRANT EXECUTE ON FUNCTION public.assert_stream_value('
         f'public.datastream_definitions,jsonb,boolean) TO {ROLE};'
     )
+    if batch_one:
+        statements.append(f'GRANT EXECUTE ON FUNCTION {REALTIME_OUTBOX_READER} TO {ROLE};')
     statements.append('COMMIT;')
     return '\n'.join(statements)
 
 
-def verify_effective_acl(database):
+def verify_effective_acl(database, batch_one=False):
     """Đọc lại từng column/table privilege và mọi boundary của role runtime.
 
     Param: database — DB disposable, lệnh catalog chỉ đọc chạy bằng admin.
+    Param: batch_one — kiểm cả quyền đọc projection và history khi đã áp 0031.
     Output: evidence không chứa credential, hoặc lỗi cố định nếu ACL vượt allowlist.
     Errors: RuntimeError khi thiếu/thừa quyền, membership hoặc routine EXECUTE.
     """
     # Các identifier catalog chỉ đến từ allowlist module; truy vấn không ghép input bên ngoài.
-    table_names = ', '.join("'" + name + "'" for name in FEATURE_TABLES)
+    columns_by_table = COLUMN_PRIVILEGES | BATCH_ONE_COLUMN_PRIVILEGES if batch_one else COLUMN_PRIVILEGES
+    feature_tables = FEATURE_TABLES + tuple(BATCH_ONE_COLUMN_PRIVILEGES) if batch_one else FEATURE_TABLES
+    table_names = ', '.join("'" + name + "'" for name in feature_tables)
     rows = database.sql(
         "SELECT c.relname,a.attname,"
         f"has_column_privilege('{ROLE}',c.oid,a.attnum,'SELECT'),"
@@ -228,7 +296,7 @@ def verify_effective_acl(database):
             raise RuntimeError('INTEGRATED_LAB_ACL_READBACK')
         table, column, *bits = fields
         key = (table, column)
-        grants = COLUMN_PRIVILEGES.get(table)
+        grants = columns_by_table.get(table)
         if grants is None or key in observed:
             raise RuntimeError('INTEGRATED_LAB_ACL_READBACK')
         observed.add(key)
@@ -241,19 +309,23 @@ def verify_effective_acl(database):
             raise RuntimeError(
                 f'INTEGRATED_LAB_ACL_MISMATCH:{table}.{column}:expected={expected_label}:actual={actual_label}'
             )
-    if not observed or {table for table, _column in observed} != set(FEATURE_TABLES):
+    granted_columns = {
+        (table, column) for table, grants in columns_by_table.items()
+        for columns in grants.values() for column in columns
+    }
+    if {table for table, _column in observed} != set(feature_tables) or not granted_columns <= observed:
         raise RuntimeError('INTEGRATED_LAB_ACL_READBACK')
 
     delete_bits = database.sql(
         "SELECT " + ','.join(
             f"has_table_privilege('{ROLE}','public.{table}','DELETE')"
-            for table in FEATURE_TABLES
+            for table in feature_tables
         ) + " FROM (SELECT 1) AS one_row;",
         role=database.ADMIN, database=DATABASE,
     ).stdout.strip().split('|')
-    if len(delete_bits) != len(FEATURE_TABLES):
+    if len(delete_bits) != len(feature_tables):
         raise RuntimeError('INTEGRATED_LAB_ACL_READBACK')
-    for table, granted in zip(FEATURE_TABLES, delete_bits):
+    for table, granted in zip(feature_tables, delete_bits):
         if granted != ('t' if table in DRAFT_DELETE_TABLES else 'f'):
             expected = 'DELETE' if table in DRAFT_DELETE_TABLES else 'NONE'
             actual = 'DELETE' if granted == 't' else 'NONE'
@@ -261,6 +333,12 @@ def verify_effective_acl(database):
                 f'INTEGRATED_LAB_ACL_DELETE:{table}:expected={expected}:actual={actual}'
             )
 
+    routine_names = (
+        'public.assert_workspace_capable_admin(uuid)',
+        'public.consume_websocket_ticket(bytea)',
+        'public.assert_stream_value(public.datastream_definitions,jsonb,boolean)',
+    ) + ((REALTIME_OUTBOX_READER,) if batch_one else ())
+    approved_routine_oids = ','.join(f"to_regprocedure('{name}')" for name in routine_names)
     boundary_sql = "SELECT " + ','.join((
         f"has_schema_privilege('{ROLE}','public','USAGE')",
         f"has_schema_privilege('{ROLE}','public','CREATE')",
@@ -276,10 +354,7 @@ def verify_effective_acl(database):
         f"coalesce(p.proacl,acldefault('f',p.proowner))) acl "
         f"WHERE acl.grantee=(SELECT oid FROM pg_roles WHERE rolname='{ROLE}') "
         "AND acl.privilege_type='EXECUTE' "
-        "AND p.oid NOT IN ("
-        "to_regprocedure('public.assert_workspace_capable_admin(uuid)'),"
-        "to_regprocedure('public.consume_websocket_ticket(bytea)'),"
-        "to_regprocedure('public.assert_stream_value(public.datastream_definitions,jsonb,boolean)')))",
+        f"AND p.oid NOT IN ({approved_routine_oids}))",
         f"(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         f"WHERE n.nspname='public' AND c.relname IN ({table_names}) AND c.relkind IN ('r','p') "
         f"AND (has_table_privilege('{ROLE}',c.oid,'TRUNCATE') "
@@ -290,12 +365,10 @@ def verify_effective_acl(database):
         f"AND (has_sequence_privilege('{ROLE}',c.oid,'USAGE') "
         f"OR has_sequence_privilege('{ROLE}',c.oid,'SELECT') "
         f"OR has_sequence_privilege('{ROLE}',c.oid,'UPDATE')))",
-        f"has_function_privilege('{ROLE}','public.assert_workspace_capable_admin(uuid)','EXECUTE')",
-        f"has_function_privilege('{ROLE}','public.consume_websocket_ticket(bytea)','EXECUTE')",
-        f"has_function_privilege('{ROLE}','public.assert_stream_value(public.datastream_definitions,jsonb,boolean)','EXECUTE')",
+        *(f"has_function_privilege('{ROLE}','{name}','EXECUTE')" for name in routine_names),
     )) + ';'
     boundaries = database.sql(boundary_sql, role=database.ADMIN, database=DATABASE).stdout.strip()
-    if boundaries != 't|f|t|f|f|f|t|t|0|0|0|0|t|t|t':
+    if boundaries != 't|f|t|f|f|f|t|t|0|0|0|0' + '|t' * len(routine_names):
         raise RuntimeError('INTEGRATED_LAB_ACL_BOUNDARY:actual=' + boundaries.replace('|', ','))
     return {
         'principal': ROLE,
@@ -303,7 +376,7 @@ def verify_effective_acl(database):
         'connect': True,
         'schemaUsage': True,
         'columnPrivilegesReadBack': len(observed),
-        'deletePrivilegesReadBack': len(FEATURE_TABLES),
+        'deletePrivilegesReadBack': len(feature_tables),
         'schemaCreate': False,
         'databaseCreate': False,
         'databaseTemp': False,
@@ -311,6 +384,39 @@ def verify_effective_acl(database):
         'roleMemberships': 0,
         'unapprovedRoutineExecute': 0,
     }
+
+
+def verify_batch_one_projection(database, password):
+    """Đăng nhập role app của đúng lab để kiểm projection và từ chối payload thô.
+
+    Param: database — container PostgreSQL disposable đã xác minh.
+    Param: password — mật khẩu tạm; chỉ chuyển stdin, không đưa vào argv hoặc receipt.
+    Output: marker boolean sau khi thực thi SELECT được phép và SELECT bị DB từ chối.
+    """
+    # Python text mode trên Windows gửi CRLF vào Docker stdin; bỏ CR trước SCRAM.
+    command = (
+        'IFS= read -r PGPASSWORD && PGPASSWORD=$(printf "%s" "$PGPASSWORD" | tr -d "\\r") && '
+        'export PGPASSWORD && '
+        f'exec psql -XqAtw -v ON_ERROR_STOP=1 -v VERBOSITY=verbose '
+        f'-h /tmp -U {ROLE} -d {DATABASE}'
+    )
+    args = ('exec', '-i', database.CONTAINER, '/bin/sh', '-c', command)
+    nil = '00000000-0000-0000-0000-000000000000'
+    projected = database.docker(
+        *args,
+        input_text=password + '\n'
+        f"SELECT session_user='{ROLE}' AND current_user='{ROLE}';\n"
+        f"SELECT count(*)=0 FROM public.read_realtime_outbox_v1('{nil}','{nil}');\n",
+        check=False,
+    )
+    denied = database.docker(
+        *args, input_text=password + '\nSELECT payload FROM public.outbox_events WHERE false;\n',
+        check=False,
+    )
+    if (projected.returncode != 0 or projected.stdout.splitlines() != ['t', 't']
+            or denied.returncode != 3 or not re.search(r'ERROR:\s+42501:', denied.stderr)):
+        raise RuntimeError('INTEGRATED_LAB_BATCH_ONE_PROJECTION_ACL')
+    return {'realtimeProjectionCallable': True, 'rawOutboxPayloadDenied': True}
 
 
 def _sql_uuid(value):
@@ -2047,12 +2153,15 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     raise RuntimeError('INTEGRATED_LAB_BASE_IAM_PROVISION') from None
                 print('INTEGRATED_LAB_STAGE_BASE_IAM_READY', flush=True)
+                batch_one = batch_one_acl_available(database)
                 try:
-                    database.sql(integrated_grants_sql(), role=database.ADMIN, database=DATABASE)
+                    database.sql(integrated_grants_sql(batch_one), role=database.ADMIN, database=DATABASE)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     raise RuntimeError('INTEGRATED_LAB_FEATURE_ACL_GRANT') from None
                 print('INTEGRATED_LAB_STAGE_FEATURE_ACL_GRANTED', flush=True)
-                acl_evidence = verify_effective_acl(database)
+                acl_evidence = verify_effective_acl(database, batch_one)
+                if batch_one:
+                    acl_evidence.update(verify_batch_one_projection(database, database_password))
                 print('INTEGRATED_LAB_STAGE_ACL_ATTESTED', flush=True)
 
                 server = launcher.bridge.InspectionServer(

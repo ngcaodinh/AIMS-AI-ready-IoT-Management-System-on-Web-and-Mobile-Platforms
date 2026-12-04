@@ -1,8 +1,11 @@
 //! HTTP adapter cho IAM; business rule vẫn thuộc application/domain, không mở CORS ambient.
 
 #[cfg(feature = "integrated-lab")]
+mod commands;
+#[cfg(feature = "integrated-lab")]
+mod dashboards;
+#[cfg(feature = "integrated-lab")]
 mod devices;
-mod input;
 mod invitations;
 mod members;
 mod notifications;
@@ -14,12 +17,17 @@ mod realtime;
 mod security;
 mod sessions;
 #[cfg(feature = "integrated-lab")]
+mod telemetry;
+#[cfg(feature = "integrated-lab")]
+mod telemetry_export;
+#[cfg(feature = "integrated-lab")]
 mod template_wire;
 #[cfg(feature = "integrated-lab")]
 mod templates;
 mod workspace_reads;
 
 use crate::adapters::security::{CryptoService, PasswordService};
+use crate::input;
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -45,6 +53,11 @@ use uuid::Uuid;
 
 pub(super) type AuthService = IdentityService<PgIdentityStore, CryptoService>;
 #[cfg(feature = "integrated-lab")]
+type DashboardService = iot_application::dashboard::DashboardService<PgIdentityStore>;
+#[cfg(feature = "integrated-lab")]
+type HistoryService =
+    iot_application::telemetry_history::HistoryService<PgIdentityStore, CryptoService>;
+#[cfg(feature = "integrated-lab")]
 type TemplateService = iot_application::template::TemplateService<PgIdentityStore, CryptoService>;
 #[cfg(feature = "integrated-lab")]
 type DeviceService = iot_application::device::DeviceService<PgIdentityStore, CryptoService>;
@@ -57,6 +70,14 @@ type ProvisioningPollService =
 pub struct HttpState {
     pub(super) auth: AuthService,
     #[cfg(feature = "integrated-lab")]
+    command_read: iot_application::command_read::CommandReadService<PgIdentityStore>,
+    #[cfg(feature = "integrated-lab")]
+    command_admission: iot_application::command_admission::CommandAdmissionService<PgIdentityStore>,
+    #[cfg(feature = "integrated-lab")]
+    dashboards: DashboardService,
+    #[cfg(feature = "integrated-lab")]
+    telemetry_history: HistoryService,
+    #[cfg(feature = "integrated-lab")]
     templates: TemplateService,
     #[cfg(feature = "integrated-lab")]
     devices: DeviceService,
@@ -65,6 +86,7 @@ pub struct HttpState {
     #[cfg(feature = "integrated-lab")]
     device_models: Option<ApprovedDeviceModels>,
     realtime: realtime::RealtimeHub,
+    realtime_subscriptions: Arc<realtime::SubscriptionSource>,
     push_vault: Option<Arc<crate::adapters::push_vault::PushVault>>,
     fixture_push_test_admission: bool,
     verified_audit_projection: bool,
@@ -113,6 +135,7 @@ impl HttpState {
         // Chừa một kết nối tối đa cho login/logout và reconciler; cap realtime không vượt hai truy vấn đồng thời.
         let handshake_db_capacity =
             realtime::handshake_db_capacity(pool.options().get_max_connections());
+        let realtime_subscriptions = Arc::new(realtime::SubscriptionSource::new(pool.clone()));
         let mut store = PgIdentityStore::new(pool);
         if let Some(sink) = diagnostics {
             passwords = passwords.with_diagnostics(sink.clone());
@@ -120,6 +143,16 @@ impl HttpState {
         }
         let crypto = CryptoService::new(passwords, signing_key).await?;
         Ok(Self {
+            #[cfg(feature = "integrated-lab")]
+            command_read: iot_application::command_read::CommandReadService::new(store.clone()),
+            #[cfg(feature = "integrated-lab")]
+            command_admission: iot_application::command_admission::CommandAdmissionService::new(
+                store.clone(),
+            ),
+            #[cfg(feature = "integrated-lab")]
+            dashboards: DashboardService::new(store.clone()),
+            #[cfg(feature = "integrated-lab")]
+            telemetry_history: HistoryService::new(store.clone(), crypto.clone()),
             #[cfg(feature = "integrated-lab")]
             templates: TemplateService::new(store.clone(), crypto.clone()),
             #[cfg(feature = "integrated-lab")]
@@ -130,6 +163,7 @@ impl HttpState {
             device_models: None,
             auth: IdentityService::new(store, crypto),
             realtime: realtime::RealtimeHub::with_handshake_db_capacity(handshake_db_capacity),
+            realtime_subscriptions,
             push_vault: None,
             fixture_push_test_admission: false,
             verified_audit_projection: false,
@@ -170,6 +204,14 @@ impl HttpState {
     pub fn with_approved_device_models(mut self, models: ApprovedDeviceModels) -> Self {
         self.devices = self.devices.with_models(models.clone());
         self.device_models = Some(models);
+        self
+    }
+
+    /// Enable the owned Command issuer fixture for this router instance.
+    #[cfg(feature = "integrated-lab")]
+    #[must_use]
+    pub fn with_command_admission_fixture(mut self) -> Self {
+        self.command_admission = self.command_admission.with_fixture_clock();
         self
     }
 }
@@ -499,6 +541,9 @@ pub fn auth_router(state: HttpState) -> Router {
 #[cfg(feature = "integrated-lab")]
 pub fn integrated_lab_router(state: HttpState) -> Router {
     auth_router(state.clone())
+        .merge(commands::routes().with_state(state.clone()))
+        .merge(dashboards::routes().with_state(state.clone()))
+        .merge(telemetry::routes().with_state(state.clone()))
         .merge(templates::routes().with_state(state.clone()))
         .merge(devices::routes().with_state(state.clone()))
         .merge(provisioning::routes().with_state(state))

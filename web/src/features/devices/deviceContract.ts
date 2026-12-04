@@ -9,7 +9,9 @@ import {
   WorkspaceApiError,
 } from '../workspace/workspaceApi.ts';
 import {
+  parseStreamOutput,
   parseTemplateCommand,
+  type StreamOutputDto,
   type TemplateCommandDto,
 } from '../templates/templateContract.ts';
 
@@ -76,6 +78,19 @@ export interface DeviceRegisteredDto extends DeviceDto {
 export interface DeviceRecoveryPageDto {
   items: DeviceDto[];
   nextCursor: null;
+}
+
+export interface PinnedTemplateSnapshotDto {
+  id: string;
+  schemaVersion: 1;
+  model: string;
+  streams: StreamOutputDto[];
+  commands: TemplateCommandDto[];
+}
+
+export interface DeviceDetailDto extends DeviceDto {
+  templateSnapshot: PinnedTemplateSnapshotDto;
+  snapshotAt: string;
 }
 
 export interface WorkspaceActiveMemberDto {
@@ -178,6 +193,70 @@ const DEVICE_KEYS = new Set<string>([
   'firmwareDigest', 'hardwareRevision', 'credentialStatus', 'maintenance',
   'capabilities', 'revision', 'createdAt', 'updatedAt',
 ]);
+const DEVICE_DETAIL_KEYS = new Set<string>([
+  ...DEVICE_KEYS,
+  'templateSnapshot',
+  'snapshotAt',
+]);
+const PINNED_SNAPSHOT_KEYS = new Set<string>(['id', 'schemaVersion', 'model', 'streams', 'commands']);
+
+/**
+ * Parse phản hồi chi tiết thiết bị (`GET /api/v1/devices/{id}`) theo `device-detail.v1.json`.
+ * Khẳng định `templateSnapshot.id === device.templateVersionId` và giữ nguyên snapshot immutable đã pin.
+ * Input
+ * Param: raw — đối tượng JSON `DeviceDetailDTO` từ API chi tiết thiết bị.
+ * Output: `DeviceDetailDto` gồm trường cơ sở của thiết bị, `templateSnapshot` và `snapshotAt`.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu thiếu trường, lạ key hoặc lệch `templateVersionId`.
+ */
+export function parseDeviceDetailDto(raw: unknown): DeviceDetailDto {
+  if (!isJsonRecord(raw)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  const base = parseBaseDevice(raw, DEVICE_DETAIL_KEYS);
+  if (!isUtcTimestamp(raw.snapshotAt) || !isJsonRecord(raw.templateSnapshot)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  const snap = raw.templateSnapshot;
+  assertAllowedKeys(snap, PINNED_SNAPSHOT_KEYS);
+  if (
+    !isContractUuid(snap.id)
+    || snap.id !== base.templateVersionId
+    || snap.schemaVersion !== 1
+    || typeof snap.model !== 'string' || countCodePoints(snap.model) < 1 || countCodePoints(snap.model) > 64
+    || !Array.isArray(snap.streams) || snap.streams.length < 1 || snap.streams.length > 64
+    || !Array.isArray(snap.commands) || snap.commands.length > 64
+  ) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  return {
+    ...base,
+    templateSnapshot: {
+      id: snap.id,
+      schemaVersion: 1,
+      model: snap.model,
+      streams: snap.streams.map(parseStreamOutput),
+      commands: snap.commands.map(parseTemplateCommand),
+    },
+    snapshotAt: raw.snapshotAt,
+  };
+}
+
+/**
+ * Giải mã chuỗi JSON thô của `DeviceDetailDTO`.
+ * Input
+ * Param: rawText — chuỗi JSON UTF-8 nhận từ `GET /api/v1/devices/{id}`.
+ * Output: `DeviceDetailDto`.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu JSON lỗi hoặc sai hợp đồng.
+ */
+export function parseDeviceDetailJsonText(rawText: string): DeviceDetailDto {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  return parseDeviceDetailDto(parsed);
+}
 const DEVICE_REGISTERED_KEYS = new Set<string>([...DEVICE_KEYS, 'nextStep']);
 const NEXT_STEP_KEYS = new Set<string>(['type', 'methods']);
 const DEVICE_RECOVERY_PAGE_KEYS = new Set<string>(['items', 'nextCursor']);

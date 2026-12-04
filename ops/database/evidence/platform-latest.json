@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-04T02:21:33.013789+00:00",
+  "timestamp_utc": "2026-12-04T04:28:05.097035+00:00",
   "database": "iot_platform_lab",
   "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
   "migrations": {
@@ -115,6 +115,34 @@
       "status": "APPLIED",
       "sha256": "74af96ec1cfd3a96700cdf311fc24b7458040489fd3730b2343087ad5ae80999"
     },
+    "0030_dashboard_cas.sql": {
+      "status": "APPLIED",
+      "sha256": "9cfbb401997c2fcc9e855d9ec049c0b7e8c8e85205aed62dfe64d0b65bfc9d24"
+    },
+    "0031_realtime_outbox.sql": {
+      "status": "APPLIED",
+      "sha256": "e3de9a8af9c85c845c5a8f783f883708a007c8bc5b5212974e5d47573349c019"
+    },
+    "0032_authenticated_ingress.sql": {
+      "status": "APPLIED",
+      "sha256": "ba2a174677c93e31b594a1450836e1d3d0e3f2517fcba45c7cc29126ae797f72"
+    },
+    "0033_ingress_connection_lifecycle.sql": {
+      "status": "APPLIED",
+      "sha256": "aa35de588df56c9b17b804da646e76b87761534654bf2e8d3a3ee25e41101e47"
+    },
+    "0034_ingress_presence_activity.sql": {
+      "status": "APPLIED",
+      "sha256": "5324d53f410cd3d2493638d51b3e10e45055aa5d011f96b36cb1bd9327153cab"
+    },
+    "0035_rule_publication_metadata.sql": {
+      "status": "APPLIED",
+      "sha256": "839de609f8f5ed34c1beba26d93436a43c9f9b2c09e657f96a08a1ff0f9a5135"
+    },
+    "0036_command_final_attempt.sql": {
+      "status": "APPLIED",
+      "sha256": "6bfe2ff4bfe9f3c726a2d3b958c37ddd387d3972ec2750dfa0e8ec6c1715a72d"
+    },
     "0041_profile_preferences_backfill.sql": {
       "status": "APPLIED",
       "sha256": "5603b368bcc5b8a26fc8d6c9fd12bb630d6ad7504f50824ae245db2aa4e2049e"
@@ -132,7 +160,7 @@
       "sha256": "dd1dd1b335f13416929dea20e7ce07fb0f50e0966eb79344e84060617c83b2e1"
     }
   },
-  "table_count": 92,
+  "table_count": 97,
   "catalog_table_count": 88,
   "catalog_input": {
     "path": "ops/database/schema-catalog-grains.json",
@@ -142,19 +170,19 @@
       "sha256": "3ec39926a389728b460d768915c6f7a491581b2b8821e82760f08dea0c180f99"
     }
   },
-  "function_count": 42,
-  "trigger_count": 273,
+  "function_count": 52,
+  "trigger_count": 274,
   "documentation_coverage": {
-    "table_count": 93,
+    "table_count": 98,
     "view_count": 5,
-    "table_column_count": 853,
+    "table_column_count": 918,
     "view_column_count": 69
   },
   "fingerprint": [
-    "326bd35ccf070cf6d67d578e05b0767d",
+    "19e5cae896bce3eba5fdf4e6d18c2082",
     "1ff91c37668eb344e5fc9429cd88cf95",
-    "a9290c28b1da5553907a49a2d20dbafe",
-    "787eaec8dc48e1bf24ea5b4a1b42c3a6"
+    "28ebd60c5febb11893ea545abe223f65",
+    "b26ed8b081f8705131b9201d1e5c0985"
   ],
   "sql_checks": [
     "PASS:identity_two_workspaces",
@@ -331,6 +359,7 @@
     "PASS:runtime_cannot_create_table",
     "PASS:runtime_cannot_call_owner_worker",
     "PASS:template_guard_owner_acl_and_bindings",
+    "PASS:command_attempt_owner_and_protected_acl",
     "PASS:all_native_table_view_and_column_comments_match_dictionary",
     "PASS:race_last_admin_read_committed",
     "PASS:race_last_admin_repeatable_read",
@@ -351,8 +380,8 @@
     "PASS:aggregate_sql_rerun_verified",
     "PASS:canonical_schema_and_empty_data_preserved"
   ],
-  "sql_pass_count": 193,
-  "aggregate_sha256": "167bcc45b58a8f1b0b6c1417dffb4d63ab55b9a1d681940536baed0848938352",
+  "sql_pass_count": 194,
+  "aggregate_sha256": "fbc143ec224d7c42c85b3921edf4a9c719281b7675cd2b6dbe259cf2293c889f",
   "scope": "CANONICAL_DATABASE_DDL_VERIFIED",
   "additional_databases_created": 0,
   "remaining_gates": [

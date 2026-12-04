@@ -1,6 +1,7 @@
 """Kiểm chứng nguồn gốc ingress từ callback broker trong lab cô lập PRESENCE-1."""
 
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-from run_presence_lifecycle import CLIENT_A, CLIENT_B, TIMEOUT, LifecycleLab
+from run_presence_lifecycle import CLIENT_A, CLIENT_B, TIMEOUT, LifecycleLab, hello_topic
 
 
 ASSETS = Path(__file__).resolve().parent
@@ -173,16 +174,80 @@ def check_lifecycle(lab):
     print("PASS broker disconnect on revoke; revoked credential and delayed ingress denied; B unchanged")
 
 
-# Xác minh image trước khi build, rồi dùng runner sở hữu container để kiểm tra cleanup.
+# Param: lab — broker fixture đã mount callback, với log debug để đợi SUBACK và theo dõi PUBLISH.
+# Side effects: giữ một subscriber thật qua cả ba lần gửi, đo callback và nội dung giao nhận.
+def check_qos_delivery(lab):
+    password_a, password_b = (secrets.token_hex(24) for _ in range(2))
+    topic = hello_topic(CLIENT_A)
+    lab.start()
+    lab.provision(password_a, password_b)
+    lab.expect_denied(secrets.token_hex(24))
+    # B chỉ được đọc đúng topic thử nghiệm; giữ A là publisher ràng buộc theo client ID.
+    lab.control(*(
+        {"command": "addRoleACL", "rolename": CLIENT_B, "acltype": access, "topic": topic, "allow": True}
+        for access in ("subscribeLiteral", "publishClientReceive")
+    ))
+    subscriber = subprocess.Popen(
+        lab.mqtt_command("mosquitto_sub", CLIENT_B, "-i", CLIENT_B, "-t", topic,
+                         "-F", "%q|%r|%p", "-C", "2", "-W", str(TIMEOUT)),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    lab.clients.append(subscriber)
+    subscriber.stdin.write((password_b + "\n").encode())
+    subscriber.stdin.close()
+    lab.expect_event("QoS fixture subscription ready", rf"Sending SUBACK to {CLIENT_B}.*")
+
+    expected_deliveries = []
+    with subscriber.stdout as output:
+        for sequence, qos in ((1, 1), (2, 0), (3, 1)):
+            payload = f'{{"bootId":"synthetic-boot","seq":{sequence}}}'
+            command = lab.mqtt_command("mosquitto_pub", CLIENT_A, "-i", CLIENT_A, "-t", topic,
+                                       "-m", payload, "-d")
+            command[command.index("-q") + 1] = str(qos)
+            published = subprocess.run(command, input=(password_a + "\n").encode(),
+                                       capture_output=True, timeout=TIMEOUT)
+            session = lab.record("connect", CLIENT_A)
+            if qos == 0:
+                # QoS 0 không có PUBACK. Dùng dấu broker nhận gói và kiểm không có callback ingress marker.
+                lab.expect_event("QoS 0 reached broker", rf"Received PUBLISH from {CLIENT_A} "
+                                 rf"\(d0, q0, r0, m0, '{re.escape(topic)}', .*\)")
+            else:
+                require(published.returncode == 0 and b"received PUBACK" in published.stdout,
+                        "QoS 1 positive publish did not receive PUBACK")
+                require(lab.record("ingress", CLIENT_A, sequence) == session,
+                        "QoS 1 ingress used a different broker session")
+                expected_deliveries.append(f"1|0|{payload}".encode())
+            # Subscriber có thể đóng trước publisher khi nhận đủ hai gói; chỉ so marker của A.
+            close = lab.expect_event("QoS publisher outcome", "presence-provenance "
+                                     rf"(ingress|disconnect) {CLIENT_A} ([1-9][0-9]*) ([0-9])")
+            require(close.groups() == ("disconnect", str(session.epoch), "0"),
+                    f"Unexpected {CLIENT_A} {close[1]} before disconnect for QoS {qos}")
+
+        require(subscriber.wait(timeout=TIMEOUT) == 0, "Expected two positive subscriber deliveries")
+        require(output.read().splitlines() == expected_deliveries,
+                "Subscriber did not receive exactly the two QoS 1 markers")
+    print("PASS QoS 0 reached broker without ingress marker or subscriber delivery; QoS 1 delivered twice")
+
+
+# Xác minh image trước khi build, chỉ export một callback rồi chạy hai container lần lượt.
 def run_provenance():
     verify_runtime_image()
     with tempfile.TemporaryDirectory(prefix="presence-provenance-") as directory:
-        lab = ProvenanceLab(build_plugin(directory))
-        try:
-            check_lifecycle(lab)
-        finally:
-            lab.close()
-            print(f"PASS owned container cleanup: {lab.container_id}")
+        plugin = build_plugin(directory)
+        print(f"Fixture plugin SHA-256: {hashlib.sha256(plugin.read_bytes()).hexdigest()}")
+        profile = Path(directory) / "qos-fixture.conf"
+        # Giữ nguyên cấu hình đã dùng, chỉ bật dấu broker debug cho fixture QoS.
+        profile.write_text(ProvenanceLab.profile.read_text(encoding="utf-8") + "\nlog_type debug\n",
+                           encoding="utf-8")
+        for check in (check_lifecycle, check_qos_delivery):
+            lab = ProvenanceLab(plugin)
+            if check is check_qos_delivery:
+                lab.profile = profile
+            try:
+                check(lab)
+            finally:
+                lab.close()
+                print(f"PASS owned container cleanup: {lab.container_id}")
 
 
 if __name__ == "__main__":

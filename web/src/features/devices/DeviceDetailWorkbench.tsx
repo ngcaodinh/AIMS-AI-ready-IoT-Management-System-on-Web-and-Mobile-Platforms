@@ -1,5 +1,11 @@
-import { useEffect, useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { SessionMetadata } from '../auth/api';
+import {
+  createCoalescedPostAckSync,
+  createWorkspaceRealtimeController,
+  type WorkspaceRealtimeController,
+  type WorkspaceRealtimeStatus,
+} from '../workspace/realtimeClient';
 import { isContractUuid } from '../workspace/workspaceApi';
 import { DeviceDetailPanel } from './DeviceDetailPanel';
 import './deviceDetail.css';
@@ -43,19 +49,104 @@ export function DeviceDetailWorkbench({
   const [deviceIdInput, setDeviceIdInput] = useState<string>(readInitialDeviceIdFromLocation);
   const [activeDeviceId, setActiveDeviceId] = useState<string>(readInitialDeviceIdFromLocation);
   const [inputError, setInputError] = useState<string>('');
+  const [wsStatus, setWsStatus] = useState<WorkspaceRealtimeStatus>('disconnected');
+  const [realtimeSynced, setRealtimeSynced] = useState<boolean>(false);
+  const [refreshNonce, setRefreshNonce] = useState<number>(0);
+  const [realtimeNotice, setRealtimeNotice] = useState<string>('');
 
   const headingId = useId();
   const inputId = useId();
   const hintId = useId();
+  const scopeGenRef = useRef<number>(0);
+  const controllerRef = useRef<WorkspaceRealtimeController | null>(null);
 
   const activeContextId = session.contextId;
   const activeCsrfToken = session.csrfToken;
 
   /** Xóa thiết bị đang xem và lỗi cũ ngay khi đổi workspace hoặc đổi phiên xác thực để chống rò dữ liệu chéo scope. */
   useEffect(() => {
+    scopeGenRef.current += 1;
     setActiveDeviceId('');
     setInputError('');
+    setWsStatus('disconnected');
+    setRealtimeSynced(false);
+    setRealtimeNotice('');
   }, [workspaceId, activeContextId, activeCsrfToken]);
+
+  /** Thiết lập kênh WS `DEVICE` subscribe/ACK khi mở chi tiết thiết bị theo WB-06. */
+  useEffect(() => {
+    if (!activeDeviceId) {
+      setWsStatus('disconnected');
+      setRealtimeSynced(false);
+      controllerRef.current = null;
+      return;
+    }
+    const expectedGen = scopeGenRef.current;
+    setRealtimeSynced(false);
+    setRealtimeNotice('');
+
+    const syncRunner = createCoalescedPostAckSync(
+      async () => {
+        if (scopeGenRef.current === expectedGen) {
+          setRefreshNonce((prev) => prev + 1);
+        }
+      },
+      (phase) => {
+        if (scopeGenRef.current === expectedGen) {
+          setRealtimeSynced(phase === 'ready');
+        }
+      },
+    );
+
+    const controller = createWorkspaceRealtimeController({
+      workspaceId,
+      session,
+      resources: [{ resourceType: 'DEVICE', resourceId: activeDeviceId }],
+      onStatusChange: (status) => {
+        if (scopeGenRef.current !== expectedGen) return;
+        setWsStatus(status);
+        if (status !== 'authenticated') {
+          setRealtimeSynced(false);
+        }
+      },
+      onSubscribed: () => {
+        if (scopeGenRef.current !== expectedGen) return;
+        setRealtimeNotice('');
+        syncRunner.requestSync();
+      },
+      onSubscriptionError: (frame) => {
+        if (scopeGenRef.current !== expectedGen) return;
+        setRealtimeSynced(false);
+        setRealtimeNotice(`Đăng ký WS cho thiết bị bị từ chối (${frame.code}).`);
+      },
+      onPolicyClose: ({ reason }) => {
+        if (scopeGenRef.current !== expectedGen) return;
+        syncRunner.dispose();
+        setRealtimeSynced(false);
+        setRefreshNonce((prev) => prev + 1);
+        setRealtimeNotice(`Kết nối WS đóng theo chính sách 1008 (${reason}).`);
+      },
+      onEvent: (event) => {
+        if (scopeGenRef.current !== expectedGen) return;
+        syncRunner.notifyInvalidation();
+        if (
+          (event.kind === 'presence' || event.kind === 'device_updated')
+          && event.event.resourceId === activeDeviceId
+        ) {
+          setRefreshNonce((prev) => prev + 1);
+        }
+      },
+    });
+    controllerRef.current = controller;
+
+    return () => {
+      syncRunner.dispose();
+      controller.close();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
+    };
+  }, [workspaceId, session, activeDeviceId]);
 
   /**
    * Kiểm tra UUID thiết bị hợp lệ phía client trước khi gắn `DeviceDetailPanel` gọi `GET /api/v1/devices/{id}`.
@@ -85,9 +176,21 @@ export function DeviceDetailWorkbench({
             <p className="dd-subtitle">
               Workspace: <strong>{workspaceName}</strong> · Vai trò: <strong>{workspaceRole}</strong>.
               Backend chưa có danh sách <code>GET /api/v1/devices</code> (WB-05), nên WB-06 truy vấn trực tiếp
-              <code>GET /api/v1/devices/&#123;id&#125;</code> theo UUID.
+              <code>GET /api/v1/devices/&#123;id&#125;</code> theo UUID. WS: <strong>{realtimeSynced ? 'ready' : wsStatus}</strong>.
             </p>
+            {realtimeNotice ? (
+              <p className="dd-field-error" role="status">{realtimeNotice}</p>
+            ) : null}
           </div>
+          {activeDeviceId && wsStatus === 'disconnected' ? (
+            <button
+              type="button"
+              className="dd-btn"
+              onClick={() => controllerRef.current?.reconnectNow()}
+            >
+              Kết nối lại WS
+            </button>
+          ) : null}
         </div>
 
         <form className="dd-lookup-form" onSubmit={handleOpenDetail} noValidate>
@@ -143,6 +246,8 @@ export function DeviceDetailWorkbench({
           session={session}
           currentUserId={currentUserId}
           workspaceRole={workspaceRole}
+          isRealtimeSynced={realtimeSynced}
+          externalRefreshNonce={refreshNonce}
           displayTimezone={displayTimezone}
           onAuthError={onAuthError}
           onBack={

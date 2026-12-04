@@ -4950,6 +4950,1281 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 COMMIT;
 
+\set migration_version platform-0030-dashboard-cas
+\set migration_checksum 9cfbb401997c2fcc9e855d9ec049c0b7e8c8e85205aed62dfe64d0b65bfc9d24
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+-- Lưu cấu hình wire theo aggregate để giữ ID ASCII và mobileOrder thưa.
+-- Không tạo giả dữ liệu từ widget UUID legacy; GET/PATCH tiếp tục chặn row legacy chưa có codec.
+ALTER TABLE public.dashboards
+    ADD COLUMN widget_config jsonb NOT NULL DEFAULT '[]'::jsonb,
+    ADD CONSTRAINT ck_dashboards_widget_config CHECK (
+        CASE WHEN jsonb_typeof(widget_config) = 'array'
+             THEN jsonb_array_length(widget_config) <= 20 ELSE false END
+    ),
+    ADD CONSTRAINT ck_dashboards_safe_revision CHECK (revision <= 9007199254740991);
+
+COMMENT ON COLUMN public.dashboards.widget_config IS
+    'Mảng widget canonical của DashboardDTO, lưu nguyên tử cùng revision; không chứa credential hoặc authority.';
+
+-- Chỉ mở cột cần cho create/read/CAS và giao dịch outbox, không cấp DELETE hay quyền đổi owner.
+GRANT SELECT (workspace_id,dashboard_id,owner_user_id,title,schema_version,revision,lifecycle_status,created_at,updated_at,widget_config),
+      INSERT (workspace_id,dashboard_id,owner_user_id,title,created_at,updated_at),
+      UPDATE (title,revision,lifecycle_status,updated_at,widget_config)
+ON public.dashboards TO iot_runtime;
+GRANT SELECT (workspace_id,dashboard_id) ON public.dashboard_widgets TO iot_runtime;
+GRANT SELECT (workspace_id,device_id,owner_user_id,template_version_id,lifecycle_status),
+      UPDATE (updated_at) ON public.devices TO iot_runtime;
+GRANT SELECT (workspace_id,template_version_id,stream_key,direction)
+ON public.datastream_definitions TO iot_runtime;
+GRANT INSERT (outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload,created_at)
+ON public.outbox_events TO iot_runtime;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0031-realtime-outbox
+\set migration_checksum e3de9a8af9c85c845c5a8f783f883708a007c8bc5b5212974e5d47573349c019
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/*
+ * Báo cho WebSocket khi outbox v1 commit, giữ nguyên writer và ledger delivery.
+ * CREATE TRIGGER khóa outbox ngắn hạn; không backfill, không replay hàng cũ.
+ * Chỉ cấp quyền đọc projection WS và cột cần đối chiếu phạm vi resource.
+ */
+
+-- Chuyển duy nhất ID occurrence; PostgreSQL chỉ giao NOTIFY sau commit.
+CREATE FUNCTION public.notify_realtime_outbox() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    PERFORM pg_notify('iot_realtime_outbox_v1', NEW.outbox_event_id::text);
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION public.notify_realtime_outbox() FROM PUBLIC;
+
+CREATE TRIGGER notify_realtime_outbox
+AFTER INSERT ON public.outbox_events
+FOR EACH ROW
+WHEN (NEW.workspace_id IS NOT NULL AND NEW.payload_schema_version = 1
+    AND NEW.event_type IN ('device.updated', 'device.presence.changed', 'telemetry.stored',
+                           'config.updated', 'command.updated'))
+EXECUTE FUNCTION public.notify_realtime_outbox();
+
+-- Chỉ chiếu metadata của một occurrence trong workspace truyền vào. Hàm chạy dưới
+-- owner migration để runtime không cần SELECT payload gốc; không có SQL động.
+CREATE FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid)
+RETURNS TABLE (event_id uuid, event_type text, resource_id text, revision text,
+               created_at timestamptz, occurred_at text, data jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+SELECT outbox_event_id, event_type,
+       CASE WHEN event_type IN ('config.updated', 'command.updated') THEN payload->>'resourceId'
+            ELSE payload->>'deviceId' END AS resource_id,
+       CASE WHEN event_type = 'device.presence.changed' THEN payload->>'presenceVersion'
+            ELSE payload->>'revision' END AS revision,
+       created_at,
+       CASE WHEN event_type = 'telemetry.stored' THEN payload->>'receivedAt'
+            WHEN event_type IN ('device.presence.changed', 'config.updated', 'command.updated')
+                 THEN payload->>'occurredAt'
+            ELSE NULL END AS occurred_at,
+       CASE event_type
+           WHEN 'device.updated' THEN jsonb_build_object(
+               'changedFields', payload->'data'->'changedFields')
+           WHEN 'config.updated' THEN jsonb_build_object('changeKind', payload->'data'->'changeKind')
+           -- Lấy deviceId từ command cùng tenant; payload sai không được chuyển sang client.
+           WHEN 'command.updated' THEN jsonb_build_object('deviceId', (
+               SELECT command.device_id FROM public.commands command
+               WHERE command.workspace_id = target_workspace
+                 AND command.command_id = CASE
+                     WHEN pg_input_is_valid(payload->>'resourceId', 'uuid')
+                     THEN (payload->>'resourceId')::uuid END
+                 AND command.device_id::text = payload->'data'->>'deviceId'))
+           WHEN 'device.presence.changed' THEN jsonb_build_object(
+               'transitionId', payload->'transitionId', 'from', payload->'from',
+               'to', payload->'to', 'reason', payload->'reason',
+               'lastSeen', payload->'lastSeen', 'maintenanceJobId', payload->'maintenanceJobId')
+           ELSE '{}'::jsonb
+       END AS data
+FROM public.outbox_events
+WHERE workspace_id = target_workspace AND outbox_event_id = target_event
+  AND payload_schema_version = 1
+  AND (event_type <> 'config.updated' OR payload->'data'->>'resourceType' = 'DASHBOARD')
+  AND event_type IN ('device.updated', 'device.presence.changed', 'telemetry.stored',
+                     'config.updated', 'command.updated')
+$$;
+
+REVOKE ALL ON FUNCTION public.read_realtime_outbox_v1(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.read_realtime_outbox_v1(uuid, uuid) TO iot_runtime;
+GRANT SELECT (workspace_id, dashboard_id, owner_user_id, lifecycle_status)
+    ON public.dashboards TO iot_runtime;
+GRANT SELECT (workspace_id, command_id, device_id)
+    ON public.commands TO iot_runtime;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0032-authenticated-ingress
+\set migration_checksum ba2a174677c93e31b594a1450836e1d3d0e3f2517fcba45c7cc29126ae797f72
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Journal v1 lưu prefix và quyết định trong PostgreSQL chính.
+ * Migration không cấp quyền cho role runtime hiện có và không mở listener.
+ */
+CREATE TABLE public.ingress_slots (
+    broker_slot text PRIMARY KEY CHECK (broker_slot ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
+    producer_role name NOT NULL UNIQUE,
+    consumer_role name NOT NULL UNIQUE,
+    consumer_id uuid NOT NULL UNIQUE,
+    term bigint NOT NULL CHECK (term > 0),
+    incarnation uuid NOT NULL,
+    lease_until timestamptz NOT NULL,
+    last_sequence bigint NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
+    consumer_cursor bigint NOT NULL DEFAULT 0 CHECK (consumer_cursor BETWEEN 0 AND last_sequence),
+    used_bytes bigint NOT NULL DEFAULT 0 CHECK (used_bytes >= 0),
+    record_limit bigint NOT NULL CHECK (record_limit > 0 AND last_sequence <= record_limit),
+    byte_limit bigint NOT NULL CHECK (byte_limit > 0 AND used_bytes <= byte_limit),
+    CHECK (producer_role <> consumer_role)
+);
+
+CREATE TABLE public.ingress_journal (
+    broker_slot text NOT NULL REFERENCES public.ingress_slots (broker_slot),
+    term bigint NOT NULL CHECK (term > 0),
+    incarnation uuid NOT NULL,
+    sequence bigint NOT NULL CHECK (sequence > 0),
+    append_id uuid NOT NULL,
+    attempt bytea NOT NULL,
+    record jsonb NOT NULL,
+    decision text,
+    reason text,
+    PRIMARY KEY (broker_slot, term, incarnation, sequence),
+    UNIQUE (broker_slot, term, incarnation, append_id),
+    CHECK ((decision IS NULL AND reason IS NULL) OR
+        (decision IS NOT NULL AND reason IS NOT NULL AND (
+            (decision = 'ADMITTED' AND reason IN ('APPLIED', 'DUPLICATE', 'ACCEPTED_LIFECYCLE')) OR
+            (decision = 'REJECTED' AND reason IN ('STALE_AUTHORITY', 'INVALID_PAYLOAD', 'INVALID_TOPIC', 'INELIGIBLE'))
+        )))
+);
+
+CREATE TABLE public.ingress_device_authority (
+    workspace_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    broker_slot text NOT NULL REFERENCES public.ingress_slots (broker_slot),
+    term bigint NOT NULL CHECK (term > 0),
+    incarnation uuid NOT NULL,
+    fence_revision bigint NOT NULL CHECK (fence_revision > 0),
+    binding jsonb,
+    PRIMARY KEY (workspace_id, device_id),
+    FOREIGN KEY (workspace_id, device_id) REFERENCES public.devices (workspace_id, device_id),
+    CHECK (binding IS NULL OR (
+        jsonb_typeof(binding) = 'object' AND
+        binding->'workspaceId' IS NOT DISTINCT FROM to_jsonb(workspace_id) AND
+        binding->'deviceId' IS NOT DISTINCT FROM to_jsonb(device_id)
+    ))
+);
+
+COMMENT ON TABLE public.ingress_slots IS 'Prefix hiện hành và ngân sách journal theo một broker slot có lease.';
+COMMENT ON COLUMN public.ingress_slots.broker_slot IS 'Tên ổn định của slot broker dùng định tuyến quyền producer và consumer.';
+COMMENT ON COLUMN public.ingress_slots.producer_role IS 'Login PostgreSQL producer được gắn riêng cho slot.';
+COMMENT ON COLUMN public.ingress_slots.consumer_role IS 'Login PostgreSQL consumer được gắn riêng cho slot.';
+COMMENT ON COLUMN public.ingress_slots.consumer_id IS 'ID consumer cố định để tạo ACK v1.';
+COMMENT ON COLUMN public.ingress_slots.term IS 'Term dương của authority hiện hành.';
+COMMENT ON COLUMN public.ingress_slots.incarnation IS 'ID incarnation của term hiện hành.';
+COMMENT ON COLUMN public.ingress_slots.lease_until IS 'Hạn lease theo thời gian PostgreSQL, bằng hạn là hết hiệu lực.';
+COMMENT ON COLUMN public.ingress_slots.last_sequence IS 'Sequence cuối của prefix đã append trong term hiện hành.';
+COMMENT ON COLUMN public.ingress_slots.consumer_cursor IS 'Sequence cuối đã quyết định liên tục trong term hiện hành.';
+COMMENT ON COLUMN public.ingress_slots.used_bytes IS 'Tổng số byte attempt gốc trong term hiện hành.';
+COMMENT ON COLUMN public.ingress_slots.record_limit IS 'Giới hạn bản ghi ingress đã cấu hình cho slot.';
+COMMENT ON COLUMN public.ingress_slots.byte_limit IS 'Giới hạn byte attempt gốc đã cấu hình cho slot.';
+COMMENT ON TABLE public.ingress_journal IS 'Bản ghi journal bất biến và quyết định consumer theo prefix.';
+COMMENT ON COLUMN public.ingress_journal.broker_slot IS 'Slot broker sở hữu bản ghi trong journal dùng chung.';
+COMMENT ON COLUMN public.ingress_journal.term IS 'Term gốc của bản ghi để phân biệt các prefix của cùng broker slot.';
+COMMENT ON COLUMN public.ingress_journal.incarnation IS 'Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác.';
+COMMENT ON COLUMN public.ingress_journal.sequence IS 'Sequence liên tục được cấp trong transaction append.';
+COMMENT ON COLUMN public.ingress_journal.append_id IS 'ID cố định của một callback attempt để đối chiếu commit không chắc chắn.';
+COMMENT ON COLUMN public.ingress_journal.attempt IS 'Bytes attempt gốc, dùng so khớp chính xác khi retry.';
+COMMENT ON COLUMN public.ingress_journal.record IS 'Record v1 có khóa do PostgreSQL cấp.';
+COMMENT ON COLUMN public.ingress_journal.decision IS 'Quyết định consumer đã stage cùng cursor và business effects.';
+COMMENT ON COLUMN public.ingress_journal.reason IS 'Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu.';
+COMMENT ON TABLE public.ingress_device_authority IS 'Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và consumer.';
+COMMENT ON COLUMN public.ingress_device_authority.workspace_id IS 'Workspace sở hữu thiết bị trong khóa tổng hợp của fence.';
+COMMENT ON COLUMN public.ingress_device_authority.device_id IS 'Thiết bị được đối chiếu authority khi đọc prefix của slot.';
+COMMENT ON COLUMN public.ingress_device_authority.broker_slot IS 'Slot được phép mang connection hiện hành.';
+COMMENT ON COLUMN public.ingress_device_authority.term IS 'Term của binding hoặc fence đóng đã cài.';
+COMMENT ON COLUMN public.ingress_device_authority.incarnation IS 'Broker incarnation được cài cho authority.';
+COMMENT ON COLUMN public.ingress_device_authority.fence_revision IS 'Phiên bản fence dương của thiết bị.';
+COMMENT ON COLUMN public.ingress_device_authority.binding IS 'Tuple authenticated binding v1; NULL đóng admission.';
+
+REVOKE ALL ON public.ingress_slots, public.ingress_journal, public.ingress_device_authority FROM PUBLIC;
+
+-- Append ghép recordKey do database cấp vào attempt v1. Role gọi hàm phải là
+-- login producer của chính slot, và kết quả chỉ có ý nghĩa sau COMMIT.
+CREATE FUNCTION public.append_ingress_v1(
+    slot_name text, slot_term bigint, slot_incarnation uuid, body bytea
+) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    existing public.ingress_journal%ROWTYPE;
+    wire jsonb;
+    wire_text text;
+    attempt_id uuid;
+    next_sequence bigint;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND producer_role = session_user
+    FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation
+        OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress producer fenced' USING ERRCODE = '42501';
+    END IF;
+    IF body IS NULL OR octet_length(body) > slot.byte_limit THEN
+        RAISE EXCEPTION 'ingress attempt exceeds slot capacity' USING ERRCODE = '54000';
+    END IF;
+    wire_text := convert_from(body, 'UTF8');
+    IF wire_text IS NOT JSON OBJECT WITH UNIQUE KEYS THEN
+        RAISE EXCEPTION 'invalid ingress attempt object' USING ERRCODE = '22023';
+    END IF;
+    wire := wire_text::jsonb;
+    IF wire - ARRAY['schemaVersion','type','appendId','binding','topic','qos','retain','receivedAt','payloadBase64'] <> '{}'::jsonb
+        OR wire->'schemaVersion' IS DISTINCT FROM '1'::jsonb
+        OR wire->>'type' IS DISTINCT FROM 'INGRESS'
+        OR wire->'qos' IS DISTINCT FROM '1'::jsonb
+        OR wire->'retain' IS DISTINCT FROM 'false'::jsonb
+        OR NOT coalesce(pg_input_is_valid(wire->>'appendId', 'uuid'), false)
+        OR jsonb_typeof(wire->'binding') IS DISTINCT FROM 'object'
+        OR jsonb_typeof(wire->'topic') IS DISTINCT FROM 'string'
+        OR jsonb_typeof(wire->'receivedAt') IS DISTINCT FROM 'string'
+        OR jsonb_typeof(wire->'payloadBase64') IS DISTINCT FROM 'string' THEN
+        RAISE EXCEPTION 'invalid ingress attempt' USING ERRCODE = '22023';
+    END IF;
+    attempt_id := (wire->>'appendId')::uuid;
+    IF to_jsonb(attempt_id) IS DISTINCT FROM wire->'appendId' THEN
+        RAISE EXCEPTION 'invalid ingress append ID' USING ERRCODE = '22023';
+    END IF;
+    PERFORM set_config('synchronous_commit', 'on', true);
+    SELECT * INTO existing FROM public.ingress_journal
+    WHERE broker_slot = slot_name AND term = slot_term
+        AND incarnation = slot_incarnation AND append_id = attempt_id;
+    IF FOUND THEN
+        IF existing.attempt IS DISTINCT FROM body THEN
+            RAISE EXCEPTION 'ingress append identity conflict' USING ERRCODE = '23505';
+        END IF;
+        RETURN existing.sequence;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.ingress_device_authority authority
+        WHERE authority.broker_slot = slot_name AND authority.term = slot_term
+        AND authority.incarnation = slot_incarnation AND authority.binding = wire->'binding')
+        OR NOT public.ingress_authority_v1(slot_name, slot_term, slot_incarnation, wire->'binding') THEN
+        RAISE EXCEPTION 'ingress device fenced' USING ERRCODE = '42501';
+    END IF;
+    IF slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress producer lease expired' USING ERRCODE = '42501';
+    END IF;
+    IF slot.last_sequence >= slot.record_limit
+        OR octet_length(body) > slot.byte_limit - slot.used_bytes THEN
+        RAISE EXCEPTION 'ingress slot capacity exhausted' USING ERRCODE = '54000';
+    END IF;
+    next_sequence := slot.last_sequence + 1;
+    INSERT INTO public.ingress_journal
+        (broker_slot, term, incarnation, sequence, append_id, attempt, record)
+    VALUES (slot_name, slot_term, slot_incarnation, next_sequence, attempt_id, body,
+        wire || jsonb_build_object('recordKey', jsonb_build_object(
+            'brokerSlot', slot_name, 'term', slot_term::text,
+            'incarnation', slot_incarnation, 'sequence', next_sequence::text)));
+    UPDATE public.ingress_slots SET last_sequence = next_sequence,
+        used_bytes = used_bytes + octet_length(body)
+    WHERE broker_slot = slot_name;
+    RETURN next_sequence;
+END
+$$;
+
+-- Kiểm tra authority sau khóa slot và theo thứ tự Workspace → Device.
+-- Thiếu fence chưa thể giải quyết thành stale; caller không được ghi ACK.
+CREATE FUNCTION public.ingress_authority_v1(slot_name text, slot_term bigint, slot_incarnation uuid, record_binding jsonb)
+RETURNS boolean
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    scope_workspace uuid := (record_binding->>'workspaceId')::uuid;
+    scope_device uuid := (record_binding->>'deviceId')::uuid;
+    current_fence public.ingress_device_authority%ROWTYPE;
+    workspace_state text;
+    device_state text;
+BEGIN
+    SELECT status INTO STRICT workspace_state FROM public.workspaces
+    WHERE workspace_id = scope_workspace FOR UPDATE;
+    SELECT lifecycle_status INTO STRICT device_state FROM public.devices
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    SELECT * INTO STRICT current_fence FROM public.ingress_device_authority
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR SHARE;
+    IF current_fence.broker_slot <> slot_name OR current_fence.term <> slot_term
+        OR current_fence.incarnation <> slot_incarnation
+        OR current_fence.binding IS DISTINCT FROM record_binding
+        OR workspace_state <> 'ACTIVE' OR device_state <> 'ACTIVE' THEN
+        RETURN false;
+    END IF;
+    RETURN EXISTS (SELECT 1 FROM public.device_credentials
+        WHERE workspace_id = scope_workspace AND device_id = scope_device
+        AND credential_generation = (record_binding->>'credentialGeneration')::bigint
+        AND credential_identifier = record_binding->>'principal'
+        AND credential_state = 'ACTIVE' AND revoked_at IS NULL FOR SHARE);
+END
+$$;
+
+-- Đọc bản ghi tiếp theo dưới khóa slot; caller giữ cùng transaction cho
+-- authority/business effects và quyết định. Prefix thiếu không tự tiến.
+CREATE FUNCTION public.lock_next_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid)
+RETURNS TABLE (record jsonb, eligible boolean)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    next_record jsonb;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND consumer_role = session_user
+    FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation
+        OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress consumer fenced' USING ERRCODE = '42501';
+    END IF;
+    IF slot.consumer_cursor = slot.last_sequence THEN
+        RETURN;
+    END IF;
+    SELECT journal.record INTO STRICT next_record FROM public.ingress_journal journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND sequence = slot.consumer_cursor + 1 AND decision IS NULL;
+    RETURN QUERY SELECT next_record, public.ingress_authority_v1(
+        slot_name, slot_term, slot_incarnation, next_record->'binding');
+END
+$$;
+
+-- Ghi ACK và cursor trong transaction đang stage business effects; caller chỉ
+-- công bố ACK sau COMMIT. Retry cùng quyết định trả ACK đã lưu, không tiến lại.
+CREATE FUNCTION public.decide_ingress_v1(
+    slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint,
+    target_decision text, target_reason text
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    entry public.ingress_journal%ROWTYPE;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND consumer_role = session_user FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation
+        OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress consumer fenced' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO STRICT entry FROM public.ingress_journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND sequence = target_sequence;
+    IF target_sequence <= slot.consumer_cursor THEN
+        IF entry.decision IS NULL OR entry.decision IS DISTINCT FROM target_decision
+            OR entry.reason IS DISTINCT FROM target_reason THEN
+            RAISE EXCEPTION 'ingress decision conflict' USING ERRCODE = '23505';
+        END IF;
+    ELSE
+        IF target_sequence <> slot.consumer_cursor + 1 OR entry.decision IS NOT NULL
+            OR target_decision IS NULL OR target_reason IS NULL THEN
+            RAISE EXCEPTION 'ingress prefix unresolved' USING ERRCODE = '22023';
+        END IF;
+        IF NOT public.ingress_authority_v1(slot_name, slot_term, slot_incarnation, entry.record->'binding')
+            AND (target_decision, target_reason) IS DISTINCT FROM ('REJECTED', 'STALE_AUTHORITY') THEN
+            RAISE EXCEPTION 'ingress device fenced' USING ERRCODE = '42501';
+        END IF;
+        IF slot.lease_until <= clock_timestamp() THEN
+            RAISE EXCEPTION 'ingress consumer lease expired' USING ERRCODE = '42501';
+        END IF;
+        PERFORM set_config('synchronous_commit', 'on', true);
+        UPDATE public.ingress_journal SET decision = target_decision, reason = target_reason
+        WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+            AND sequence = target_sequence;
+        UPDATE public.ingress_slots SET consumer_cursor = target_sequence WHERE broker_slot = slot_name;
+    END IF;
+    RETURN jsonb_build_object('schemaVersion', 1, 'type', 'CONSUMER_ACK',
+        'consumerId', slot.consumer_id, 'recordKey', entry.record->'recordKey',
+        'cursor', target_sequence::text, 'decision', target_decision, 'reason', target_reason);
+END
+$$;
+
+REVOKE ALL ON FUNCTION public.append_ingress_v1(text, bigint, uuid, bytea) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.lock_next_ingress_v1(text, bigint, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.ingress_authority_v1(text, bigint, uuid, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.decide_ingress_v1(text, bigint, uuid, bigint, text, text) FROM PUBLIC;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0033-ingress-connection-lifecycle
+\set migration_checksum aa35de588df56c9b17b804da646e76b87761534654bf2e8d3a3ee25e41101e47
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Control writer cho lifecycle v1. Chưa cấp EXECUTE cho bất kỳ role runtime nào. */
+ALTER TABLE public.ingress_slots
+    ADD COLUMN control_role name UNIQUE,
+    ADD CONSTRAINT ck_ingress_distinct_control CHECK (control_role NOT IN (producer_role, consumer_role));
+ALTER TABLE public.ingress_device_authority
+    ADD COLUMN connection_generation bigint CHECK (connection_generation > 0);
+ALTER TABLE public.ingress_journal
+    ADD COLUMN lifecycle_applied boolean,
+    ADD CONSTRAINT ck_ingress_lifecycle_decision CHECK (
+        CASE
+            WHEN lifecycle_applied IS NULL THEN
+                record->>'type' = 'INGRESS' AND reason IS DISTINCT FROM 'ACCEPTED_LIFECYCLE'
+            WHEN lifecycle_applied THEN
+                record->>'type' IN ('OPEN','CLOSE') AND (decision IS NULL OR reason = 'ACCEPTED_LIFECYCLE')
+            ELSE record->>'type' = 'CLOSE' AND (decision IS NULL OR reason = 'STALE_AUTHORITY')
+        END
+    );
+
+CREATE TABLE public.ingress_issuer_bindings (
+    workspace_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    credential_generation bigint NOT NULL,
+    credential_id uuid NOT NULL UNIQUE,
+    broker_slot text NOT NULL REFERENCES public.ingress_slots (broker_slot),
+    principal text NOT NULL CHECK (char_length(principal) BETWEEN 1 AND 128),
+    client_id text NOT NULL CHECK (char_length(client_id) BETWEEN 1 AND 128),
+    PRIMARY KEY (workspace_id, device_id, credential_generation),
+    UNIQUE (broker_slot, principal),
+    UNIQUE (broker_slot, client_id),
+    FOREIGN KEY (workspace_id, device_id, credential_generation)
+        REFERENCES public.device_credentials (workspace_id, device_id, credential_generation)
+);
+REVOKE ALL ON public.ingress_issuer_bindings FROM PUBLIC;
+
+-- Publisher đời mới phải có connection ID khác ngay cả khi boot và credential được giữ.
+CREATE UNIQUE INDEX uq_ingress_open_connection ON public.ingress_journal ((record->'binding'->>'connectionId'))
+    WHERE lifecycle_applied AND record->>'type' = 'OPEN';
+
+COMMENT ON COLUMN public.ingress_slots.control_role IS 'Login control được chỉ định riêng cho slot, không dùng quyền producer hay consumer.';
+COMMENT ON COLUMN public.ingress_device_authority.connection_generation IS 'Generation nội bộ cấp một lần khi OPEN; NULL với fence đóng hoặc binding cũ chưa có chứng cứ.';
+COMMENT ON COLUMN public.ingress_journal.lifecycle_applied IS 'Kết quả áp dụng OPEN hoặc CLOSE trong transaction append; NULL với bản ghi publish.';
+COMMENT ON TABLE public.ingress_issuer_bindings IS 'Mapping issuer đã đối chiếu readback broker cho từng credential và slot; control chỉ được đọc qua routine.';
+COMMENT ON COLUMN public.ingress_issuer_bindings.workspace_id IS 'Workspace sở hữu credential được đối chiếu trong mapping issuer.';
+COMMENT ON COLUMN public.ingress_issuer_bindings.device_id IS 'Thiết bị được issuer xác nhận thuộc đúng workspace và credential.';
+COMMENT ON COLUMN public.ingress_issuer_bindings.credential_generation IS 'Generation đã readback; tham chiếu khóa đăng ký credential hiện hành.';
+COMMENT ON COLUMN public.ingress_issuer_bindings.credential_id IS 'ID credential v1 đối chiếu trong binding, không chứa mật khẩu.';
+COMMENT ON COLUMN public.ingress_issuer_bindings.broker_slot IS 'Namespace broker đã readback credential, client ID và quyền hiệu lực.';
+COMMENT ON COLUMN public.ingress_issuer_bindings.principal IS 'Principal đã xác thực do issuer đối chiếu với broker, gồm legacy được kiểm.';
+COMMENT ON COLUMN public.ingress_issuer_bindings.client_id IS 'Client ID đã readback, duy nhất trong slot và ràng buộc với principal.';
+
+-- Chỉ control của slot hiện hành được append lifecycle và thay đổi fence.
+-- Wire lưu đúng v1. Row kết quả cũ chỉ được tái sử dụng nếu attempt không đổi.
+CREATE FUNCTION public.append_ingress_lifecycle_v1(
+    slot_name text, slot_term bigint, slot_incarnation uuid,
+    attempt_id uuid, lifecycle_kind text, revision bigint, target_binding jsonb
+) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    issuer public.ingress_issuer_bindings%ROWTYPE;
+    authority public.ingress_device_authority%ROWTYPE;
+    existing public.ingress_journal%ROWTYPE;
+    workspace_state text;
+    device_state text;
+    scope_workspace uuid;
+    scope_device uuid;
+    connection_id uuid;
+    generation bigint;
+    connection_generation_new bigint;
+    wire jsonb;
+    body bytea;
+    next_sequence bigint;
+    applied boolean := false;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND control_role = session_user FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress control fenced' USING ERRCODE = '42501';
+    END IF;
+    IF attempt_id IS NULL OR lifecycle_kind IS NULL OR lifecycle_kind NOT IN ('OPEN', 'CLOSE')
+        OR revision IS NULL OR revision <= 0 OR jsonb_typeof(target_binding) IS DISTINCT FROM 'object'
+        OR coalesce(target_binding->>'credentialGeneration','') !~ '^[1-9][0-9]{0,18}$' THEN
+        RAISE EXCEPTION 'invalid lifecycle attempt' USING ERRCODE = '22023';
+    END IF;
+    scope_workspace := (target_binding->>'workspaceId')::uuid;
+    scope_device := (target_binding->>'deviceId')::uuid;
+    connection_id := (target_binding->>'connectionId')::uuid;
+    generation := (target_binding->>'credentialGeneration')::bigint;
+    IF connection_id IS NULL THEN
+        RAISE EXCEPTION 'missing lifecycle connection' USING ERRCODE = '22023';
+    END IF;
+    wire := jsonb_build_object('schemaVersion', 1, 'type', lifecycle_kind,
+        'appendId', attempt_id, 'binding', target_binding, 'fenceRevision', revision::text);
+    body := convert_to(wire::text, 'UTF8');
+    SELECT * INTO existing FROM public.ingress_journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND append_id = attempt_id;
+    IF FOUND THEN
+        IF existing.attempt IS DISTINCT FROM body OR existing.lifecycle_applied IS NULL THEN
+            RAISE EXCEPTION 'lifecycle append identity conflict' USING ERRCODE = '23505';
+        END IF;
+        RETURN existing.sequence;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.ingress_issuer_bindings
+        WHERE broker_slot = slot_name AND workspace_id = scope_workspace AND device_id = scope_device
+            AND credential_generation = generation) THEN
+        RAISE EXCEPTION 'unverified issuer binding' USING ERRCODE = '42501';
+    END IF;
+    SELECT status INTO workspace_state FROM public.workspaces WHERE workspace_id = scope_workspace FOR UPDATE;
+    SELECT lifecycle_status INTO device_state FROM public.devices
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    SELECT * INTO issuer FROM public.ingress_issuer_bindings
+    WHERE broker_slot = slot_name AND workspace_id = scope_workspace AND device_id = scope_device
+        AND credential_generation = generation FOR SHARE;
+    IF NOT FOUND OR target_binding IS DISTINCT FROM jsonb_build_object(
+        'workspaceId', issuer.workspace_id, 'deviceId', issuer.device_id,
+        'credentialId', issuer.credential_id, 'credentialGeneration', issuer.credential_generation::text,
+        'principal', issuer.principal, 'clientId', issuer.client_id, 'connectionId', connection_id) THEN
+        RAISE EXCEPTION 'unverified issuer binding' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO authority FROM public.ingress_device_authority
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    IF lifecycle_kind = 'OPEN' THEN
+        IF workspace_state IS DISTINCT FROM 'ACTIVE' OR device_state IS DISTINCT FROM 'ACTIVE'
+            OR NOT EXISTS (SELECT 1 FROM public.device_credentials
+                WHERE workspace_id = scope_workspace AND device_id = scope_device
+                AND credential_generation = generation AND credential_identifier = issuer.principal
+                AND credential_state = 'ACTIVE' AND revoked_at IS NULL FOR SHARE) THEN
+            RAISE EXCEPTION 'ingress device fenced' USING ERRCODE = '42501';
+        END IF;
+        IF authority.fence_revision IS NOT NULL AND (authority.broker_slot <> slot_name
+            OR revision <= authority.fence_revision
+            OR authority.binding->>'connectionId' = connection_id::text) THEN
+            RAISE EXCEPTION 'stale lifecycle OPEN' USING ERRCODE = '42501';
+        END IF;
+        UPDATE public.device_runtime SET connection_generation = connection_generation + 1
+        WHERE workspace_id = scope_workspace AND device_id = scope_device
+        RETURNING connection_generation INTO STRICT connection_generation_new;
+        INSERT INTO public.ingress_device_authority
+            (workspace_id, device_id, broker_slot, term, incarnation, fence_revision, binding, connection_generation)
+        VALUES (scope_workspace, scope_device, slot_name, slot_term, slot_incarnation,
+            revision, target_binding, connection_generation_new)
+        ON CONFLICT (workspace_id, device_id) DO UPDATE SET
+            term = EXCLUDED.term, incarnation = EXCLUDED.incarnation, fence_revision = EXCLUDED.fence_revision,
+            binding = EXCLUDED.binding, connection_generation = EXCLUDED.connection_generation;
+        applied := true;
+    ELSIF authority.broker_slot = slot_name AND authority.term = slot_term
+        AND authority.incarnation = slot_incarnation AND authority.binding = target_binding
+        AND revision > authority.fence_revision THEN
+        UPDATE public.ingress_device_authority SET binding = NULL, connection_generation = NULL, fence_revision = revision
+        WHERE workspace_id = scope_workspace AND device_id = scope_device;
+        applied := true;
+    END IF;
+    IF slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress control lease expired' USING ERRCODE = '42501';
+    END IF;
+    IF slot.last_sequence >= slot.record_limit OR octet_length(body) > slot.byte_limit - slot.used_bytes THEN
+        RAISE EXCEPTION 'ingress lifecycle capacity exhausted' USING ERRCODE = '54000';
+    END IF;
+    PERFORM set_config('synchronous_commit', 'on', true);
+    next_sequence := slot.last_sequence + 1;
+    INSERT INTO public.ingress_journal
+        (broker_slot, term, incarnation, sequence, append_id, attempt, record, lifecycle_applied)
+    VALUES (slot_name, slot_term, slot_incarnation, next_sequence, attempt_id, body,
+        wire || jsonb_build_object('recordKey', jsonb_build_object('brokerSlot', slot_name,
+            'term', slot_term::text, 'incarnation', slot_incarnation, 'sequence', next_sequence::text)),
+        applied);
+    UPDATE public.ingress_slots SET last_sequence = next_sequence, used_bytes = used_bytes + octet_length(body)
+    WHERE broker_slot = slot_name;
+    RETURN next_sequence;
+END
+$$;
+
+-- Lifecycle dùng kết quả control đã commit; publish vẫn đối chiếu authority mới nhất.
+CREATE OR REPLACE FUNCTION public.lock_next_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid)
+RETURNS TABLE (record jsonb, eligible boolean)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    next_record jsonb;
+    lifecycle_effect boolean;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND consumer_role = session_user FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress consumer fenced' USING ERRCODE = '42501';
+    END IF;
+    IF slot.consumer_cursor = slot.last_sequence THEN
+        RETURN;
+    END IF;
+    SELECT journal.record, journal.lifecycle_applied INTO STRICT next_record, lifecycle_effect
+    FROM public.ingress_journal journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND sequence = slot.consumer_cursor + 1 AND decision IS NULL;
+    IF lifecycle_effect IS NULL THEN
+        lifecycle_effect := public.ingress_authority_v1(slot_name, slot_term, slot_incarnation, next_record->'binding');
+    END IF;
+    RETURN QUERY SELECT next_record, lifecycle_effect;
+END
+$$;
+
+-- Consumer chỉ ACK lifecycle đã ghi bằng control, theo đúng prefix và live lease.
+-- CLOSE áp dụng thành công không cần giữ binding đã bị fence đóng để ACK.
+CREATE FUNCTION public.settle_ingress_lifecycle_v1(
+    slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    entry public.ingress_journal%ROWTYPE;
+    verdict text;
+    reason_code text;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND consumer_role = session_user FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress consumer fenced' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO STRICT entry FROM public.ingress_journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND sequence = target_sequence AND lifecycle_applied IS NOT NULL;
+    verdict := CASE WHEN entry.lifecycle_applied THEN 'ADMITTED' ELSE 'REJECTED' END;
+    reason_code := CASE WHEN entry.lifecycle_applied THEN 'ACCEPTED_LIFECYCLE' ELSE 'STALE_AUTHORITY' END;
+    IF target_sequence <= slot.consumer_cursor THEN
+        IF entry.decision IS DISTINCT FROM verdict OR entry.reason IS DISTINCT FROM reason_code THEN
+            RAISE EXCEPTION 'lifecycle decision conflict' USING ERRCODE = '23505';
+        END IF;
+    ELSE
+        IF target_sequence <> slot.consumer_cursor + 1 OR entry.decision IS NOT NULL THEN
+            RAISE EXCEPTION 'ingress lifecycle prefix unresolved' USING ERRCODE = '22023';
+        END IF;
+        PERFORM set_config('synchronous_commit', 'on', true);
+        UPDATE public.ingress_journal SET decision = verdict, reason = reason_code
+        WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+            AND sequence = target_sequence;
+        UPDATE public.ingress_slots SET consumer_cursor = target_sequence WHERE broker_slot = slot_name;
+    END IF;
+    RETURN jsonb_build_object('schemaVersion', 1, 'type', 'CONSUMER_ACK', 'consumerId', slot.consumer_id,
+        'recordKey', entry.record->'recordKey', 'cursor', target_sequence::text, 'decision', verdict, 'reason', reason_code);
+END
+$$;
+
+REVOKE ALL ON FUNCTION public.append_ingress_lifecycle_v1(text,bigint,uuid,uuid,text,bigint,jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.settle_ingress_lifecycle_v1(text,bigint,uuid,bigint) FROM PUBLIC;
+
+-- Nhánh HELLO giới hạn cho thiết bị ACTIVE, boot hiện hành và metadata đã có
+-- trong registry. UNSYNCED không cấp quyền điều khiển. Không xử lý boot mới,
+-- enrollment hoặc OTA khi thiếu bằng chứng tương ứng.
+CREATE FUNCTION public.stage_ingress_same_boot_hello_v1(
+    slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    head record;
+    scope_workspace uuid;
+    scope_device uuid;
+    payload bytea;
+    payload_text text;
+    hello jsonb;
+    registry public.devices%ROWTYPE;
+    runtime public.device_runtime%ROWTYPE;
+    boot public.device_boot_sessions%ROWTYPE;
+    generation bigint;
+    seen_at timestamptz;
+    now_at timestamptz;
+BEGIN
+    SELECT * INTO head FROM public.lock_next_ingress_v1(slot_name, slot_term, slot_incarnation);
+    IF NOT FOUND OR head.eligible IS DISTINCT FROM true
+        OR head.record->>'type' IS DISTINCT FROM 'INGRESS'
+        OR head.record->'recordKey'->>'sequence' IS DISTINCT FROM target_sequence::text THEN
+        RETURN NULL;
+    END IF;
+    scope_workspace := (head.record->'binding'->>'workspaceId')::uuid;
+    scope_device := (head.record->'binding'->>'deviceId')::uuid;
+    IF head.record->>'topic' IS DISTINCT FROM 'iot/v1/devices/' || scope_device::text || '/hello'
+        OR length(head.record->>'payloadBase64') > 5464 THEN
+        RETURN NULL;
+    END IF;
+    BEGIN
+        payload := decode(head.record->>'payloadBase64', 'base64');
+        IF payload IS NULL OR octet_length(payload) > 4096
+            OR translate(encode(payload,'base64'),chr(10),'') IS DISTINCT FROM head.record->>'payloadBase64' THEN
+            RETURN NULL;
+        END IF;
+        payload_text := convert_from(payload,'UTF8');
+        IF payload_text IS NOT JSON OBJECT WITH UNIQUE KEYS THEN RETURN NULL; END IF;
+        hello := payload_text::jsonb;
+        IF coalesce(head.record->>'receivedAt','') !~
+            '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](\.[0-9]{1,6})?Z$' THEN RETURN NULL; END IF;
+        seen_at := (head.record->>'receivedAt')::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RETURN NULL;
+    END;
+    IF hello - ARRAY['bootId','model','firmwareVersion','firmwareDigest','templateVersion','clockStatus'] <> '{}'::jsonb
+        OR hello->'clockStatus' IS DISTINCT FROM '"UNSYNCED"'::jsonb THEN RETURN NULL; END IF;
+    SELECT * INTO STRICT registry FROM public.devices
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    SELECT * INTO STRICT runtime FROM public.device_runtime
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    SELECT * INTO boot FROM public.device_boot_sessions
+    WHERE workspace_id = scope_workspace AND device_id = scope_device
+        AND boot_id = runtime.current_boot_id AND retired_at IS NULL FOR UPDATE;
+    SELECT connection_generation INTO STRICT generation FROM public.ingress_device_authority
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    IF boot.boot_id IS NULL OR boot.boot_id !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        OR generation IS NULL OR generation <> runtime.connection_generation
+        OR boot.credential_generation <> (head.record->'binding'->>'credentialGeneration')::bigint
+        OR registry.firmware_version IS NULL OR registry.firmware_digest IS NULL
+        OR hello->'bootId' IS DISTINCT FROM to_jsonb(boot.boot_id)
+        OR hello->'model' IS DISTINCT FROM to_jsonb(registry.model)
+        OR hello->'firmwareVersion' IS DISTINCT FROM to_jsonb(registry.firmware_version)
+        OR hello->'firmwareDigest' IS DISTINCT FROM to_jsonb(encode(registry.firmware_digest,'hex'))
+        OR hello->'templateVersion' IS DISTINCT FROM to_jsonb(registry.template_version_id) THEN RETURN NULL; END IF;
+    IF boot.connection_generation = generation THEN
+        RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','DUPLICATE');
+    END IF;
+    now_at := clock_timestamp();
+    IF boot.connection_generation > generation OR runtime.presence_state <> 'ONLINE' OR seen_at > now_at
+        OR seen_at < now_at - interval '30 seconds' THEN RETURN NULL; END IF;
+    UPDATE public.device_boot_sessions SET connection_generation = generation
+    WHERE workspace_id = scope_workspace AND device_id = scope_device AND boot_id = boot.boot_id;
+    UPDATE public.device_runtime SET last_seen_at = greatest(last_seen_at, seen_at)
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','APPLIED');
+END
+$$;
+REVOKE ALL ON FUNCTION public.stage_ingress_same_boot_hello_v1(text,bigint,uuid,bigint) FROM PUBLIC;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0034-ingress-presence-activity
+\set migration_checksum 5324d53f410cd3d2493638d51b3e10e45055aa5d011f96b36cb1bd9327153cab
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Ghi activity presence từ journal đã xác thực. Không cấp quyền runtime mới. */
+ALTER TABLE public.device_boot_sessions
+    ADD COLUMN last_heartbeat_sequence bigint CHECK (last_heartbeat_sequence BETWEEN 0 AND 9007199254740991);
+ALTER TABLE public.connectivity_transitions
+    ADD COLUMN transition_id uuid UNIQUE,
+    DROP CONSTRAINT connectivity_transitions_from_state_check,
+    ADD CONSTRAINT connectivity_transitions_from_state_check CHECK (
+        from_state IN ('ONLINE','OFFLINE') OR (from_state = 'UNKNOWN' AND to_state = 'ONLINE')
+    );
+COMMENT ON COLUMN public.device_boot_sessions.last_heartbeat_sequence IS 'Số heartbeat đã nhận cao nhất theo boot; NULL khi chưa có và không dùng chung sequence telemetry.';
+COMMENT ON COLUMN public.connectivity_transitions.transition_id IS 'ID ổn định cho event và outbox của transition mới; hàng lịch sử có thể không mang ID.';
+
+-- Stage boot, activity, transition và ACK cùng transaction dưới khóa prefix.
+-- Chỉ nhận core UNSYNCED và firmware metadata đã tồn tại trong registry.
+CREATE FUNCTION public.stage_ingress_presence_v1(
+    slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    head record;
+    scope_workspace uuid;
+    scope_device uuid;
+    topic_root text;
+    is_hello boolean;
+    payload bytea;
+    payload_text text;
+    activity jsonb;
+    payload_boot text;
+    received_at timestamptz;
+    now_at timestamptz;
+    registry public.devices%ROWTYPE;
+    runtime public.device_runtime%ROWTYPE;
+    boot public.device_boot_sessions%ROWTYPE;
+    generation bigint;
+    credential bigint;
+    heartbeat_sequence bigint;
+    next_version bigint;
+    transition uuid;
+    seen_at timestamptz;
+BEGIN
+    SELECT * INTO head FROM public.lock_next_ingress_v1(slot_name, slot_term, slot_incarnation);
+    IF NOT FOUND OR head.eligible IS DISTINCT FROM true
+        OR head.record->>'type' IS DISTINCT FROM 'INGRESS'
+        OR head.record->'recordKey'->>'sequence' IS DISTINCT FROM target_sequence::text THEN RETURN NULL; END IF;
+    scope_workspace := (head.record->'binding'->>'workspaceId')::uuid;
+    scope_device := (head.record->'binding'->>'deviceId')::uuid;
+    credential := (head.record->'binding'->>'credentialGeneration')::bigint;
+    topic_root := 'iot/v1/devices/' || scope_device::text || '/';
+    is_hello := head.record->>'topic' IS NOT DISTINCT FROM topic_root || 'hello';
+    IF (NOT is_hello AND head.record->>'topic' IS DISTINCT FROM topic_root || 'heartbeat')
+        OR length(head.record->>'payloadBase64') > 5464 THEN RETURN NULL; END IF;
+    BEGIN
+        payload := decode(head.record->>'payloadBase64','base64');
+        IF payload IS NULL OR octet_length(payload) > 4096
+            OR translate(encode(payload,'base64'),chr(10),'') IS DISTINCT FROM head.record->>'payloadBase64'
+            THEN RETURN NULL; END IF;
+        payload_text := convert_from(payload,'UTF8');
+        IF payload_text IS NOT JSON OBJECT WITH UNIQUE KEYS THEN RETURN NULL; END IF;
+        activity := payload_text::jsonb;
+        IF coalesce(head.record->>'receivedAt','') !~
+            '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](\.[0-9]{1,6})?Z$' THEN RETURN NULL; END IF;
+        received_at := (head.record->>'receivedAt')::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RETURN NULL;
+    END;
+    payload_boot := activity->>'bootId';
+    IF activity->'clockStatus' IS DISTINCT FROM '"UNSYNCED"'::jsonb
+        OR jsonb_typeof(activity->'bootId') IS DISTINCT FROM 'string'
+        OR payload_boot !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN RETURN NULL; END IF;
+    SELECT * INTO STRICT runtime FROM public.device_runtime
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    SELECT connection_generation INTO STRICT generation FROM public.ingress_device_authority
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    IF generation IS NULL OR generation <> runtime.connection_generation OR runtime.maintenance <> 'NONE' THEN
+        RETURN NULL;
+    END IF;
+    SELECT * INTO boot FROM public.device_boot_sessions
+    WHERE workspace_id = scope_workspace AND device_id = scope_device AND boot_id = payload_boot FOR UPDATE;
+    IF boot.boot_id IS NOT NULL AND (boot.retired_at IS NOT NULL OR boot.credential_generation <> credential
+        OR boot.connection_generation > generation OR runtime.current_boot_id IS DISTINCT FROM payload_boot) THEN
+        RETURN NULL;
+    END IF;
+    IF is_hello THEN
+        SELECT * INTO STRICT registry FROM public.devices
+        WHERE workspace_id = scope_workspace AND device_id = scope_device;
+        IF activity - ARRAY['bootId','clockStatus','model','firmwareVersion','firmwareDigest','templateVersion'] <> '{}'::jsonb
+            OR registry.firmware_version IS NULL OR registry.firmware_digest IS NULL
+            OR activity->'model' IS DISTINCT FROM to_jsonb(registry.model)
+            OR activity->'firmwareVersion' IS DISTINCT FROM to_jsonb(registry.firmware_version)
+            OR activity->'firmwareDigest' IS DISTINCT FROM to_jsonb(encode(registry.firmware_digest,'hex'))
+            OR activity->'templateVersion' IS DISTINCT FROM to_jsonb(registry.template_version_id) THEN RETURN NULL; END IF;
+        IF boot.connection_generation = generation THEN
+            RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','DUPLICATE');
+        END IF;
+        -- Chỉ connection OPEN mới được đổi boot; UUID không phải thứ tự thời gian.
+        IF boot.boot_id IS NULL AND EXISTS (
+            SELECT 1 FROM public.device_boot_sessions previous
+            WHERE previous.workspace_id = scope_workspace AND previous.device_id = scope_device
+                AND previous.boot_id = runtime.current_boot_id AND previous.connection_generation >= generation
+        ) THEN RETURN NULL; END IF;
+    ELSE
+        IF boot.connection_generation IS DISTINCT FROM generation
+            OR activity - ARRAY['bootId','clockStatus','seq'] <> '{}'::jsonb
+            OR jsonb_typeof(activity->'seq') IS DISTINCT FROM 'number'
+            OR coalesce(activity->>'seq','') !~ '^(0|[1-9][0-9]{0,15})$' THEN RETURN NULL; END IF;
+        heartbeat_sequence := (activity->>'seq')::bigint;
+        IF heartbeat_sequence > 9007199254740991 THEN RETURN NULL; END IF;
+        IF heartbeat_sequence <= boot.last_heartbeat_sequence THEN
+            RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','DUPLICATE');
+        END IF;
+    END IF;
+    now_at := clock_timestamp();
+    IF received_at > now_at OR received_at < now_at - interval '30 seconds' THEN RETURN NULL; END IF;
+    IF boot.boot_id IS NULL THEN
+        UPDATE public.device_boot_sessions SET retired_at = now_at
+        WHERE workspace_id = scope_workspace AND device_id = scope_device
+            AND boot_id = runtime.current_boot_id AND retired_at IS NULL;
+        INSERT INTO public.device_boot_sessions
+            (workspace_id,device_id,boot_id,credential_generation,connection_generation,started_at)
+        VALUES (scope_workspace,scope_device,payload_boot,credential,generation,received_at);
+    ELSIF is_hello THEN
+        UPDATE public.device_boot_sessions SET connection_generation = generation
+        WHERE workspace_id = scope_workspace AND device_id = scope_device AND boot_id = payload_boot;
+    ELSE
+        UPDATE public.device_boot_sessions SET last_heartbeat_sequence = heartbeat_sequence
+        WHERE workspace_id = scope_workspace AND device_id = scope_device AND boot_id = payload_boot;
+    END IF;
+    seen_at := greatest(runtime.last_seen_at,received_at);
+    UPDATE public.device_runtime SET current_boot_id = payload_boot, last_seen_at = seen_at, presence_state = 'ONLINE'
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    IF runtime.presence_state <> 'ONLINE' THEN
+        SELECT coalesce(max(transition_sequence),0) + 1 INTO next_version FROM public.connectivity_transitions
+        WHERE workspace_id = scope_workspace AND device_id = scope_device;
+        transition := gen_random_uuid();
+        INSERT INTO public.connectivity_transitions
+            (workspace_id,device_id,transition_sequence,connection_generation,from_state,to_state,observed_at,boot_id,transition_id)
+        VALUES (scope_workspace,scope_device,next_version,generation,runtime.presence_state,'ONLINE',received_at,payload_boot,transition);
+        INSERT INTO public.outbox_events (outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload)
+        VALUES (gen_random_uuid(), scope_workspace, 'device.presence.changed:' || transition::text,
+            'device.presence.changed', 1, jsonb_build_object(
+                'workspaceId',scope_workspace,'deviceId',scope_device,'transitionId',transition,'presenceVersion',next_version,
+                'from',runtime.presence_state,'to','ONLINE','reason','NORMAL','occurredAt',head.record->>'receivedAt',
+                'lastSeen',to_char(seen_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),'maintenanceJobId',NULL));
+    END IF;
+    RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','APPLIED');
+END
+$$;
+REVOKE ALL ON FUNCTION public.stage_ingress_presence_v1(text,bigint,uuid,bigint) FROM PUBLIC;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0035-rule-publication-metadata
+\set migration_checksum 839de609f8f5ed34c1beba26d93436a43c9f9b2c09e657f96a08a1ff0f9a5135
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Bổ sung metadata bản nháp và bản publish đã chốt trong FEAT-TN-022/023/030.
+ * Giữ revision, digest, action_position và active pointer hiện hành.
+ */
+ALTER TABLE public.rules
+    ADD COLUMN published_rule_version_id uuid,
+    ADD CONSTRAINT fk_rules_published_version
+        FOREIGN KEY (workspace_id, rule_id, published_rule_version_id)
+        REFERENCES public.rule_versions (workspace_id, rule_id, rule_version_id)
+        DEFERRABLE INITIALLY DEFERRED;
+
+/* rule_versions chỉ lưu snapshot publish bất biến với published_at bắt buộc.
+ * Version number unique trong rule; không nâng cấp hàng DRAFT có dữ liệu cũ bất nhất.
+ * Không lấy active pointer vì version đang chạy có thể cũ hơn version vừa publish.
+ */
+UPDATE public.rules AS rule
+SET published_rule_version_id = latest.rule_version_id
+FROM (
+    SELECT DISTINCT ON (workspace_id, rule_id) workspace_id, rule_id, rule_version_id
+    FROM public.rule_versions
+    ORDER BY workspace_id, rule_id, version_number DESC
+) AS latest
+WHERE (rule.workspace_id, rule.rule_id) = (latest.workspace_id, latest.rule_id)
+  AND rule.lifecycle_status <> 'DRAFT';
+
+/* Hàng cũ không có provenance này; để NULL thay vì suy từ draft hiện hành.
+ * INSERT của provider v1 phải mang revision và ID đã kiểm từ draft.
+ */
+ALTER TABLE public.rule_versions
+    ADD COLUMN source_draft_revision bigint,
+    ADD CONSTRAINT ck_rule_versions_source_draft_revision CHECK (source_draft_revision > 0);
+ALTER TABLE public.rule_draft_actions
+    ADD COLUMN action_definition_id uuid,
+    ADD CONSTRAINT uq_rule_draft_action_definition
+        UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE public.rule_version_actions
+    ADD COLUMN action_definition_id uuid,
+    ADD CONSTRAINT uq_rule_version_action_definition
+        UNIQUE (workspace_id, rule_version_id, action_definition_id);
+
+COMMENT ON COLUMN public.rules.published_rule_version_id IS
+    'Version publish gần nhất trong cùng rule và workspace; độc lập với version đang chạy.';
+COMMENT ON COLUMN public.rule_versions.source_draft_revision IS
+    'Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này.';
+COMMENT ON COLUMN public.rule_draft_actions.action_definition_id IS
+    'UUID từ định nghĩa draft v1, ổn định khi đổi thứ tự; NULL khi hàng lịch sử không có UUID.';
+COMMENT ON COLUMN public.rule_version_actions.action_definition_id IS
+    'UUID định nghĩa đã pin theo version; tách biệt với action_execution_id và giữ NULL lịch sử.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0036-command-final-attempt
+\set migration_checksum 6bfe2ff4bfe9f3c726a2d3b958c37ddd387d3972ec2750dfa0e8ec6c1715a72d
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Cột nullable giữ nguyên lịch sử chưa có lineage. Writer mới cấp thứ tự dưới khóa actuator. */
+ALTER TABLE public.actuator_states
+    ADD COLUMN last_admission_order bigint NOT NULL DEFAULT 0 CHECK (last_admission_order >= 0);
+ALTER TABLE public.commands
+    ADD COLUMN admission_order bigint CHECK (admission_order > 0),
+    ADD CONSTRAINT uq_command_admission_order UNIQUE (workspace_id, device_id, stream_key, admission_order),
+    ADD CONSTRAINT uq_command_attempt_scope UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order);
+
+/* Giữ tuple issuer của attempt xuyên rotate/revoke; không nối tới connection authority mutable. */
+ALTER TABLE public.ingress_issuer_bindings
+    ADD CONSTRAINT uq_ingress_issuer_attempt_scope
+    UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot);
+
+/* Một final claim cho mỗi Command; nối đúng target, admission order và boot đã xác thực. */
+CREATE TABLE public.command_final_attempts (
+    workspace_id uuid NOT NULL,
+    command_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    stream_key text NOT NULL,
+    admission_order bigint NOT NULL CHECK (admission_order > 0),
+    attempt_id uuid NOT NULL UNIQUE,
+    lease_id uuid NOT NULL,
+    broker_slot text NOT NULL REFERENCES public.ingress_slots (broker_slot),
+    broker_term bigint NOT NULL CHECK (broker_term > 0),
+    broker_incarnation uuid NOT NULL,
+    connection_id uuid NOT NULL,
+    connection_generation bigint NOT NULL CHECK (connection_generation > 0),
+    fence_revision bigint NOT NULL CHECK (fence_revision > 0),
+    credential_id uuid NOT NULL,
+    credential_generation bigint NOT NULL,
+    boot_id text NOT NULL,
+    claimed_at timestamptz NOT NULL,
+    PRIMARY KEY (workspace_id, command_id),
+    FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order)
+        REFERENCES public.commands (workspace_id, device_id, stream_key, command_id, admission_order),
+    FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation)
+        REFERENCES public.device_boot_sessions (workspace_id, device_id, boot_id, credential_generation),
+    CONSTRAINT fk_command_attempt_issuer_scope
+        FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+        REFERENCES public.ingress_issuer_bindings (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+);
+REVOKE ALL ON TABLE public.command_final_attempts FROM PUBLIC, iot_runtime;
+
+/* Lý do manual ACK nằm cùng resolution, tách khỏi reason_code máy đọc. */
+ALTER TABLE public.command_resolutions
+    ADD COLUMN resolution_reason text,
+    ADD CONSTRAINT ck_command_resolution_manual_reason CHECK (
+        resolution_reason IS NULL OR (
+            char_length(resolution_reason) >= 1 AND char_length(resolution_reason) <= 1000
+            AND resolved_by_user_id IS NOT NULL AND resolved_at IS NOT NULL
+        )
+    );
+
+COMMENT ON COLUMN public.actuator_states.last_admission_order IS 'Thứ tự admission gần nhất trên cùng actuator, dùng chung cho mọi nguồn lệnh.';
+COMMENT ON COLUMN public.commands.admission_order IS 'Thứ tự ghi lúc admission mới và giữ bất biến. NULL cho lệnh lịch sử chưa có lineage.';
+COMMENT ON TABLE public.command_final_attempts IS 'Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và binding đã xác minh trước khi gửi mạng.';
+COMMENT ON COLUMN public.command_final_attempts.workspace_id IS 'Workspace của Command và boot được nối bằng khóa ghép.';
+COMMENT ON COLUMN public.command_final_attempts.command_id IS 'Command duy nhất có final claim.';
+COMMENT ON COLUMN public.command_final_attempts.device_id IS 'Thiết bị đích của Command và boot.';
+COMMENT ON COLUMN public.command_final_attempts.stream_key IS 'Khóa actuator đích từ Command đã pin theo workspace và thiết bị.';
+COMMENT ON COLUMN public.command_final_attempts.admission_order IS 'Thứ tự admission của Command trên actuator.';
+COMMENT ON COLUMN public.command_final_attempts.attempt_id IS 'UUID duy nhất của final claim đã thắng.';
+COMMENT ON COLUMN public.command_final_attempts.lease_id IS 'UUID lease của worker final claim.';
+COMMENT ON COLUMN public.command_final_attempts.broker_slot IS 'Slot broker đã đối chiếu với issuer khi ghi final claim của Command.';
+COMMENT ON COLUMN public.command_final_attempts.broker_term IS 'Term của slot tại claim, dùng với incarnation để giữ lineage của lần gửi.';
+COMMENT ON COLUMN public.command_final_attempts.broker_incarnation IS 'Incarnation của broker tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.connection_id IS 'Connection UUID đã xác thực tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.connection_generation IS 'Generation của OPEN tại claim, dùng để so phiên điều khiển đã xác thực.';
+COMMENT ON COLUMN public.command_final_attempts.fence_revision IS 'Revision binding đã kiểm tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.credential_id IS 'Credential ID do issuer xác nhận tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.credential_generation IS 'Generation credential của boot đã xác minh.';
+COMMENT ON COLUMN public.command_final_attempts.boot_id IS 'Boot được phép cung cấp result cho attempt.';
+COMMENT ON COLUMN public.command_final_attempts.claimed_at IS 'Mốc PostgreSQL ghi final claim trước khi gửi mạng.';
+COMMENT ON COLUMN public.command_resolutions.resolution_reason IS 'Lý do chuẩn hóa do người dùng nhập khi ACK UNKNOWN; tách khỏi reason_code và cần quyền đọc đã kiểm.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
 \set migration_version platform-0041-profile-preferences-backfill
 \set migration_checksum 5603b368bcc5b8a26fc8d6c9fd12bb630d6ad7504f50824ae245db2aa4e2049e
 

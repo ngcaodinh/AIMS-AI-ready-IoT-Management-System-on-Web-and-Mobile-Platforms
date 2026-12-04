@@ -20,12 +20,21 @@ class AppAuthApplication extends StatefulWidget {
   /// Nhận coordinator do composition tạo đúng một lần.
   /// Input
   /// Param: coordinator — chủ presentation lifetime, không bearer/password.
+  /// Param: onOpenDashboards — callback tùy chọn mở luồng dashboard khi workspace đã xác minh.
+  /// Param: workspaceBuilder — dựng luồng dashboard trong workspace hiện hành.
+  /// Param: batch3Builder — dựng cài đặt, hộp thư và push trong phiên đã xác minh.
   const AppAuthApplication({
     super.key,
     required this.coordinator,
+    this.onOpenDashboards,
+    this.workspaceBuilder,
     this.batch3Builder,
   });
   final AppAuthCoordinator coordinator;
+  final void Function(BuildContext context, AppSessionState session)?
+  onOpenDashboards;
+  final Widget Function(AppSessionState session, VoidCallback close)?
+  workspaceBuilder;
   final Widget Function(AppSessionState state, VoidCallback close)?
   batch3Builder;
 
@@ -37,7 +46,16 @@ class AppAuthApplication extends StatefulWidget {
 class _AppAuthApplicationState extends State<AppAuthApplication>
     with WidgetsBindingObserver {
   ThemeMode _themeMode = ThemeMode.system;
-  int? _batch3Epoch;
+  ({int epoch, bool dashboards})? _workspacePanel;
+  ({String account, String workspace})? _resumeDashboards;
+
+  /// Đóng panel về summary mà không giữ route chứa dữ liệu workspace.
+  void _closeWorkspacePanel() {
+    setState(() {
+      _workspacePanel = null;
+      _resumeDashboards = null;
+    });
+  }
 
   /// Output: một coordinator duy nhất được composition truyền vào lifetime hiện tại.
   AppAuthCoordinator get _coordinator => widget.coordinator;
@@ -79,14 +97,50 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      unawaited(_coordinator.resume());
+      unawaited(_resumeWorkspace());
     } else {
+      final session = _coordinator.session;
+      if (_workspacePanel ==
+              (epoch: _coordinator.generation, dashboards: true) &&
+          session.profile != null &&
+          session.selectedWorkspace != null) {
+        _resumeDashboards = (
+          account: session.profile!.userId,
+          workspace: session.selectedWorkspace!.id,
+        );
+      }
       _coordinator.suspend();
     }
   }
 
-  /// Đóng giao diện mở rộng Batch 3 để quay lại trang tóm tắt phiên hiện tại.
-  void _closeBatch3() => setState(() => _batch3Epoch = null);
+  /// Recheck phiên và workspace trước khi mở danh sách dashboard khi quay lại foreground.
+  Future<void> _resumeWorkspace() async {
+    final previous = _resumeDashboards;
+    await _coordinator.resume();
+    if (!mounted ||
+        previous == null ||
+        _resumeDashboards != previous ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)
+      return;
+    _resumeDashboards = null;
+    if (_coordinator.session.profile?.userId != previous.account ||
+        _coordinator.page != AppAuthPage.workspaces)
+      return;
+    await _coordinator.recheckDashboardWorkspace(
+      previous.workspace,
+      accountId: previous.account,
+    );
+    if (!mounted ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        _coordinator.page != AppAuthPage.summary ||
+        _coordinator.session.profile?.userId != previous.account ||
+        _coordinator.session.selectedWorkspace?.id != previous.workspace)
+      return;
+    setState(
+      () =>
+          _workspacePanel = (epoch: _coordinator.generation, dashboards: true),
+    );
+  }
 
   /// Đổi sáng/tối trong RAM theo Nexa, không thay session hoặc giữ cấu hình account.
   void _toggleTheme() => setState(
@@ -123,6 +177,13 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
     final epoch = _coordinator.generation;
     final page = _coordinator.page;
     final state = _coordinator.session;
+    final panel = _workspacePanel;
+    if (page == AppAuthPage.summary && panel != null && panel.epoch == epoch) {
+      final builder = panel.dashboards
+          ? widget.workspaceBuilder
+          : widget.batch3Builder;
+      if (builder != null) return builder(state, _closeWorkspacePanel);
+    }
     // Phân nhánh recovery của thao tác đăng xuất từ trạng thái pending của coordinator để giữ ngữ cảnh qua recover/resume và outbox khôi phục.
     final logoutRequested = _coordinator.logoutPending;
     final canReturn =
@@ -223,79 +284,99 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
               () => _coordinator.openPassword(expectedGeneration: epoch),
           onToggleTheme: _toggleTheme,
         ),
-        AppAuthPage.summary =>
-          (_batch3Epoch == epoch && widget.batch3Builder != null)
-              ? widget.batch3Builder!(state, _closeBatch3)
-              : AuthStatusScreen(
-                  key: const ValueKey('session-summary'),
-                  title: 'Đã kết nối workspace',
-                  description:
-                      'Phiên và quyền truy cập workspace đã được xác minh.',
-                  onToggleTheme: _toggleTheme,
-                  details: [
-                    _buildSessionSummaryCard(
-                      context,
-                      email: state.profile!.email,
-                      workspaceName: _workspaceName(
-                        state.selectedWorkspace!.name,
-                      ),
-                      isAdmin: state.selectedWorkspace!.role == 'ADMIN',
-                    ),
-                    const SizedBox(height: 16),
-                    _DeviceUuidLookupCard(
-                      key: ValueKey(
-                        'device-lookup:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
-                      ),
-                      onOpenDevice:
-                          /// Mở màn chi tiết thiết bị theo UUID trong đúng ngữ cảnh `epoch` hiện tại.
-                          /// Input
-                          /// Param: deviceId — UUID 36 ký tự người dùng nhập.
-                          (deviceId) => _coordinator.openDeviceDetail(
-                            deviceId,
-                            expectedGeneration: epoch,
+        AppAuthPage.summary => AuthStatusScreen(
+          key: const ValueKey('session-summary'),
+          title: 'Đã kết nối workspace',
+          description: 'Phiên và quyền truy cập workspace đã được xác minh.',
+          onToggleTheme: _toggleTheme,
+          details: [
+            _buildSessionSummaryCard(
+              context,
+              email: state.profile!.email,
+              workspaceName: _workspaceName(state.selectedWorkspace!.name),
+              isAdmin: state.selectedWorkspace!.role == 'ADMIN',
+            ),
+            const SizedBox(height: 16),
+            _DeviceUuidLookupCard(
+              key: ValueKey(
+                'device-lookup:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
+              ),
+              onOpenDevice:
+                  /// Mở màn chi tiết thiết bị theo UUID trong đúng ngữ cảnh `epoch` hiện tại.
+                  /// Input
+                  /// Param: deviceId — UUID 36 ký tự người dùng nhập.
+                  (deviceId) => _coordinator.openDeviceDetail(
+                    deviceId,
+                    expectedGeneration: epoch,
+                  ),
+            ),
+          ],
+          actions: [
+            if (widget.onOpenDashboards != null ||
+                widget.workspaceBuilder != null)
+              FilledButton(
+                key: const ValueKey('session-dashboards'),
+                onPressed:
+                    /// Chỉ mở khi host cấp capability dashboard và workspace hiện hành đã xác minh.
+                    () {
+                      if (_coordinator.generation != epoch) return;
+                      if (widget.workspaceBuilder != null) {
+                        setState(
+                          () => _workspacePanel = (
+                            epoch: epoch,
+                            dashboards: true,
                           ),
-                    ),
-                  ],
-                  actions: [
-                    for (final option in _switchableWorkspaces(state))
-                      _action(
-                        'summary-switch-${option.id}',
-                        'Chuyển sang ${option.name}',
-                        () => _coordinator.selectWorkspace(
-                          option,
-                          expectedGeneration: epoch,
-                        ),
-                      ),
-                    _action('session-back', 'Đổi workspace', refresh),
-                    if (widget.batch3Builder != null)
-                      FilledButton.tonal(
-                        key: const ValueKey('session-batch3'),
-                        onPressed: () {
-                          if (_coordinator.generation != epoch) return;
-                          setState(() => _batch3Epoch = epoch);
-                        },
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          shape: const StadiumBorder(),
-                        ),
-                        child: const Text('Cài đặt, Hộp thư & Push'),
-                      ),
-                    OutlinedButton(
-                      key: const ValueKey('session-password'),
-                      onPressed:
-                          /// Mở form riêng; không gửi mutation từ nút navigation.
-                          () => _coordinator.openPassword(
-                            expectedGeneration: epoch,
-                          ),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                      ),
-                      child: const Text('Đổi mật khẩu'),
-                    ),
-                    if (_coordinator.canLogout)
-                      _action('session-logout', 'Đăng xuất', logout),
-                  ],
+                        );
+                      } else {
+                        widget.onOpenDashboards!(context, state);
+                      }
+                    },
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  shape: const StadiumBorder(),
                 ),
+                child: const Text('Mở Dashboard'),
+              ),
+            for (final option in _switchableWorkspaces(state))
+              _action(
+                'summary-switch-${option.id}',
+                'Chuyển sang ${option.name}',
+                () => _coordinator.selectWorkspace(
+                  option,
+                  expectedGeneration: epoch,
+                ),
+              ),
+            _action('session-back', 'Đổi workspace', refresh),
+            if (widget.batch3Builder != null)
+              FilledButton.tonal(
+                key: const ValueKey('session-batch3'),
+                onPressed:
+                    /// Chỉ mở cài đặt và hộp thư khi callback còn thuộc phiên hiện hành.
+                    () {
+                      if (_coordinator.generation != epoch) return;
+                      setState(
+                        () =>
+                            _workspacePanel = (epoch: epoch, dashboards: false),
+                      );
+                    },
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  shape: const StadiumBorder(),
+                ),
+                child: const Text('Cài đặt, Hộp thư & Push'),
+              ),
+            OutlinedButton(
+              key: const ValueKey('session-password'),
+              onPressed:
+                  /// Mở form riêng; không gửi mutation từ nút navigation.
+                  () => _coordinator.openPassword(expectedGeneration: epoch),
+              style: OutlinedButton.styleFrom(minimumSize: const Size(48, 48)),
+              child: const Text('Đổi mật khẩu'),
+            ),
+            if (_coordinator.canLogout)
+              _action('session-logout', 'Đăng xuất', logout),
+          ],
+        ),
         AppAuthPage.deviceDetail => DeviceDetailScreen(
           key: ValueKey(
             'device-detail:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',

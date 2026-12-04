@@ -254,3 +254,123 @@ impl RealtimeTransaction for PgUnitOfWork {
         Ok(())
     }
 }
+
+/// Projection nội bộ đã giới hạn cột, còn phải kiểm tra kiểu trước khi tạo frame.
+pub struct RealtimeOutboxRow {
+    pub event_id: Uuid,
+    pub event_type: String,
+    pub resource_id: Option<String>,
+    pub revision: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub occurred_at: Option<String>,
+    pub data: String,
+}
+
+impl PgIdentityStore {
+    /**
+     * Kiểm binding hiện hành và quyền đọc toàn bộ batch theo một snapshot SQL.
+     * Input
+     * Param: binding — phiên, workspace và phiên bản quyền từ ticket đã consume.
+     * Param: kinds — loại resource đã qua allowlist giao thức.
+     * Param: ids — UUID đối ứng theo thứ tự với kinds.
+     * Param: allow_archived_dashboard — chỉ dùng trước khi báo xóa cho owner hiện hành.
+     * Output: None nếu binding mất quyền, Some(false) nếu batch có resource không đọc được.
+     * Errors: lỗi truy vấn buộc caller đóng socket hoặc từ chối ACK.
+     */
+    pub async fn authorize_realtime_resources(
+        &self,
+        binding: &RealtimeBinding,
+        kinds: &[&str],
+        ids: &[Uuid],
+        allow_archived_dashboard: bool,
+    ) -> Result<Option<bool>, ApplicationError> {
+        // Kiểm cùng fence như consume_websocket_ticket; UUID và phiên bản đều lấy từ binding server.
+        // Resource được join cùng workspace, áp policy owner dashboard và Admin/owner Device.
+        sqlx::query_scalar(
+            "WITH authority AS (
+                SELECT m.role FROM public.sessions s
+                JOIN public.users u ON u.user_id=s.user_id
+                JOIN public.workspaces w ON w.workspace_id=$3
+                JOIN public.memberships m ON (m.workspace_id,m.user_id)=(w.workspace_id,u.user_id)
+                JOIN public.membership_grants g ON (g.workspace_id,g.user_id,g.grant_generation)=
+                     (m.workspace_id,m.user_id,m.current_grant_generation)
+                WHERE s.session_id=$1 AND u.user_id=$2 AND s.revoked_at IS NULL
+                    AND s.expires_at>clock_timestamp() AND NOT s.limited
+                    AND u.account_status='ACTIVE' AND NOT u.must_change_password
+                    AND w.status='ACTIVE' AND w.authorization_version=$4
+                    AND m.status='ACTIVE' AND m.authorization_version=$5
+                    AND m.current_grant_generation=$6 AND g.revoked_at IS NULL
+             )
+             SELECT NOT EXISTS (
+                SELECT 1 FROM unnest($7::text[], $8::uuid[]) AS requested(kind,id)
+                WHERE NOT CASE requested.kind
+                  WHEN 'DASHBOARD' THEN EXISTS (
+                    SELECT 1 FROM public.dashboards dashboard
+                    WHERE dashboard.workspace_id=$3 AND dashboard.dashboard_id=requested.id
+                      AND dashboard.owner_user_id=$2
+                      AND (dashboard.lifecycle_status='ACTIVE' OR $9))
+                  WHEN 'DEVICE' THEN EXISTS (
+                    SELECT 1 FROM public.devices device
+                    WHERE device.workspace_id=$3 AND device.device_id=requested.id
+                      AND device.lifecycle_status<>'ARCHIVED'
+                      AND (authority.role='ADMIN' OR device.owner_user_id=$2))
+                  WHEN 'COMMAND' THEN EXISTS (
+                    SELECT 1 FROM public.commands command JOIN public.devices device
+                      ON (device.workspace_id,device.device_id)=(command.workspace_id,command.device_id)
+                    WHERE command.workspace_id=$3 AND command.command_id=requested.id
+                      AND (authority.role='ADMIN' OR device.owner_user_id=$2))
+                  ELSE FALSE END
+             ) FROM authority",
+        )
+        .bind(binding.session_id)
+        .bind(binding.user_id)
+        .bind(binding.workspace_id)
+        .bind(binding.workspace_authorization_version)
+        .bind(binding.membership_authorization_version)
+        .bind(binding.grant_generation)
+        .bind(kinds)
+        .bind(ids)
+        .bind(allow_archived_dashboard)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)
+    }
+
+    /**
+     * Tìm occurrence đã commit trong đúng workspace; NOTIFY chỉ là gợi ý đọc.
+     * Input
+     * Param: workspace_id — tenant từ ticket đã consume.
+     * Param: event_id — khóa outbox từ notice PostgreSQL.
+     * Output: projection v1 hoặc None khi notice không thuộc workspace.
+     * Errors: lỗi query dừng luồng để client đồng bộ lại.
+     */
+    pub async fn realtime_outbox_event(
+        &self,
+        workspace_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<RealtimeOutboxRow>, ApplicationError> {
+        // Truy vấn theo PK và workspace bind; projection không đọc payload gốc.
+        let row = sqlx::query(
+            "SELECT event_id,event_type,resource_id,revision,created_at,occurred_at,data::text
+             FROM public.read_realtime_outbox_v1($1,$2)",
+        )
+        .bind(workspace_id)
+        .bind(event_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        row.map(|row| {
+            Ok(RealtimeOutboxRow {
+                event_id: row.try_get("event_id")?,
+                event_type: row.try_get("event_type")?,
+                resource_id: row.try_get("resource_id")?,
+                revision: row.try_get("revision")?,
+                created_at: row.try_get("created_at")?,
+                occurred_at: row.try_get("occurred_at")?,
+                data: row.try_get("data")?,
+            })
+        })
+        .transpose()
+        .map_err(storage_error)
+    }
+}

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -5,12 +6,14 @@ import 'package:flutter/material.dart';
 import 'features/auth/data/app_auth_api.dart';
 import 'features/auth/data/app_auth_tls_configuration.dart';
 import 'features/auth/data/app_session_repository.dart';
+import 'features/auth/data/app_session_state.dart';
 import 'features/auth/data/session_token_store.dart';
 import 'features/auth/presentation/app_auth_application.dart';
 import 'features/auth/presentation/app_auth_coordinator.dart';
-import 'features/auth/data/app_session_state.dart';
 import 'features/batch3/data/batch3_http_transport.dart';
 import 'features/batch3/presentation/batch3_host_scope.dart';
+import 'core/workspace_read_cache.dart';
+import 'features/dashboards/presentation/workspace_dashboard_flow.dart';
 import 'features/devices/data/device_realtime_client.dart';
 import 'ui/nexa_auth_theme.dart';
 
@@ -43,9 +46,13 @@ class MainApp extends StatefulWidget {
 
 class _MainAppState extends State<MainApp> {
   AppAuthCoordinator? _coordinator;
-  AppSessionRepository? _sessionRepository;
+  AppSessionRepository? _session;
   Uri? _configuredUri;
   HttpClient Function()? _configuredClientFactory;
+  AppDeviceRealtimeClient? _realtimeClient;
+  StreamSubscription<AppSessionState>? _scopeSubscription;
+  final _cache = WorkspaceReadCache();
+  String? _cacheAccount;
 
   /// Kiểm origin/trust trước repository và storage; lỗi cấu hình không dùng fallback mock hoặc HTTP.
   @override
@@ -63,6 +70,7 @@ class _MainAppState extends State<MainApp> {
         uri,
         createClient: createClient,
       );
+      _realtimeClient = realtimeClient;
       final session = AppSessionRepository(
         api: api,
         workspaceApi: api,
@@ -71,15 +79,53 @@ class _MainAppState extends State<MainApp> {
         realtimeClient: realtimeClient,
         tokenStore: const SecureSessionTokenStore(),
       );
+      _session = session;
       _configuredUri = uri;
       _configuredClientFactory = createClient;
-      _sessionRepository = session;
+      _scopeSubscription = session.changes.listen(_updateCacheScope);
       _coordinator = AppAuthCoordinator(repository: session);
     } on ArgumentError catch (_) {
       // Không đưa URL/cấu hình/exception vào UI; thiếu/sai origin luôn khóa trước storage/network.
       _coordinator = null;
-      _sessionRepository = null;
     }
+  }
+
+  /// Xóa dữ liệu khi logout, revoke hoặc account thay đổi; giữ partition khi đổi workspace.
+  void _updateCacheScope(AppSessionState state) {
+    final account = state.profile?.userId.toLowerCase();
+    if (state.phase == AppSessionPhase.signedOut ||
+        state.phase == AppSessionPhase.loggingOut ||
+        state.phase == AppSessionPhase.limited ||
+        state.failure != null ||
+        (account != null && account != _cacheAccount)) {
+      _cache.clear();
+    }
+    if (account != null) _cacheAccount = account;
+  }
+
+  /// Gỡ listener cache khi host bị hủy; AuthApplication quản lý vòng đời phiên.
+  @override
+  void dispose() {
+    unawaited(_scopeSubscription?.cancel());
+    _cache.clear();
+    super.dispose();
+  }
+
+  /// Mở luồng REST và WS scoped theo account và workspace đã được admission.
+  Widget _workspaceBuilder(AppSessionState state, VoidCallback close) {
+    final workspace = state.selectedWorkspace!;
+    return WorkspaceDashboardFlow(
+      key: ValueKey(state.generation),
+      transport: _session!.requestWorkspace,
+      createRealtimeTicket: _session!.createScopedRealtimeTicket,
+      realtimeClient: _realtimeClient,
+      accountId: state.profile!.userId,
+      workspaceId: workspace.id,
+      workspaceName: workspace.name,
+      isWorkspaceAdmin: workspace.role == 'ADMIN',
+      cache: _cache,
+      onClose: close,
+    );
   }
 
   /// Dựng hub Batch 3 gắn chặt với bearer trong `AppSessionRepository` và state hiện hành.
@@ -88,7 +134,7 @@ class _MainAppState extends State<MainApp> {
   /// Param: close — callback quay lại màn tóm tắt workspace.
   /// Output: `Batch3HostScope` cô lập theo `state.generation`.
   Widget _batch3Builder(AppSessionState state, VoidCallback close) {
-    final session = _sessionRepository!;
+    final session = _session!;
     final uri = _configuredUri!;
     final createClient = _configuredClientFactory!;
     return Batch3HostScope(
@@ -115,11 +161,13 @@ class _MainAppState extends State<MainApp> {
   @override
   Widget build(BuildContext context) {
     final coordinator = _coordinator;
-    if (coordinator != null)
+    if (coordinator != null) {
       return AppAuthApplication(
         coordinator: coordinator,
+        workspaceBuilder: _workspaceBuilder,
         batch3Builder: _batch3Builder,
       );
+    }
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: nexaAuthTheme(Brightness.light),

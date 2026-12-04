@@ -1,0 +1,1239 @@
+{
+  "contractVersion": "0.1.2",
+  "schema": "../../schemas/dashboard/dashboard.v1.json",
+  "examples": [
+    {
+      "name": "six-widgets-sparse-mobile-order",
+      "definition": "DashboardDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "ownerId": "10000000-0000-4000-8000-000000000004",
+        "revision": 1,
+        "createdAt": "2026-09-22T03:00:00.000Z",
+        "updatedAt": "2026-09-22T03:00:00.000Z",
+        "name": "Lab overview",
+        "schemaVersion": 1,
+        "widgets": [
+          {
+            "id": "value",
+            "type": "VALUE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 0,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 10
+          },
+          {
+            "id": "gauge",
+            "type": "GAUGE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 2,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 2,
+            "config": {
+              "min": -10,
+              "max": 60
+            }
+          },
+          {
+            "id": "status",
+            "type": "STATUS",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001"
+            },
+            "layout": {
+              "x": 4,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 8,
+            "config": {
+              "source": "PRESENCE"
+            }
+          },
+          {
+            "id": "switch",
+            "type": "SWITCH",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 6,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 15
+          },
+          {
+            "id": "button",
+            "type": "BUTTON",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 8,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 20,
+            "config": {
+              "value": false
+            }
+          },
+          {
+            "id": "chart",
+            "type": "CHART",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 10,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 4,
+            "config": {
+              "windowSeconds": 3600,
+              "resolution": "MINUTE",
+              "aggregate": "avg"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty-dashboard",
+      "definition": "DashboardDTO",
+      "valid": true,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "ownerId": "10000000-0000-4000-8000-000000000004",
+        "revision": 1,
+        "createdAt": "2026-09-22T03:00:00.000Z",
+        "updatedAt": "2026-09-22T03:00:00.000Z",
+        "name": "Lab overview",
+        "schemaVersion": 1,
+        "widgets": []
+      }
+    },
+    {
+      "name": "valid-create",
+      "definition": "DashboardCreate",
+      "valid": true,
+      "payload": {
+        "name": "Lab overview",
+        "schemaVersion": 1,
+        "widgets": [
+          {
+            "id": "value",
+            "type": "VALUE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 0,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 10
+          },
+          {
+            "id": "gauge",
+            "type": "GAUGE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 2,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 2,
+            "config": {
+              "min": -10,
+              "max": 60
+            }
+          },
+          {
+            "id": "status",
+            "type": "STATUS",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001"
+            },
+            "layout": {
+              "x": 4,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 8,
+            "config": {
+              "source": "PRESENCE"
+            }
+          },
+          {
+            "id": "switch",
+            "type": "SWITCH",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 6,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 15
+          },
+          {
+            "id": "button",
+            "type": "BUTTON",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 8,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 20,
+            "config": {
+              "value": false
+            }
+          },
+          {
+            "id": "chart",
+            "type": "CHART",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 10,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 4,
+            "config": {
+              "windowSeconds": 3600,
+              "resolution": "MINUTE",
+              "aggregate": "avg"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "patch-replaces-widget-array",
+      "definition": "DashboardPatch",
+      "valid": true,
+      "payload": {
+        "widgets": [
+          {
+            "id": "value",
+            "type": "VALUE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 0,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 10
+          }
+        ]
+      }
+    },
+    {
+      "name": "reject-empty-patch",
+      "definition": "DashboardPatch",
+      "valid": false,
+      "payload": {}
+    },
+    {
+      "name": "reject-revision-in-patch",
+      "definition": "DashboardPatch",
+      "valid": false,
+      "payload": {
+        "name": "New name",
+        "revision": 1
+      }
+    },
+    {
+      "name": "unsupported-version",
+      "definition": "DashboardDTO",
+      "valid": false,
+      "payload": {
+        "id": "10000000-0000-4000-8000-000000000003",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "ownerId": "10000000-0000-4000-8000-000000000004",
+        "revision": 1,
+        "createdAt": "2026-09-22T03:00:00.000Z",
+        "updatedAt": "2026-09-22T03:00:00.000Z",
+        "name": "Lab overview",
+        "schemaVersion": 2,
+        "widgets": [
+          {
+            "id": "value",
+            "type": "VALUE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 0,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 10
+          },
+          {
+            "id": "gauge",
+            "type": "GAUGE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 2,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 2,
+            "config": {
+              "min": -10,
+              "max": 60
+            }
+          },
+          {
+            "id": "status",
+            "type": "STATUS",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001"
+            },
+            "layout": {
+              "x": 4,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 8,
+            "config": {
+              "source": "PRESENCE"
+            }
+          },
+          {
+            "id": "switch",
+            "type": "SWITCH",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 6,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 15
+          },
+          {
+            "id": "button",
+            "type": "BUTTON",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 8,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 20,
+            "config": {
+              "value": false
+            }
+          },
+          {
+            "id": "chart",
+            "type": "CHART",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 10,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 4,
+            "config": {
+              "windowSeconds": 3600,
+              "resolution": "MINUTE",
+              "aggregate": "avg"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing-widget-order",
+      "definition": "Widget",
+      "valid": false,
+      "payload": {
+        "id": "value",
+        "type": "VALUE",
+        "binding": {
+          "deviceId": "10000000-0000-4000-8000-000000000001",
+          "stream": "temperature"
+        },
+        "layout": {
+          "x": 0,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        }
+      }
+    },
+    {
+      "name": "status-stream-default",
+      "definition": "Widget",
+      "valid": true,
+      "payload": {
+        "id": "status",
+        "type": "STATUS",
+        "binding": {
+          "deviceId": "10000000-0000-4000-8000-000000000001",
+          "stream": "enabled"
+        },
+        "layout": {
+          "x": 4,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "mobileOrder": 3
+      }
+    },
+    {
+      "name": "status-presence-rejects-stream",
+      "definition": "Widget",
+      "valid": false,
+      "payload": {
+        "id": "status",
+        "type": "STATUS",
+        "binding": {
+          "deviceId": "10000000-0000-4000-8000-000000000001",
+          "stream": "presence"
+        },
+        "layout": {
+          "x": 4,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "mobileOrder": 8,
+        "config": {
+          "source": "PRESENCE"
+        }
+      }
+    },
+    {
+      "name": "switch-rejects-config-fields",
+      "definition": "Widget",
+      "valid": false,
+      "payload": {
+        "id": "switch",
+        "type": "SWITCH",
+        "binding": {
+          "deviceId": "10000000-0000-4000-8000-000000000001",
+          "stream": "fan"
+        },
+        "layout": {
+          "x": 6,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "mobileOrder": 15,
+        "config": {
+          "value": true
+        }
+      }
+    },
+    {
+      "name": "unsupported-widget",
+      "definition": "Widget",
+      "valid": false,
+      "payload": {
+        "id": "value",
+        "type": "NEW_TYPE",
+        "binding": {
+          "deviceId": "10000000-0000-4000-8000-000000000001",
+          "stream": "temperature"
+        },
+        "layout": {
+          "x": 0,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "mobileOrder": 10
+      }
+    },
+    {
+      "name": "button-rejects-null",
+      "definition": "Widget",
+      "valid": false,
+      "payload": {
+        "id": "button",
+        "type": "BUTTON",
+        "binding": {
+          "deviceId": "10000000-0000-4000-8000-000000000001",
+          "stream": "fan"
+        },
+        "layout": {
+          "x": 8,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "mobileOrder": 20,
+        "config": {
+          "value": null
+        }
+      }
+    },
+    {
+      "name": "chart-raw-rejects-aggregate",
+      "definition": "Widget",
+      "valid": false,
+      "payload": {
+        "id": "chart",
+        "type": "CHART",
+        "binding": {
+          "deviceId": "10000000-0000-4000-8000-000000000001",
+          "stream": "temperature"
+        },
+        "layout": {
+          "x": 10,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "mobileOrder": 4,
+        "config": {
+          "resolution": "RAW",
+          "aggregate": "avg"
+        }
+      }
+    },
+    {
+      "name": "empty-owner-dashboard-page",
+      "definition": "DashboardListEnvelope",
+      "valid": true,
+      "payload": {
+        "items": [],
+        "nextCursor": null
+      }
+    },
+    {
+      "name": "invalid-owner-page-without-cursor-field",
+      "definition": "DashboardListEnvelope",
+      "valid": false,
+      "payload": {
+        "items": []
+      }
+    },
+    {
+      "name": "invalid-owner-page-with-empty-token",
+      "definition": "DashboardListEnvelope",
+      "valid": false,
+      "payload": {
+        "items": [],
+        "nextCursor": ""
+      }
+    },
+    {
+      "name": "owned-list-page-1",
+      "definition": "DashboardListEnvelope",
+      "valid": true,
+      "payload": {
+        "items": [
+          {
+            "id": "20000000-0000-4000-8000-000000000002",
+            "workspaceId": "10000000-0000-4000-8000-000000000002",
+            "ownerId": "10000000-0000-4000-8000-000000000004",
+            "name": "Lab overview",
+            "createdAt": "2026-09-22T03:00:00.000Z",
+            "schemaVersion": 1,
+            "revision": 1,
+            "updatedAt": "2026-09-22T03:00:00.000Z"
+          }
+        ],
+        "nextCursor": "synthetic-page-1"
+      }
+    },
+    {
+      "name": "owned-list-page-2",
+      "definition": "DashboardListEnvelope",
+      "valid": true,
+      "payload": {
+        "items": [
+          {
+            "id": "20000000-0000-4000-8000-000000000001",
+            "workspaceId": "10000000-0000-4000-8000-000000000002",
+            "ownerId": "10000000-0000-4000-8000-000000000004",
+            "name": "Lab overview",
+            "createdAt": "2026-09-22T03:00:00.000Z",
+            "schemaVersion": 1,
+            "revision": 1,
+            "updatedAt": "2026-09-22T03:00:00.000Z"
+          }
+        ],
+        "nextCursor": "synthetic-page-2"
+      }
+    },
+    {
+      "name": "owned-list-page-3",
+      "definition": "DashboardListEnvelope",
+      "valid": true,
+      "payload": {
+        "items": [
+          {
+            "id": "20000000-0000-4000-8000-000000000006",
+            "workspaceId": "10000000-0000-4000-8000-000000000002",
+            "ownerId": "10000000-0000-4000-8000-000000000004",
+            "name": "Lab overview",
+            "createdAt": "2026-09-21T03:00:00.000Z",
+            "schemaVersion": 1,
+            "revision": 1,
+            "updatedAt": "2026-09-21T03:00:00.000Z"
+          }
+        ],
+        "nextCursor": null
+      }
+    },
+    {
+      "name": "lost-create-scoped-detail",
+      "definition": "DashboardDTO",
+      "valid": true,
+      "payload": {
+        "id": "20000000-0000-4000-8000-000000000002",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "ownerId": "10000000-0000-4000-8000-000000000004",
+        "revision": 1,
+        "createdAt": "2026-09-22T03:00:00.000Z",
+        "updatedAt": "2026-09-22T03:00:00.000Z",
+        "name": "Lab overview",
+        "schemaVersion": 1,
+        "widgets": [
+          {
+            "id": "value",
+            "type": "VALUE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 0,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 10
+          },
+          {
+            "id": "gauge",
+            "type": "GAUGE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 2,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 2,
+            "config": {
+              "min": -10,
+              "max": 60
+            }
+          },
+          {
+            "id": "status",
+            "type": "STATUS",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001"
+            },
+            "layout": {
+              "x": 4,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 8,
+            "config": {
+              "source": "PRESENCE"
+            }
+          },
+          {
+            "id": "switch",
+            "type": "SWITCH",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 6,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 15
+          },
+          {
+            "id": "button",
+            "type": "BUTTON",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 8,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 20,
+            "config": {
+              "value": false
+            }
+          },
+          {
+            "id": "chart",
+            "type": "CHART",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 10,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 4,
+            "config": {
+              "windowSeconds": 3600,
+              "resolution": "MINUTE",
+              "aggregate": "avg"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "list-item-rejects-detail-widgets",
+      "definition": "DashboardListItem",
+      "valid": false,
+      "payload": {
+        "id": "20000000-0000-4000-8000-000000000006",
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "ownerId": "10000000-0000-4000-8000-000000000004",
+        "name": "Lab overview",
+        "createdAt": "2026-09-21T03:00:00.000Z",
+        "schemaVersion": 1,
+        "revision": 1,
+        "updatedAt": "2026-09-21T03:00:00.000Z",
+        "widgets": [
+          {
+            "id": "value",
+            "type": "VALUE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 0,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 10
+          },
+          {
+            "id": "gauge",
+            "type": "GAUGE",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 2,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 2,
+            "config": {
+              "min": -10,
+              "max": 60
+            }
+          },
+          {
+            "id": "status",
+            "type": "STATUS",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001"
+            },
+            "layout": {
+              "x": 4,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 8,
+            "config": {
+              "source": "PRESENCE"
+            }
+          },
+          {
+            "id": "switch",
+            "type": "SWITCH",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 6,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 15
+          },
+          {
+            "id": "button",
+            "type": "BUTTON",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "fan"
+            },
+            "layout": {
+              "x": 8,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 20,
+            "config": {
+              "value": false
+            }
+          },
+          {
+            "id": "chart",
+            "type": "CHART",
+            "binding": {
+              "deviceId": "10000000-0000-4000-8000-000000000001",
+              "stream": "temperature"
+            },
+            "layout": {
+              "x": 10,
+              "y": 0,
+              "w": 2,
+              "h": 2
+            },
+            "mobileOrder": 4,
+            "config": {
+              "windowSeconds": 3600,
+              "resolution": "MINUTE",
+              "aggregate": "avg"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expectedMobileWidgetOrder": [
+    2,
+    4,
+    8,
+    10,
+    15,
+    20
+  ],
+  "valueScenarios": [
+    {
+      "widgetId": "value",
+      "sample": "raw-zero-null-no-synthetic-gap",
+      "pointIndex": 0,
+      "expected": "VALUE_ZERO"
+    },
+    {
+      "widgetId": "value",
+      "sample": "raw-zero-null-no-synthetic-gap",
+      "pointIndex": 1,
+      "expected": "NULL_MEASUREMENT"
+    },
+    {
+      "widgetId": "value",
+      "sample": "empty-retention-coverage",
+      "expected": "NO_SAMPLE"
+    }
+  ],
+  "candidateChecks": [
+    {
+      "reason": "OVERLAP",
+      "widgets": [
+        {
+          "id": "value",
+          "type": "VALUE",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "temperature"
+          },
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 10
+        },
+        {
+          "id": "gauge",
+          "type": "GAUGE",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "temperature"
+          },
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 2,
+          "config": {
+            "min": -10,
+            "max": 60
+          }
+        }
+      ],
+      "expectedReaderEffect": "WHOLE_DASHBOARD_READ_ONLY"
+    },
+    {
+      "reason": "DUPLICATE_ORDER",
+      "widgets": [
+        {
+          "id": "value",
+          "type": "VALUE",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "temperature"
+          },
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 10
+        },
+        {
+          "id": "gauge",
+          "type": "GAUGE",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "temperature"
+          },
+          "layout": {
+            "x": 2,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 10,
+          "config": {
+            "min": -10,
+            "max": 60
+          }
+        }
+      ],
+      "expectedReaderEffect": "WHOLE_DASHBOARD_READ_ONLY"
+    },
+    {
+      "reason": "DUPLICATE_ID",
+      "widgets": [
+        {
+          "id": "value",
+          "type": "VALUE",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "temperature"
+          },
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 10
+        },
+        {
+          "id": "value",
+          "type": "GAUGE",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "temperature"
+          },
+          "layout": {
+            "x": 2,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 2,
+          "config": {
+            "min": -10,
+            "max": 60
+          }
+        }
+      ],
+      "expectedReaderEffect": "WHOLE_DASHBOARD_READ_ONLY"
+    },
+    {
+      "reason": "OUT_OF_GRID",
+      "widgets": [
+        {
+          "id": "value",
+          "type": "VALUE",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "temperature"
+          },
+          "layout": {
+            "x": 11,
+            "y": 999,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 10
+        }
+      ],
+      "expectedReaderEffect": "WHOLE_DASHBOARD_READ_ONLY"
+    },
+    {
+      "reason": "INVALID_GAUGE_BOUNDS",
+      "widgets": [
+        {
+          "id": "gauge",
+          "type": "GAUGE",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "temperature"
+          },
+          "layout": {
+            "x": 2,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 2,
+          "config": {
+            "min": 10,
+            "max": 0
+          }
+        }
+      ],
+      "expectedReaderEffect": "WHOLE_DASHBOARD_READ_ONLY"
+    },
+    {
+      "reason": "BINDING_UNAVAILABLE",
+      "widgets": [
+        {
+          "id": "switch",
+          "type": "SWITCH",
+          "binding": {
+            "deviceId": "10000000-0000-4000-8000-000000000001",
+            "stream": "fan"
+          },
+          "layout": {
+            "x": 6,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          },
+          "mobileOrder": 15
+        }
+      ],
+      "given": {
+        "streamDirection": "READ",
+        "streamType": "BOOLEAN"
+      },
+      "expectedReaderEffect": "WIDGET_UNAVAILABLE"
+    }
+  ],
+  "httpErrors": [
+    [
+      "getDashboard",
+      404,
+      "DASHBOARD_NOT_FOUND"
+    ],
+    [
+      "patchDashboard",
+      412,
+      "VERSION_CONFLICT"
+    ],
+    [
+      "patchDashboard",
+      422,
+      "WIDGET_INVALID"
+    ],
+    [
+      "patchDashboard",
+      428,
+      "PRECONDITION_REQUIRED"
+    ],
+    [
+      "listOwnDashboards",
+      403,
+      "FORBIDDEN"
+    ],
+    [
+      "listOwnDashboards",
+      400,
+      "CURSOR_INVALID"
+    ]
+  ],
+  "listScenarios": [
+    {
+      "name": "lost-create-with-duplicate-names",
+      "scope": {
+        "workspaceId": "10000000-0000-4000-8000-000000000002",
+        "ownerId": "10000000-0000-4000-8000-000000000004"
+      },
+      "limit": 1,
+      "given": [
+        {
+          "workspaceId": "10000000-0000-4000-8000-000000000002",
+          "ownerId": "10000000-0000-4000-8000-000000000004",
+          "name": "Lab overview",
+          "createdAt": "2026-09-22T03:00:00.000Z",
+          "id": "20000000-0000-4000-8000-000000000002"
+        },
+        {
+          "workspaceId": "10000000-0000-4000-8000-000000000002",
+          "ownerId": "10000000-0000-4000-8000-000000000004",
+          "name": "Lab overview",
+          "createdAt": "2026-09-22T03:00:00.000Z",
+          "id": "20000000-0000-4000-8000-000000000001"
+        },
+        {
+          "workspaceId": "10000000-0000-4000-8000-000000000002",
+          "ownerId": "10000000-0000-4000-8000-000000000003",
+          "name": "Lab overview",
+          "createdAt": "2026-09-22T03:00:00.000Z",
+          "id": "20000000-0000-4000-8000-000000000003"
+        },
+        {
+          "workspaceId": "10000000-0000-4000-8000-000000000009",
+          "ownerId": "10000000-0000-4000-8000-000000000004",
+          "name": "Lab overview",
+          "createdAt": "2026-09-22T03:00:00.000Z",
+          "id": "20000000-0000-4000-8000-000000000004"
+        },
+        {
+          "workspaceId": "10000000-0000-4000-8000-000000000002",
+          "ownerId": "10000000-0000-4000-8000-000000000004",
+          "name": "Lab overview",
+          "createdAt": "2026-09-22T03:00:00.000Z",
+          "id": "20000000-0000-4000-8000-000000000005",
+          "deleted": true
+        },
+        {
+          "workspaceId": "10000000-0000-4000-8000-000000000002",
+          "ownerId": "10000000-0000-4000-8000-000000000004",
+          "name": "Lab overview",
+          "createdAt": "2026-09-21T03:00:00.000Z",
+          "id": "20000000-0000-4000-8000-000000000006"
+        }
+      ],
+      "nextAction": "SCOPED_GET",
+      "automaticPostCount": 0,
+      "eligibleIds": [
+        "20000000-0000-4000-8000-000000000001",
+        "20000000-0000-4000-8000-000000000002",
+        "20000000-0000-4000-8000-000000000006"
+      ],
+      "sort": {
+        "keys": [
+          "createdAt",
+          "id"
+        ],
+        "direction": "DESC"
+      },
+      "expectedOrderedIds": [
+        "20000000-0000-4000-8000-000000000002",
+        "20000000-0000-4000-8000-000000000001",
+        "20000000-0000-4000-8000-000000000006"
+      ],
+      "nameMatchIsConclusive": false,
+      "selectedDetailId": "20000000-0000-4000-8000-000000000002",
+      "pageFixtures": [
+        "owned-list-page-1",
+        "owned-list-page-2",
+        "owned-list-page-3"
+      ]
+    }
+  ],
+  "expectedMobileWidgetIds": [
+    "gauge",
+    "chart",
+    "status",
+    "value",
+    "switch",
+    "button"
+  ]
+}

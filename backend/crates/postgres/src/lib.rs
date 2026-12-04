@@ -4,15 +4,25 @@ mod audit;
 mod audit_retention;
 mod audit_write;
 mod auth_read;
+mod command_admission;
+pub use command_admission::ManualCommandIntent;
+mod command_expiry;
+mod command_read;
 pub mod connection;
+mod dashboard;
+mod dashboard_document;
 mod device;
 mod idempotency;
 mod identity;
+mod ingress_journal;
+pub use ingress_journal::{IngressDecision, JournalHead, JournalSlot};
 mod invitation;
 mod invitation_management;
 mod invitation_receipts;
 mod member_creation;
 mod member_creation_receipts;
+mod manual_override;
+pub use manual_override::ManualOverrideScope;
 mod membership;
 mod membership_effects;
 mod notifications;
@@ -25,8 +35,11 @@ mod push_dispatch;
 mod push_installations;
 mod push_test;
 mod realtime;
+pub use realtime::RealtimeOutboxRow;
 mod session;
 mod subjects;
+mod telemetry_history;
+mod telemetry_ingest;
 mod template;
 mod template_draft;
 mod template_publish;
@@ -35,6 +48,7 @@ mod template_version;
 mod workspace;
 mod workspace_reads;
 
+pub use dashboard_document::DashboardWidgetDocument;
 use iot_application::{
     auth_diagnostics::{AuthDiagnostics, AuthTimingOutcome, AuthTimingSpan},
     error::ApplicationError,

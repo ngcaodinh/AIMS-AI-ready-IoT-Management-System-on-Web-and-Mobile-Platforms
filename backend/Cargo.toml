@@ -31,6 +31,7 @@ publish = false
 repository-probe = ["dep:sqlx"]
 http-server = ["dep:sqlx"]
 integrated-lab = ["http-server"]
+provisioning-escrow = ["dep:zeroize"]
 
 [[test]]
 name = "http_auth"
@@ -66,12 +67,13 @@ hmac = "=0.12.1"
 rand = "=0.8.5"
 ring = "=0.17.14"
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.145", features = ["raw_value"] }
+serde_json = { version = "=1.0.145", features = ["float_roundtrip", "raw_value"] }
 sha2 = "=0.10.9"
 subtle = "=2.6.1"
 sqlx = { workspace = true, optional = true }
 tokio = { version = "=1.48.0", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 uuid = { version = "=1.18.1", features = ["v4", "serde"] }
+zeroize = { version = "=1.9.1", optional = true }
 
 [dev-dependencies]
 tower = { version = "=0.5.2", features = ["util"] }

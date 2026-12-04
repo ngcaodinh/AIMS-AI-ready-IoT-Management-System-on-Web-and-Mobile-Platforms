@@ -17,6 +17,13 @@ This directory is the versioned source of truth shared by backend, web, mobile, 
 - `schemas/`: device, dashboard and rule JSON schemas.
 - `fixtures/`: shared API and messaging examples with synthetic values only.
 
+## Internal implementation baselines
+
+- [FEAT008/009 credential and ingress v1](credential-presence-owner-decision.v1.md) defines issuer and escrow custody, TLS identity, authenticated cutover and durable replay. See the qualification matrix for deployment and runtime evidence.
+- [028-A/031-A/034-A rule action runtime v1](rule-action-runtime.v1.md) defines the shared action/job and guard/failure contracts consumed by 033-A.
+- [033-A manual override outbox v1](manual-override-outbox.v1.md) defines the internal coordination event, target epoch cutoff and Command handoff.
+- [FEAT017/019 result persistence v1](command-result-persistence.v1.md) defines classified receipts, late evidence and the scoped CommandDTO read projection.
+
 ## Authentication/bootstrap contract 0.2.2 (draft)
 
 Password validation addendum2026-10-26 (explicit user change): login accepts

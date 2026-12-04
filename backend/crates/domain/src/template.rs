@@ -116,7 +116,7 @@ impl StreamDraft {
             field,
             reason,
         };
-        if !valid_key(&self.key) {
+        if !valid_stream_key(&self.key) {
             return Err(issue(
                 TemplateField::Key,
                 TemplateIssueReason::InvalidPattern,
@@ -244,6 +244,16 @@ impl StreamDraft {
         }
     }
 
+    /// Validate a command against the pinned writable state capability.
+    #[must_use]
+    pub fn accepts_set_value(&self, value: &StreamValue) -> bool {
+        self.direction != StreamDirection::Read
+            && self.channel_kind == ChannelKind::State
+            && self.safe_value.is_some()
+            && (self.data_type != StreamType::Enum || matches!(value, StreamValue::Text(_)))
+            && self.accepts_value(value)
+    }
+
     /// Kiểm scalar theo datatype, bound và tập ENUM; giữ decimal identity khi so thành viên.
     fn accepts_value(&self, value: &StreamValue) -> bool {
         match (self.data_type, value) {
@@ -270,7 +280,8 @@ impl StreamDraft {
  * Param: key — text nguyên bản, không tự trim/lowercase làm đổi identity.
  * Output: true khi khớp ASCII [a-z][a-z0-9_]{0,63}.
  */
-fn valid_key(key: &str) -> bool {
+#[must_use]
+pub fn valid_stream_key(key: &str) -> bool {
     let bytes = key.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()

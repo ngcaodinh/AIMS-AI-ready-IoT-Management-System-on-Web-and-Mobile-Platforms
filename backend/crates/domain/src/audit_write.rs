@@ -3,6 +3,7 @@
 use crate::{
     device::DeviceMetadataField,
     membership::{MembershipSnapshot, MembershipStatus},
+    telemetry_history::{Aggregate, HistoryRange, Resolution},
     workspace::WorkspaceRole,
 };
 use uuid::Uuid;
@@ -68,9 +69,36 @@ impl MembershipAudit {
     }
 }
 
+/// Metadata export chỉ nhận filter kỹ thuật, cận UTC và số lượng; không có dữ liệu đọc.
+#[derive(Debug)]
+pub struct TelemetryExportAudit {
+    pub device_id: Uuid,
+    pub row_count: u64,
+    pub byte_count: u64,
+    pub streams: Vec<String>,
+    pub resolution: Resolution,
+    pub aggregate: Option<Aggregate>,
+    pub requested: HistoryRange,
+    pub coverage: Option<HistoryRange>,
+}
+
 /// Mỗi variant là một điểm audit đã triển khai; không có API nhận JSON, tên, email hoặc credential.
 #[derive(Debug)]
 pub enum AuditDetail {
+    TelemetryExportPrepared(TelemetryExportAudit),
+    CommandAdmitted {
+        command_id: Uuid,
+    },
+    DashboardCreated {
+        dashboard_id: Uuid,
+    },
+    DashboardChanged {
+        dashboard_id: Uuid,
+        revision: i64,
+        deleted: bool,
+        name_changed: bool,
+        widgets_changed: bool,
+    },
     DeviceRegistered {
         device_id: Uuid,
         template_version_id: Uuid,
@@ -176,6 +204,11 @@ impl AuditDetail {
     #[must_use]
     pub const fn event_type(&self) -> &'static str {
         match self {
+            Self::TelemetryExportPrepared(_) => "DATA_EXPORTED",
+            Self::CommandAdmitted { .. } => "COMMAND_ADMITTED",
+            Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
+            Self::DashboardChanged { deleted: true, .. } => "DASHBOARD_DELETED",
+            Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
             Self::DeviceRegistered { .. } => "DEVICE_REGISTERED",
             Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
             Self::LoginFailed => "LOGIN_FAILED",
@@ -219,6 +252,11 @@ impl AuditDetail {
     #[must_use]
     pub const fn reason_code(&self) -> &'static str {
         match self {
+            Self::TelemetryExportPrepared(_) => "EXPORT_PREPARED",
+            Self::CommandAdmitted { .. } => "COMMAND_ADMITTED",
+            Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
+            Self::DashboardChanged { deleted: true, .. } => "DASHBOARD_DELETED",
+            Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
             Self::DeviceRegistered { .. } => "DEVICE_REGISTRY_CREATED",
             Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
             Self::LoginFailed | Self::PasswordChangeFailed { .. } => "INVALID_CREDENTIALS",
@@ -250,6 +288,10 @@ impl AuditDetail {
     #[must_use]
     pub const fn resource(&self) -> Option<(&'static str, Uuid)> {
         match self {
+            Self::TelemetryExportPrepared(export) => Some(("DEVICE", export.device_id)),
+            Self::CommandAdmitted { command_id } => Some(("COMMAND", *command_id)),
+            Self::DashboardCreated { dashboard_id }
+            | Self::DashboardChanged { dashboard_id, .. } => Some(("DASHBOARD", *dashboard_id)),
             Self::DeviceRegistered { device_id, .. }
             | Self::DeviceMetadataPatched { device_id, .. } => Some(("DEVICE", *device_id)),
             Self::LoginFailed => None,
@@ -290,6 +332,10 @@ impl AuditDetail {
         matches!(
             self,
             Self::WorkspaceCreated { .. }
+                | Self::DashboardCreated { .. }
+                | Self::DashboardChanged { .. }
+                | Self::TelemetryExportPrepared(_)
+                | Self::CommandAdmitted { .. }
                 | Self::WorkspacePushPreferenceChanged { .. }
                 | Self::NotificationRead { .. }
                 | Self::PushTestAdmitted { .. }

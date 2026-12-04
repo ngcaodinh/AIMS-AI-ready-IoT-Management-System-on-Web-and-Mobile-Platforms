@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict wOv1vO0L1mKB5ue1PcglKGkLZrmIanuiky3N26VGIoGpPOsB3vb1P1hFLCMgaXm
+\restrict KZlnNeSMDi58JL6eCZNaDq9WEWfwgupGXlmZpIEOdsABx5ccaN8bgK2j8tZ5PSu
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -68,6 +68,218 @@ END $$;
 --
 
 COMMENT ON FUNCTION public.advance_invitation_revision() IS 'Bảo vệ revision invitation do engine quản lý: thay đổi row tăng đúng1, no-op giữ version; từ chối override/overflow để CAS không bị quay vòng.';
+
+
+--
+-- Name: append_ingress_lifecycle_v1(text, bigint, uuid, uuid, text, bigint, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.append_ingress_lifecycle_v1(slot_name text, slot_term bigint, slot_incarnation uuid, attempt_id uuid, lifecycle_kind text, revision bigint, target_binding jsonb) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $_$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    issuer public.ingress_issuer_bindings%ROWTYPE;
+    authority public.ingress_device_authority%ROWTYPE;
+    existing public.ingress_journal%ROWTYPE;
+    workspace_state text;
+    device_state text;
+    scope_workspace uuid;
+    scope_device uuid;
+    connection_id uuid;
+    generation bigint;
+    connection_generation_new bigint;
+    wire jsonb;
+    body bytea;
+    next_sequence bigint;
+    applied boolean := false;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND control_role = session_user FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress control fenced' USING ERRCODE = '42501';
+    END IF;
+    IF attempt_id IS NULL OR lifecycle_kind IS NULL OR lifecycle_kind NOT IN ('OPEN', 'CLOSE')
+        OR revision IS NULL OR revision <= 0 OR jsonb_typeof(target_binding) IS DISTINCT FROM 'object'
+        OR coalesce(target_binding->>'credentialGeneration','') !~ '^[1-9][0-9]{0,18}$' THEN
+        RAISE EXCEPTION 'invalid lifecycle attempt' USING ERRCODE = '22023';
+    END IF;
+    scope_workspace := (target_binding->>'workspaceId')::uuid;
+    scope_device := (target_binding->>'deviceId')::uuid;
+    connection_id := (target_binding->>'connectionId')::uuid;
+    generation := (target_binding->>'credentialGeneration')::bigint;
+    IF connection_id IS NULL THEN
+        RAISE EXCEPTION 'missing lifecycle connection' USING ERRCODE = '22023';
+    END IF;
+    wire := jsonb_build_object('schemaVersion', 1, 'type', lifecycle_kind,
+        'appendId', attempt_id, 'binding', target_binding, 'fenceRevision', revision::text);
+    body := convert_to(wire::text, 'UTF8');
+    SELECT * INTO existing FROM public.ingress_journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND append_id = attempt_id;
+    IF FOUND THEN
+        IF existing.attempt IS DISTINCT FROM body OR existing.lifecycle_applied IS NULL THEN
+            RAISE EXCEPTION 'lifecycle append identity conflict' USING ERRCODE = '23505';
+        END IF;
+        RETURN existing.sequence;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.ingress_issuer_bindings
+        WHERE broker_slot = slot_name AND workspace_id = scope_workspace AND device_id = scope_device
+            AND credential_generation = generation) THEN
+        RAISE EXCEPTION 'unverified issuer binding' USING ERRCODE = '42501';
+    END IF;
+    SELECT status INTO workspace_state FROM public.workspaces WHERE workspace_id = scope_workspace FOR UPDATE;
+    SELECT lifecycle_status INTO device_state FROM public.devices
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    SELECT * INTO issuer FROM public.ingress_issuer_bindings
+    WHERE broker_slot = slot_name AND workspace_id = scope_workspace AND device_id = scope_device
+        AND credential_generation = generation FOR SHARE;
+    IF NOT FOUND OR target_binding IS DISTINCT FROM jsonb_build_object(
+        'workspaceId', issuer.workspace_id, 'deviceId', issuer.device_id,
+        'credentialId', issuer.credential_id, 'credentialGeneration', issuer.credential_generation::text,
+        'principal', issuer.principal, 'clientId', issuer.client_id, 'connectionId', connection_id) THEN
+        RAISE EXCEPTION 'unverified issuer binding' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO authority FROM public.ingress_device_authority
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    IF lifecycle_kind = 'OPEN' THEN
+        IF workspace_state IS DISTINCT FROM 'ACTIVE' OR device_state IS DISTINCT FROM 'ACTIVE'
+            OR NOT EXISTS (SELECT 1 FROM public.device_credentials
+                WHERE workspace_id = scope_workspace AND device_id = scope_device
+                AND credential_generation = generation AND credential_identifier = issuer.principal
+                AND credential_state = 'ACTIVE' AND revoked_at IS NULL FOR SHARE) THEN
+            RAISE EXCEPTION 'ingress device fenced' USING ERRCODE = '42501';
+        END IF;
+        IF authority.fence_revision IS NOT NULL AND (authority.broker_slot <> slot_name
+            OR revision <= authority.fence_revision
+            OR authority.binding->>'connectionId' = connection_id::text) THEN
+            RAISE EXCEPTION 'stale lifecycle OPEN' USING ERRCODE = '42501';
+        END IF;
+        UPDATE public.device_runtime SET connection_generation = connection_generation + 1
+        WHERE workspace_id = scope_workspace AND device_id = scope_device
+        RETURNING connection_generation INTO STRICT connection_generation_new;
+        INSERT INTO public.ingress_device_authority
+            (workspace_id, device_id, broker_slot, term, incarnation, fence_revision, binding, connection_generation)
+        VALUES (scope_workspace, scope_device, slot_name, slot_term, slot_incarnation,
+            revision, target_binding, connection_generation_new)
+        ON CONFLICT (workspace_id, device_id) DO UPDATE SET
+            term = EXCLUDED.term, incarnation = EXCLUDED.incarnation, fence_revision = EXCLUDED.fence_revision,
+            binding = EXCLUDED.binding, connection_generation = EXCLUDED.connection_generation;
+        applied := true;
+    ELSIF authority.broker_slot = slot_name AND authority.term = slot_term
+        AND authority.incarnation = slot_incarnation AND authority.binding = target_binding
+        AND revision > authority.fence_revision THEN
+        UPDATE public.ingress_device_authority SET binding = NULL, connection_generation = NULL, fence_revision = revision
+        WHERE workspace_id = scope_workspace AND device_id = scope_device;
+        applied := true;
+    END IF;
+    IF slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress control lease expired' USING ERRCODE = '42501';
+    END IF;
+    IF slot.last_sequence >= slot.record_limit OR octet_length(body) > slot.byte_limit - slot.used_bytes THEN
+        RAISE EXCEPTION 'ingress lifecycle capacity exhausted' USING ERRCODE = '54000';
+    END IF;
+    PERFORM set_config('synchronous_commit', 'on', true);
+    next_sequence := slot.last_sequence + 1;
+    INSERT INTO public.ingress_journal
+        (broker_slot, term, incarnation, sequence, append_id, attempt, record, lifecycle_applied)
+    VALUES (slot_name, slot_term, slot_incarnation, next_sequence, attempt_id, body,
+        wire || jsonb_build_object('recordKey', jsonb_build_object('brokerSlot', slot_name,
+            'term', slot_term::text, 'incarnation', slot_incarnation, 'sequence', next_sequence::text)),
+        applied);
+    UPDATE public.ingress_slots SET last_sequence = next_sequence, used_bytes = used_bytes + octet_length(body)
+    WHERE broker_slot = slot_name;
+    RETURN next_sequence;
+END
+$_$;
+
+
+--
+-- Name: append_ingress_v1(text, bigint, uuid, bytea); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.append_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid, body bytea) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    existing public.ingress_journal%ROWTYPE;
+    wire jsonb;
+    wire_text text;
+    attempt_id uuid;
+    next_sequence bigint;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND producer_role = session_user
+    FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation
+        OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress producer fenced' USING ERRCODE = '42501';
+    END IF;
+    IF body IS NULL OR octet_length(body) > slot.byte_limit THEN
+        RAISE EXCEPTION 'ingress attempt exceeds slot capacity' USING ERRCODE = '54000';
+    END IF;
+    wire_text := convert_from(body, 'UTF8');
+    IF wire_text IS NOT JSON OBJECT WITH UNIQUE KEYS THEN
+        RAISE EXCEPTION 'invalid ingress attempt object' USING ERRCODE = '22023';
+    END IF;
+    wire := wire_text::jsonb;
+    IF wire - ARRAY['schemaVersion','type','appendId','binding','topic','qos','retain','receivedAt','payloadBase64'] <> '{}'::jsonb
+        OR wire->'schemaVersion' IS DISTINCT FROM '1'::jsonb
+        OR wire->>'type' IS DISTINCT FROM 'INGRESS'
+        OR wire->'qos' IS DISTINCT FROM '1'::jsonb
+        OR wire->'retain' IS DISTINCT FROM 'false'::jsonb
+        OR NOT coalesce(pg_input_is_valid(wire->>'appendId', 'uuid'), false)
+        OR jsonb_typeof(wire->'binding') IS DISTINCT FROM 'object'
+        OR jsonb_typeof(wire->'topic') IS DISTINCT FROM 'string'
+        OR jsonb_typeof(wire->'receivedAt') IS DISTINCT FROM 'string'
+        OR jsonb_typeof(wire->'payloadBase64') IS DISTINCT FROM 'string' THEN
+        RAISE EXCEPTION 'invalid ingress attempt' USING ERRCODE = '22023';
+    END IF;
+    attempt_id := (wire->>'appendId')::uuid;
+    IF to_jsonb(attempt_id) IS DISTINCT FROM wire->'appendId' THEN
+        RAISE EXCEPTION 'invalid ingress append ID' USING ERRCODE = '22023';
+    END IF;
+    PERFORM set_config('synchronous_commit', 'on', true);
+    SELECT * INTO existing FROM public.ingress_journal
+    WHERE broker_slot = slot_name AND term = slot_term
+        AND incarnation = slot_incarnation AND append_id = attempt_id;
+    IF FOUND THEN
+        IF existing.attempt IS DISTINCT FROM body THEN
+            RAISE EXCEPTION 'ingress append identity conflict' USING ERRCODE = '23505';
+        END IF;
+        RETURN existing.sequence;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.ingress_device_authority authority
+        WHERE authority.broker_slot = slot_name AND authority.term = slot_term
+        AND authority.incarnation = slot_incarnation AND authority.binding = wire->'binding')
+        OR NOT public.ingress_authority_v1(slot_name, slot_term, slot_incarnation, wire->'binding') THEN
+        RAISE EXCEPTION 'ingress device fenced' USING ERRCODE = '42501';
+    END IF;
+    IF slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress producer lease expired' USING ERRCODE = '42501';
+    END IF;
+    IF slot.last_sequence >= slot.record_limit
+        OR octet_length(body) > slot.byte_limit - slot.used_bytes THEN
+        RAISE EXCEPTION 'ingress slot capacity exhausted' USING ERRCODE = '54000';
+    END IF;
+    next_sequence := slot.last_sequence + 1;
+    INSERT INTO public.ingress_journal
+        (broker_slot, term, incarnation, sequence, append_id, attempt, record)
+    VALUES (slot_name, slot_term, slot_incarnation, next_sequence, attempt_id, body,
+        wire || jsonb_build_object('recordKey', jsonb_build_object(
+            'brokerSlot', slot_name, 'term', slot_term::text,
+            'incarnation', slot_incarnation, 'sequence', next_sequence::text)));
+    UPDATE public.ingress_slots SET last_sequence = next_sequence,
+        used_bytes = used_bytes + octet_length(body)
+    WHERE broker_slot = slot_name;
+    RETURN next_sequence;
+END
+$$;
 
 
 SET default_tablespace = '';
@@ -467,6 +679,58 @@ END $$;
 
 
 --
+-- Name: decide_ingress_v1(text, bigint, uuid, bigint, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.decide_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint, target_decision text, target_reason text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    entry public.ingress_journal%ROWTYPE;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND consumer_role = session_user FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation
+        OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress consumer fenced' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO STRICT entry FROM public.ingress_journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND sequence = target_sequence;
+    IF target_sequence <= slot.consumer_cursor THEN
+        IF entry.decision IS NULL OR entry.decision IS DISTINCT FROM target_decision
+            OR entry.reason IS DISTINCT FROM target_reason THEN
+            RAISE EXCEPTION 'ingress decision conflict' USING ERRCODE = '23505';
+        END IF;
+    ELSE
+        IF target_sequence <> slot.consumer_cursor + 1 OR entry.decision IS NOT NULL
+            OR target_decision IS NULL OR target_reason IS NULL THEN
+            RAISE EXCEPTION 'ingress prefix unresolved' USING ERRCODE = '22023';
+        END IF;
+        IF NOT public.ingress_authority_v1(slot_name, slot_term, slot_incarnation, entry.record->'binding')
+            AND (target_decision, target_reason) IS DISTINCT FROM ('REJECTED', 'STALE_AUTHORITY') THEN
+            RAISE EXCEPTION 'ingress device fenced' USING ERRCODE = '42501';
+        END IF;
+        IF slot.lease_until <= clock_timestamp() THEN
+            RAISE EXCEPTION 'ingress consumer lease expired' USING ERRCODE = '42501';
+        END IF;
+        PERFORM set_config('synchronous_commit', 'on', true);
+        UPDATE public.ingress_journal SET decision = target_decision, reason = target_reason
+        WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+            AND sequence = target_sequence;
+        UPDATE public.ingress_slots SET consumer_cursor = target_sequence WHERE broker_slot = slot_name;
+    END IF;
+    RETURN jsonb_build_object('schemaVersion', 1, 'type', 'CONSUMER_ACK',
+        'consumerId', slot.consumer_id, 'recordKey', entry.record->'recordKey',
+        'cursor', target_sequence::text, 'decision', target_decision, 'reason', target_reason);
+END
+$$;
+
+
+--
 -- Name: enforce_attempt_outcome(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -837,6 +1101,76 @@ END $$;
 
 
 --
+-- Name: ingress_authority_v1(text, bigint, uuid, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ingress_authority_v1(slot_name text, slot_term bigint, slot_incarnation uuid, record_binding jsonb) RETURNS boolean
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+DECLARE
+    scope_workspace uuid := (record_binding->>'workspaceId')::uuid;
+    scope_device uuid := (record_binding->>'deviceId')::uuid;
+    current_fence public.ingress_device_authority%ROWTYPE;
+    workspace_state text;
+    device_state text;
+BEGIN
+    SELECT status INTO STRICT workspace_state FROM public.workspaces
+    WHERE workspace_id = scope_workspace FOR UPDATE;
+    SELECT lifecycle_status INTO STRICT device_state FROM public.devices
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    SELECT * INTO STRICT current_fence FROM public.ingress_device_authority
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR SHARE;
+    IF current_fence.broker_slot <> slot_name OR current_fence.term <> slot_term
+        OR current_fence.incarnation <> slot_incarnation
+        OR current_fence.binding IS DISTINCT FROM record_binding
+        OR workspace_state <> 'ACTIVE' OR device_state <> 'ACTIVE' THEN
+        RETURN false;
+    END IF;
+    RETURN EXISTS (SELECT 1 FROM public.device_credentials
+        WHERE workspace_id = scope_workspace AND device_id = scope_device
+        AND credential_generation = (record_binding->>'credentialGeneration')::bigint
+        AND credential_identifier = record_binding->>'principal'
+        AND credential_state = 'ACTIVE' AND revoked_at IS NULL FOR SHARE);
+END
+$$;
+
+
+--
+-- Name: lock_next_ingress_v1(text, bigint, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.lock_next_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid) RETURNS TABLE(record jsonb, eligible boolean)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    next_record jsonb;
+    lifecycle_effect boolean;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND consumer_role = session_user FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress consumer fenced' USING ERRCODE = '42501';
+    END IF;
+    IF slot.consumer_cursor = slot.last_sequence THEN
+        RETURN;
+    END IF;
+    SELECT journal.record, journal.lifecycle_applied INTO STRICT next_record, lifecycle_effect
+    FROM public.ingress_journal journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND sequence = slot.consumer_cursor + 1 AND decision IS NULL;
+    IF lifecycle_effect IS NULL THEN
+        lifecycle_effect := public.ingress_authority_v1(slot_name, slot_term, slot_incarnation, next_record->'binding');
+    END IF;
+    RETURN QUERY SELECT next_record, lifecycle_effect;
+END
+$$;
+
+
+--
 -- Name: maintain_ota_workspace_quota(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -971,6 +1305,21 @@ COMMENT ON FUNCTION public.maintain_ota_workspace_quota() IS 'Giữ active_ota_j
 
 
 --
+-- Name: notify_realtime_outbox(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_realtime_outbox() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+    PERFORM pg_notify('iot_realtime_outbox_v1', NEW.outbox_event_id::text);
+    RETURN NULL;
+END
+$$;
+
+
+--
 -- Name: purge_expired_telemetry(integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -988,6 +1337,51 @@ CREATE FUNCTION public.purge_expired_telemetry(batch_limit integer) RETURNS inte
  END LOOP;
  RETURN removed_count;
 END $$;
+
+
+--
+-- Name: read_realtime_outbox_v1(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) RETURNS TABLE(event_id uuid, event_type text, resource_id text, revision text, created_at timestamp with time zone, occurred_at text, data jsonb)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+SELECT outbox_event_id, event_type,
+       CASE WHEN event_type IN ('config.updated', 'command.updated') THEN payload->>'resourceId'
+            ELSE payload->>'deviceId' END AS resource_id,
+       CASE WHEN event_type = 'device.presence.changed' THEN payload->>'presenceVersion'
+            ELSE payload->>'revision' END AS revision,
+       created_at,
+       CASE WHEN event_type = 'telemetry.stored' THEN payload->>'receivedAt'
+            WHEN event_type IN ('device.presence.changed', 'config.updated', 'command.updated')
+                 THEN payload->>'occurredAt'
+            ELSE NULL END AS occurred_at,
+       CASE event_type
+           WHEN 'device.updated' THEN jsonb_build_object(
+               'changedFields', payload->'data'->'changedFields')
+           WHEN 'config.updated' THEN jsonb_build_object('changeKind', payload->'data'->'changeKind')
+           -- Lấy deviceId từ command cùng tenant; payload sai không được chuyển sang client.
+           WHEN 'command.updated' THEN jsonb_build_object('deviceId', (
+               SELECT command.device_id FROM public.commands command
+               WHERE command.workspace_id = target_workspace
+                 AND command.command_id = CASE
+                     WHEN pg_input_is_valid(payload->>'resourceId', 'uuid')
+                     THEN (payload->>'resourceId')::uuid END
+                 AND command.device_id::text = payload->'data'->>'deviceId'))
+           WHEN 'device.presence.changed' THEN jsonb_build_object(
+               'transitionId', payload->'transitionId', 'from', payload->'from',
+               'to', payload->'to', 'reason', payload->'reason',
+               'lastSeen', payload->'lastSeen', 'maintenanceJobId', payload->'maintenanceJobId')
+           ELSE '{}'::jsonb
+       END AS data
+FROM public.outbox_events
+WHERE workspace_id = target_workspace AND outbox_event_id = target_event
+  AND payload_schema_version = 1
+  AND (event_type <> 'config.updated' OR payload->'data'->>'resourceType' = 'DASHBOARD')
+  AND event_type IN ('device.updated', 'device.presence.changed', 'telemetry.stored',
+                     'config.updated', 'command.updated')
+$$;
 
 
 --
@@ -1029,6 +1423,274 @@ CREATE FUNCTION public.revoke_changed_account_sessions() RETURNS trigger
  END IF;
  RETURN NULL;
 END $$;
+
+
+--
+-- Name: settle_ingress_lifecycle_v1(text, bigint, uuid, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.settle_ingress_lifecycle_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+DECLARE
+    slot public.ingress_slots%ROWTYPE;
+    entry public.ingress_journal%ROWTYPE;
+    verdict text;
+    reason_code text;
+BEGIN
+    SELECT * INTO slot FROM public.ingress_slots
+    WHERE broker_slot = slot_name AND consumer_role = session_user FOR UPDATE;
+    IF NOT FOUND OR slot.term IS DISTINCT FROM slot_term
+        OR slot.incarnation IS DISTINCT FROM slot_incarnation OR slot.lease_until <= clock_timestamp() THEN
+        RAISE EXCEPTION 'ingress consumer fenced' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO STRICT entry FROM public.ingress_journal
+    WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+        AND sequence = target_sequence AND lifecycle_applied IS NOT NULL;
+    verdict := CASE WHEN entry.lifecycle_applied THEN 'ADMITTED' ELSE 'REJECTED' END;
+    reason_code := CASE WHEN entry.lifecycle_applied THEN 'ACCEPTED_LIFECYCLE' ELSE 'STALE_AUTHORITY' END;
+    IF target_sequence <= slot.consumer_cursor THEN
+        IF entry.decision IS DISTINCT FROM verdict OR entry.reason IS DISTINCT FROM reason_code THEN
+            RAISE EXCEPTION 'lifecycle decision conflict' USING ERRCODE = '23505';
+        END IF;
+    ELSE
+        IF target_sequence <> slot.consumer_cursor + 1 OR entry.decision IS NOT NULL THEN
+            RAISE EXCEPTION 'ingress lifecycle prefix unresolved' USING ERRCODE = '22023';
+        END IF;
+        PERFORM set_config('synchronous_commit', 'on', true);
+        UPDATE public.ingress_journal SET decision = verdict, reason = reason_code
+        WHERE broker_slot = slot_name AND term = slot_term AND incarnation = slot_incarnation
+            AND sequence = target_sequence;
+        UPDATE public.ingress_slots SET consumer_cursor = target_sequence WHERE broker_slot = slot_name;
+    END IF;
+    RETURN jsonb_build_object('schemaVersion', 1, 'type', 'CONSUMER_ACK', 'consumerId', slot.consumer_id,
+        'recordKey', entry.record->'recordKey', 'cursor', target_sequence::text, 'decision', verdict, 'reason', reason_code);
+END
+$$;
+
+
+--
+-- Name: stage_ingress_presence_v1(text, bigint, uuid, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stage_ingress_presence_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $_$
+DECLARE
+    head record;
+    scope_workspace uuid;
+    scope_device uuid;
+    topic_root text;
+    is_hello boolean;
+    payload bytea;
+    payload_text text;
+    activity jsonb;
+    payload_boot text;
+    received_at timestamptz;
+    now_at timestamptz;
+    registry public.devices%ROWTYPE;
+    runtime public.device_runtime%ROWTYPE;
+    boot public.device_boot_sessions%ROWTYPE;
+    generation bigint;
+    credential bigint;
+    heartbeat_sequence bigint;
+    next_version bigint;
+    transition uuid;
+    seen_at timestamptz;
+BEGIN
+    SELECT * INTO head FROM public.lock_next_ingress_v1(slot_name, slot_term, slot_incarnation);
+    IF NOT FOUND OR head.eligible IS DISTINCT FROM true
+        OR head.record->>'type' IS DISTINCT FROM 'INGRESS'
+        OR head.record->'recordKey'->>'sequence' IS DISTINCT FROM target_sequence::text THEN RETURN NULL; END IF;
+    scope_workspace := (head.record->'binding'->>'workspaceId')::uuid;
+    scope_device := (head.record->'binding'->>'deviceId')::uuid;
+    credential := (head.record->'binding'->>'credentialGeneration')::bigint;
+    topic_root := 'iot/v1/devices/' || scope_device::text || '/';
+    is_hello := head.record->>'topic' IS NOT DISTINCT FROM topic_root || 'hello';
+    IF (NOT is_hello AND head.record->>'topic' IS DISTINCT FROM topic_root || 'heartbeat')
+        OR length(head.record->>'payloadBase64') > 5464 THEN RETURN NULL; END IF;
+    BEGIN
+        payload := decode(head.record->>'payloadBase64','base64');
+        IF payload IS NULL OR octet_length(payload) > 4096
+            OR translate(encode(payload,'base64'),chr(10),'') IS DISTINCT FROM head.record->>'payloadBase64'
+            THEN RETURN NULL; END IF;
+        payload_text := convert_from(payload,'UTF8');
+        IF payload_text IS NOT JSON OBJECT WITH UNIQUE KEYS THEN RETURN NULL; END IF;
+        activity := payload_text::jsonb;
+        IF coalesce(head.record->>'receivedAt','') !~
+            '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](\.[0-9]{1,6})?Z$' THEN RETURN NULL; END IF;
+        received_at := (head.record->>'receivedAt')::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RETURN NULL;
+    END;
+    payload_boot := activity->>'bootId';
+    IF activity->'clockStatus' IS DISTINCT FROM '"UNSYNCED"'::jsonb
+        OR jsonb_typeof(activity->'bootId') IS DISTINCT FROM 'string'
+        OR payload_boot !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN RETURN NULL; END IF;
+    SELECT * INTO STRICT runtime FROM public.device_runtime
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    SELECT connection_generation INTO STRICT generation FROM public.ingress_device_authority
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    IF generation IS NULL OR generation <> runtime.connection_generation OR runtime.maintenance <> 'NONE' THEN
+        RETURN NULL;
+    END IF;
+    SELECT * INTO boot FROM public.device_boot_sessions
+    WHERE workspace_id = scope_workspace AND device_id = scope_device AND boot_id = payload_boot FOR UPDATE;
+    IF boot.boot_id IS NOT NULL AND (boot.retired_at IS NOT NULL OR boot.credential_generation <> credential
+        OR boot.connection_generation > generation OR runtime.current_boot_id IS DISTINCT FROM payload_boot) THEN
+        RETURN NULL;
+    END IF;
+    IF is_hello THEN
+        SELECT * INTO STRICT registry FROM public.devices
+        WHERE workspace_id = scope_workspace AND device_id = scope_device;
+        IF activity - ARRAY['bootId','clockStatus','model','firmwareVersion','firmwareDigest','templateVersion'] <> '{}'::jsonb
+            OR registry.firmware_version IS NULL OR registry.firmware_digest IS NULL
+            OR activity->'model' IS DISTINCT FROM to_jsonb(registry.model)
+            OR activity->'firmwareVersion' IS DISTINCT FROM to_jsonb(registry.firmware_version)
+            OR activity->'firmwareDigest' IS DISTINCT FROM to_jsonb(encode(registry.firmware_digest,'hex'))
+            OR activity->'templateVersion' IS DISTINCT FROM to_jsonb(registry.template_version_id) THEN RETURN NULL; END IF;
+        IF boot.connection_generation = generation THEN
+            RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','DUPLICATE');
+        END IF;
+        -- Chỉ connection OPEN mới được đổi boot; UUID không phải thứ tự thời gian.
+        IF boot.boot_id IS NULL AND EXISTS (
+            SELECT 1 FROM public.device_boot_sessions previous
+            WHERE previous.workspace_id = scope_workspace AND previous.device_id = scope_device
+                AND previous.boot_id = runtime.current_boot_id AND previous.connection_generation >= generation
+        ) THEN RETURN NULL; END IF;
+    ELSE
+        IF boot.connection_generation IS DISTINCT FROM generation
+            OR activity - ARRAY['bootId','clockStatus','seq'] <> '{}'::jsonb
+            OR jsonb_typeof(activity->'seq') IS DISTINCT FROM 'number'
+            OR coalesce(activity->>'seq','') !~ '^(0|[1-9][0-9]{0,15})$' THEN RETURN NULL; END IF;
+        heartbeat_sequence := (activity->>'seq')::bigint;
+        IF heartbeat_sequence > 9007199254740991 THEN RETURN NULL; END IF;
+        IF heartbeat_sequence <= boot.last_heartbeat_sequence THEN
+            RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','DUPLICATE');
+        END IF;
+    END IF;
+    now_at := clock_timestamp();
+    IF received_at > now_at OR received_at < now_at - interval '30 seconds' THEN RETURN NULL; END IF;
+    IF boot.boot_id IS NULL THEN
+        UPDATE public.device_boot_sessions SET retired_at = now_at
+        WHERE workspace_id = scope_workspace AND device_id = scope_device
+            AND boot_id = runtime.current_boot_id AND retired_at IS NULL;
+        INSERT INTO public.device_boot_sessions
+            (workspace_id,device_id,boot_id,credential_generation,connection_generation,started_at)
+        VALUES (scope_workspace,scope_device,payload_boot,credential,generation,received_at);
+    ELSIF is_hello THEN
+        UPDATE public.device_boot_sessions SET connection_generation = generation
+        WHERE workspace_id = scope_workspace AND device_id = scope_device AND boot_id = payload_boot;
+    ELSE
+        UPDATE public.device_boot_sessions SET last_heartbeat_sequence = heartbeat_sequence
+        WHERE workspace_id = scope_workspace AND device_id = scope_device AND boot_id = payload_boot;
+    END IF;
+    seen_at := greatest(runtime.last_seen_at,received_at);
+    UPDATE public.device_runtime SET current_boot_id = payload_boot, last_seen_at = seen_at, presence_state = 'ONLINE'
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    IF runtime.presence_state <> 'ONLINE' THEN
+        SELECT coalesce(max(transition_sequence),0) + 1 INTO next_version FROM public.connectivity_transitions
+        WHERE workspace_id = scope_workspace AND device_id = scope_device;
+        transition := gen_random_uuid();
+        INSERT INTO public.connectivity_transitions
+            (workspace_id,device_id,transition_sequence,connection_generation,from_state,to_state,observed_at,boot_id,transition_id)
+        VALUES (scope_workspace,scope_device,next_version,generation,runtime.presence_state,'ONLINE',received_at,payload_boot,transition);
+        INSERT INTO public.outbox_events (outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload)
+        VALUES (gen_random_uuid(), scope_workspace, 'device.presence.changed:' || transition::text,
+            'device.presence.changed', 1, jsonb_build_object(
+                'workspaceId',scope_workspace,'deviceId',scope_device,'transitionId',transition,'presenceVersion',next_version,
+                'from',runtime.presence_state,'to','ONLINE','reason','NORMAL','occurredAt',head.record->>'receivedAt',
+                'lastSeen',to_char(seen_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),'maintenanceJobId',NULL));
+    END IF;
+    RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','APPLIED');
+END
+$_$;
+
+
+--
+-- Name: stage_ingress_same_boot_hello_v1(text, bigint, uuid, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stage_ingress_same_boot_hello_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $_$
+DECLARE
+    head record;
+    scope_workspace uuid;
+    scope_device uuid;
+    payload bytea;
+    payload_text text;
+    hello jsonb;
+    registry public.devices%ROWTYPE;
+    runtime public.device_runtime%ROWTYPE;
+    boot public.device_boot_sessions%ROWTYPE;
+    generation bigint;
+    seen_at timestamptz;
+    now_at timestamptz;
+BEGIN
+    SELECT * INTO head FROM public.lock_next_ingress_v1(slot_name, slot_term, slot_incarnation);
+    IF NOT FOUND OR head.eligible IS DISTINCT FROM true
+        OR head.record->>'type' IS DISTINCT FROM 'INGRESS'
+        OR head.record->'recordKey'->>'sequence' IS DISTINCT FROM target_sequence::text THEN
+        RETURN NULL;
+    END IF;
+    scope_workspace := (head.record->'binding'->>'workspaceId')::uuid;
+    scope_device := (head.record->'binding'->>'deviceId')::uuid;
+    IF head.record->>'topic' IS DISTINCT FROM 'iot/v1/devices/' || scope_device::text || '/hello'
+        OR length(head.record->>'payloadBase64') > 5464 THEN
+        RETURN NULL;
+    END IF;
+    BEGIN
+        payload := decode(head.record->>'payloadBase64', 'base64');
+        IF payload IS NULL OR octet_length(payload) > 4096
+            OR translate(encode(payload,'base64'),chr(10),'') IS DISTINCT FROM head.record->>'payloadBase64' THEN
+            RETURN NULL;
+        END IF;
+        payload_text := convert_from(payload,'UTF8');
+        IF payload_text IS NOT JSON OBJECT WITH UNIQUE KEYS THEN RETURN NULL; END IF;
+        hello := payload_text::jsonb;
+        IF coalesce(head.record->>'receivedAt','') !~
+            '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](\.[0-9]{1,6})?Z$' THEN RETURN NULL; END IF;
+        seen_at := (head.record->>'receivedAt')::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RETURN NULL;
+    END;
+    IF hello - ARRAY['bootId','model','firmwareVersion','firmwareDigest','templateVersion','clockStatus'] <> '{}'::jsonb
+        OR hello->'clockStatus' IS DISTINCT FROM '"UNSYNCED"'::jsonb THEN RETURN NULL; END IF;
+    SELECT * INTO STRICT registry FROM public.devices
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    SELECT * INTO STRICT runtime FROM public.device_runtime
+    WHERE workspace_id = scope_workspace AND device_id = scope_device FOR UPDATE;
+    SELECT * INTO boot FROM public.device_boot_sessions
+    WHERE workspace_id = scope_workspace AND device_id = scope_device
+        AND boot_id = runtime.current_boot_id AND retired_at IS NULL FOR UPDATE;
+    SELECT connection_generation INTO STRICT generation FROM public.ingress_device_authority
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    IF boot.boot_id IS NULL OR boot.boot_id !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        OR generation IS NULL OR generation <> runtime.connection_generation
+        OR boot.credential_generation <> (head.record->'binding'->>'credentialGeneration')::bigint
+        OR registry.firmware_version IS NULL OR registry.firmware_digest IS NULL
+        OR hello->'bootId' IS DISTINCT FROM to_jsonb(boot.boot_id)
+        OR hello->'model' IS DISTINCT FROM to_jsonb(registry.model)
+        OR hello->'firmwareVersion' IS DISTINCT FROM to_jsonb(registry.firmware_version)
+        OR hello->'firmwareDigest' IS DISTINCT FROM to_jsonb(encode(registry.firmware_digest,'hex'))
+        OR hello->'templateVersion' IS DISTINCT FROM to_jsonb(registry.template_version_id) THEN RETURN NULL; END IF;
+    IF boot.connection_generation = generation THEN
+        RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','DUPLICATE');
+    END IF;
+    now_at := clock_timestamp();
+    IF boot.connection_generation > generation OR runtime.presence_state <> 'ONLINE' OR seen_at > now_at
+        OR seen_at < now_at - interval '30 seconds' THEN RETURN NULL; END IF;
+    UPDATE public.device_boot_sessions SET connection_generation = generation
+    WHERE workspace_id = scope_workspace AND device_id = scope_device AND boot_id = boot.boot_id;
+    UPDATE public.device_runtime SET last_seen_at = greatest(last_seen_at, seen_at)
+    WHERE workspace_id = scope_workspace AND device_id = scope_device;
+    RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','APPLIED');
+END
+$_$;
 
 
 --
@@ -1875,6 +2537,20 @@ CREATE TABLE public.actuator_states (
     -- device_id, stream_key, command_id) DEFERRABLE INITIALLY DEFERRED
     unresolved_command_id uuid,
 
+    -- Thứ tự admission gần nhất trên cùng actuator, dùng chung cho mọi nguồn lệnh.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT 0: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    -- Ràng buộc hiện hành actuator_states_last_admission_order_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((last_admission_order >= 0))
+    last_admission_order bigint DEFAULT 0 NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT actuator_states_last_admission_order_check CHECK ((last_admission_order >= 0)),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT actuator_states_manual_epoch_check CHECK ((manual_epoch >= 0)),
 
@@ -1951,6 +2627,13 @@ COMMENT ON COLUMN public.actuator_states.reported_source IS 'Nguồn của repor
 --
 
 COMMENT ON COLUMN public.actuator_states.unresolved_command_id IS 'Command còn cần đối soát trên actuator; NULL khi không giữ guard này, không tự chứng minh physical output an toàn.';
+
+
+--
+-- Name: COLUMN actuator_states.last_admission_order; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.actuator_states.last_admission_order IS 'Thứ tự admission gần nhất trên cùng actuator, dùng chung cho mọi nguồn lệnh.';
 
 
 --
@@ -3103,6 +3786,347 @@ COMMENT ON COLUMN public.command_evidence.sanitized_payload IS 'Payload quan sá
 
 
 --
+-- Name: command_final_attempts; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.command_final_attempts
+ * Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và binding đã xác minh
+ * trước khi gửi mạng.
+ */
+-- Bảng command_final_attempts: Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và
+-- binding đã xác minh trước khi gửi mạng.
+CREATE TABLE public.command_final_attempts (
+    -- Workspace của Command và boot được nối bằng khóa ghép.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, command_id)
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_boot_id_cred_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES
+    -- device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    workspace_id uuid NOT NULL,
+
+    -- Command duy nhất có final claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, command_id)
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    command_id uuid NOT NULL,
+
+    -- Thiết bị đích của Command và boot.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_boot_id_cred_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES
+    -- device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    device_id uuid NOT NULL,
+
+    -- Khóa actuator đích từ Command đã pin theo workspace và thiết bị.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    stream_key text NOT NULL,
+
+    -- Thứ tự admission của Command trên actuator.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_admission_order_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((admission_order > 0))
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_stream_key_c_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES commands(workspace_id,
+    -- device_id, stream_key, command_id, admission_order)
+    admission_order bigint NOT NULL,
+
+    -- UUID duy nhất của final claim đã thắng.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_attempt_id_key: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ
+    -- vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (attempt_id)
+    attempt_id uuid NOT NULL,
+
+    -- UUID lease của worker final claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    lease_id uuid NOT NULL,
+
+    -- Slot broker đã đối chiếu với issuer khi ghi final claim của Command.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_broker_slot_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
+    -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    broker_slot text NOT NULL,
+
+    -- Term của slot tại claim, dùng với incarnation để giữ lineage của lần gửi.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_broker_term_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((broker_term > 0))
+    broker_term bigint NOT NULL,
+
+    -- Incarnation của broker tại claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    broker_incarnation uuid NOT NULL,
+
+    -- Connection UUID đã xác thực tại claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    connection_id uuid NOT NULL,
+
+    -- Generation của OPEN tại claim, dùng để so phiên điều khiển đã xác thực.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_connection_generation_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((connection_generation > 0))
+    connection_generation bigint NOT NULL,
+
+    -- Revision binding đã kiểm tại claim.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_fence_revision_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((fence_revision > 0))
+    fence_revision bigint NOT NULL,
+
+    -- Credential ID do issuer xác nhận tại claim.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    credential_id uuid NOT NULL,
+
+    -- Generation credential của boot đã xác minh.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_boot_id_cred_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES
+    -- device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)
+    -- Ràng buộc hiện hành fk_command_attempt_issuer_scope: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES
+    -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    credential_generation bigint NOT NULL,
+
+    -- Boot được phép cung cấp result cho attempt.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành command_final_attempts_workspace_id_device_id_boot_id_cred_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES
+    -- device_boot_sessions(workspace_id, device_id, boot_id, credential_generation)
+    boot_id text NOT NULL,
+
+    -- Mốc PostgreSQL ghi final claim trước khi gửi mạng.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    claimed_at timestamp with time zone NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT command_final_attempts_admission_order_check CHECK ((admission_order > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT command_final_attempts_broker_term_check CHECK ((broker_term > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT command_final_attempts_connection_generation_check CHECK ((connection_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT command_final_attempts_fence_revision_check CHECK ((fence_revision > 0))
+);
+
+
+--
+-- Name: TABLE command_final_attempts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.command_final_attempts IS 'Lineage final claim theo workspace và Command; gắn thứ tự actuator, lease và binding đã xác minh trước khi gửi mạng.';
+
+
+--
+-- Name: COLUMN command_final_attempts.workspace_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.workspace_id IS 'Workspace của Command và boot được nối bằng khóa ghép.';
+
+
+--
+-- Name: COLUMN command_final_attempts.command_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.command_id IS 'Command duy nhất có final claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.device_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.device_id IS 'Thiết bị đích của Command và boot.';
+
+
+--
+-- Name: COLUMN command_final_attempts.stream_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.stream_key IS 'Khóa actuator đích từ Command đã pin theo workspace và thiết bị.';
+
+
+--
+-- Name: COLUMN command_final_attempts.admission_order; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.admission_order IS 'Thứ tự admission của Command trên actuator.';
+
+
+--
+-- Name: COLUMN command_final_attempts.attempt_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.attempt_id IS 'UUID duy nhất của final claim đã thắng.';
+
+
+--
+-- Name: COLUMN command_final_attempts.lease_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.lease_id IS 'UUID lease của worker final claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.broker_slot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.broker_slot IS 'Slot broker đã đối chiếu với issuer khi ghi final claim của Command.';
+
+
+--
+-- Name: COLUMN command_final_attempts.broker_term; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.broker_term IS 'Term của slot tại claim, dùng với incarnation để giữ lineage của lần gửi.';
+
+
+--
+-- Name: COLUMN command_final_attempts.broker_incarnation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.broker_incarnation IS 'Incarnation của broker tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.connection_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.connection_id IS 'Connection UUID đã xác thực tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.connection_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.connection_generation IS 'Generation của OPEN tại claim, dùng để so phiên điều khiển đã xác thực.';
+
+
+--
+-- Name: COLUMN command_final_attempts.fence_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.fence_revision IS 'Revision binding đã kiểm tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.credential_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.credential_id IS 'Credential ID do issuer xác nhận tại claim.';
+
+
+--
+-- Name: COLUMN command_final_attempts.credential_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.credential_generation IS 'Generation credential của boot đã xác minh.';
+
+
+--
+-- Name: COLUMN command_final_attempts.boot_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.boot_id IS 'Boot được phép cung cấp result cho attempt.';
+
+
+--
+-- Name: COLUMN command_final_attempts.claimed_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_final_attempts.claimed_at IS 'Mốc PostgreSQL ghi final claim trước khi gửi mạng.';
+
+
+--
 -- Name: command_resolutions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3163,6 +4187,10 @@ CREATE TABLE public.command_resolutions (
     -- Thành viên thực hiện đối soát hoặc xác nhận thủ công; NULL khi chưa có người xử lý theo nhánh resolution.
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_command_resolution_manual_reason: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND
+    -- (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL))))
     -- Ràng buộc hiện hành command_resolutions_workspace_id_resolved_by_user_id_fkey: khóa ngoại giữ đúng bản ghi cha;
     -- tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định
     -- bỏ kiểm khi có thành phần NULL; CHECK shape riêng vẫn phải đạt.
@@ -3172,6 +4200,10 @@ CREATE TABLE public.command_resolutions (
     -- Mốc ghi nhận resolution ACK/late device proof; không viết lại terminal_at hoặc outcome của command gốc.
     -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_command_resolution_manual_reason: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND
+    -- (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL))))
     resolved_at timestamp with time zone,
 
     -- Quan sát do người dùng khai lúc ACK UNKNOWN; không được ghi đè reported value từ thiết bị hoặc coi là device
@@ -3196,6 +4228,19 @@ CREATE TABLE public.command_resolutions (
     -- vụ.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     reason_code text,
+
+    -- Lý do chuẩn hóa do người dùng nhập khi ACK UNKNOWN; tách khỏi reason_code và cần quyền đọc đã kiểm.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_command_resolution_manual_reason: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND
+    -- (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL))))
+    resolution_reason text,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_command_resolution_manual_reason CHECK (((resolution_reason IS NULL) OR ((char_length(resolution_reason) >= 1) AND (char_length(resolution_reason) <= 1000) AND (resolved_by_user_id IS NOT NULL) AND (resolved_at IS NOT NULL)))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT command_resolutions_resolution_status_check CHECK ((resolution_status = ANY (ARRAY['UNRESOLVED'::text, 'ACKNOWLEDGED_UNKNOWN'::text, 'DEVICE_CONFIRMED_LATE'::text])))
@@ -3263,6 +4308,13 @@ COMMENT ON COLUMN public.command_resolutions.device_evidence_id IS 'Bằng chứ
 --
 
 COMMENT ON COLUMN public.command_resolutions.reason_code IS 'Mã nguyên nhân ổn định để giải thích kết quả/transition; phải là nội dung an toàn, không chứa raw lỗi/secret.';
+
+
+--
+-- Name: COLUMN command_resolutions.resolution_reason; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.command_resolutions.resolution_reason IS 'Lý do chuẩn hóa do người dùng nhập khi ACK UNKNOWN; tách khỏi reason_code và cần quyền đọc đã kiểm.';
 
 
 --
@@ -3497,6 +4549,12 @@ CREATE TABLE public.commands (
     -- Ràng buộc hiện hành fk_commands_api_key: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan hệ
     -- trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, api_key_id) REFERENCES api_keys(workspace_id, api_key_id)
+    -- Ràng buộc hiện hành uq_command_admission_order: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, admission_order)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
     workspace_id uuid NOT NULL,
 
     -- Identity command ổn định qua retry/result/reconciliation; không tạo command mới chỉ vì mất response.
@@ -3515,6 +4573,9 @@ CREATE TABLE public.commands (
     -- Ràng buộc hiện hành commands_workspace_id_device_id_stream_key_command_id_key: không trùng tổ hợp giá trị được
     -- nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
     -- UNIQUE (workspace_id, device_id, stream_key, command_id)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
     command_id uuid NOT NULL,
 
     -- Identity thiết bị toàn cục để resolve MQTT và registry; kết hợp workspace_id bảo vệ mọi tham chiếu trong đúng
@@ -3532,6 +4593,12 @@ CREATE TABLE public.commands (
     -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, device_id, stream_key) REFERENCES actuator_states(workspace_id, device_id,
     -- stream_key)
+    -- Ràng buộc hiện hành uq_command_admission_order: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, admission_order)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
     device_id uuid NOT NULL,
 
     -- Khóa kỹ thuật ổn định của kênh trong template/version; không dùng nhãn hiển thị thay khóa schema.
@@ -3546,6 +4613,12 @@ CREATE TABLE public.commands (
     -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, device_id, stream_key) REFERENCES actuator_states(workspace_id, device_id,
     -- stream_key)
+    -- Ràng buộc hiện hành uq_command_admission_order: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, admission_order)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
     stream_key text NOT NULL,
 
     -- Nguồn command MANUAL/AUTOMATION/INTEGRATION, quyết định actor/user, action execution hoặc API key phải có.
@@ -3759,6 +4832,21 @@ CREATE TABLE public.commands (
     -- CHECK ((revision > 0))
     revision bigint DEFAULT 1 NOT NULL,
 
+    -- Thứ tự ghi lúc admission mới và giữ bất biến. NULL cho lệnh lịch sử chưa có lineage.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành commands_admission_order_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((admission_order > 0))
+    -- Ràng buộc hiện hành uq_command_admission_order: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, device_id, stream_key, admission_order)
+    -- Ràng buộc hiện hành uq_command_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có thể
+    -- lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order)
+    admission_order bigint,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_command_origin CHECK ((((origin_type = 'MANUAL'::text) AND (actor_user_id IS NOT NULL) AND (api_key_id IS NULL) AND (action_execution_id IS NULL)) OR ((origin_type = 'AUTOMATION'::text) AND (action_execution_id IS NOT NULL) AND (actor_user_id IS NULL) AND (api_key_id IS NULL)) OR ((origin_type = 'INTEGRATION'::text) AND (api_key_id IS NOT NULL) AND (actor_user_id IS NULL) AND (action_execution_id IS NULL)))),
 
@@ -3767,6 +4855,9 @@ CREATE TABLE public.commands (
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_command_value CHECK (((num_nonnulls(numeric_value, boolean_value, text_value) = 1) AND (((value_type = 'NUMBER'::text) AND (numeric_value IS NOT NULL)) OR ((value_type = 'BOOLEAN'::text) AND (boolean_value IS NOT NULL)) OR ((value_type = 'ENUM'::text) AND ((numeric_value IS NOT NULL) OR (text_value IS NOT NULL)))))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT commands_admission_order_check CHECK ((admission_order > 0)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT commands_check CHECK ((deadline_at = (admitted_at + '00:00:10'::interval))),
@@ -3942,6 +5033,13 @@ COMMENT ON COLUMN public.commands.revision IS 'Phiên bản chỉnh sửa bản 
 
 
 --
+-- Name: COLUMN commands.admission_order; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.commands.admission_order IS 'Thứ tự ghi lúc admission mới và giữ bất biến. NULL cho lệnh lịch sử chưa có lineage.';
+
+
+--
 -- Name: connectivity_transitions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4017,7 +5115,8 @@ CREATE TABLE public.connectivity_transitions (
     -- CHECK ((from_state <> to_state))
     -- Ràng buộc hiện hành connectivity_transitions_from_state_check: CHECK chỉ chặn khi biểu thức là FALSE;
     -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
-    -- CHECK ((from_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text])))
+    -- CHECK (((from_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text])) OR ((from_state = 'UNKNOWN'::text) AND
+    -- (to_state = 'ONLINE'::text))))
     from_state text NOT NULL,
 
     -- Trạng thái presence sau chuyển đổi, phải khác from_state; không tự thay lifecycle ACTIVE/SUSPENDED.
@@ -4028,6 +5127,10 @@ CREATE TABLE public.connectivity_transitions (
     -- Ràng buộc hiện hành connectivity_transitions_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((from_state <> to_state))
+    -- Ràng buộc hiện hành connectivity_transitions_from_state_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((from_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text])) OR ((from_state = 'UNKNOWN'::text) AND
+    -- (to_state = 'ONLINE'::text))))
     -- Ràng buộc hiện hành connectivity_transitions_to_state_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
     -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((to_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text])))
@@ -4051,6 +5154,14 @@ CREATE TABLE public.connectivity_transitions (
     -- FOREIGN KEY (workspace_id, device_id, boot_id) REFERENCES device_boot_sessions(workspace_id, device_id, boot_id)
     boot_id text,
 
+    -- ID ổn định cho event và outbox của transition mới; hàng lịch sử có thể không mang ID.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành connectivity_transitions_transition_id_key: không trùng tổ hợp giá trị được nêu; các cột
+    -- riêng lẻ vẫn có thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (transition_id)
+    transition_id uuid,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT connectivity_transitions_check CHECK ((from_state <> to_state)),
 
@@ -4058,7 +5169,7 @@ CREATE TABLE public.connectivity_transitions (
     CONSTRAINT connectivity_transitions_connection_generation_check CHECK ((connection_generation > 0)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
-    CONSTRAINT connectivity_transitions_from_state_check CHECK ((from_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text]))),
+    CONSTRAINT connectivity_transitions_from_state_check CHECK (((from_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text])) OR ((from_state = 'UNKNOWN'::text) AND (to_state = 'ONLINE'::text)))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT connectivity_transitions_to_state_check CHECK ((to_state = ANY (ARRAY['ONLINE'::text, 'OFFLINE'::text]))),
@@ -4129,6 +5240,13 @@ COMMENT ON COLUMN public.connectivity_transitions.observed_at IS 'Thời điểm
 --
 
 COMMENT ON COLUMN public.connectivity_transitions.boot_id IS 'Identity boot của thiết bị theo wire dạng text, không suy UUID; chỉ chấp nhận khi gắn với credential/connection đã xác minh.';
+
+
+--
+-- Name: COLUMN connectivity_transitions.transition_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.connectivity_transitions.transition_id IS 'ID ổn định cho event và outbox của transition mới; hàng lịch sử có thể không mang ID.';
 
 
 --
@@ -4609,6 +5727,9 @@ CREATE TABLE public.dashboards (
     -- NOT NULL: bắt buộc có giá trị.
     -- DEFAULT 1: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
     -- UPDATE.
+    -- Ràng buộc hiện hành ck_dashboards_safe_revision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((revision <= '9007199254740991'::bigint))
     -- Ràng buộc hiện hành dashboards_revision_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
     -- phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((revision > 0))
@@ -4639,6 +5760,28 @@ CREATE TABLE public.dashboards (
     -- DEFAULT transaction_timestamp(): thời điểm bắt đầu transaction, giữ nguyên trong transaction; không phải đồng hồ
     -- thay đổi theo từng statement.
     updated_at timestamp with time zone DEFAULT transaction_timestamp() NOT NULL,
+
+    -- Mảng widget canonical của DashboardDTO, lưu nguyên tử cùng revision; không chứa credential hoặc authority.
+    -- jsonb: tài liệu JSON lưu dạng nhị phân; kiểm object/scalar không thay validation đầy đủ cấu trúc và tham chiếu
+    -- nghiệp vụ.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT '[]'::jsonb: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp
+    -- lại khi UPDATE.
+    -- Ràng buộc hiện hành ck_dashboards_widget_config: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (jsonb_typeof(widget_config) = 'array'::text) THEN (jsonb_array_length(widget_config) <=
+    -- 20)     ELSE false END)
+    widget_config jsonb DEFAULT '[]'::jsonb NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_dashboards_safe_revision CHECK ((revision <= '9007199254740991'::bigint)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_dashboards_widget_config CHECK (
+CASE
+    WHEN (jsonb_typeof(widget_config) = 'array'::text) THEN (jsonb_array_length(widget_config) <= 20)
+    ELSE false
+END),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT dashboards_lifecycle_status_check CHECK ((lifecycle_status = ANY (ARRAY['ACTIVE'::text, 'ARCHIVED'::text]))),
@@ -4719,6 +5862,13 @@ COMMENT ON COLUMN public.dashboards.created_at IS 'Thời điểm tạo bản gh
 --
 
 COMMENT ON COLUMN public.dashboards.updated_at IS 'Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng.';
+
+
+--
+-- Name: COLUMN dashboards.widget_config; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.dashboards.widget_config IS 'Mảng widget canonical của DashboardDTO, lưu nguyên tử cùng revision; không chứa credential hoặc authority.';
 
 
 --
@@ -5075,6 +6225,15 @@ CREATE TABLE public.device_boot_sessions (
     -- CHECK ((last_source_sequence >= source_sequence_floor))
     last_source_sequence bigint,
 
+    -- Số heartbeat đã nhận cao nhất theo boot; NULL khi chưa có và không dùng chung sequence telemetry.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành device_boot_sessions_last_heartbeat_sequence_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((last_heartbeat_sequence >= 0) AND (last_heartbeat_sequence <= '9007199254740991'::bigint)))
+    last_heartbeat_sequence bigint,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT device_boot_sessions_boot_id_check CHECK ((btrim(boot_id) <> ''::text)),
 
@@ -5083,6 +6242,9 @@ CREATE TABLE public.device_boot_sessions (
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT device_boot_sessions_connection_generation_check CHECK ((connection_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT device_boot_sessions_last_heartbeat_sequence_check CHECK (((last_heartbeat_sequence >= 0) AND (last_heartbeat_sequence <= '9007199254740991'::bigint))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT device_boot_sessions_source_sequence_floor_check CHECK ((source_sequence_floor >= 0))
@@ -5157,6 +6319,13 @@ COMMENT ON COLUMN public.device_boot_sessions.source_sequence_floor IS 'Frontier
 --
 
 COMMENT ON COLUMN public.device_boot_sessions.last_source_sequence IS 'Sequence nguồn gần nhất đã ghi nhận cho boot; NULL khi chưa có mốc, không dùng thay thứ tự server ingest.';
+
+
+--
+-- Name: COLUMN device_boot_sessions.last_heartbeat_sequence; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.device_boot_sessions.last_heartbeat_sequence IS 'Số heartbeat đã nhận cao nhất theo boot; NULL khi chưa có và không dùng chung sequence telemetry.';
 
 
 --
@@ -8932,6 +10101,888 @@ COMMENT ON COLUMN public.global_idempotency_records.response_status IS 'HTTP sta
 --
 
 COMMENT ON COLUMN public.global_idempotency_records.sanitized_result IS 'Kết quả replay đã loại secret, không lưu one-time credential response để trả lại sau retry.';
+
+
+--
+-- Name: ingress_device_authority; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.ingress_device_authority
+ * Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và consumer.
+ */
+-- Bảng ingress_device_authority: Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và
+-- consumer.
+CREATE TABLE public.ingress_device_authority (
+    -- Workspace sở hữu thiết bị trong khóa tổng hợp của fence.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_device_authority_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((binding IS NULL) OR ((jsonb_typeof(binding) = 'object'::text) AND (NOT ((binding ->
+    -- 'workspaceId'::text) IS DISTINCT FROM to_jsonb(workspace_id))) AND (NOT ((binding -> 'deviceId'::text) IS
+    -- DISTINCT FROM to_jsonb(device_id))))))
+    -- Ràng buộc hiện hành ingress_device_authority_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, device_id)
+    -- Ràng buộc hiện hành ingress_device_authority_workspace_id_device_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ
+    -- hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id) REFERENCES devices(workspace_id, device_id)
+    workspace_id uuid NOT NULL,
+
+    -- Thiết bị được đối chiếu authority khi đọc prefix của slot.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_device_authority_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((binding IS NULL) OR ((jsonb_typeof(binding) = 'object'::text) AND (NOT ((binding ->
+    -- 'workspaceId'::text) IS DISTINCT FROM to_jsonb(workspace_id))) AND (NOT ((binding -> 'deviceId'::text) IS
+    -- DISTINCT FROM to_jsonb(device_id))))))
+    -- Ràng buộc hiện hành ingress_device_authority_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, device_id)
+    -- Ràng buộc hiện hành ingress_device_authority_workspace_id_device_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ
+    -- hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id) REFERENCES devices(workspace_id, device_id)
+    device_id uuid NOT NULL,
+
+    -- Slot được phép mang connection hiện hành.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_device_authority_broker_slot_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
+    -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)
+    broker_slot text NOT NULL,
+
+    -- Term của binding hoặc fence đóng đã cài.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_device_authority_term_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((term > 0))
+    term bigint NOT NULL,
+
+    -- Broker incarnation được cài cho authority.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    incarnation uuid NOT NULL,
+
+    -- Phiên bản fence dương của thiết bị.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_device_authority_fence_revision_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((fence_revision > 0))
+    fence_revision bigint NOT NULL,
+
+    -- Tuple authenticated binding v1; NULL đóng admission.
+    -- jsonb: tài liệu JSON lưu dạng nhị phân; kiểm object/scalar không thay validation đầy đủ cấu trúc và tham chiếu
+    -- nghiệp vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ingress_device_authority_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((binding IS NULL) OR ((jsonb_typeof(binding) = 'object'::text) AND (NOT ((binding ->
+    -- 'workspaceId'::text) IS DISTINCT FROM to_jsonb(workspace_id))) AND (NOT ((binding -> 'deviceId'::text) IS
+    -- DISTINCT FROM to_jsonb(device_id))))))
+    binding jsonb,
+
+    -- Generation nội bộ cấp một lần khi OPEN; NULL với fence đóng hoặc binding cũ chưa có chứng cứ.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ingress_device_authority_connection_generation_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((connection_generation > 0))
+    connection_generation bigint,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_device_authority_check CHECK (((binding IS NULL) OR ((jsonb_typeof(binding) = 'object'::text) AND (NOT ((binding -> 'workspaceId'::text) IS DISTINCT FROM to_jsonb(workspace_id))) AND (NOT ((binding -> 'deviceId'::text) IS DISTINCT FROM to_jsonb(device_id)))))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_device_authority_connection_generation_check CHECK ((connection_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_device_authority_fence_revision_check CHECK ((fence_revision > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_device_authority_term_check CHECK ((term > 0))
+);
+
+
+--
+-- Name: TABLE ingress_device_authority; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ingress_device_authority IS 'Fence hiện hành của một thiết bị thuộc workspace, quản lý ngoài producer và consumer.';
+
+
+--
+-- Name: COLUMN ingress_device_authority.workspace_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_device_authority.workspace_id IS 'Workspace sở hữu thiết bị trong khóa tổng hợp của fence.';
+
+
+--
+-- Name: COLUMN ingress_device_authority.device_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_device_authority.device_id IS 'Thiết bị được đối chiếu authority khi đọc prefix của slot.';
+
+
+--
+-- Name: COLUMN ingress_device_authority.broker_slot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_device_authority.broker_slot IS 'Slot được phép mang connection hiện hành.';
+
+
+--
+-- Name: COLUMN ingress_device_authority.term; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_device_authority.term IS 'Term của binding hoặc fence đóng đã cài.';
+
+
+--
+-- Name: COLUMN ingress_device_authority.incarnation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_device_authority.incarnation IS 'Broker incarnation được cài cho authority.';
+
+
+--
+-- Name: COLUMN ingress_device_authority.fence_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_device_authority.fence_revision IS 'Phiên bản fence dương của thiết bị.';
+
+
+--
+-- Name: COLUMN ingress_device_authority.binding; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_device_authority.binding IS 'Tuple authenticated binding v1; NULL đóng admission.';
+
+
+--
+-- Name: COLUMN ingress_device_authority.connection_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_device_authority.connection_generation IS 'Generation nội bộ cấp một lần khi OPEN; NULL với fence đóng hoặc binding cũ chưa có chứng cứ.';
+
+
+--
+-- Name: ingress_issuer_bindings; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.ingress_issuer_bindings
+ * Mapping issuer đã đối chiếu readback broker cho từng credential và slot; control chỉ được đọc qua
+ * routine.
+ */
+-- Bảng ingress_issuer_bindings: Mapping issuer đã đối chiếu readback broker cho từng credential và slot; control
+-- chỉ được đọc qua routine.
+CREATE TABLE public.ingress_issuer_bindings (
+    -- Workspace sở hữu credential được đối chiếu trong mapping issuer.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_issuer_bindings_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, device_id, credential_generation)
+    -- Ràng buộc hiện hành ingress_issuer_bindings_workspace_id_device_id_credential__fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES device_credentials(workspace_id,
+    -- device_id, credential_generation)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    workspace_id uuid NOT NULL,
+
+    -- Thiết bị được issuer xác nhận thuộc đúng workspace và credential.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_issuer_bindings_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, device_id, credential_generation)
+    -- Ràng buộc hiện hành ingress_issuer_bindings_workspace_id_device_id_credential__fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES device_credentials(workspace_id,
+    -- device_id, credential_generation)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    device_id uuid NOT NULL,
+
+    -- Generation đã readback; tham chiếu khóa đăng ký credential hiện hành.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_issuer_bindings_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, device_id, credential_generation)
+    -- Ràng buộc hiện hành ingress_issuer_bindings_workspace_id_device_id_credential__fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES device_credentials(workspace_id,
+    -- device_id, credential_generation)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    credential_generation bigint NOT NULL,
+
+    -- ID credential v1 đối chiếu trong binding, không chứa mật khẩu.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_issuer_bindings_credential_id_key: không trùng tổ hợp giá trị được nêu; các cột
+    -- riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (credential_id)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    credential_id uuid NOT NULL,
+
+    -- Namespace broker đã readback credential, client ID và quyền hiệu lực.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_issuer_bindings_broker_slot_client_id_key: không trùng tổ hợp giá trị được nêu; các
+    -- cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (broker_slot, client_id)
+    -- Ràng buộc hiện hành ingress_issuer_bindings_broker_slot_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
+    -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)
+    -- Ràng buộc hiện hành ingress_issuer_bindings_broker_slot_principal_key: không trùng tổ hợp giá trị được nêu; các
+    -- cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (broker_slot, principal)
+    -- Ràng buộc hiện hành uq_ingress_issuer_attempt_scope: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot)
+    broker_slot text NOT NULL,
+
+    -- Principal đã xác thực do issuer đối chiếu với broker, gồm legacy được kiểm.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_issuer_bindings_broker_slot_principal_key: không trùng tổ hợp giá trị được nêu; các
+    -- cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (broker_slot, principal)
+    -- Ràng buộc hiện hành ingress_issuer_bindings_principal_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
+    -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((char_length(principal) >= 1) AND (char_length(principal) <= 128)))
+    principal text NOT NULL,
+
+    -- Client ID đã readback, duy nhất trong slot và ràng buộc với principal.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_issuer_bindings_broker_slot_client_id_key: không trùng tổ hợp giá trị được nêu; các
+    -- cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (broker_slot, client_id)
+    -- Ràng buộc hiện hành ingress_issuer_bindings_client_id_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
+    -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((char_length(client_id) >= 1) AND (char_length(client_id) <= 128)))
+    client_id text NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_issuer_bindings_client_id_check CHECK (((char_length(client_id) >= 1) AND (char_length(client_id) <= 128))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_issuer_bindings_principal_check CHECK (((char_length(principal) >= 1) AND (char_length(principal) <= 128)))
+);
+
+
+--
+-- Name: TABLE ingress_issuer_bindings; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ingress_issuer_bindings IS 'Mapping issuer đã đối chiếu readback broker cho từng credential và slot; control chỉ được đọc qua routine.';
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.workspace_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_issuer_bindings.workspace_id IS 'Workspace sở hữu credential được đối chiếu trong mapping issuer.';
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.device_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_issuer_bindings.device_id IS 'Thiết bị được issuer xác nhận thuộc đúng workspace và credential.';
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.credential_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_issuer_bindings.credential_generation IS 'Generation đã readback; tham chiếu khóa đăng ký credential hiện hành.';
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.credential_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_issuer_bindings.credential_id IS 'ID credential v1 đối chiếu trong binding, không chứa mật khẩu.';
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.broker_slot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_issuer_bindings.broker_slot IS 'Namespace broker đã readback credential, client ID và quyền hiệu lực.';
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.principal; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_issuer_bindings.principal IS 'Principal đã xác thực do issuer đối chiếu với broker, gồm legacy được kiểm.';
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.client_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_issuer_bindings.client_id IS 'Client ID đã readback, duy nhất trong slot và ràng buộc với principal.';
+
+
+--
+-- Name: ingress_journal; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.ingress_journal
+ * Bản ghi journal bất biến và quyết định consumer theo prefix.
+ */
+-- Bảng ingress_journal: Bản ghi journal bất biến và quyết định consumer theo prefix.
+CREATE TABLE public.ingress_journal (
+    -- Slot broker sở hữu bản ghi trong journal dùng chung.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_journal_broker_slot_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id
+    -- giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (broker_slot) REFERENCES ingress_slots(broker_slot)
+    -- Ràng buộc hiện hành ingress_journal_broker_slot_term_incarnation_append_id_key: không trùng tổ hợp giá trị được
+    -- nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (broker_slot, term, incarnation, append_id)
+    -- Ràng buộc hiện hành ingress_journal_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp
+    -- dụng cho cả tổ hợp.
+    -- PRIMARY KEY (broker_slot, term, incarnation, sequence)
+    broker_slot text NOT NULL,
+
+    -- Term gốc của bản ghi để phân biệt các prefix của cùng broker slot.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_journal_broker_slot_term_incarnation_append_id_key: không trùng tổ hợp giá trị được
+    -- nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (broker_slot, term, incarnation, append_id)
+    -- Ràng buộc hiện hành ingress_journal_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp
+    -- dụng cho cả tổ hợp.
+    -- PRIMARY KEY (broker_slot, term, incarnation, sequence)
+    -- Ràng buộc hiện hành ingress_journal_term_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((term > 0))
+    term bigint NOT NULL,
+
+    -- Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_journal_broker_slot_term_incarnation_append_id_key: không trùng tổ hợp giá trị được
+    -- nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (broker_slot, term, incarnation, append_id)
+    -- Ràng buộc hiện hành ingress_journal_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp
+    -- dụng cho cả tổ hợp.
+    -- PRIMARY KEY (broker_slot, term, incarnation, sequence)
+    incarnation uuid NOT NULL,
+
+    -- Sequence liên tục được cấp trong transaction append.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_journal_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp
+    -- dụng cho cả tổ hợp.
+    -- PRIMARY KEY (broker_slot, term, incarnation, sequence)
+    -- Ràng buộc hiện hành ingress_journal_sequence_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((sequence > 0))
+    sequence bigint NOT NULL,
+
+    -- ID cố định của một callback attempt để đối chiếu commit không chắc chắn.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_journal_broker_slot_term_incarnation_append_id_key: không trùng tổ hợp giá trị được
+    -- nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (broker_slot, term, incarnation, append_id)
+    append_id uuid NOT NULL,
+
+    -- Bytes attempt gốc, dùng so khớp chính xác khi retry.
+    -- bytea: dãy byte nhị phân; tên digest/ciphertext mô tả mục đích, bản thân kiểu không băm hoặc mã hóa dữ liệu.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    attempt bytea NOT NULL,
+
+    -- Record v1 có khóa do PostgreSQL cấp.
+    -- jsonb: tài liệu JSON lưu dạng nhị phân; kiểm object/scalar không thay validation đầy đủ cấu trúc và tham chiếu
+    -- nghiệp vụ.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_ingress_lifecycle_decision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (lifecycle_applied IS NULL) THEN (((record ->> 'type'::text) = 'INGRESS'::text) AND
+    -- (reason IS DISTINCT FROM 'ACCEPTED_LIFECYCLE'::text))     WHEN lifecycle_applied THEN (((record ->>
+    -- 'type'::text) = ANY (ARRAY['OPEN'::text, 'CLOSE'::text])) AND ((decision IS NULL) OR (reason =
+    -- 'ACCEPTED_LIFECYCLE'::text)))     ELSE (((record ->> 'type'::text) = 'CLOSE'::text) AND ((decision IS NULL) OR
+    -- (reason = 'STALE_AUTHORITY'::text))) END)
+    record jsonb NOT NULL,
+
+    -- Quyết định consumer đã stage cùng cursor và business effects.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_ingress_lifecycle_decision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (lifecycle_applied IS NULL) THEN (((record ->> 'type'::text) = 'INGRESS'::text) AND
+    -- (reason IS DISTINCT FROM 'ACCEPTED_LIFECYCLE'::text))     WHEN lifecycle_applied THEN (((record ->>
+    -- 'type'::text) = ANY (ARRAY['OPEN'::text, 'CLOSE'::text])) AND ((decision IS NULL) OR (reason =
+    -- 'ACCEPTED_LIFECYCLE'::text)))     ELSE (((record ->> 'type'::text) = 'CLOSE'::text) AND ((decision IS NULL) OR
+    -- (reason = 'STALE_AUTHORITY'::text))) END)
+    -- Ràng buộc hiện hành ingress_journal_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((decision IS NULL) AND (reason IS NULL)) OR ((decision IS NOT NULL) AND (reason IS NOT NULL) AND
+    -- (((decision = 'ADMITTED'::text) AND (reason = ANY (ARRAY['APPLIED'::text, 'DUPLICATE'::text,
+    -- 'ACCEPTED_LIFECYCLE'::text]))) OR ((decision = 'REJECTED'::text) AND (reason = ANY
+    -- (ARRAY['STALE_AUTHORITY'::text, 'INVALID_PAYLOAD'::text, 'INVALID_TOPIC'::text, 'INELIGIBLE'::text])))))))
+    decision text,
+
+    -- Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_ingress_lifecycle_decision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (lifecycle_applied IS NULL) THEN (((record ->> 'type'::text) = 'INGRESS'::text) AND
+    -- (reason IS DISTINCT FROM 'ACCEPTED_LIFECYCLE'::text))     WHEN lifecycle_applied THEN (((record ->>
+    -- 'type'::text) = ANY (ARRAY['OPEN'::text, 'CLOSE'::text])) AND ((decision IS NULL) OR (reason =
+    -- 'ACCEPTED_LIFECYCLE'::text)))     ELSE (((record ->> 'type'::text) = 'CLOSE'::text) AND ((decision IS NULL) OR
+    -- (reason = 'STALE_AUTHORITY'::text))) END)
+    -- Ràng buộc hiện hành ingress_journal_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((decision IS NULL) AND (reason IS NULL)) OR ((decision IS NOT NULL) AND (reason IS NOT NULL) AND
+    -- (((decision = 'ADMITTED'::text) AND (reason = ANY (ARRAY['APPLIED'::text, 'DUPLICATE'::text,
+    -- 'ACCEPTED_LIFECYCLE'::text]))) OR ((decision = 'REJECTED'::text) AND (reason = ANY
+    -- (ARRAY['STALE_AUTHORITY'::text, 'INVALID_PAYLOAD'::text, 'INVALID_TOPIC'::text, 'INELIGIBLE'::text])))))))
+    reason text,
+
+    -- Kết quả áp dụng OPEN hoặc CLOSE trong transaction append; NULL với bản ghi publish.
+    -- boolean: cờ logic true/false; NULL là trạng thái riêng nếu cột cho phép.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_ingress_lifecycle_decision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ( CASE     WHEN (lifecycle_applied IS NULL) THEN (((record ->> 'type'::text) = 'INGRESS'::text) AND
+    -- (reason IS DISTINCT FROM 'ACCEPTED_LIFECYCLE'::text))     WHEN lifecycle_applied THEN (((record ->>
+    -- 'type'::text) = ANY (ARRAY['OPEN'::text, 'CLOSE'::text])) AND ((decision IS NULL) OR (reason =
+    -- 'ACCEPTED_LIFECYCLE'::text)))     ELSE (((record ->> 'type'::text) = 'CLOSE'::text) AND ((decision IS NULL) OR
+    -- (reason = 'STALE_AUTHORITY'::text))) END)
+    lifecycle_applied boolean,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_ingress_lifecycle_decision CHECK (
+CASE
+    WHEN (lifecycle_applied IS NULL) THEN (((record ->> 'type'::text) = 'INGRESS'::text) AND (reason IS DISTINCT FROM 'ACCEPTED_LIFECYCLE'::text))
+    WHEN lifecycle_applied THEN (((record ->> 'type'::text) = ANY (ARRAY['OPEN'::text, 'CLOSE'::text])) AND ((decision IS NULL) OR (reason = 'ACCEPTED_LIFECYCLE'::text)))
+    ELSE (((record ->> 'type'::text) = 'CLOSE'::text) AND ((decision IS NULL) OR (reason = 'STALE_AUTHORITY'::text)))
+END),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_journal_check CHECK ((((decision IS NULL) AND (reason IS NULL)) OR ((decision IS NOT NULL) AND (reason IS NOT NULL) AND (((decision = 'ADMITTED'::text) AND (reason = ANY (ARRAY['APPLIED'::text, 'DUPLICATE'::text, 'ACCEPTED_LIFECYCLE'::text]))) OR ((decision = 'REJECTED'::text) AND (reason = ANY (ARRAY['STALE_AUTHORITY'::text, 'INVALID_PAYLOAD'::text, 'INVALID_TOPIC'::text, 'INELIGIBLE'::text]))))))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_journal_sequence_check CHECK ((sequence > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_journal_term_check CHECK ((term > 0))
+);
+
+
+--
+-- Name: TABLE ingress_journal; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ingress_journal IS 'Bản ghi journal bất biến và quyết định consumer theo prefix.';
+
+
+--
+-- Name: COLUMN ingress_journal.broker_slot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.broker_slot IS 'Slot broker sở hữu bản ghi trong journal dùng chung.';
+
+
+--
+-- Name: COLUMN ingress_journal.term; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.term IS 'Term gốc của bản ghi để phân biệt các prefix của cùng broker slot.';
+
+
+--
+-- Name: COLUMN ingress_journal.incarnation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.incarnation IS 'Incarnation gốc của bản ghi để chặn việc replay sang tiến trình broker khác.';
+
+
+--
+-- Name: COLUMN ingress_journal.sequence; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.sequence IS 'Sequence liên tục được cấp trong transaction append.';
+
+
+--
+-- Name: COLUMN ingress_journal.append_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.append_id IS 'ID cố định của một callback attempt để đối chiếu commit không chắc chắn.';
+
+
+--
+-- Name: COLUMN ingress_journal.attempt; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.attempt IS 'Bytes attempt gốc, dùng so khớp chính xác khi retry.';
+
+
+--
+-- Name: COLUMN ingress_journal.record; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.record IS 'Record v1 có khóa do PostgreSQL cấp.';
+
+
+--
+-- Name: COLUMN ingress_journal.decision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.decision IS 'Quyết định consumer đã stage cùng cursor và business effects.';
+
+
+--
+-- Name: COLUMN ingress_journal.reason; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.reason IS 'Mã lý do quyết định theo v1 được giữ lại khi consumer đọc ACK đã lưu.';
+
+
+--
+-- Name: COLUMN ingress_journal.lifecycle_applied; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_journal.lifecycle_applied IS 'Kết quả áp dụng OPEN hoặc CLOSE trong transaction append; NULL với bản ghi publish.';
+
+
+--
+-- Name: ingress_slots; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.ingress_slots
+ * Prefix hiện hành và ngân sách journal theo một broker slot có lease.
+ */
+-- Bảng ingress_slots: Prefix hiện hành và ngân sách journal theo một broker slot có lease.
+CREATE TABLE public.ingress_slots (
+    -- Tên ổn định của slot broker dùng định tuyến quyền producer và consumer.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_slots_broker_slot_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((broker_slot ~ '^[a-z0-9][a-z0-9-]{0,62}$'::text))
+    -- Ràng buộc hiện hành ingress_slots_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp
+    -- dụng cho cả tổ hợp.
+    -- PRIMARY KEY (broker_slot)
+    broker_slot text NOT NULL,
+
+    -- Login PostgreSQL producer được gắn riêng cho slot.
+    -- Kiểu PostgreSQL name: lưu giá trị theo miền kiểu, kết hợp ràng buộc bên dưới.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_ingress_distinct_control: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((control_role <> producer_role) AND (control_role <> consumer_role)))
+    -- Ràng buộc hiện hành ingress_slots_check3: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((producer_role <> consumer_role))
+    -- Ràng buộc hiện hành ingress_slots_producer_role_key: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (producer_role)
+    producer_role name NOT NULL,
+
+    -- Login PostgreSQL consumer được gắn riêng cho slot.
+    -- Kiểu PostgreSQL name: lưu giá trị theo miền kiểu, kết hợp ràng buộc bên dưới.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_ingress_distinct_control: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((control_role <> producer_role) AND (control_role <> consumer_role)))
+    -- Ràng buộc hiện hành ingress_slots_check3: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((producer_role <> consumer_role))
+    -- Ràng buộc hiện hành ingress_slots_consumer_role_key: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (consumer_role)
+    consumer_role name NOT NULL,
+
+    -- ID consumer cố định để tạo ACK v1.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_slots_consumer_id_key: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có
+    -- thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (consumer_id)
+    consumer_id uuid NOT NULL,
+
+    -- Term dương của authority hiện hành.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_slots_term_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((term > 0))
+    term bigint NOT NULL,
+
+    -- ID incarnation của term hiện hành.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    incarnation uuid NOT NULL,
+
+    -- Hạn lease theo thời gian PostgreSQL, bằng hạn là hết hiệu lực.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    lease_until timestamp with time zone NOT NULL,
+
+    -- Sequence cuối của prefix đã append trong term hiện hành.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT 0: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    -- Ràng buộc hiện hành ingress_slots_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((consumer_cursor >= 0) AND (consumer_cursor <= last_sequence)))
+    -- Ràng buộc hiện hành ingress_slots_check1: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((record_limit > 0) AND (last_sequence <= record_limit)))
+    -- Ràng buộc hiện hành ingress_slots_last_sequence_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((last_sequence >= 0))
+    last_sequence bigint DEFAULT 0 NOT NULL,
+
+    -- Sequence cuối đã quyết định liên tục trong term hiện hành.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT 0: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    -- Ràng buộc hiện hành ingress_slots_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((consumer_cursor >= 0) AND (consumer_cursor <= last_sequence)))
+    consumer_cursor bigint DEFAULT 0 NOT NULL,
+
+    -- Tổng số byte attempt gốc trong term hiện hành.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT 0: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    -- Ràng buộc hiện hành ingress_slots_check2: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((byte_limit > 0) AND (used_bytes <= byte_limit)))
+    -- Ràng buộc hiện hành ingress_slots_used_bytes_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((used_bytes >= 0))
+    used_bytes bigint DEFAULT 0 NOT NULL,
+
+    -- Giới hạn bản ghi ingress đã cấu hình cho slot.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_slots_check1: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((record_limit > 0) AND (last_sequence <= record_limit)))
+    record_limit bigint NOT NULL,
+
+    -- Giới hạn byte attempt gốc đã cấu hình cho slot.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ingress_slots_check2: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
+    -- phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((byte_limit > 0) AND (used_bytes <= byte_limit)))
+    byte_limit bigint NOT NULL,
+
+    -- Login control được chỉ định riêng cho slot, không dùng quyền producer hay consumer.
+    -- Kiểu PostgreSQL name: lưu giá trị theo miền kiểu, kết hợp ràng buộc bên dưới.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_ingress_distinct_control: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((control_role <> producer_role) AND (control_role <> consumer_role)))
+    -- Ràng buộc hiện hành ingress_slots_control_role_key: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có
+    -- thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (control_role)
+    control_role name,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_ingress_distinct_control CHECK (((control_role <> producer_role) AND (control_role <> consumer_role))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_slots_broker_slot_check CHECK ((broker_slot ~ '^[a-z0-9][a-z0-9-]{0,62}$'::text)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_slots_check CHECK (((consumer_cursor >= 0) AND (consumer_cursor <= last_sequence))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_slots_check1 CHECK (((record_limit > 0) AND (last_sequence <= record_limit))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_slots_check2 CHECK (((byte_limit > 0) AND (used_bytes <= byte_limit))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_slots_check3 CHECK ((producer_role <> consumer_role)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_slots_last_sequence_check CHECK ((last_sequence >= 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_slots_term_check CHECK ((term > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ingress_slots_used_bytes_check CHECK ((used_bytes >= 0))
+);
+
+
+--
+-- Name: TABLE ingress_slots; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ingress_slots IS 'Prefix hiện hành và ngân sách journal theo một broker slot có lease.';
+
+
+--
+-- Name: COLUMN ingress_slots.broker_slot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.broker_slot IS 'Tên ổn định của slot broker dùng định tuyến quyền producer và consumer.';
+
+
+--
+-- Name: COLUMN ingress_slots.producer_role; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.producer_role IS 'Login PostgreSQL producer được gắn riêng cho slot.';
+
+
+--
+-- Name: COLUMN ingress_slots.consumer_role; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.consumer_role IS 'Login PostgreSQL consumer được gắn riêng cho slot.';
+
+
+--
+-- Name: COLUMN ingress_slots.consumer_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.consumer_id IS 'ID consumer cố định để tạo ACK v1.';
+
+
+--
+-- Name: COLUMN ingress_slots.term; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.term IS 'Term dương của authority hiện hành.';
+
+
+--
+-- Name: COLUMN ingress_slots.incarnation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.incarnation IS 'ID incarnation của term hiện hành.';
+
+
+--
+-- Name: COLUMN ingress_slots.lease_until; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.lease_until IS 'Hạn lease theo thời gian PostgreSQL, bằng hạn là hết hiệu lực.';
+
+
+--
+-- Name: COLUMN ingress_slots.last_sequence; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.last_sequence IS 'Sequence cuối của prefix đã append trong term hiện hành.';
+
+
+--
+-- Name: COLUMN ingress_slots.consumer_cursor; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.consumer_cursor IS 'Sequence cuối đã quyết định liên tục trong term hiện hành.';
+
+
+--
+-- Name: COLUMN ingress_slots.used_bytes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.used_bytes IS 'Tổng số byte attempt gốc trong term hiện hành.';
+
+
+--
+-- Name: COLUMN ingress_slots.record_limit; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.record_limit IS 'Giới hạn bản ghi ingress đã cấu hình cho slot.';
+
+
+--
+-- Name: COLUMN ingress_slots.byte_limit; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.byte_limit IS 'Giới hạn byte attempt gốc đã cấu hình cho slot.';
+
+
+--
+-- Name: COLUMN ingress_slots.control_role; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ingress_slots.control_role IS 'Login control được chỉ định riêng cho slot, không dùng quyền producer hay consumer.';
 
 
 --
@@ -12760,6 +14811,9 @@ CREATE TABLE public.rule_draft_actions (
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, target_template_version_id, target_stream_key) REFERENCES
     -- datastream_definitions(workspace_id, template_version_id, stream_key)
+    -- Ràng buộc hiện hành uq_rule_draft_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE
     workspace_id uuid NOT NULL,
 
     -- Identity gốc rule trong workspace, dùng nhóm draft/version/runtime; không là identity một lần chạy.
@@ -12772,6 +14826,9 @@ CREATE TABLE public.rule_draft_actions (
     -- Ràng buộc hiện hành rule_draft_actions_workspace_id_rule_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
     -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_id) REFERENCES rule_drafts(workspace_id, rule_id)
+    -- Ràng buộc hiện hành uq_rule_draft_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE
     rule_id uuid NOT NULL,
 
     -- Chỉ số action bắt đầu 0 trong chuỗi tối đa 5 bước, dùng ghép definition/action execution/job.
@@ -12920,6 +14977,14 @@ CREATE TABLE public.rule_draft_actions (
     -- target_template_version_id, target_stream_key, target_value) = 0))))
     notification_config jsonb,
 
+    -- UUID từ định nghĩa draft v1, ổn định khi đổi thứ tự; NULL khi hàng lịch sử không có UUID.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành uq_rule_draft_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE
+    action_definition_id uuid,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_rule_draft_action_shape CHECK ((((action_type = 'WAIT'::text) AND (wait_seconds IS NOT NULL) AND ((wait_seconds >= 5) AND (wait_seconds <= 600)) AND (num_nonnulls(target_device_id, target_template_version_id, target_stream_key, target_value, notification_config) = 0)) OR ((action_type = 'SET_VALUE'::text) AND (wait_seconds IS NULL) AND (notification_config IS NULL) AND (num_nonnulls(target_device_id, target_template_version_id, target_stream_key, target_value) = 4) AND (jsonb_typeof(target_value) = ANY (ARRAY['boolean'::text, 'number'::text, 'string'::text]))) OR ((action_type = 'NOTIFY'::text) AND (notification_config IS NOT NULL) AND (jsonb_typeof(notification_config) = 'object'::text) AND (num_nonnulls(wait_seconds, target_device_id, target_template_version_id, target_stream_key, target_value) = 0)))),
 
@@ -13006,6 +15071,13 @@ COMMENT ON COLUMN public.rule_draft_actions.target_value IS 'Literal JSON của 
 --
 
 COMMENT ON COLUMN public.rule_draft_actions.notification_config IS 'Cấu hình NOTIFY theo schema, chỉ tồn tại ở nhánh NOTIFY; nội dung phải được validation/redact khi tạo Event.';
+
+
+--
+-- Name: COLUMN rule_draft_actions.action_definition_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_draft_actions.action_definition_id IS 'UUID từ định nghĩa draft v1, ổn định khi đổi thứ tự; NULL khi hàng lịch sử không có UUID.';
 
 
 --
@@ -13923,6 +15995,9 @@ CREATE TABLE public.rule_version_actions (
     -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, target_template_version_id, target_stream_key) REFERENCES
     -- datastream_definitions(workspace_id, template_version_id, stream_key)
+    -- Ràng buộc hiện hành uq_rule_version_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_version_id, action_definition_id)
     workspace_id uuid NOT NULL,
 
     -- Identity rule snapshot đã publish, dùng pin trigger/action/execution thay vì đọc draft hiện hành.
@@ -13935,6 +16010,9 @@ CREATE TABLE public.rule_version_actions (
     -- Ràng buộc hiện hành rule_version_actions_workspace_id_rule_version_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ
     -- hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_version_id) REFERENCES rule_versions(workspace_id, rule_version_id)
+    -- Ràng buộc hiện hành uq_rule_version_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, rule_version_id, action_definition_id)
     rule_version_id uuid NOT NULL,
 
     -- Chỉ số action bắt đầu 0 trong chuỗi tối đa 5 bước, dùng ghép definition/action execution/job.
@@ -14083,6 +16161,14 @@ CREATE TABLE public.rule_version_actions (
     -- target_template_version_id, target_stream_key, target_value) = 0))))
     notification_config jsonb,
 
+    -- UUID định nghĩa đã pin theo version; tách biệt với action_execution_id và giữ NULL lịch sử.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành uq_rule_version_action_definition: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn
+    -- có thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, rule_version_id, action_definition_id)
+    action_definition_id uuid,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_rule_version_action_shape CHECK ((((action_type = 'WAIT'::text) AND (wait_seconds IS NOT NULL) AND ((wait_seconds >= 5) AND (wait_seconds <= 600)) AND (num_nonnulls(target_device_id, target_template_version_id, target_stream_key, target_value, notification_config) = 0)) OR ((action_type = 'SET_VALUE'::text) AND (wait_seconds IS NULL) AND (notification_config IS NULL) AND (num_nonnulls(target_device_id, target_template_version_id, target_stream_key, target_value) = 4) AND (jsonb_typeof(target_value) = ANY (ARRAY['boolean'::text, 'number'::text, 'string'::text]))) OR ((action_type = 'NOTIFY'::text) AND (notification_config IS NOT NULL) AND (jsonb_typeof(notification_config) = 'object'::text) AND (num_nonnulls(wait_seconds, target_device_id, target_template_version_id, target_stream_key, target_value) = 0)))),
 
@@ -14169,6 +16255,13 @@ COMMENT ON COLUMN public.rule_version_actions.target_value IS 'Literal JSON củ
 --
 
 COMMENT ON COLUMN public.rule_version_actions.notification_config IS 'Cấu hình NOTIFY theo schema, chỉ tồn tại ở nhánh NOTIFY; nội dung phải được validation/redact khi tạo Event.';
+
+
+--
+-- Name: COLUMN rule_version_actions.action_definition_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_version_actions.action_definition_id IS 'UUID định nghĩa đã pin theo version; tách biệt với action_execution_id và giữ NULL lịch sử.';
 
 
 --
@@ -14505,6 +16598,18 @@ CREATE TABLE public.rule_versions (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     publication_cluster_id bigint,
 
+    -- Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_versions_source_draft_revision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
+    -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((source_draft_revision > 0))
+    source_draft_revision bigint,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_versions_source_draft_revision CHECK ((source_draft_revision > 0)),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT rule_versions_condition_ast_check CHECK ((jsonb_typeof(condition_ast) = 'object'::text)),
 
@@ -14647,6 +16752,13 @@ COMMENT ON COLUMN public.rule_versions.publication_cluster_id IS 'Identity clust
 
 
 --
+-- Name: COLUMN rule_versions.source_draft_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_versions.source_draft_revision IS 'Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này.';
+
+
+--
 -- Name: rules; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14666,6 +16778,10 @@ CREATE TABLE public.rules (
     -- trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_id, active_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
     -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
+    -- Ràng buộc hiện hành fk_rules_published_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan
+    -- hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
     -- Ràng buộc hiện hành rules_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp dụng cho
     -- cả tổ hợp.
     -- PRIMARY KEY (workspace_id, rule_id)
@@ -14681,6 +16797,10 @@ CREATE TABLE public.rules (
     -- Ràng buộc hiện hành fk_rules_active_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan hệ
     -- trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, rule_id, active_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
+    -- Ràng buộc hiện hành fk_rules_published_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan
+    -- hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
     -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
     -- Ràng buộc hiện hành rules_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp dụng cho
     -- cả tổ hợp.
@@ -14762,6 +16882,16 @@ CREATE TABLE public.rules (
     -- DEFAULT transaction_timestamp(): thời điểm bắt đầu transaction, giữ nguyên trong transaction; không phải đồng hồ
     -- thay đổi theo từng statement.
     updated_at timestamp with time zone DEFAULT transaction_timestamp() NOT NULL,
+
+    -- Version publish gần nhất trong cùng rule và workspace; độc lập với version đang chạy.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành fk_rules_published_version: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan
+    -- hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành phần NULL;
+    -- CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id) DEFERRABLE INITIALLY DEFERRED
+    published_rule_version_id uuid,
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT rules_draft_revision_check CHECK ((draft_revision > 0)),
@@ -14849,6 +16979,13 @@ COMMENT ON COLUMN public.rules.created_at IS 'Thời điểm tạo bản ghi dư
 --
 
 COMMENT ON COLUMN public.rules.updated_at IS 'Thời điểm cập nhật gần nhất do đường ghi quản lý; không mặc định SQL tự cập nhật nếu không có trigger tương ứng.';
+
+
+--
+-- Name: COLUMN rules.published_rule_version_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rules.published_rule_version_id IS 'Version publish gần nhất trong cùng rule và workspace; độc lập với version đang chạy.';
 
 
 --
@@ -20263,6 +22400,22 @@ ALTER TABLE ONLY public.command_evidence
 
 
 --
+-- Name: command_final_attempts command_final_attempts_attempt_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_attempt_id_key UNIQUE (attempt_id);
+
+
+--
+-- Name: command_final_attempts command_final_attempts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_pkey PRIMARY KEY (workspace_id, command_id);
+
+
+--
 -- Name: command_resolutions command_resolutions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -20316,6 +22469,14 @@ ALTER TABLE ONLY public.commands
 
 ALTER TABLE ONLY public.connectivity_transitions
     ADD CONSTRAINT connectivity_transitions_pkey PRIMARY KEY (workspace_id, device_id, transition_sequence);
+
+
+--
+-- Name: connectivity_transitions connectivity_transitions_transition_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.connectivity_transitions
+    ADD CONSTRAINT connectivity_transitions_transition_id_key UNIQUE (transition_id);
 
 
 --
@@ -20580,6 +22741,102 @@ ALTER TABLE ONLY public.firmware_upload_attempts
 
 ALTER TABLE ONLY public.global_idempotency_records
     ADD CONSTRAINT global_idempotency_records_pkey PRIMARY KEY (user_id, route_key, key_digest);
+
+
+--
+-- Name: ingress_device_authority ingress_device_authority_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_device_authority
+    ADD CONSTRAINT ingress_device_authority_pkey PRIMARY KEY (workspace_id, device_id);
+
+
+--
+-- Name: ingress_issuer_bindings ingress_issuer_bindings_broker_slot_client_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_issuer_bindings
+    ADD CONSTRAINT ingress_issuer_bindings_broker_slot_client_id_key UNIQUE (broker_slot, client_id);
+
+
+--
+-- Name: ingress_issuer_bindings ingress_issuer_bindings_broker_slot_principal_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_issuer_bindings
+    ADD CONSTRAINT ingress_issuer_bindings_broker_slot_principal_key UNIQUE (broker_slot, principal);
+
+
+--
+-- Name: ingress_issuer_bindings ingress_issuer_bindings_credential_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_issuer_bindings
+    ADD CONSTRAINT ingress_issuer_bindings_credential_id_key UNIQUE (credential_id);
+
+
+--
+-- Name: ingress_issuer_bindings ingress_issuer_bindings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_issuer_bindings
+    ADD CONSTRAINT ingress_issuer_bindings_pkey PRIMARY KEY (workspace_id, device_id, credential_generation);
+
+
+--
+-- Name: ingress_journal ingress_journal_broker_slot_term_incarnation_append_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_journal
+    ADD CONSTRAINT ingress_journal_broker_slot_term_incarnation_append_id_key UNIQUE (broker_slot, term, incarnation, append_id);
+
+
+--
+-- Name: ingress_journal ingress_journal_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_journal
+    ADD CONSTRAINT ingress_journal_pkey PRIMARY KEY (broker_slot, term, incarnation, sequence);
+
+
+--
+-- Name: ingress_slots ingress_slots_consumer_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_slots
+    ADD CONSTRAINT ingress_slots_consumer_id_key UNIQUE (consumer_id);
+
+
+--
+-- Name: ingress_slots ingress_slots_consumer_role_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_slots
+    ADD CONSTRAINT ingress_slots_consumer_role_key UNIQUE (consumer_role);
+
+
+--
+-- Name: ingress_slots ingress_slots_control_role_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_slots
+    ADD CONSTRAINT ingress_slots_control_role_key UNIQUE (control_role);
+
+
+--
+-- Name: ingress_slots ingress_slots_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_slots
+    ADD CONSTRAINT ingress_slots_pkey PRIMARY KEY (broker_slot);
+
+
+--
+-- Name: ingress_slots ingress_slots_producer_role_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_slots
+    ADD CONSTRAINT ingress_slots_producer_role_key UNIQUE (producer_role);
 
 
 --
@@ -21052,6 +23309,46 @@ ALTER TABLE ONLY public.template_versions
 
 ALTER TABLE ONLY public.templates
     ADD CONSTRAINT templates_pkey PRIMARY KEY (workspace_id, template_id);
+
+
+--
+-- Name: commands uq_command_admission_order; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.commands
+    ADD CONSTRAINT uq_command_admission_order UNIQUE (workspace_id, device_id, stream_key, admission_order);
+
+
+--
+-- Name: commands uq_command_attempt_scope; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.commands
+    ADD CONSTRAINT uq_command_attempt_scope UNIQUE (workspace_id, device_id, stream_key, command_id, admission_order);
+
+
+--
+-- Name: ingress_issuer_bindings uq_ingress_issuer_attempt_scope; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_issuer_bindings
+    ADD CONSTRAINT uq_ingress_issuer_attempt_scope UNIQUE (workspace_id, device_id, credential_generation, credential_id, broker_slot);
+
+
+--
+-- Name: rule_draft_actions uq_rule_draft_action_definition; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_draft_actions
+    ADD CONSTRAINT uq_rule_draft_action_definition UNIQUE (workspace_id, rule_id, action_definition_id) DEFERRABLE;
+
+
+--
+-- Name: rule_version_actions uq_rule_version_action_definition; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_version_actions
+    ADD CONSTRAINT uq_rule_version_action_definition UNIQUE (workspace_id, rule_version_id, action_definition_id);
 
 
 --
@@ -22181,6 +24478,13 @@ CREATE UNIQUE INDEX uq_event_occurrences_event_revision ON public.event_occurren
 
 
 --
+-- Name: uq_ingress_open_connection; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_ingress_open_connection ON public.ingress_journal USING btree ((((record -> 'binding'::text) ->> 'connectionId'::text))) WHERE (lifecycle_applied AND ((record ->> 'type'::text) = 'OPEN'::text));
+
+
+--
 -- Name: uq_membership_grants_current; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -22382,6 +24686,13 @@ CREATE CONSTRAINT TRIGGER ct_user_admin AFTER UPDATE ON public.users DEFERRABLE 
 --
 
 CREATE CONSTRAINT TRIGGER ct_workspace_admin AFTER INSERT OR UPDATE ON public.workspaces DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.validate_capable_administrators();
+
+
+--
+-- Name: outbox_events notify_realtime_outbox; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER notify_realtime_outbox AFTER INSERT ON public.outbox_events FOR EACH ROW WHEN (((new.workspace_id IS NOT NULL) AND (new.payload_schema_version = 1) AND (new.event_type = ANY (ARRAY['device.updated'::text, 'device.presence.changed'::text, 'telemetry.stored'::text, 'config.updated'::text, 'command.updated'::text])))) EXECUTE FUNCTION public.notify_realtime_outbox();
 
 
 --
@@ -24346,6 +26657,30 @@ ALTER TABLE ONLY public.command_evidence
 
 
 --
+-- Name: command_final_attempts command_final_attempts_broker_slot_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_broker_slot_fkey FOREIGN KEY (broker_slot) REFERENCES public.ingress_slots(broker_slot);
+
+
+--
+-- Name: command_final_attempts command_final_attempts_workspace_id_device_id_boot_id_cred_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_workspace_id_device_id_boot_id_cred_fkey FOREIGN KEY (workspace_id, device_id, boot_id, credential_generation) REFERENCES public.device_boot_sessions(workspace_id, device_id, boot_id, credential_generation);
+
+
+--
+-- Name: command_final_attempts command_final_attempts_workspace_id_device_id_stream_key_c_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT command_final_attempts_workspace_id_device_id_stream_key_c_fkey FOREIGN KEY (workspace_id, device_id, stream_key, command_id, admission_order) REFERENCES public.commands(workspace_id, device_id, stream_key, command_id, admission_order);
+
+
+--
 -- Name: command_resolutions command_resolutions_workspace_id_command_id_device_evidenc_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -24762,6 +27097,14 @@ ALTER TABLE ONLY public.actuator_states
 
 
 --
+-- Name: command_final_attempts fk_command_attempt_issuer_scope; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.command_final_attempts
+    ADD CONSTRAINT fk_command_attempt_issuer_scope FOREIGN KEY (workspace_id, device_id, credential_generation, credential_id, broker_slot) REFERENCES public.ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot);
+
+
+--
 -- Name: commands fk_commands_api_key; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -24818,6 +27161,14 @@ ALTER TABLE ONLY public.rules
 
 
 --
+-- Name: rules fk_rules_published_version; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rules
+    ADD CONSTRAINT fk_rules_published_version FOREIGN KEY (workspace_id, rule_id, published_rule_version_id) REFERENCES public.rule_versions(workspace_id, rule_id, rule_version_id) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
 -- Name: webhook_subscriptions fk_webhook_active_secret; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -24831,6 +27182,46 @@ ALTER TABLE ONLY public.webhook_subscriptions
 
 ALTER TABLE ONLY public.global_idempotency_records
     ADD CONSTRAINT global_idempotency_records_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(user_id);
+
+
+--
+-- Name: ingress_device_authority ingress_device_authority_broker_slot_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_device_authority
+    ADD CONSTRAINT ingress_device_authority_broker_slot_fkey FOREIGN KEY (broker_slot) REFERENCES public.ingress_slots(broker_slot);
+
+
+--
+-- Name: ingress_device_authority ingress_device_authority_workspace_id_device_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_device_authority
+    ADD CONSTRAINT ingress_device_authority_workspace_id_device_id_fkey FOREIGN KEY (workspace_id, device_id) REFERENCES public.devices(workspace_id, device_id);
+
+
+--
+-- Name: ingress_issuer_bindings ingress_issuer_bindings_broker_slot_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_issuer_bindings
+    ADD CONSTRAINT ingress_issuer_bindings_broker_slot_fkey FOREIGN KEY (broker_slot) REFERENCES public.ingress_slots(broker_slot);
+
+
+--
+-- Name: ingress_issuer_bindings ingress_issuer_bindings_workspace_id_device_id_credential__fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_issuer_bindings
+    ADD CONSTRAINT ingress_issuer_bindings_workspace_id_device_id_credential__fkey FOREIGN KEY (workspace_id, device_id, credential_generation) REFERENCES public.device_credentials(workspace_id, device_id, credential_generation);
+
+
+--
+-- Name: ingress_journal ingress_journal_broker_slot_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingress_journal
+    ADD CONSTRAINT ingress_journal_broker_slot_fkey FOREIGN KEY (broker_slot) REFERENCES public.ingress_slots(broker_slot);
 
 
 --
@@ -25568,9 +27959,24 @@ REVOKE ALL ON FUNCTION public.advance_invitation_revision() FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION append_ingress_lifecycle_v1(slot_name text, slot_term bigint, slot_incarnation uuid, attempt_id uuid, lifecycle_kind text, revision bigint, target_binding jsonb); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.append_ingress_lifecycle_v1(slot_name text, slot_term bigint, slot_incarnation uuid, attempt_id uuid, lifecycle_kind text, revision bigint, target_binding jsonb) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION append_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid, body bytea); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.append_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid, body bytea) FROM PUBLIC;
+
+
+--
 -- Name: COLUMN datastream_definitions.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.datastream_definitions TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.datastream_definitions TO iot_dbeaver_reader;
 
 
@@ -25578,6 +27984,7 @@ GRANT SELECT(workspace_id) ON TABLE public.datastream_definitions TO iot_dbeaver
 -- Name: COLUMN datastream_definitions.template_version_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(template_version_id) ON TABLE public.datastream_definitions TO iot_runtime;
 GRANT SELECT(template_version_id) ON TABLE public.datastream_definitions TO iot_dbeaver_reader;
 
 
@@ -25585,6 +27992,7 @@ GRANT SELECT(template_version_id) ON TABLE public.datastream_definitions TO iot_
 -- Name: COLUMN datastream_definitions.stream_key; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(stream_key) ON TABLE public.datastream_definitions TO iot_runtime;
 GRANT SELECT(stream_key) ON TABLE public.datastream_definitions TO iot_dbeaver_reader;
 
 
@@ -25606,6 +28014,7 @@ GRANT SELECT(data_type) ON TABLE public.datastream_definitions TO iot_dbeaver_re
 -- Name: COLUMN datastream_definitions.direction; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(direction) ON TABLE public.datastream_definitions TO iot_runtime;
 GRANT SELECT(direction) ON TABLE public.datastream_definitions TO iot_dbeaver_reader;
 
 
@@ -25684,6 +28093,13 @@ REVOKE ALL ON FUNCTION public.complete_outbox(target_event uuid, target_consumer
 --
 
 REVOKE ALL ON FUNCTION public.consume_websocket_ticket(presented_digest bytea) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION decide_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint, target_decision text, target_reason text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.decide_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint, target_decision text, target_reason text) FROM PUBLIC;
 
 
 --
@@ -25813,6 +28229,20 @@ REVOKE ALL ON FUNCTION public.fence_user_workspaces() FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION ingress_authority_v1(slot_name text, slot_term bigint, slot_incarnation uuid, record_binding jsonb); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.ingress_authority_v1(slot_name text, slot_term bigint, slot_incarnation uuid, record_binding jsonb) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION lock_next_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.lock_next_ingress_v1(slot_name text, slot_term bigint, slot_incarnation uuid) FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION maintain_ota_workspace_quota(); Type: ACL; Schema: public; Owner: -
 --
 
@@ -25820,10 +28250,25 @@ REVOKE ALL ON FUNCTION public.maintain_ota_workspace_quota() FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION notify_realtime_outbox(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.notify_realtime_outbox() FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION purge_expired_telemetry(batch_limit integer); Type: ACL; Schema: public; Owner: -
 --
 
 REVOKE ALL ON FUNCTION public.purge_expired_telemetry(batch_limit integer) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION read_realtime_outbox_v1(target_workspace uuid, target_event uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) TO iot_runtime;
 
 
 --
@@ -25845,6 +28290,27 @@ REVOKE ALL ON FUNCTION public.reject_protected_truncate() FROM PUBLIC;
 --
 
 REVOKE ALL ON FUNCTION public.revoke_changed_account_sessions() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION settle_ingress_lifecycle_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.settle_ingress_lifecycle_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION stage_ingress_presence_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.stage_ingress_presence_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION stage_ingress_same_boot_hello_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.stage_ingress_same_boot_hello_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint) FROM PUBLIC;
 
 
 --
@@ -26146,6 +28612,13 @@ GRANT SELECT(reported_source) ON TABLE public.actuator_states TO iot_dbeaver_rea
 --
 
 GRANT SELECT(unresolved_command_id) ON TABLE public.actuator_states TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN actuator_states.last_admission_order; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_admission_order) ON TABLE public.actuator_states TO iot_dbeaver_reader;
 
 
 --
@@ -26711,6 +29184,7 @@ GRANT SELECT(result_snapshot) ON TABLE public.command_result_receipts TO iot_dbe
 -- Name: COLUMN commands.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.commands TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.commands TO iot_dbeaver_reader;
 
 
@@ -26718,6 +29192,7 @@ GRANT SELECT(workspace_id) ON TABLE public.commands TO iot_dbeaver_reader;
 -- Name: COLUMN commands.command_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(command_id) ON TABLE public.commands TO iot_runtime;
 GRANT SELECT(command_id) ON TABLE public.commands TO iot_dbeaver_reader;
 
 
@@ -26725,6 +29200,7 @@ GRANT SELECT(command_id) ON TABLE public.commands TO iot_dbeaver_reader;
 -- Name: COLUMN commands.device_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(device_id) ON TABLE public.commands TO iot_runtime;
 GRANT SELECT(device_id) ON TABLE public.commands TO iot_dbeaver_reader;
 
 
@@ -26848,6 +29324,13 @@ GRANT SELECT(revision) ON TABLE public.commands TO iot_dbeaver_reader;
 
 
 --
+-- Name: COLUMN commands.admission_order; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(admission_order) ON TABLE public.commands TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN connectivity_transitions.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -26904,6 +29387,13 @@ GRANT SELECT(boot_id) ON TABLE public.connectivity_transitions TO iot_dbeaver_re
 
 
 --
+-- Name: COLUMN connectivity_transitions.transition_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(transition_id) ON TABLE public.connectivity_transitions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN dashboard_widget_bindings.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -26956,6 +29446,7 @@ GRANT SELECT(stream_key) ON TABLE public.dashboard_widget_bindings TO iot_dbeave
 -- Name: COLUMN dashboard_widgets.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.dashboard_widgets TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.dashboard_widgets TO iot_dbeaver_reader;
 
 
@@ -26963,6 +29454,7 @@ GRANT SELECT(workspace_id) ON TABLE public.dashboard_widgets TO iot_dbeaver_read
 -- Name: COLUMN dashboard_widgets.dashboard_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(dashboard_id) ON TABLE public.dashboard_widgets TO iot_runtime;
 GRANT SELECT(dashboard_id) ON TABLE public.dashboard_widgets TO iot_dbeaver_reader;
 
 
@@ -27026,6 +29518,7 @@ GRANT SELECT(layout_height) ON TABLE public.dashboard_widgets TO iot_dbeaver_rea
 -- Name: COLUMN dashboards.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id),INSERT(workspace_id) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(workspace_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -27033,6 +29526,7 @@ GRANT SELECT(workspace_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.dashboard_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(dashboard_id),INSERT(dashboard_id) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(dashboard_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -27040,6 +29534,7 @@ GRANT SELECT(dashboard_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.owner_user_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(owner_user_id),INSERT(owner_user_id) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(owner_user_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -27047,6 +29542,7 @@ GRANT SELECT(owner_user_id) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.title; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(title),INSERT(title),UPDATE(title) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(title) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -27054,6 +29550,7 @@ GRANT SELECT(title) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.schema_version; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(schema_version) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(schema_version) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -27061,6 +29558,7 @@ GRANT SELECT(schema_version) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.revision; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(revision),UPDATE(revision) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(revision) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -27068,6 +29566,7 @@ GRANT SELECT(revision) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.lifecycle_status; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(lifecycle_status),UPDATE(lifecycle_status) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(lifecycle_status) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -27075,6 +29574,7 @@ GRANT SELECT(lifecycle_status) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.created_at; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(created_at),INSERT(created_at) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(created_at) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
@@ -27082,7 +29582,16 @@ GRANT SELECT(created_at) ON TABLE public.dashboards TO iot_dbeaver_reader;
 -- Name: COLUMN dashboards.updated_at; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(updated_at),INSERT(updated_at),UPDATE(updated_at) ON TABLE public.dashboards TO iot_runtime;
 GRANT SELECT(updated_at) ON TABLE public.dashboards TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN dashboards.widget_config; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(widget_config),UPDATE(widget_config) ON TABLE public.dashboards TO iot_runtime;
+GRANT SELECT(widget_config) ON TABLE public.dashboards TO iot_dbeaver_reader;
 
 
 --
@@ -27209,6 +29718,13 @@ GRANT SELECT(source_sequence_floor) ON TABLE public.device_boot_sessions TO iot_
 --
 
 GRANT SELECT(last_source_sequence) ON TABLE public.device_boot_sessions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN device_boot_sessions.last_heartbeat_sequence; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_heartbeat_sequence) ON TABLE public.device_boot_sessions TO iot_dbeaver_reader;
 
 
 --
@@ -28493,6 +31009,272 @@ GRANT SELECT(state) ON TABLE public.global_idempotency_records TO iot_dbeaver_re
 --
 
 GRANT SELECT(response_status) ON TABLE public.global_idempotency_records TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_device_authority.workspace_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(workspace_id) ON TABLE public.ingress_device_authority TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_device_authority.device_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(device_id) ON TABLE public.ingress_device_authority TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_device_authority.broker_slot; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(broker_slot) ON TABLE public.ingress_device_authority TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_device_authority.term; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(term) ON TABLE public.ingress_device_authority TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_device_authority.incarnation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(incarnation) ON TABLE public.ingress_device_authority TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_device_authority.fence_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(fence_revision) ON TABLE public.ingress_device_authority TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_device_authority.binding; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(binding) ON TABLE public.ingress_device_authority TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_device_authority.connection_generation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(connection_generation) ON TABLE public.ingress_device_authority TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.workspace_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(workspace_id) ON TABLE public.ingress_issuer_bindings TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.device_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(device_id) ON TABLE public.ingress_issuer_bindings TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.credential_generation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(credential_generation) ON TABLE public.ingress_issuer_bindings TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.credential_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(credential_id) ON TABLE public.ingress_issuer_bindings TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.broker_slot; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(broker_slot) ON TABLE public.ingress_issuer_bindings TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.principal; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(principal) ON TABLE public.ingress_issuer_bindings TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_issuer_bindings.client_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(client_id) ON TABLE public.ingress_issuer_bindings TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.broker_slot; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(broker_slot) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.term; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(term) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.incarnation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(incarnation) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.sequence; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(sequence) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.append_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(append_id) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.attempt; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(attempt) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.record; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(record) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.decision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(decision) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.reason; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(reason) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_journal.lifecycle_applied; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(lifecycle_applied) ON TABLE public.ingress_journal TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.broker_slot; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(broker_slot) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.producer_role; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(producer_role) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.consumer_role; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(consumer_role) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.consumer_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(consumer_id) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.term; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(term) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.incarnation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(incarnation) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.lease_until; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(lease_until) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.last_sequence; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_sequence) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.consumer_cursor; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(consumer_cursor) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.used_bytes; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(used_bytes) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.record_limit; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(record_limit) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.byte_limit; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(byte_limit) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN ingress_slots.control_role; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(control_role) ON TABLE public.ingress_slots TO iot_dbeaver_reader;
 
 
 --
@@ -29833,6 +32615,13 @@ GRANT SELECT(notification_config) ON TABLE public.rule_draft_actions TO iot_dbea
 
 
 --
+-- Name: COLUMN rule_draft_actions.action_definition_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(action_definition_id) ON TABLE public.rule_draft_actions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN rule_draft_references.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -30190,6 +32979,13 @@ GRANT SELECT(notification_config) ON TABLE public.rule_version_actions TO iot_db
 
 
 --
+-- Name: COLUMN rule_version_actions.action_definition_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(action_definition_id) ON TABLE public.rule_version_actions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN rule_version_references.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -30344,6 +33140,13 @@ GRANT SELECT(publication_cluster_id) ON TABLE public.rule_versions TO iot_dbeave
 
 
 --
+-- Name: COLUMN rule_versions.source_draft_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(source_draft_revision) ON TABLE public.rule_versions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN rules.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -30411,6 +33214,13 @@ GRANT SELECT(created_at) ON TABLE public.rules TO iot_dbeaver_reader;
 --
 
 GRANT SELECT(updated_at) ON TABLE public.rules TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rules.published_rule_version_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(published_rule_version_id) ON TABLE public.rules TO iot_dbeaver_reader;
 
 
 --
@@ -32199,7 +35009,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict wOv1vO0L1mKB5ue1PcglKGkLZrmIanuiky3N26VGIoGpPOsB3vb1P1hFLCMgaXm
+\unrestrict KZlnNeSMDi58JL6eCZNaDq9WEWfwgupGXlmZpIEOdsABx5ccaN8bgK2j8tZ5PSu
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */

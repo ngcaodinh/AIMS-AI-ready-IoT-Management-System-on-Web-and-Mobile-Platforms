@@ -25,7 +25,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một writable stream/device.
 Khóa tối thiểu theo constraints: (workspace_id, device_id, stream_key).
-Thuộc tính: workspace_id, device_id, stream_key, pinned_template_version_id, manual_epoch, last_reported_value, last_reported_at, reported_source, unresolved_command_id.
+Thuộc tính: workspace_id, device_id, stream_key, pinned_template_version_id, manual_epoch, last_reported_value, last_reported_at, reported_source, unresolved_command_id, last_admission_order.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -85,11 +85,19 @@ Thuộc tính: workspace_id, command_evidence_id, command_id, evidence_type, rec
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
+## command_final_attempts
+
+Grain: một final claim theo workspace và Command.
+Khóa tối thiểu theo constraints: (attempt_id); (workspace_id, command_id).
+Thuộc tính: workspace_id, command_id, device_id, stream_key, admission_order, attempt_id, lease_id, broker_slot, broker_term, broker_incarnation, connection_id, connection_generation, fence_revision, credential_id, credential_generation, boot_id, claimed_at.
+FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
 ## command_resolutions
 
 Grain: trạng thái xử lý UNKNOWN.
 Khóa tối thiểu theo constraints: (workspace_id, command_id).
-Thuộc tính: workspace_id, command_id, resolution_status, resolved_by_user_id, resolved_at, manual_observation, device_evidence_id, reason_code.
+Thuộc tính: workspace_id, command_id, resolution_status, resolved_by_user_id, resolved_at, manual_observation, device_evidence_id, reason_code, resolution_reason.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -105,7 +113,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một admission.
 Khóa tối thiểu theo constraints: (workspace_id, command_id).
-Thuộc tính: workspace_id, command_id, device_id, stream_key, origin_type, actor_user_id, api_key_id, action_execution_id, value_type, numeric_value, boolean_value, text_value, state, outcome, admitted_at, deadline_at, dispatch_intent_at, terminal_at, manual_epoch_snapshot, revision.
+Thuộc tính: workspace_id, command_id, device_id, stream_key, origin_type, actor_user_id, api_key_id, action_execution_id, value_type, numeric_value, boolean_value, text_value, state, outcome, admitted_at, deadline_at, dispatch_intent_at, terminal_at, manual_epoch_snapshot, revision, admission_order.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant; api_key_id→workspace_id theo global key lookup; supporting scoped UK không phải key tối thiểu mới.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -113,7 +121,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một online/offline transition.
 Khóa tối thiểu theo constraints: (workspace_id, device_id, transition_sequence).
-Thuộc tính: workspace_id, device_id, transition_sequence, connection_generation, from_state, to_state, observed_at, boot_id.
+Thuộc tính: workspace_id, device_id, transition_sequence, connection_generation, from_state, to_state, observed_at, boot_id, transition_id.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -137,7 +145,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một dashboard.
 Khóa tối thiểu theo constraints: (workspace_id, dashboard_id).
-Thuộc tính: workspace_id, dashboard_id, owner_user_id, title, schema_version, revision, lifecycle_status, created_at, updated_at.
+Thuộc tính: workspace_id, dashboard_id, owner_user_id, title, schema_version, revision, lifecycle_status, created_at, updated_at, widget_config.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -169,7 +177,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một boot/session broker đã xác minh.
 Khóa tối thiểu theo constraints: (workspace_id, device_id, boot_id).
-Thuộc tính: workspace_id, device_id, boot_id, credential_generation, connection_generation, started_at, retired_at, source_sequence_floor, last_source_sequence.
+Thuộc tính: workspace_id, device_id, boot_id, credential_generation, connection_generation, started_at, retired_at, source_sequence_floor, last_source_sequence, last_heartbeat_sequence.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -291,6 +299,38 @@ Grain: một global request key.
 Khóa tối thiểu theo constraints: (user_id, route_key, key_digest).
 Thuộc tính: user_id, route_key, key_digest, request_digest, admitted_at, expires_at, state, response_status, sanitized_result.
 FD/ngoại lệ: expires_at là deadline lưu bền vững theo policy của aggregate; TTL cố định được CHECK, expiry theo clock vẫn phải kiểm tại admission.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## ingress_device_authority
+
+Grain: một fence hiện hành của thiết bị trong workspace.
+Khóa tối thiểu theo constraints: (workspace_id, device_id).
+Thuộc tính: workspace_id, device_id, broker_slot, term, incarnation, fence_revision, binding, connection_generation.
+FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## ingress_issuer_bindings
+
+Grain: một credential generation đã readback theo workspace và thiết bị.
+Khóa tối thiểu theo constraints: (broker_slot, client_id); (broker_slot, principal); (credential_id); (workspace_id, device_id, credential_generation).
+Thuộc tính: workspace_id, device_id, credential_generation, credential_id, broker_slot, principal, client_id.
+FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## ingress_journal
+
+Grain: một bản ghi trong prefix của broker slot, term và incarnation.
+Khóa tối thiểu theo constraints: (broker_slot, term, incarnation, append_id); (broker_slot, term, incarnation, sequence).
+Thuộc tính: broker_slot, term, incarnation, sequence, append_id, attempt, record, decision, reason, lifecycle_applied.
+FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## ingress_slots
+
+Grain: một broker slot có lease, prefix và consumer được cấp quyền.
+Khóa tối thiểu theo constraints: (consumer_id); (consumer_role); (broker_slot); (producer_role).
+Thuộc tính: broker_slot, producer_role, consumer_role, consumer_id, term, incarnation, lease_until, last_sequence, consumer_cursor, used_bytes, record_limit, byte_limit, control_role.
+FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
 ## login_attempt_buckets
@@ -441,7 +481,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một action draft.
 Khóa tối thiểu theo constraints: (workspace_id, rule_id, action_position).
-Thuộc tính: workspace_id, rule_id, action_position, action_type, wait_seconds, target_device_id, target_template_version_id, target_stream_key, target_value, notification_config.
+Thuộc tính: workspace_id, rule_id, action_position, action_type, wait_seconds, target_device_id, target_template_version_id, target_stream_key, target_value, notification_config, action_definition_id.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -505,7 +545,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một action published.
 Khóa tối thiểu theo constraints: (workspace_id, rule_version_id, action_position).
-Thuộc tính: workspace_id, rule_version_id, action_position, action_type, wait_seconds, target_device_id, target_template_version_id, target_stream_key, target_value, notification_config.
+Thuộc tính: workspace_id, rule_version_id, action_position, action_type, wait_seconds, target_device_id, target_template_version_id, target_stream_key, target_value, notification_config, action_definition_id.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -521,7 +561,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một published definition.
 Khóa tối thiểu theo constraints: (workspace_id, rule_version_id); (workspace_id, rule_id, version_number).
-Thuộc tính: workspace_id, rule_version_id, rule_id, version_number, trigger_type, trigger_config, condition_ast, schema_version, cooldown_seconds, priority, on_failure, published_at, content_digest, publication_transaction_id, publication_cluster_id.
+Thuộc tính: workspace_id, rule_version_id, rule_id, version_number, trigger_type, trigger_config, condition_ast, schema_version, cooldown_seconds, priority, on_failure, published_at, content_digest, publication_transaction_id, publication_cluster_id, source_draft_revision.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -529,7 +569,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một rule aggregate.
 Khóa tối thiểu theo constraints: (workspace_id, rule_id).
-Thuộc tính: workspace_id, rule_id, owner_user_id, name, lifecycle_status, revision, draft_revision, active_rule_version_id, created_at, updated_at.
+Thuộc tính: workspace_id, rule_id, owner_user_id, name, lifecycle_status, revision, draft_revision, active_rule_version_id, created_at, updated_at, published_rule_version_id.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

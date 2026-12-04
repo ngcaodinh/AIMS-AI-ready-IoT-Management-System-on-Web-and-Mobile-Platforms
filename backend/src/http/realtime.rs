@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -35,10 +35,14 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod subscriptions;
+pub(super) use subscriptions::SubscriptionSource;
+use subscriptions::{MAX_SUBSCRIPTION_BYTES, Subscriptions};
+
 const DEVICE_PRESENCE_EVENT_TYPE: &str = "device.presence.changed";
 
 /** Connectivity v1 state nguồn của transition đã được persist. */
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum PresenceState {
     Unknown,
@@ -47,7 +51,7 @@ enum PresenceState {
 }
 
 /** Connectivity v1 state đích, không cho transition kết thúc ở UNKNOWN. */
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum PresenceTarget {
     Online,
@@ -55,7 +59,7 @@ enum PresenceTarget {
 }
 
 /** Lý do đã được contract v1 cho phép trên presence transition. */
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum PresenceReason {
     Normal,
@@ -534,8 +538,8 @@ async fn open_socket(
         return Ok(response);
     };
     let response = websocket
-        .max_message_size(MAX_TICKET_FRAME_BYTES)
-        .max_frame_size(MAX_TICKET_FRAME_BYTES)
+        .max_message_size(MAX_SUBSCRIPTION_BYTES)
+        .max_frame_size(MAX_SUBSCRIPTION_BYTES)
         .on_upgrade(move |socket| async move {
             // Giữ active permit ngoài future handler để socket được drop xong rồi quota mới phục hồi.
             let active_socket_permit = active_socket_permit;
@@ -545,14 +549,14 @@ async fn open_socket(
 }
 
 /**
- * Consume ticket trước mọi server frame, đăng ký phiên rồi đóng khi logout/reconcile báo hiệu.
+ * Consume ticket trước mọi server frame rồi xử lý subscribe/invalidation dưới binding đã xác thực.
  * Input
  * Param: socket — WebSocket đã upgrade; chưa được gửi event hoặc acknowledgment.
  * Param: state — application ticket consumer và registry của backend instance này.
  * Param: handshake_permit — quota RAII giữ tới khi socket xác thực hoặc handshake bị đóng.
  * Param: active_socket_permit — quota socket toàn instance do callback giữ đến sau khi socket drop.
  * Deadline: một thời điểm tuyệt đối bao trọn receive, consume, register, recheck và acknowledgment.
- * Side effects: consume ticket một lần, thêm/xóa socket local và kiểm tra liveness bằng ping/pong.
+ * Side effects: consume ticket một lần, đăng ký socket và chỉ phát invalidation đã kiểm quyền.
  */
 async fn handle_socket(
     mut socket: WebSocket,
@@ -642,6 +646,10 @@ async fn handle_socket(
     // Không giữ registry lock khi chờ socket hoặc nhận logout signal để worker có thể đóng đồng thời.
     let mut next_ping_at = time::Instant::now() + REALTIME_PING_INTERVAL;
     let mut pending_pong: Option<(Uuid, time::Instant)> = None;
+    let mut subscriptions = Subscriptions::default();
+    let source = &state.realtime_subscriptions;
+    let mut authority_check = time::interval(SESSION_RECONCILIATION_INTERVAL);
+    authority_check.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
         let pong_deadline = pending_pong.as_ref().map(|(_, deadline)| *deadline);
         tokio::select! {
@@ -650,6 +658,15 @@ async fn handle_socket(
                     close_with_policy(&mut socket).await;
                 }
                 break;
+            }
+            _ = authority_check.tick() => {
+                if run_until_session_close(
+                    &mut close_receiver,
+                    subscriptions.binding_active(source, &binding),
+                ).await != Some(true) {
+                    close_with_policy(&mut socket).await;
+                    break;
+                }
             }
             _ = time::sleep_until(next_ping_at), if pending_pong.is_none() => {
                 let challenge = Uuid::new_v4();
@@ -671,6 +688,32 @@ async fn handle_socket(
                 // Không giữ slot toàn instance cho transport im lặng; peer phải xác nhận đúng nonce.
                 break;
             }
+            notice = subscriptions.next_notice() => {
+                let Some(id) = notice else {
+                    // Listener bị gián đoạn hoặc quá tải: client phải lấy ticket và snapshot mới.
+                    close_with_policy(&mut socket).await;
+                    break;
+                };
+                match run_until_session_close(
+                    &mut close_receiver,
+                    subscriptions.event(source, &binding, id),
+                ).await {
+                    Some(Ok(Some(event))) => {
+                        if close_receiver.try_recv().is_ok() {
+                            close_with_policy(&mut socket).await;
+                            break;
+                        }
+                        if !send_subscription_frame(&mut socket, event).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(None)) => {}
+                    None | Some(Err(())) => {
+                        close_with_policy(&mut socket).await;
+                        break;
+                    }
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Ping(_))) => {}
@@ -688,7 +731,24 @@ async fn handle_socket(
                         break;
                     }
                     None | Some(Err(_)) => break,
-                    Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
+                    Some(Ok(Message::Text(text))) => {
+                        let Some(Some(response)) = run_until_session_close(
+                            &mut close_receiver,
+                            subscriptions.apply(source, &binding, text.as_str()),
+                        ).await else {
+                            close_with_policy(&mut socket).await;
+                            break;
+                        };
+                        if close_receiver.try_recv().is_ok() {
+                            close_with_policy(&mut socket).await;
+                            break;
+                        }
+                        // Vòng xử lý tuần tự bảo đảm ACK được gửi trước notice của batch mới.
+                        if !send_subscription_frame(&mut socket, response).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(_))) => {
                         close_with_policy(&mut socket).await;
                         break;
                     }
@@ -697,6 +757,40 @@ async fn handle_socket(
         }
     }
     state.realtime.unregister(session_id, connection_id).await;
+}
+
+/**
+ * Cho tín hiệu logout ưu tiên hơn truy vấn subscription đang chờ DB.
+ * Param: receiver — kênh đóng phiên của socket hiện tại.
+ * Param: operation — thao tác đọc quyền hoặc outbox có thể bỏ khi socket đóng.
+ * Output: kết quả thao tác hoặc None nếu registry đã yêu cầu kết thúc phiên.
+ */
+async fn run_until_session_close<T>(
+    receiver: &mut mpsc::Receiver<()>,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = receiver.recv() => None,
+        result = operation => Some(result),
+    }
+}
+
+/**
+ * Gửi ACK hoặc invalidation với hạn ghi để peer chậm không giữ permit socket.
+ * Param: socket — transport đã xác thực.
+ * Param: frame — metadata JSON đã được handler kiểm tra.
+ * Output: true khi ghi xong; false khiến vòng socket ngắt và yêu cầu resync.
+ */
+async fn send_subscription_frame(socket: &mut WebSocket, frame: serde_json::Value) -> bool {
+    matches!(
+        time::timeout(
+            REALTIME_PING_SEND_TIMEOUT,
+            socket.send(Message::Text(frame.to_string().into())),
+        )
+        .await,
+        Ok(Ok(()))
+    )
 }
 
 /** Thực thi một bước handshake dưới cùng deadline tuyệt đối để thời gian DB không làm mới quota xác thực.

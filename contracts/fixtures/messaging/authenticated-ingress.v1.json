@@ -1,0 +1,355 @@
+{
+  "contractVersion": "1.0.0",
+  "fixtureKind": "synthetic-contract-example",
+  "replay": {
+    "consumedPrefix": "10",
+    "journal": [
+      {
+        "schemaVersion": 1,
+        "type": "OPEN",
+        "recordKey": {
+          "brokerSlot": "fixture-broker",
+          "term": "1",
+          "incarnation": "00000000-0000-4000-8000-000000000005",
+          "sequence": "10"
+        },
+        "appendId": "00000000-0000-4000-8000-000000000110",
+        "binding": {
+          "workspaceId": "00000000-0000-4000-8000-000000000001",
+          "deviceId": "00000000-0000-4000-8000-000000000002",
+          "credentialId": "00000000-0000-4000-8000-000000000003",
+          "credentialGeneration": "1",
+          "principal": "00000000-0000-4000-8000-000000000003",
+          "clientId": "testAlias0123456789A1B",
+          "connectionId": "00000000-0000-4000-8000-000000000004"
+        },
+        "fenceRevision": "10"
+      },
+      {
+        "schemaVersion": 1,
+        "type": "INGRESS",
+        "recordKey": {
+          "brokerSlot": "fixture-broker",
+          "term": "1",
+          "incarnation": "00000000-0000-4000-8000-000000000005",
+          "sequence": "11"
+        },
+        "appendId": "00000000-0000-4000-8000-000000000111",
+        "binding": {
+          "workspaceId": "00000000-0000-4000-8000-000000000001",
+          "deviceId": "00000000-0000-4000-8000-000000000002",
+          "credentialId": "00000000-0000-4000-8000-000000000003",
+          "credentialGeneration": "1",
+          "principal": "00000000-0000-4000-8000-000000000003",
+          "clientId": "testAlias0123456789A1B",
+          "connectionId": "00000000-0000-4000-8000-000000000004"
+        },
+        "topic": "iot/v1/devices/00000000-0000-4000-8000-000000000002/heartbeat",
+        "qos": 1,
+        "retain": false,
+        "receivedAt": "2026-12-03T00:00:00Z",
+        "payloadBase64": "e30="
+      },
+      {
+        "schemaVersion": 1,
+        "type": "CLOSE",
+        "recordKey": {
+          "brokerSlot": "fixture-broker",
+          "term": "1",
+          "incarnation": "00000000-0000-4000-8000-000000000005",
+          "sequence": "12"
+        },
+        "appendId": "00000000-0000-4000-8000-000000000112",
+        "binding": {
+          "workspaceId": "00000000-0000-4000-8000-000000000001",
+          "deviceId": "00000000-0000-4000-8000-000000000002",
+          "credentialId": "00000000-0000-4000-8000-000000000003",
+          "credentialGeneration": "1",
+          "principal": "00000000-0000-4000-8000-000000000003",
+          "clientId": "testAlias0123456789A1B",
+          "connectionId": "00000000-0000-4000-8000-000000000004"
+        },
+        "fenceRevision": "12"
+      },
+      {
+        "schemaVersion": 1,
+        "type": "OPEN",
+        "recordKey": {
+          "brokerSlot": "fixture-broker",
+          "term": "1",
+          "incarnation": "00000000-0000-4000-8000-000000000005",
+          "sequence": "13"
+        },
+        "appendId": "00000000-0000-4000-8000-000000000113",
+        "binding": {
+          "workspaceId": "00000000-0000-4000-8000-000000000001",
+          "deviceId": "00000000-0000-4000-8000-000000000002",
+          "credentialId": "00000000-0000-4000-8000-000000000003",
+          "credentialGeneration": "1",
+          "principal": "00000000-0000-4000-8000-000000000003",
+          "clientId": "testAlias0123456789A1B",
+          "connectionId": "00000000-0000-4000-8000-000000000006"
+        },
+        "fenceRevision": "13"
+      }
+    ],
+    "currentAuthority": {
+      "schemaVersion": 1,
+      "type": "CURRENT_AUTHORITY",
+      "brokerSlot": "fixture-broker",
+      "term": "1",
+      "incarnation": "00000000-0000-4000-8000-000000000005",
+      "workspaceId": "00000000-0000-4000-8000-000000000001",
+      "deviceId": "00000000-0000-4000-8000-000000000002",
+      "fenceRevision": "13",
+      "leaseUntil": "2026-12-03T00:00:05Z",
+      "binding": {
+        "workspaceId": "00000000-0000-4000-8000-000000000001",
+        "deviceId": "00000000-0000-4000-8000-000000000002",
+        "credentialId": "00000000-0000-4000-8000-000000000003",
+        "credentialGeneration": "1",
+        "principal": "00000000-0000-4000-8000-000000000003",
+        "clientId": "testAlias0123456789A1B",
+        "connectionId": "00000000-0000-4000-8000-000000000006"
+      }
+    },
+    "revokeReceipt": {
+      "schemaVersion": 1,
+      "type": "CONSUMER_REVOKE_RECEIPT",
+      "consumerId": "00000000-0000-4000-8000-000000000007",
+      "operationId": "00000000-0000-4000-8000-000000000008",
+      "workspaceId": "00000000-0000-4000-8000-000000000001",
+      "deviceId": "00000000-0000-4000-8000-000000000002",
+      "credentialId": "00000000-0000-4000-8000-000000000003",
+      "credentialGeneration": "1",
+      "fenceRevision": "12"
+    },
+    "cases": [
+      {
+        "id": "PRESENCE-1-COMMIT-BEFORE-CLOSE",
+        "given": {
+          "authorityAvailable": true,
+          "authorityWins": false,
+          "applicationRecordValid": true
+        },
+        "expect": {
+          "ack": {
+            "schemaVersion": 1,
+            "type": "CONSUMER_ACK",
+            "consumerId": "00000000-0000-4000-8000-000000000007",
+            "recordKey": {
+              "brokerSlot": "fixture-broker",
+              "term": "1",
+              "incarnation": "00000000-0000-4000-8000-000000000005",
+              "sequence": "11"
+            },
+            "cursor": "11",
+            "decision": "ADMITTED",
+            "reason": "APPLIED"
+          },
+          "effects": 1
+        }
+      },
+      {
+        "id": "PRESENCE-1-SAME-BOOT-SUPERSEDED",
+        "given": {
+          "authorityAvailable": true,
+          "authorityWins": true,
+          "applicationRecordValid": true,
+          "sameBoot": true
+        },
+        "expect": {
+          "ack": {
+            "schemaVersion": 1,
+            "type": "CONSUMER_ACK",
+            "consumerId": "00000000-0000-4000-8000-000000000007",
+            "recordKey": {
+              "brokerSlot": "fixture-broker",
+              "term": "1",
+              "incarnation": "00000000-0000-4000-8000-000000000005",
+              "sequence": "11"
+            },
+            "cursor": "11",
+            "decision": "REJECTED",
+            "reason": "STALE_AUTHORITY"
+          },
+          "effects": 0
+        }
+      },
+      {
+        "id": "PRESENCE-1-AUTHORITY-UNAVAILABLE",
+        "given": {
+          "authorityAvailable": false,
+          "authorityWins": null,
+          "applicationRecordValid": true
+        },
+        "expect": {
+          "ack": null,
+          "effects": 0
+        }
+      },
+      {
+        "id": "PRESENCE-1-REPLAY-AFTER-CONSUMER-COMMIT",
+        "given": {
+          "savedDecision": {
+            "schemaVersion": 1,
+            "type": "CONSUMER_ACK",
+            "consumerId": "00000000-0000-4000-8000-000000000007",
+            "recordKey": {
+              "brokerSlot": "fixture-broker",
+              "term": "1",
+              "incarnation": "00000000-0000-4000-8000-000000000005",
+              "sequence": "11"
+            },
+            "cursor": "11",
+            "decision": "ADMITTED",
+            "reason": "APPLIED"
+          }
+        },
+        "expect": {
+          "ack": {
+            "schemaVersion": 1,
+            "type": "CONSUMER_ACK",
+            "consumerId": "00000000-0000-4000-8000-000000000007",
+            "recordKey": {
+              "brokerSlot": "fixture-broker",
+              "term": "1",
+              "incarnation": "00000000-0000-4000-8000-000000000005",
+              "sequence": "11"
+            },
+            "cursor": "11",
+            "decision": "ADMITTED",
+            "reason": "APPLIED"
+          },
+          "effects": 0
+        }
+      }
+    ]
+  },
+  "append": [
+    {
+      "id": "PRESENCE-1-COMMIT-BEFORE-PUBACK",
+      "given": "COMMITTED",
+      "expect": {
+        "callback": "SUCCESS",
+        "puback": true,
+        "mayAckConsumerBeforeEffects": false
+      }
+    },
+    {
+      "id": "PRESENCE-1-DEFINITE-FAILURE",
+      "given": "FAILED",
+      "expect": {
+        "callback": "UNKNOWN",
+        "puback": false,
+        "close": true
+      }
+    },
+    {
+      "id": "PRESENCE-1-UNCERTAIN-COMMIT",
+      "given": "UNKNOWN",
+      "expect": {
+        "callback": "UNKNOWN",
+        "puback": false,
+        "close": true,
+        "reconcileAppendId": true
+      }
+    }
+  ],
+  "custody": [
+    {
+      "id": "CRED-2-ONE-DISCLOSURE",
+      "given": {
+        "claimCommit": "CONFIRMED",
+        "sameKeyReplay": true
+      },
+      "expect": {
+        "disclosures": 1,
+        "replay": "STATUS"
+      }
+    },
+    {
+      "id": "CRED-2-TTL",
+      "given": {
+        "atOrAfterExpiry": true
+      },
+      "expect": {
+        "disclosures": 0,
+        "status": 410
+      }
+    },
+    {
+      "id": "CRED-2-ROLE-LOSS",
+      "given": {
+        "initiatorStillAdmin": false
+      },
+      "expect": {
+        "disclosures": 0
+      }
+    },
+    {
+      "id": "CRED-2-UNCERTAIN-CLAIM",
+      "given": {
+        "claimCommit": "UNKNOWN"
+      },
+      "expect": {
+        "disclosures": 0,
+        "status": 503,
+        "reconcile": "STATUS"
+      }
+    }
+  ],
+  "cutover": [
+    {
+      "id": "CRED-3-REVOKE-BEFORE-ENABLE",
+      "given": {
+        "oldDisconnectConfirmed": false,
+        "consumerFenceConfirmed": true
+      },
+      "expect": {
+        "replacementEnabled": false
+      }
+    },
+    {
+      "id": "CRED-3-GENERATION-SEPARATION",
+      "given": {
+        "oldDisconnectConfirmed": true,
+        "oldReconnectDenied": true,
+        "consumerFenceConfirmed": true,
+        "replacementReadback": true
+      },
+      "expect": {
+        "replacementEnabled": true,
+        "admitBeforeFreshOpen": false
+      }
+    }
+  ],
+  "presence": [
+    {
+      "id": "PRESENCE-2-DUPLICATE-INVALID",
+      "given": {
+        "activity": [
+          "DUPLICATE",
+          "INVALID"
+        ]
+      },
+      "expect": {
+        "lastSeenAdvanced": false,
+        "transitions": 0
+      }
+    },
+    {
+      "id": "PRESENCE-2-ONE-OUTBOX",
+      "given": {
+        "activity": [
+          "VALID_CURRENT",
+          "DUPLICATE"
+        ]
+      },
+      "expect": {
+        "lastSeenAdvanced": true,
+        "transitions": 1
+      }
+    }
+  ]
+}

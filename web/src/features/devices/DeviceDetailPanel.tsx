@@ -27,6 +27,7 @@ export interface DeviceDetailPanelProps {
   displayTimezone?: string;
   isRealtimeSynced?: boolean;
   clockEligible?: boolean;
+  externalRefreshNonce?: number;
   onAuthError: (code: string) => void;
   onBack?: () => void;
 }
@@ -71,6 +72,7 @@ export function DeviceDetailPanel({
   displayTimezone = 'UTC',
   isRealtimeSynced = false,
   clockEligible = false,
+  externalRefreshNonce = 0,
   onAuthError,
   onBack,
 }: DeviceDetailPanelProps) {
@@ -121,7 +123,7 @@ export function DeviceDetailPanel({
     return () => {
       controller.abort();
     };
-  }, [ctx, workspaceId, deviceId, reloadNonce, onAuthError]);
+  }, [ctx, workspaceId, deviceId, reloadNonce, externalRefreshNonce, onAuthError]);
 
   const detail = state.detail;
   const controlEligibility = useMemo(() => {

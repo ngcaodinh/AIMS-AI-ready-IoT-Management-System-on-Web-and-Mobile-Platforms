@@ -68,6 +68,53 @@ class IntegratedTemplatePublishDiagnosticTests(unittest.TestCase):
 class IntegratedAclTests(unittest.TestCase):
     """Giữ role opt-in theo cột và buộc catalog readback khớp allowlist."""
 
+    def test_combined_batch_grants_projection_and_history_with_no_raw_outbox_read(self):
+        """Giữ quyền producer, chỉ mở cột đọc đã duyệt và không đổi launcher trước 0031."""
+        base = integrated.integrated_grants_sql().splitlines()
+        combined = integrated.integrated_grants_sql(batch_one=True).splitlines()
+        revoke = 'REVOKE SELECT, INSERT ON TABLE public.outbox_events FROM iot_repository_probe;'
+        reader = 'GRANT EXECUTE ON FUNCTION public.read_realtime_outbox_v1(uuid,uuid) TO iot_repository_probe;'
+        self.assertNotIn(revoke, base)
+        self.assertNotIn(reader, base)
+        self.assertLess(combined.index(revoke), next(
+            index for index, sql in enumerate(combined)
+            if sql.startswith('GRANT INSERT (outbox_event_id, ') and 'public.outbox_events' in sql
+        ))
+        self.assertIn(reader, combined)
+        self.assertIn(
+            'GRANT INSERT (workspace_id) ON TABLE public.workspace_runtime_quotas TO iot_repository_probe;',
+            combined,
+        )
+        self.assertIn(
+            'GRANT INSERT (workspace_id, user_id, enabled, minimum_severity) '
+            'ON TABLE public.workspace_notification_preferences TO iot_repository_probe;',
+            combined,
+        )
+        self.assertIn(
+            'GRANT SELECT (workspace_id, device_id, ingestion_sequence) '
+            'ON TABLE public.telemetry_receipts TO iot_repository_probe;',
+            combined,
+        )
+        self.assertFalse(any(
+            sql.startswith('GRANT') and (
+                ('public.outbox_events' in sql and sql.startswith('GRANT SELECT'))
+                or ('public.telemetry_' in sql and not sql.startswith('GRANT SELECT ('))
+            )
+            for sql in combined
+        ))
+
+    def test_combined_acl_gate_requires_ledger_and_projection_to_agree(self):
+        """Không cấp quyền nếu chỉ có function hoặc chỉ có ledger."""
+        for status, expected in (('t|t', True), ('f|f', False), ('t|f', None), ('f|t', None)):
+            with self.subTest(status=status):
+                database = SimpleNamespace(ADMIN='iot_lab_owner',
+                                           sql=MagicMock(return_value=SimpleNamespace(stdout=status)))
+                if expected is None:
+                    with self.assertRaisesRegex(RuntimeError, '^INTEGRATED_LAB_BATCH_ONE_SCHEMA$'):
+                        integrated.batch_one_acl_available(database)
+                else:
+                    self.assertIs(integrated.batch_one_acl_available(database), expected)
+
     def test_publish_acl_adds_only_approved_snapshot_and_child_columns(self):
         """Kiểm tra role chỉ được INSERT các cột cần cho snapshot, không có quyền sửa hay đọc custody."""
         statements = integrated.integrated_grants_sql().splitlines()

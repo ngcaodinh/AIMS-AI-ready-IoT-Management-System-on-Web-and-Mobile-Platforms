@@ -1,0 +1,766 @@
+{
+  "contractVersion": "1.0.0",
+  "fixtureKind": "synthetic-contract-example",
+  "execution": {
+    "startAt": "2026-12-03T01:00:00Z",
+    "deadline": "2026-12-03T01:15:00Z",
+    "admissionStatuses": [
+      "READY",
+      "BLOCKED",
+      "BLOCKED"
+    ],
+    "actions": [
+      {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "ruleVersionId": "00000000-0000-4000-8000-000000000072",
+        "actionId": "00000000-0000-4000-8000-000000000080",
+        "index": 0,
+        "definition": {
+          "id": "00000000-0000-4000-8000-000000000090",
+          "type": "SET_VALUE",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "stream": "fan",
+          "value": true
+        },
+        "stableActionId": "e634ec6040694c80c4baa2e15a0640d37dda7d91939eab30c3923dd11600fde0",
+        "status": "SUCCEEDED",
+        "target": {
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "stream": "fan",
+          "expectedManualEpoch": 6
+        },
+        "commandId": "00000000-0000-4000-8000-000000000061",
+        "result": {
+          "group": "SUCCEEDED",
+          "scope": "NONE",
+          "phase": "COMMAND_RESULT",
+          "reason": "SUCCEEDED",
+          "cause": null,
+          "recordedAt": "2026-12-03T01:00:00Z"
+        }
+      },
+      {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "ruleVersionId": "00000000-0000-4000-8000-000000000072",
+        "actionId": "00000000-0000-4000-8000-000000000081",
+        "index": 1,
+        "definition": {
+          "id": "00000000-0000-4000-8000-000000000091",
+          "type": "WAIT",
+          "seconds": 60
+        },
+        "stableActionId": "b8b48614889d068baa8b796912ae428f9788e601b046815b06e0c17ba9215d73",
+        "status": "WAITING",
+        "target": null,
+        "commandId": null,
+        "result": null
+      },
+      {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "ruleVersionId": "00000000-0000-4000-8000-000000000072",
+        "actionId": "00000000-0000-4000-8000-000000000082",
+        "index": 2,
+        "definition": {
+          "id": "00000000-0000-4000-8000-000000000092",
+          "type": "SET_VALUE",
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "stream": "fan",
+          "value": false
+        },
+        "stableActionId": "cdf0de9c4e1bf24fb34027816a0b192a4aa7f8926ec666ff31a9c870151c8b6f",
+        "status": "BLOCKED",
+        "target": {
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "stream": "fan",
+          "expectedManualEpoch": 6
+        },
+        "commandId": null,
+        "result": null
+      }
+    ],
+    "waitJob": {
+      "schemaVersion": 1,
+      "workspaceId": "00000000-0000-4000-8000-000000000070",
+      "executionId": "00000000-0000-4000-8000-000000000071",
+      "actionId": "00000000-0000-4000-8000-000000000081",
+      "jobId": "00000000-0000-4000-8000-000000000100",
+      "status": "WAITING",
+      "stableActionId": "b8b48614889d068baa8b796912ae428f9788e601b046815b06e0c17ba9215d73",
+      "dueAt": "2026-12-03T01:01:04Z",
+      "lease": null,
+      "attemptNo": 1,
+      "expectedManualEpoch": null
+    },
+    "waitCase": {
+      "id": "RC-WAIT-001",
+      "given": {
+        "enteredAt": "2026-12-03T01:00:04Z",
+        "restartAt": "2026-12-03T01:00:24Z"
+      },
+      "expect": {
+        "dueAt": "2026-12-03T01:01:04Z",
+        "terminal": {
+          "group": "SUCCEEDED",
+          "scope": "NONE",
+          "phase": "WAIT_DUE",
+          "reason": "SUCCEEDED",
+          "cause": null,
+          "recordedAt": "2026-12-03T01:01:04Z"
+        }
+      }
+    },
+    "retryCases": [
+      {
+        "id": "RC-WAIT-002",
+        "given": {
+          "possibleSend": true,
+          "terminalCommandEvidence": false
+        },
+        "expect": {
+          "reuseStableActionId": true,
+          "newCommand": false,
+          "result": {
+            "group": "UNKNOWN",
+            "scope": "EXECUTION",
+            "phase": "COMMAND_EXPIRY",
+            "reason": "COMMAND_OUTCOME_UNKNOWN",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        }
+      },
+      {
+        "id": "RC-WAIT-003",
+        "given": {
+          "leaseEpoch": 2,
+          "currentEpoch": 3,
+          "duplicateResult": true
+        },
+        "expect": {
+          "staleWrites": 0,
+          "maxSuccessorTransitions": 1
+        }
+      },
+      {
+        "id": "RC-WAIT-006",
+        "given": {
+          "inboxCommit": true,
+          "pushDeliveryFailed": true,
+          "retry": true
+        },
+        "expect": {
+          "result": {
+            "group": "SUCCEEDED",
+            "scope": "NONE",
+            "phase": "INBOX_COMMIT",
+            "reason": "SUCCEEDED",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          "maxInboxes": 1
+        }
+      }
+    ]
+  },
+  "guard": [
+    {
+      "id": "RC-AUTHRUN-001",
+      "given": {
+        "revoke": "BEFORE_FINAL_GATE",
+        "intentCommitted": true
+      },
+      "expect": {
+        "guard": {
+          "decision": "DENY",
+          "result": {
+            "group": "CANCELLED_GUARD",
+            "scope": "EXECUTION",
+            "phase": "FINAL_DISPATCH",
+            "reason": "CANCELLED_PERMISSION_CHANGED",
+            "cause": "MEMBERSHIP_REVOKED",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        },
+        "mqttPublishes": 0,
+        "gate": {
+          "schemaVersion": 1,
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "actionId": "00000000-0000-4000-8000-000000000082",
+          "commandId": "00000000-0000-4000-8000-000000000062",
+          "leaseEpoch": 3,
+          "stableActionId": "cdf0de9c4e1bf24fb34027816a0b192a4aa7f8926ec666ff31a9c870151c8b6f",
+          "decision": "DENIED",
+          "result": {
+            "group": "CANCELLED_GUARD",
+            "scope": "EXECUTION",
+            "phase": "FINAL_DISPATCH",
+            "reason": "CANCELLED_PERMISSION_CHANGED",
+            "cause": "MEMBERSHIP_REVOKED",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        }
+      }
+    },
+    {
+      "id": "RC-AUTHRUN-002",
+      "given": {
+        "revoke": "AFTER_FINAL_GATE",
+        "publishOutcome": "UNKNOWN",
+        "commandId": "00000000-0000-4000-8000-000000000062"
+      },
+      "expect": {
+        "commandId": "00000000-0000-4000-8000-000000000062",
+        "resultAtExpiry": {
+          "group": "UNKNOWN",
+          "scope": "EXECUTION",
+          "phase": "COMMAND_EXPIRY",
+          "reason": "COMMAND_OUTCOME_UNKNOWN",
+          "cause": null,
+          "recordedAt": "2026-12-03T01:00:00Z"
+        },
+        "newCommand": false,
+        "physicalCancellation": false,
+        "gate": {
+          "schemaVersion": 1,
+          "workspaceId": "00000000-0000-4000-8000-000000000070",
+          "actionId": "00000000-0000-4000-8000-000000000082",
+          "commandId": "00000000-0000-4000-8000-000000000062",
+          "leaseEpoch": 3,
+          "stableActionId": "cdf0de9c4e1bf24fb34027816a0b192a4aa7f8926ec666ff31a9c870151c8b6f",
+          "decision": "CLAIMED",
+          "authzVersion": 3,
+          "expectedManualEpoch": 6,
+          "claimedAt": "2026-12-03T01:01:04Z"
+        }
+      }
+    },
+    {
+      "id": "RC-AUTHRUN-003",
+      "given": {
+        "accountActive": true,
+        "membershipActive": true,
+        "eventScopeAllowed": true,
+        "pushEnabled": false
+      },
+      "expect": {
+        "guard": {
+          "decision": "ALLOW",
+          "authzVersion": 4
+        },
+        "result": {
+          "group": "SUCCEEDED",
+          "scope": "NONE",
+          "phase": "INBOX_COMMIT",
+          "reason": "SUCCEEDED",
+          "cause": null,
+          "recordedAt": "2026-12-03T01:00:00Z"
+        },
+        "inboxCommitted": true,
+        "pushSuppressed": true
+      }
+    },
+    {
+      "id": "RC-AUTHRUN-004",
+      "given": {
+        "previousAuthzVersion": 3,
+        "currentAuthzVersion": 4
+      },
+      "expect": {
+        "stillAuthorized": {
+          "decision": "ALLOW",
+          "authzVersion": 4
+        },
+        "targetScopeLost": {
+          "decision": "DENY",
+          "result": {
+            "group": "CANCELLED_GUARD",
+            "scope": "EXECUTION",
+            "phase": "FINAL_DISPATCH",
+            "reason": "CANCELLED_PERMISSION_CHANGED",
+            "cause": "AUTHZ_VERSION_CHANGED",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        },
+        "newOfflineAttempt": {
+          "decision": "DENY",
+          "result": {
+            "group": "FAILED_KNOWN",
+            "scope": "TARGET",
+            "phase": "ACTION_ADMISSION",
+            "reason": "DEVICE_OFFLINE",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        },
+        "pendingInvalidated": {
+          "decision": "DENY",
+          "result": {
+            "group": "CANCELLED_GUARD",
+            "scope": "TARGET",
+            "phase": "PENDING_INVALIDATION",
+            "reason": "CANCELLED_TARGET_UNAVAILABLE",
+            "cause": "OFFLINE",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        }
+      }
+    }
+  ],
+  "failure": [
+    {
+      "id": "RC-FAIL-001",
+      "given": {
+        "onFailure": "CONTINUE",
+        "results": [
+          {
+            "group": "CANCELLED_GUARD",
+            "scope": "TARGET",
+            "phase": "PENDING_INVALIDATION",
+            "reason": "CANCELLED_MANUAL_OVERRIDE",
+            "cause": "MANUAL_EPOCH_CHANGED",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "SUCCEEDED",
+            "scope": "NONE",
+            "phase": "COMMAND_RESULT",
+            "reason": "SUCCEEDED",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ],
+        "independentActionGuard": "ALLOW"
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "CONTINUE",
+        "status": "PARTIAL",
+        "terminalReason": "CANCELLED_MANUAL_OVERRIDE",
+        "terminalActionIndex": 0
+      }
+    },
+    {
+      "id": "RC-FAIL-002",
+      "given": {
+        "onFailure": "STOP",
+        "results": [
+          {
+            "group": "CANCELLED_GUARD",
+            "scope": "TARGET",
+            "phase": "PENDING_INVALIDATION",
+            "reason": "CANCELLED_MANUAL_OVERRIDE",
+            "cause": "MANUAL_EPOCH_CHANGED",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "CANCELLED_GUARD",
+            "scope": "EXECUTION",
+            "phase": "POLICY_PROPAGATION",
+            "reason": "CANCELLED_POLICY_STOP",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ]
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "STOP",
+        "status": "CANCELLED",
+        "terminalReason": "CANCELLED_MANUAL_OVERRIDE",
+        "terminalActionIndex": 0
+      }
+    },
+    {
+      "id": "RC-FAIL-003",
+      "given": {
+        "onFailure": "CONTINUE",
+        "results": [
+          {
+            "group": "SUCCEEDED",
+            "scope": "NONE",
+            "phase": "COMMAND_RESULT",
+            "reason": "SUCCEEDED",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "CANCELLED_GUARD",
+            "scope": "EXECUTION",
+            "phase": "FINAL_DISPATCH",
+            "reason": "CANCELLED_PERMISSION_CHANGED",
+            "cause": "MEMBERSHIP_REVOKED",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ],
+        "remainingKinds": [
+          "NOTIFY",
+          "SET_VALUE"
+        ]
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "CONTINUE",
+        "status": "CANCELLED",
+        "terminalReason": "CANCELLED_PERMISSION_CHANGED",
+        "terminalActionIndex": 1
+      }
+    },
+    {
+      "id": "RC-FAIL-004",
+      "given": {
+        "onFailure": "CONTINUE",
+        "results": [
+          {
+            "group": "SUCCEEDED",
+            "scope": "NONE",
+            "phase": "COMMAND_RESULT",
+            "reason": "SUCCEEDED",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "UNKNOWN",
+            "scope": "EXECUTION",
+            "phase": "COMMAND_EXPIRY",
+            "reason": "COMMAND_OUTCOME_UNKNOWN",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ],
+        "command": {
+          "expiresAt": "2026-12-03T01:00:00Z",
+          "receivedAt": [
+            "2026-12-03T01:00:00Z",
+            "2026-12-03T01:00:01Z"
+          ],
+          "rawState": "SUCCEEDED",
+          "watchdogOrders": [
+            "BEFORE_RESULT",
+            "AFTER_RESULT"
+          ],
+          "expectedState": "TIMED_OUT",
+          "expectedOutcome": "UNKNOWN",
+          "lateResolution": "DEVICE_CONFIRMED_LATE",
+          "successorsReady": 0
+        }
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "CONTINUE",
+        "status": "NEEDS_ATTENTION",
+        "terminalReason": "COMMAND_OUTCOME_UNKNOWN",
+        "terminalActionIndex": 1
+      }
+    },
+    {
+      "id": "RC-FAIL-006",
+      "given": {
+        "onFailure": "CONTINUE",
+        "results": [
+          {
+            "group": "CANCELLED_GUARD",
+            "scope": "TARGET",
+            "phase": "PENDING_INVALIDATION",
+            "reason": "CANCELLED_MANUAL_OVERRIDE",
+            "cause": "MANUAL_EPOCH_CHANGED",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "CANCELLED_GUARD",
+            "scope": "TARGET",
+            "phase": "PENDING_INVALIDATION",
+            "reason": "CANCELLED_TARGET_UNAVAILABLE",
+            "cause": "OFFLINE",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ],
+        "quotaReleases": 1
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "CONTINUE",
+        "status": "CANCELLED",
+        "terminalReason": "CANCELLED_MANUAL_OVERRIDE",
+        "terminalActionIndex": 0
+      }
+    },
+    {
+      "id": "KNOWN-STOP",
+      "given": {
+        "onFailure": "STOP",
+        "results": [
+          {
+            "group": "FAILED_KNOWN",
+            "scope": "TARGET",
+            "phase": "ACTION_ADMISSION",
+            "reason": "DEVICE_OFFLINE",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "CANCELLED_GUARD",
+            "scope": "EXECUTION",
+            "phase": "POLICY_PROPAGATION",
+            "reason": "CANCELLED_POLICY_STOP",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ]
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "STOP",
+        "status": "FAILED",
+        "terminalReason": "DEVICE_OFFLINE",
+        "terminalActionIndex": 0
+      }
+    },
+    {
+      "id": "KNOWN-CONTINUE-NO-SUCCESS",
+      "given": {
+        "onFailure": "CONTINUE",
+        "results": [
+          {
+            "group": "CANCELLED_GUARD",
+            "scope": "TARGET",
+            "phase": "PENDING_INVALIDATION",
+            "reason": "CANCELLED_MANUAL_OVERRIDE",
+            "cause": "MANUAL_EPOCH_CHANGED",
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "FAILED_KNOWN",
+            "scope": "TARGET",
+            "phase": "ACTION_ADMISSION",
+            "reason": "DEVICE_OFFLINE",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ]
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "CONTINUE",
+        "status": "FAILED",
+        "terminalReason": "DEVICE_OFFLINE",
+        "terminalActionIndex": 1
+      }
+    },
+    {
+      "id": "KNOWN-CONTINUE-PARTIAL",
+      "given": {
+        "onFailure": "CONTINUE",
+        "results": [
+          {
+            "group": "FAILED_KNOWN",
+            "scope": "TARGET",
+            "phase": "ACTION_ADMISSION",
+            "reason": "DEVICE_OFFLINE",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "SUCCEEDED",
+            "scope": "NONE",
+            "phase": "INBOX_COMMIT",
+            "reason": "SUCCEEDED",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ]
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "CONTINUE",
+        "status": "PARTIAL",
+        "terminalReason": "DEVICE_OFFLINE",
+        "terminalActionIndex": 0
+      }
+    },
+    {
+      "id": "EXECUTION-DEADLINE",
+      "given": {
+        "onFailure": "CONTINUE",
+        "results": [
+          {
+            "group": "SUCCEEDED",
+            "scope": "NONE",
+            "phase": "COMMAND_RESULT",
+            "reason": "SUCCEEDED",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "CANCELLED_DEADLINE",
+            "scope": "EXECUTION",
+            "phase": "WAIT_DUE",
+            "reason": "CANCELLED_DEADLINE",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ]
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "CONTINUE",
+        "status": "CANCELLED",
+        "terminalReason": "CANCELLED_DEADLINE",
+        "terminalActionIndex": 1
+      }
+    },
+    {
+      "id": "ALL-SUCCEEDED",
+      "given": {
+        "onFailure": "CONTINUE",
+        "results": [
+          {
+            "group": "SUCCEEDED",
+            "scope": "NONE",
+            "phase": "COMMAND_RESULT",
+            "reason": "SUCCEEDED",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          },
+          {
+            "group": "SUCCEEDED",
+            "scope": "NONE",
+            "phase": "INBOX_COMMIT",
+            "reason": "SUCCEEDED",
+            "cause": null,
+            "recordedAt": "2026-12-03T01:00:00Z"
+          }
+        ]
+      },
+      "expect": {
+        "schemaVersion": 1,
+        "workspaceId": "00000000-0000-4000-8000-000000000070",
+        "executionId": "00000000-0000-4000-8000-000000000071",
+        "policy": "CONTINUE",
+        "status": "SUCCEEDED",
+        "terminalReason": null,
+        "terminalActionIndex": null
+      }
+    }
+  ],
+  "invalidPolicy": [
+    {
+      "id": "RC-FAIL-005",
+      "given": {
+        "onFailure": "HIGH",
+        "priority": "CONTINUE"
+      },
+      "expect": {
+        "invalidFields": [
+          "onFailure",
+          "priority"
+        ]
+      }
+    }
+  ],
+  "priorityHandoff": [
+    {
+      "id": "RC-PRIO-002",
+      "given": {
+        "winner": "MANUAL",
+        "expectedManualEpoch": 6,
+        "currentManualEpoch": 7,
+        "cancelMaterialized": false
+      },
+      "expect": {
+        "automaticFinalClaim": false,
+        "manualEpoch": 7,
+        "result": {
+          "group": "CANCELLED_GUARD",
+          "scope": "TARGET",
+          "phase": "PENDING_INVALIDATION",
+          "reason": "CANCELLED_MANUAL_OVERRIDE",
+          "cause": "MANUAL_EPOCH_CHANGED",
+          "recordedAt": "2026-12-03T01:00:00Z"
+        }
+      }
+    },
+    {
+      "id": "RC-PRIO-003",
+      "given": {
+        "commandState": "TIMED_OUT",
+        "commandOutcome": "UNKNOWN"
+      },
+      "expect": {
+        "actionStatus": "NEEDS_ATTENTION",
+        "result": {
+          "group": "UNKNOWN",
+          "scope": "EXECUTION",
+          "phase": "COMMAND_EXPIRY",
+          "reason": "COMMAND_OUTCOME_UNKNOWN",
+          "cause": null,
+          "recordedAt": "2026-12-03T01:00:00Z"
+        }
+      }
+    },
+    {
+      "id": "033-MANUAL-VS-DISPATCHING",
+      "given": {
+        "winner": "AUTOMATION_FINAL_CLAIM",
+        "automaticState": "DISPATCHING",
+        "currentManualEpoch": 6
+      },
+      "expect": {
+        "httpStatus": 409,
+        "reason": "DEVICE_BUSY",
+        "manualEpoch": 6
+      }
+    },
+    {
+      "id": "RC-PRIO-005",
+      "given": {
+        "onFailure": "CONTINUE",
+        "afterWait": true,
+        "affected": {
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "stream": "fan",
+          "expectedManualEpoch": 6
+        },
+        "independent": {
+          "deviceId": "00000000-0000-4000-8000-000000000074",
+          "stream": "pump",
+          "expectedManualEpoch": 9
+        }
+      },
+      "expect": {
+        "affectedResult": {
+          "group": "CANCELLED_GUARD",
+          "scope": "TARGET",
+          "phase": "PENDING_INVALIDATION",
+          "reason": "CANCELLED_MANUAL_OVERRIDE",
+          "cause": "MANUAL_EPOCH_CHANGED",
+          "recordedAt": "2026-12-03T01:00:00Z"
+        },
+        "independentRequiresFreshGuard": true
+      }
+    }
+  ]
+}

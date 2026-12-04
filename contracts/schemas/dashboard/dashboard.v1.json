@@ -1,0 +1,683 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aims.local/contracts/schemas/dashboard/dashboard.v1.json",
+  "title": "DashboardDTO",
+  "x-contract-version": "0.1.2",
+  "x-contract-status": "DRAFT_G1",
+  "$ref": "#/$defs/DashboardDTO",
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![\\s\\S])"
+    },
+    "UtcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z(?![\\s\\S])"
+    },
+    "StreamKey": {
+      "type": "string",
+      "minLength": 1
+    },
+    "Layout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h"
+      ],
+      "properties": {
+        "x": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 11
+        },
+        "y": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "w": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12
+        },
+        "h": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "$comment": "Validate x+w <= 12 and y+h <= 1000 for each rectangle. Rectangles may touch but must not overlap."
+    },
+    "Widget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "type",
+            "binding",
+            "layout",
+            "mobileOrder"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+            },
+            "type": {
+              "const": "VALUE"
+            },
+            "binding": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "deviceId",
+                "stream"
+              ],
+              "properties": {
+                "deviceId": {
+                  "$ref": "#/$defs/Uuid"
+                },
+                "stream": {
+                  "$ref": "#/$defs/StreamKey"
+                }
+              }
+            },
+            "layout": {
+              "$ref": "#/$defs/Layout"
+            },
+            "mobileOrder": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [],
+              "properties": {}
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "type",
+            "binding",
+            "layout",
+            "mobileOrder"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+            },
+            "type": {
+              "const": "SWITCH"
+            },
+            "binding": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "deviceId",
+                "stream"
+              ],
+              "properties": {
+                "deviceId": {
+                  "$ref": "#/$defs/Uuid"
+                },
+                "stream": {
+                  "$ref": "#/$defs/StreamKey"
+                }
+              }
+            },
+            "layout": {
+              "$ref": "#/$defs/Layout"
+            },
+            "mobileOrder": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [],
+              "properties": {}
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "type",
+            "binding",
+            "layout",
+            "mobileOrder"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+            },
+            "type": {
+              "const": "STATUS"
+            },
+            "binding": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "deviceId",
+                "stream"
+              ],
+              "properties": {
+                "deviceId": {
+                  "$ref": "#/$defs/Uuid"
+                },
+                "stream": {
+                  "$ref": "#/$defs/StreamKey"
+                }
+              }
+            },
+            "layout": {
+              "$ref": "#/$defs/Layout"
+            },
+            "mobileOrder": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source"
+              ],
+              "properties": {
+                "source": {
+                  "const": "STREAM"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "type",
+            "binding",
+            "layout",
+            "mobileOrder",
+            "config"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+            },
+            "type": {
+              "const": "STATUS"
+            },
+            "binding": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "deviceId"
+              ],
+              "properties": {
+                "deviceId": {
+                  "$ref": "#/$defs/Uuid"
+                }
+              }
+            },
+            "layout": {
+              "$ref": "#/$defs/Layout"
+            },
+            "mobileOrder": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source"
+              ],
+              "properties": {
+                "source": {
+                  "const": "PRESENCE"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "type",
+            "binding",
+            "layout",
+            "mobileOrder"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+            },
+            "type": {
+              "const": "GAUGE"
+            },
+            "binding": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "deviceId",
+                "stream"
+              ],
+              "properties": {
+                "deviceId": {
+                  "$ref": "#/$defs/Uuid"
+                },
+                "stream": {
+                  "$ref": "#/$defs/StreamKey"
+                }
+              }
+            },
+            "layout": {
+              "$ref": "#/$defs/Layout"
+            },
+            "mobileOrder": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "config": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [],
+                  "properties": {}
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "min",
+                    "max"
+                  ],
+                  "properties": {
+                    "min": {
+                      "type": "number"
+                    },
+                    "max": {
+                      "type": "number"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "type",
+            "binding",
+            "layout",
+            "mobileOrder",
+            "config"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+            },
+            "type": {
+              "const": "BUTTON"
+            },
+            "binding": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "deviceId",
+                "stream"
+              ],
+              "properties": {
+                "deviceId": {
+                  "$ref": "#/$defs/Uuid"
+                },
+                "stream": {
+                  "$ref": "#/$defs/StreamKey"
+                }
+              }
+            },
+            "layout": {
+              "$ref": "#/$defs/Layout"
+            },
+            "mobileOrder": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "value"
+              ],
+              "properties": {
+                "value": {
+                  "$ref": "../command/command.v1.json#/$defs/WritableValue"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "type",
+            "binding",
+            "layout",
+            "mobileOrder"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+            },
+            "type": {
+              "const": "CHART"
+            },
+            "binding": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "deviceId",
+                "stream"
+              ],
+              "properties": {
+                "deviceId": {
+                  "$ref": "#/$defs/Uuid"
+                },
+                "stream": {
+                  "$ref": "#/$defs/StreamKey"
+                }
+              }
+            },
+            "layout": {
+              "$ref": "#/$defs/Layout"
+            },
+            "mobileOrder": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [],
+              "properties": {
+                "windowSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 604800,
+                  "default": 3600
+                },
+                "resolution": {
+                  "$ref": "../telemetry/telemetry.v1.json#/$defs/Resolution",
+                  "default": "MINUTE"
+                },
+                "aggregate": {
+                  "$ref": "../telemetry/telemetry.v1.json#/$defs/Aggregate",
+                  "description": "For MINUTE/HOUR only, defaults to avg. RAW must omit aggregate."
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "resolution": {
+                        "const": "RAW"
+                      }
+                    },
+                    "required": [
+                      "resolution"
+                    ]
+                  },
+                  "then": {
+                    "not": {
+                      "required": [
+                        "aggregate"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "DashboardCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "schemaVersion",
+        "widgets"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "widgets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Widget"
+          },
+          "minItems": 0,
+          "maxItems": 20
+        }
+      }
+    },
+    "DashboardPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "widgets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Widget"
+          },
+          "minItems": 0,
+          "maxItems": 20
+        }
+      },
+      "minProperties": 1
+    },
+    "DashboardDTO": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "workspaceId",
+        "ownerId",
+        "revision",
+        "createdAt",
+        "updatedAt",
+        "name",
+        "schemaVersion",
+        "widgets"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "ownerId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "createdAt": {
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "widgets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Widget"
+          },
+          "minItems": 0,
+          "maxItems": 20
+        }
+      },
+      "$comment": "Widget IDs and mobileOrder must be unique. Render by ascending mobileOrder. Validate pinned stream type, direction, bounds, and current workspace/device authority separately."
+    },
+    "DashboardListEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items",
+        "nextCursor"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "$ref": "#/$defs/DashboardListItem"
+          }
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "DashboardListItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "workspaceId",
+        "ownerId",
+        "name",
+        "schemaVersion",
+        "revision",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/DashboardDTO/properties/id"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/DashboardDTO/properties/workspaceId"
+        },
+        "ownerId": {
+          "$ref": "#/$defs/DashboardDTO/properties/ownerId"
+        },
+        "name": {
+          "$ref": "#/$defs/DashboardDTO/properties/name"
+        },
+        "schemaVersion": {
+          "$ref": "#/$defs/DashboardDTO/properties/schemaVersion"
+        },
+        "revision": {
+          "$ref": "#/$defs/DashboardDTO/properties/revision"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/DashboardDTO/properties/createdAt"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/DashboardDTO/properties/updatedAt"
+        }
+      }
+    }
+  },
+  "x-widget-capability-matrix": {
+    "VALUE": [
+      "NUMBER",
+      "STRING",
+      "ENUM",
+      "BOOLEAN"
+    ],
+    "GAUGE": [
+      "NUMBER"
+    ],
+    "STATUS": [
+      "BOOLEAN",
+      "ENUM",
+      "PRESENCE"
+    ],
+    "SWITCH": [
+      "WRITABLE_BOOLEAN"
+    ],
+    "BUTTON": [
+      "WRITABLE_NUMBER",
+      "WRITABLE_BOOLEAN",
+      "WRITABLE_ENUM"
+    ],
+    "CHART": [
+      "NUMBER"
+    ]
+  }
+}

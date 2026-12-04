@@ -1,0 +1,875 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aims.local/contracts/schemas/command/command.v1.json",
+  "title": "CommandDTO",
+  "x-contract-version": "0.1.2",
+  "x-contract-status": "DRAFT_G1",
+  "$ref": "#/$defs/CommandDTO",
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![\\s\\S])"
+    },
+    "UtcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z(?![\\s\\S])"
+    },
+    "MqttTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z(?![\\s\\S])",
+      "description": "FEAT-TN-017 section 8.4 controls: UTC Z with exactly three fractional digits."
+    },
+    "ActuatorKey": {
+      "type": "string",
+      "minLength": 1
+    },
+    "WritableValue": {
+      "type": [
+        "number",
+        "boolean",
+        "string"
+      ]
+    },
+    "Reported": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/WritableValue"
+      },
+      "minProperties": 1,
+      "maxProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/ActuatorKey"
+      }
+    },
+    "IdempotencyKey": {
+      "type": "string",
+      "pattern": "^[!-~]{16,128}(?![\\s\\S])"
+    },
+    "IfMatch": {
+      "type": "string",
+      "pattern": "^\"[1-9][0-9]*\"(?![\\s\\S])"
+    },
+    "FailedResultCode": {
+      "enum": [
+        "EXPIRED",
+        "CLOCK_UNSYNCED",
+        "CAPABILITY_INVALID",
+        "DEVICE_MAINTENANCE",
+        "APPLY_FAILED",
+        "READBACK_FAILED",
+        "READBACK_MISMATCH"
+      ]
+    },
+    "CommandRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "SET_VALUE"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "value"
+          ],
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/ActuatorKey"
+            },
+            "value": {
+              "$ref": "#/$defs/WritableValue"
+            }
+          }
+        }
+      },
+      "x-max-utf8-bytes": 65536
+    },
+    "CommandDispatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commandId",
+        "type",
+        "params",
+        "issuedAt",
+        "expiresAt",
+        "correlationId"
+      ],
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "type": {
+          "const": "SET_VALUE"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "value"
+          ],
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/ActuatorKey"
+            },
+            "value": {
+              "$ref": "#/$defs/WritableValue"
+            }
+          }
+        },
+        "issuedAt": {
+          "$ref": "#/$defs/MqttTimestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/MqttTimestamp"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Uuid"
+        }
+      }
+    },
+    "DeviceResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "commandId",
+            "state",
+            "resultCode"
+          ],
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "state": {
+              "const": "ACCEPTED"
+            },
+            "resultCode": {
+              "const": "ACCEPTED"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "commandId",
+            "state",
+            "resultCode",
+            "reported",
+            "appliedAt"
+          ],
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "state": {
+              "const": "SUCCEEDED"
+            },
+            "resultCode": {
+              "const": "APPLIED"
+            },
+            "reported": {
+              "$ref": "#/$defs/Reported"
+            },
+            "appliedAt": {
+              "$ref": "#/$defs/MqttTimestamp"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "commandId",
+            "state",
+            "resultCode"
+          ],
+          "properties": {
+            "commandId": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "state": {
+              "const": "FAILED"
+            },
+            "resultCode": {
+              "$ref": "#/$defs/FailedResultCode"
+            },
+            "reported": {
+              "$ref": "#/$defs/Reported"
+            },
+            "appliedAt": {
+              "$ref": "#/$defs/MqttTimestamp"
+            }
+          }
+        }
+      ],
+      "x-max-utf8-bytes": 4096
+    },
+    "ManualObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "value",
+        "actorId",
+        "recordedAt"
+      ],
+      "properties": {
+        "source": {
+          "const": "MANUAL_OBSERVATION"
+        },
+        "value": {
+          "$ref": "#/$defs/WritableValue"
+        },
+        "actorId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/UtcTimestamp"
+        }
+      }
+    },
+    "LateEvidence": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "source",
+            "receivedAt",
+            "bodyHash",
+            "state",
+            "resultCode",
+            "reported",
+            "appliedAt"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "source": {
+              "const": "DEVICE_RESULT"
+            },
+            "receivedAt": {
+              "$ref": "#/$defs/UtcTimestamp"
+            },
+            "bodyHash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "state": {
+              "const": "SUCCEEDED"
+            },
+            "resultCode": {
+              "const": "APPLIED"
+            },
+            "reported": {
+              "$ref": "#/$defs/Reported"
+            },
+            "appliedAt": {
+              "$ref": "#/$defs/MqttTimestamp"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "source",
+            "receivedAt",
+            "bodyHash",
+            "state",
+            "resultCode",
+            "reported",
+            "appliedAt"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "source": {
+              "const": "DEVICE_RESULT"
+            },
+            "receivedAt": {
+              "$ref": "#/$defs/UtcTimestamp"
+            },
+            "bodyHash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "state": {
+              "const": "FAILED"
+            },
+            "resultCode": {
+              "$ref": "#/$defs/FailedResultCode"
+            },
+            "reported": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Reported"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "appliedAt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MqttTimestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "AcknowledgeUnknown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "observedValue": {
+          "$ref": "#/$defs/WritableValue"
+        }
+      }
+    },
+    "CommandDTO": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "workspaceId",
+        "deviceId",
+        "actuatorKey",
+        "type",
+        "source",
+        "state",
+        "outcome",
+        "requestedValue",
+        "reported",
+        "issuedAt",
+        "expiresAt",
+        "revision",
+        "resultCode",
+        "acceptedAt",
+        "completedAt",
+        "resultReceivedAt",
+        "observedAt",
+        "provenance",
+        "resolutionStatus",
+        "resolutionReason",
+        "resolvedBy",
+        "resolvedAt",
+        "manualObservation",
+        "lateEvidence"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "actuatorKey": {
+          "$ref": "#/$defs/ActuatorKey"
+        },
+        "type": {
+          "const": "SET_VALUE"
+        },
+        "source": {
+          "enum": [
+            "MANUAL",
+            "INTEGRATION",
+            "AUTOMATION"
+          ]
+        },
+        "state": {
+          "enum": [
+            "ADMITTED",
+            "DISPATCHING",
+            "DISPATCHED",
+            "ACCEPTED",
+            "FAILED",
+            "EXPIRED_BEFORE_DISPATCH",
+            "CANCELLED",
+            "SUCCEEDED",
+            "TIMED_OUT"
+          ]
+        },
+        "outcome": {
+          "enum": [
+            "PENDING",
+            "SUCCEEDED",
+            "FAILED",
+            "UNKNOWN"
+          ]
+        },
+        "requestedValue": {
+          "$ref": "#/$defs/WritableValue"
+        },
+        "reported": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Reported"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "One typed value keyed by this command's actuatorKey, sourced only from this command's genuine read-back; null when absent."
+        },
+        "issuedAt": {
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "resultCode": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "acceptedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resultReceivedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Valid device appliedAt for this command's read-back, otherwise null, including a packet with appliedAt but no reported value."
+        },
+        "provenance": {
+          "anyOf": [
+            {
+              "const": "DEVICE_RESULT"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "DEVICE_RESULT if reported is present, otherwise null. Manual observation and late evidence are separate."
+        },
+        "resolutionStatus": {
+          "enum": [
+            "UNRESOLVED",
+            "ACKNOWLEDGED_UNKNOWN",
+            "DEVICE_CONFIRMED_LATE"
+          ]
+        },
+        "resolutionReason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resolvedBy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resolvedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "manualObservation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ManualObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lateEvidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LateEvidence"
+          },
+          "minItems": 0
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "state": {
+              "enum": [
+                "ADMITTED",
+                "DISPATCHING",
+                "DISPATCHED",
+                "ACCEPTED"
+              ]
+            },
+            "outcome": {
+              "const": "PENDING"
+            },
+            "completedAt": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "SUCCEEDED"
+            },
+            "outcome": {
+              "const": "SUCCEEDED"
+            },
+            "completedAt": {
+              "$ref": "#/$defs/UtcTimestamp"
+            }
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "enum": [
+                "FAILED",
+                "EXPIRED_BEFORE_DISPATCH",
+                "CANCELLED"
+              ]
+            },
+            "outcome": {
+              "const": "FAILED"
+            },
+            "completedAt": {
+              "$ref": "#/$defs/UtcTimestamp"
+            }
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "TIMED_OUT"
+            },
+            "outcome": {
+              "const": "UNKNOWN"
+            },
+            "completedAt": {
+              "$ref": "#/$defs/UtcTimestamp"
+            }
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "enum": [
+                  "ADMITTED",
+                  "DISPATCHING",
+                  "DISPATCHED",
+                  "ACCEPTED",
+                  "CANCELLED",
+                  "EXPIRED_BEFORE_DISPATCH",
+                  "TIMED_OUT"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reported": {
+                "type": "null"
+              },
+              "observedAt": {
+                "type": "null"
+              },
+              "provenance": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "SUCCEEDED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reported": {
+                "$ref": "#/$defs/Reported"
+              },
+              "observedAt": {
+                "$ref": "#/$defs/UtcTimestamp"
+              },
+              "provenance": {
+                "const": "DEVICE_RESULT"
+              },
+              "resultReceivedAt": {
+                "$ref": "#/$defs/UtcTimestamp"
+              },
+              "resultCode": {
+                "const": "APPLIED"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "reported": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "observedAt": {
+                "type": "null"
+              },
+              "provenance": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "provenance": {
+                "const": "DEVICE_RESULT"
+              },
+              "resultReceivedAt": {
+                "$ref": "#/$defs/UtcTimestamp"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "resolutionStatus": {
+                "const": "DEVICE_CONFIRMED_LATE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "TIMED_OUT"
+              },
+              "lateEvidence": {
+                "minItems": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "lateEvidence": {
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "resolutionStatus": {
+                "const": "UNRESOLVED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "resolutionReason": {
+                "type": "null"
+              },
+              "resolvedBy": {
+                "type": "null"
+              },
+              "resolvedAt": {
+                "type": "null"
+              },
+              "manualObservation": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "resolutionStatus": {
+                "const": "ACKNOWLEDGED_UNKNOWN"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "TIMED_OUT"
+              },
+              "resolutionReason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              },
+              "resolvedBy": {
+                "$ref": "#/$defs/Uuid"
+              },
+              "resolvedAt": {
+                "$ref": "#/$defs/UtcTimestamp"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CommandUpdatedEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventId",
+        "type",
+        "workspaceId",
+        "resourceId",
+        "revision",
+        "occurredAt",
+        "data"
+      ],
+      "properties": {
+        "eventId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "type": {
+          "const": "command.updated"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "resourceId": {
+          "$ref": "#/$defs/Uuid",
+          "description": "Command ID."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "occurredAt": {
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "deviceId"
+          ],
+          "properties": {
+            "deviceId": {
+              "$ref": "#/$defs/Uuid"
+            }
+          }
+        }
+      },
+      "description": "FEAT-TN-067 scoped WebSocket invalidation after a committed visible command revision. Require current subscription, session, membership and resource authority before outbound delivery. Refetch authoritative GET after generation and revision checks."
+    }
+  },
+  "x-mqtt": {
+    "dispatch": {
+      "topic": "iot/v1/devices/{id}/commands",
+      "qos": 1,
+      "retain": false,
+      "$ref": "#/$defs/CommandDispatch"
+    },
+    "results": {
+      "topic": "iot/v1/devices/{id}/results",
+      "qos": 1,
+      "retain": false,
+      "$ref": "#/$defs/DeviceResult"
+    }
+  }
+}

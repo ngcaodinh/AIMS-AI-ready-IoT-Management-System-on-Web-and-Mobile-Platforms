@@ -7,6 +7,6 @@ export default defineConfig({
   // Origin trình duyệt giữ nguyên; API không mở CORS để thay thế cookie/CSRF guard.
   server: {
     host: 'localhost', port: 5173, strictPort: true,
-    proxy: { '/api/v1': { target: 'http://127.0.0.1:3000', changeOrigin: false } },
+    proxy: { '/api/v1': { target: 'http://127.0.0.1:3000', changeOrigin: false, ws: true } },
   },
 });

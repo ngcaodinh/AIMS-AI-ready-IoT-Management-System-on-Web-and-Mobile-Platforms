@@ -52,6 +52,17 @@ abstract interface class AppWorkspaceApi {
   Future<WorkspaceAccessDetail> getWorkspace(String token, String workspaceId);
 }
 
+/// Tạo workspace bằng bearer full, không phụ thuộc workspace đang chọn.
+abstract interface class AppWorkspaceCreateApi {
+  /// Gửi một create với body và key của intent; fence được kiểm ngay trước send.
+  Future<WorkspaceAccessDetail> createWorkspace(
+    String token,
+    Map<String, Object?> body,
+    String key, {
+    required bool Function() isCurrent,
+  });
+}
+
 /// Capability đổi password tách khỏi base auth để limited flow không có quyền workspace mặc định.
 abstract interface class AppPasswordApi {
   /// Gửi đúng một mutation; backend quyết policy và credential đúng/sai, không trim/replay.
@@ -69,7 +80,12 @@ abstract interface class AppPasswordApi {
 
 /// Adapter HTTPS dùng chung guards, sở hữu client riêng và không giữ token/cookie giữa các intent.
 final class HttpAppAuthApi
-    implements AppAuthApi, AppWorkspaceApi, AppPasswordApi, AppDeviceApi {
+    implements
+        AppAuthApi,
+        AppWorkspaceApi,
+        AppWorkspaceCreateApi,
+        AppPasswordApi,
+        AppDeviceApi {
   /// Chốt origin cố định và boundary tạo client để kiểm lỗi mạng mà không dùng server giả làm E2E.
   /// Input
   /// Param: baseUri — origin-only HTTPS đã được cấu hình, không query/path/userInfo/fragment.
@@ -357,6 +373,23 @@ final class HttpAppAuthApi
     cursor: cursor,
   );
 
+  /// Gửi global POST với bearer, body và key đã lưu; fence chặn phiên cũ.
+  /// Output: snapshot admission không cấp quyền cho tài nguyên workspace.
+  @override
+  Future<WorkspaceAccessDetail> createWorkspace(
+    String token,
+    Map<String, Object?> body,
+    String key, {
+    required bool Function() isCurrent,
+  }) => _request(
+    _AuthOperation.workspaceCreate,
+    WorkspaceAccessDetail.fromJson,
+    token: token,
+    body: body,
+    idempotencyKey: key,
+    isCurrent: isCurrent,
+  );
+
   /// Recheck detail theo UUID path, đối chiếu identity không phân biệt hex case của provider.
   /// Input
   /// Param: token — bearer hiện tại.
@@ -464,6 +497,8 @@ final class HttpAppAuthApi
   /// Param: body — body JSON literal của operation, không là URL hoặc authority.
   /// Param: cursor — opaque cursor chỉ dùng list, null không tự thành empty query.
   /// Param: workspaceId — UUID detail hoặc header `X-Workspace-Id`, kiểm trước URI build.
+  /// Param: idempotencyKey — khóa đã lưu, chỉ dùng cho create.
+  /// Param: isCurrent — fence trước send của create.
   /// Param: deviceId — UUID thiết bị cho `GET /api/v1/devices/{id}`, kiểm trước URI build.
   /// Output: DTO/empty ACK; Errors: failure an toàn, POST mất kết quả giữ unknown.
   Future<T> _request<T>(
@@ -474,6 +509,8 @@ final class HttpAppAuthApi
     String? cursor,
     String? workspaceId,
     String? deviceId,
+    String? idempotencyKey,
+    bool Function()? isCurrent,
   }) async {
     final budget = _RequestBudget(_timeout);
     HttpClient? client;
@@ -532,6 +569,8 @@ final class HttpAppAuthApi
         bytes,
         budget,
         workspaceHeader: workspaceHeader,
+        idempotencyKey: idempotencyKey,
+        isCurrent: isCurrent,
       );
       final remaining = _timeout - budget.watch.elapsed;
       final result = await pending.timeout(
@@ -563,6 +602,8 @@ final class HttpAppAuthApi
   /// Param: bytes — JSON bytes đã cap64KiB, null khi body phải vắng.
   /// Param: budget — Stopwatch/cancellation fence chung, không reset theo read.
   /// Param: workspaceHeader — giá trị header `X-Workspace-Id` cho các route scoped thiết bị/realtime.
+  /// Param: idempotencyKey — khóa giữ nguyên khi thử cùng intent.
+  /// Param: isCurrent — kiểm phiên đồng bộ trước khi ghi request.
   /// Output: result đã kiểm hoặc failure; body cap áp dụng sau decompression của SDK.
   Future<T> _exchange<T>(
     HttpClient client,
@@ -573,6 +614,8 @@ final class HttpAppAuthApi
     List<int>? bytes,
     _RequestBudget budget, {
     String? workspaceHeader,
+    String? idempotencyKey,
+    bool Function()? isCurrent,
   }) async {
     final request = await client.openUrl(operation.method, uri);
     budget.check(); // openUrl có thể hoàn tất sau timeout dù client đã được force-close.
@@ -586,9 +629,14 @@ final class HttpAppAuthApi
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     if (workspaceHeader != null)
       request.headers.set('x-workspace-id', workspaceHeader);
+    if (idempotencyKey != null)
+      request.headers.set('Idempotency-Key', idempotencyKey);
     request.contentLength = bytes?.length ?? 0;
     if (bytes != null) request.headers.contentType = ContentType.json;
     budget.check();
+    // Chặn POST nếu phiên bị khóa trong lúc chờ mở socket.
+    if (isCurrent?.call() == false)
+      throw const AppAuthFailure(AppAuthFailureKind.sessionExpired);
     budget.sent = true; // Đặt trước first write/close vì lỗi socket không chứng minh server chưa nhận dữ liệu.
     if (bytes != null) request.add(bytes);
     budget.check();
@@ -665,6 +713,7 @@ enum _AuthOperation {
   profile('GET', '/api/v1/me', 200),
   logout('POST', '/api/v1/auth/logout', 204),
   workspaceList('GET', '/api/v1/workspaces', 200),
+  workspaceCreate('POST', '/api/v1/workspaces', 201),
   workspaceDetail('GET', '/api/v1/workspaces', 200),
   password('POST', '/api/v1/auth/password', 204),
   deviceDetail('GET', '/api/v1/devices', 200),
@@ -684,8 +733,12 @@ enum _AuthOperation {
   String get expectedCacheControl =>
       this == deviceDetail ? 'private, no-store' : 'no-store';
 
-  /// Output: chỉ các mutation tài khoản/phiên mới giữ `outcomeUnknown` khi mất phản hồi.
-  bool get isMutation => this == login || this == logout || this == password;
+  /// Output: mutation có side effect giữ `outcomeUnknown` khi mất phản hồi.
+  bool get isMutation =>
+      this == login ||
+      this == logout ||
+      this == password ||
+      this == workspaceCreate;
 
   /// Chặn status/code đúng toàn cục nhưng sai operation, trước khi coordinator suy session hoặc credential.
   /// Input
@@ -721,6 +774,22 @@ enum _AuthOperation {
       };
     }
     // Capability mới có allowlist riêng; không dùng predicate kiểu !=profile làm nới ba endpoint cũ.
+    if (this == workspaceCreate) {
+      return switch ((status, code)) {
+        (400 || 413 || 415 || 422, 'VALIDATION_ERROR') ||
+        (401, 'SESSION_EXPIRED' || 'SESSION_REVOKED') ||
+        (403, 'PASSWORD_CHANGE_REQUIRED' || 'FORBIDDEN' || 'CSRF_INVALID') ||
+        (404, 'RESOURCE_NOT_FOUND') ||
+        (
+          409,
+          'AUTH_CONTEXT_MISMATCH' ||
+              'IDEMPOTENCY_CONFLICT' ||
+              'WORKSPACE_LIMIT_EXCEEDED',
+        ) ||
+        (503, 'SERVICE_UNAVAILABLE') => true,
+        _ => false,
+      };
+    }
     if (this == workspaceList) {
       return switch ((status, code)) {
         (400, 'CURSOR_INVALID' || 'VALIDATION_ERROR') ||

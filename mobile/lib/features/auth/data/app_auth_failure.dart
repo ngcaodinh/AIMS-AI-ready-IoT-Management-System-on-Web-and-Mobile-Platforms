@@ -6,6 +6,9 @@ enum AppAuthFailureKind {
   rateLimited,
   permissionDenied,
   conflict,
+  workspaceCreateQuota,
+  workspaceCreateConflict,
+  workspaceCreatePending,
   workspaceRequired,
   cursorInvalid,
   resourceNotFound,
@@ -82,6 +85,10 @@ final class AppAuthFailure implements Exception {
         AppAuthFailureKind.passwordChangeRequired,
       (403, 'FORBIDDEN' || 'CSRF_INVALID') =>
         AppAuthFailureKind.permissionDenied,
+      (409, 'WORKSPACE_LIMIT_EXCEEDED') =>
+        AppAuthFailureKind.workspaceCreateQuota,
+      (409, 'IDEMPOTENCY_CONFLICT') =>
+        AppAuthFailureKind.workspaceCreateConflict,
       (409, 'AUTH_CONTEXT_MISMATCH') => AppAuthFailureKind.conflict,
       (400, 'WORKSPACE_REQUIRED') => AppAuthFailureKind.workspaceRequired,
       (400, 'CURSOR_INVALID') => AppAuthFailureKind.cursorInvalid,

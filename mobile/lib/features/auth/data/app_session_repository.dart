@@ -8,6 +8,7 @@ import '../../devices/data/device_realtime_client.dart';
 import '../../devices/presentation/device_detail_state.dart';
 import '../../workspaces/data/available_workspace_page.dart';
 import '../../workspaces/data/workspace_access_detail.dart';
+import '../../workspaces/data/workspace_create_intent_store.dart';
 import 'app_auth_api.dart';
 import 'app_auth_failure.dart';
 import 'app_login_response.dart';
@@ -359,6 +360,130 @@ final class AppSessionRepository {
         }
       },
     );
+  }
+
+  /// Output: chỉ phiên full với danh sách cuối đã xác nhận rỗng mới được tạo.
+  bool get canCreateWorkspace =>
+      _api is AppWorkspaceCreateApi &&
+      _workspaceApi != null &&
+      _canUseCapabilities &&
+      _terminalRevokedSessionGeneration != _sessionGeneration &&
+      _state.phase == AppSessionPhase.full &&
+      _state.profile != null &&
+      _state.selectedWorkspace == null &&
+      _state.workspacesLoaded &&
+      _state.workspaces.isEmpty &&
+      _state.nextWorkspaceCursor == null;
+
+  /// Gửi create của account hiện hành, không dùng kết quả POST làm quyền chọn.
+  /// Input
+  /// Param: name — tên workspace mới.
+  /// Param: description — mô tả tùy chọn.
+  /// Param: timezone — IANA timezone do người dùng gửi, server xác thực.
+  /// Output: ID receipt của đúng intent để đối chiếu qua GET, hoặc null.
+  Future<String?> createWorkspace(
+    String name,
+    String description,
+    String timezone,
+  ) async {
+    final api = _api;
+    if (api is! AppWorkspaceCreateApi || !canCreateWorkspace) return null;
+    final profile = _state.profile!;
+    final token = _token!;
+    final sessionEpoch = _sessionGeneration;
+    final contextEpoch = _contextGeneration;
+    final body = <String, Object?>{
+      'name': name,
+      if (description.isNotEmpty) 'description': description,
+      'defaultTimezone': timezone,
+    };
+    const intents = WorkspaceCreateIntentStore();
+    String? createdId;
+    await _start(
+      AppSessionPhase.checking,
+
+      /// Giữ ownership xuyên suốt storage ACK và POST; không gửi lại tự động.
+      (generation) async {
+        /// Kiểm lifecycle và các fence của phiên trước send hoặc ingest.
+        bool isCurrent() =>
+            _isCurrent(generation) &&
+            sessionEpoch == _sessionGeneration &&
+            contextEpoch == _contextGeneration &&
+            _terminalRevokedSessionGeneration != sessionEpoch &&
+            !_logoutPending &&
+            !_passwordPending &&
+            !_quarantined &&
+            _pendingPasswordChangeSessionGeneration != _sessionGeneration;
+        try {
+          final key = await intents.prepare(profile.userId, body, _now());
+          if (!isCurrent()) return;
+          final receipt = await (api as AppWorkspaceCreateApi).createWorkspace(
+            token,
+            body,
+            key,
+            isCurrent: isCurrent,
+          );
+          if (!isCurrent()) return;
+          if (receipt.creatorId.toLowerCase() != profile.userId.toLowerCase() ||
+              !receipt.isOperational ||
+              receipt.role != 'ADMIN') {
+            throw const AppAuthFailure(
+              AppAuthFailureKind.protocol,
+              outcomeUnknown: true,
+            );
+          }
+          await intents.clear(profile.userId);
+          if (!isCurrent()) return;
+          createdId = receipt.id;
+          _publish(generation, AppSessionPhase.full, profile: profile);
+        } on AppAuthFailure catch (failure) {
+          if (!_isCurrent(generation) ||
+              _terminalRevokedSessionGeneration == sessionEpoch)
+            return;
+          if (!isCurrent() ||
+              failure.kind == AppAuthFailureKind.sessionExpired ||
+              failure.kind == AppAuthFailureKind.passwordChangeRequired ||
+              failure.kind == AppAuthFailureKind.permissionDenied ||
+              failure.kind == AppAuthFailureKind.conflict) {
+            await _workspaceFailure(generation, failure, profile);
+            return;
+          }
+          var feedback = failure;
+          if (failure.kind == AppAuthFailureKind.validation ||
+              failure.kind == AppAuthFailureKind.workspaceCreateQuota) {
+            try {
+              await intents.clear(profile.userId);
+            } catch (_) {
+              // Lỗi xóa descriptor không đổi trạng thái xác thực hay cho phép POST mù.
+              feedback = const AppAuthFailure(
+                AppAuthFailureKind.workspaceCreatePending,
+              );
+            }
+          }
+          if (!isCurrent()) return;
+          _publish(
+            generation,
+            AppSessionPhase.full,
+            profile: profile,
+            workspacesLoaded: true,
+            failure: feedback,
+          );
+        } catch (_) {
+          if (!isCurrent()) return;
+          // Không gửi lại nếu descriptor lỗi; chỉ cho phép đối soát hoặc thử tay.
+          _publish(
+            generation,
+            AppSessionPhase.full,
+            profile: profile,
+            workspacesLoaded: true,
+            failure: const AppAuthFailure(
+              AppAuthFailureKind.workspaceCreatePending,
+            ),
+          );
+        }
+      },
+    );
+    return createdId;
   }
 
   /// Chỉ recheck lựa chọn thuộc page đã tải; id/role client không thay server membership guard.

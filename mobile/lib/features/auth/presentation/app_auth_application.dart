@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../../core/validation/uuid_validation.dart';
 import '../../../ui/nexa_auth_theme.dart';
 import '../../devices/presentation/device_detail_screen.dart';
+import '../../workspaces/presentation/workspace_create_form.dart';
 import '../../workspaces/presentation/workspace_selection_screen.dart';
 import '../../workspaces/presentation/workspace_selection_state.dart';
 import '../data/app_auth_failure.dart';
@@ -52,6 +53,7 @@ enum _WorkspacePanel { dashboards, rules, batch3 }
 
 class _AppAuthApplicationState extends State<AppAuthApplication>
     with WidgetsBindingObserver {
+  int? _workspaceCreateEpoch;
   ThemeMode _themeMode = ThemeMode.system;
   ({int epoch, _WorkspacePanel target})? _workspacePanel;
   ({String account, String workspace, _WorkspacePanel target})? _resumeSubflow;
@@ -189,6 +191,24 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
     final epoch = _coordinator.generation;
     final page = _coordinator.page;
     final state = _coordinator.session;
+    if (_workspaceCreateEpoch == epoch &&
+        _coordinator.canCreateWorkspace(epoch)) {
+      return WorkspaceCreateForm(
+        key: ValueKey('workspace-create:$epoch'),
+        onCancel: _closeWorkspaceCreate,
+
+        /// Đóng form trước POST để lifecycle/logout không giữ bản nháp cũ.
+        onSubmit: (name, description, timezone) {
+          _closeWorkspaceCreate();
+          return _coordinator.createWorkspace(
+            name,
+            description,
+            timezone,
+            expectedGeneration: epoch,
+          );
+        },
+      );
+    }
     final panel = _workspacePanel;
     if (page == AppAuthPage.summary && panel != null && panel.epoch == epoch) {
       final builder = switch (panel.target) {
@@ -281,6 +301,15 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
         AppAuthPage.workspaces => WorkspaceSelectionScreen(
           key: key,
           state: _workspaceState(),
+          createMessage: _workspaceCreateMessage(),
+          onCreate: _coordinator.canCreateWorkspace(epoch)
+              /// Chỉ mở form cùng epoch xác nhận rỗng, không giữ route qua logout.
+              ? () async {
+                  if (_coordinator.canCreateWorkspace(epoch)) {
+                    setState(() => _workspaceCreateEpoch = epoch);
+                  }
+                }
+              : null,
           onSelect:
               /// Input
               /// Param: option — row của frame hiện tại, coordinator/repository kiểm lại trước server detail.
@@ -541,7 +570,11 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
   /// Output: immutable snapshot chỉ có label/id/revision, không bearer/cursor.
   WorkspaceSelectionState _workspaceState() {
     final state = _coordinator.session;
+    final canRetryCreate =
+        _coordinator.intent == AppAuthIntent.createWorkspace &&
+        _coordinator.canCreateWorkspace(_coordinator.generation);
     final phase = switch (state.failure?.kind) {
+      _ when canRetryCreate => WorkspaceSelectionPhase.ready,
       AppAuthFailureKind.permissionDenied ||
       AppAuthFailureKind.resourceNotFound =>
         WorkspaceSelectionPhase.permissionDenied,
@@ -569,6 +602,27 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
       ],
       hasMore: state.nextWorkspaceCursor != null,
     );
+  }
+
+  /// Xóa bản nháp khỏi màn auth khi hủy hoặc trước khi gửi intent.
+  void _closeWorkspaceCreate() => setState(() => _workspaceCreateEpoch = null);
+
+  /// Output: chỉ thông báo an toàn của create, không hiển thị payload lỗi server.
+  String? _workspaceCreateMessage() {
+    if (_coordinator.intent != AppAuthIntent.createWorkspace) return null;
+    return switch (_coordinator.session.failure?.kind) {
+      null => null,
+      AppAuthFailureKind.validation => 'Dữ liệu tạo workspace không hợp lệ. Kiểm tra tên, mô tả và múi giờ IANA.',
+      AppAuthFailureKind.workspaceCreateQuota =>
+        'Bạn đã đạt giới hạn số workspace được tạo.',
+      AppAuthFailureKind.workspaceCreateConflict =>
+        'Yêu cầu tạo bị xung đột. Hãy tải lại danh sách để kiểm tra.',
+      AppAuthFailureKind.resourceNotFound =>
+        'Không còn quyền đọc kết quả. Hãy tải lại danh sách.',
+      AppAuthFailureKind.permissionDenied || AppAuthFailureKind.conflict =>
+        'Không thể tạo workspace với phiên hiện tại.',
+      _ => 'Chưa xác định kết quả tạo. Hãy tải lại danh sách hoặc thử lại với đúng dữ liệu đã nhập.',
+    };
   }
 
   /// Lấy danh sách workspace ACTIVE khác workspace hiện hành để chuyển nhanh trên UI.

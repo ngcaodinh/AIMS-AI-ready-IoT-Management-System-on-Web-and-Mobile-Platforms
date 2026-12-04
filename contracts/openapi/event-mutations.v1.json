@@ -1,0 +1,62 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AIMS Event transitions",
+    "version": "1.0.0",
+    "x-contract-status": "BLOCKED_DEPENDENCY",
+    "description": "FEAT-TN-038 candidate for FEAT-TN-047. Requires 037 authoritative Event, scoped audit/occurrence/recipient realtime, and 060 resolved-event fanout. These mutation paths remain gated in the Batch 3 integration provider."
+  },
+  "security": [{"WebSession":[]},{"AppBearer":[]}],
+  "paths": {
+    "/api/v1/events/{id}/ack": {
+      "parameters":[{"$ref":"#/components/parameters/EventId"},{"$ref":"#/components/parameters/Scope"},{"$ref":"./auth.v1.json#/components/parameters/AuthContext"},{"$ref":"./auth.v1.json#/components/parameters/CsrfToken"}],
+      "post":{
+        "operationId":"acknowledgeEvent",
+        "description":"Current Event resource authorization before idempotent replay. Bodyless. OPEN becomes ACKNOWLEDGED once, and repeat returns the current ACKNOWLEDGED or RESOLVED state. No If-Match, Idempotency-Key, Notification.readAt write, or rule rearm.",
+        "responses":{"200":{"$ref":"#/components/responses/Mutation"},"401":{"$ref":"./auth.v1.json#/components/responses/SessionInvalid"},"403":{"$ref":"./auth.v1.json#/components/responses/AccessDenied"},"404":{"$ref":"./auth.v1.json#/components/responses/ResourceNotFound"},"503":{"$ref":"./auth.v1.json#/components/responses/ServiceUnavailable"}}
+      }
+    },
+    "/api/v1/events/{id}/resolve": {
+      "parameters":[{"$ref":"#/components/parameters/EventId"},{"$ref":"#/components/parameters/Scope"},{"$ref":"./auth.v1.json#/components/parameters/AuthContext"},{"$ref":"./auth.v1.json#/components/parameters/CsrfToken"}],
+      "post":{
+        "operationId":"resolveEvent",
+        "description":"Current Event resource authorization before idempotent replay. OPEN or ACKNOWLEDGED becomes RESOLVED once. Repeat returns the stored first reason/timestamp and idempotent=true. No rule clear/rearm or Notification read side effect.",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["reason"],"properties":{"reason":{"type":"string","description":"NFC then trim whitespace; 1–500 Unicode code points after normalization."}}}}}},
+        "responses":{"200":{"$ref":"#/components/responses/Mutation"},"401":{"$ref":"./auth.v1.json#/components/responses/SessionInvalid"},"403":{"$ref":"./auth.v1.json#/components/responses/AccessDenied"},"404":{"$ref":"./auth.v1.json#/components/responses/ResourceNotFound"},"422":{"description":"EVENT_REASON_INVALID after NFC and trim.","content":{"application/json":{"schema":{"$ref":"./preferences.v1.json#/components/schemas/PreferenceError"}}}},"503":{"$ref":"./auth.v1.json#/components/responses/ServiceUnavailable"}}
+      }
+    }
+  },
+  "components":{
+    "securitySchemes":{
+      "WebSession":{"$ref":"./auth.v1.json#/components/securitySchemes/WebSession"},
+      "AppBearer":{"$ref":"./auth.v1.json#/components/securitySchemes/AppBearer"}
+    },
+    "parameters":{
+      "EventId":{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
+      "Scope":{"name":"X-Workspace-Id","in":"header","required":true,"schema":{"type":"string","format":"uuid"}}
+    },
+    "responses":{
+      "Mutation":{"description":"Committed transition or current scoped idempotent result.","headers":{"Cache-Control":{"schema":{"const":"no-store"}}},"content":{"application/json":{"schema":{"$ref":"#/components/schemas/EventMutation"}}}}
+    },
+    "schemas":{
+      "EventMutation":{
+        "type":"object","additionalProperties":false,
+        "required":["schemaVersion","eventId","state","acknowledgedAt","acknowledgedBy","resolvedAt","resolvedBy","resolutionReason","revision","updatedAt","correlationId","idempotent"],
+        "properties":{
+          "schemaVersion":{"const":1},
+          "eventId":{"type":"string","format":"uuid"},
+          "state":{"enum":["OPEN","ACKNOWLEDGED","RESOLVED"]},
+          "acknowledgedAt":{"type":["string","null"],"format":"date-time"},
+          "acknowledgedBy":{"type":["string","null"],"format":"uuid"},
+          "resolvedAt":{"type":["string","null"],"format":"date-time"},
+          "resolvedBy":{"type":["string","null"],"format":"uuid"},
+          "resolutionReason":{"type":["string","null"]},
+          "revision":{"type":"integer","minimum":1},
+          "updatedAt":{"type":"string","format":"date-time"},
+          "correlationId":{"type":"string","format":"uuid"},
+          "idempotent":{"type":"boolean"}
+        }
+      }
+    }
+  }
+}

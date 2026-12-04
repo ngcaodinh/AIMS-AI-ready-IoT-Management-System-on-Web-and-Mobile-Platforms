@@ -25,11 +25,15 @@ mod manual_override;
 pub use manual_override::ManualOverrideScope;
 mod membership;
 mod membership_effects;
+mod notifications;
 mod observability;
 mod outbox;
 mod password_reset;
 mod preferences;
 mod provisioning;
+mod push_dispatch;
+mod push_installations;
+mod push_test;
 mod realtime;
 pub use realtime::RealtimeOutboxRow;
 mod session;
@@ -42,6 +46,7 @@ mod template_publish;
 mod template_values;
 mod template_version;
 mod workspace;
+mod workspace_reads;
 
 pub use dashboard_document::DashboardWidgetDocument;
 use iot_application::{
@@ -49,6 +54,7 @@ use iot_application::{
     error::ApplicationError,
 };
 pub use observability::AuditFailureCounts;
+pub use workspace_reads::PgProjectionPayload;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 

@@ -21,6 +21,7 @@ pub mod membership;
 pub mod outbox;
 pub mod password_reset;
 pub mod preferences;
+pub mod push_delivery;
 pub mod provisioning;
 pub mod realtime;
 pub mod telemetry_csv;

@@ -6224,3 +6224,279 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 \endif
 COMMIT;
+
+\set migration_version platform-0041-profile-preferences-backfill
+\set migration_checksum 5603b368bcc5b8a26fc8d6c9fd12bb630d6ad7504f50824ae245db2aa4e2049e
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Bổ sung UTC/revision 1 cho account cũ chưa có tùy chọn hiển thị.
+ * Quét bảng users một lần khi triển khai; chỉ khóa các hàng ghi mới và kiểm tra
+ * khóa ngoại liên quan. Conflict giữ nguyên tùy chọn hiện có cả khi gặp ghi đồng thời.
+ * Không đổi mốc thời gian nghiệp vụ, lịch đã publish hoặc timezone mặc định workspace.
+ */
+INSERT INTO public.user_preferences (user_id)
+SELECT user_id FROM public.users
+ON CONFLICT (user_id) DO NOTHING;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0042-push-installation-registration
+\set migration_checksum 01f3ee3272e2d9dcb564fb65e0c740895c4297a04d6b08698b970aa20f35e15b
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Lưu identity client và receipt của registration 045 bên cạnh khóa server hiện hành.
+ * ALTER khóa bảng ngắn để thêm cột nullable; không backfill giả proof, client UUID hay lịch sử.
+ * Hàng legacy không có client_installation_id tiếp tục dùng cho revoke nhưng không được nhận làm registration mới.
+ */
+ALTER TABLE public.push_installations
+    ADD COLUMN client_installation_id uuid,
+    ADD COLUMN last_request_digest bytea,
+    ADD COLUMN last_registered_at timestamptz,
+    ADD COLUMN token_invalidated_at timestamptz,
+    ADD COLUMN registration_disabled boolean NOT NULL DEFAULT false,
+    ADD CONSTRAINT ck_push_installation_registration CHECK (
+        (client_installation_id IS NULL AND last_request_digest IS NULL AND last_registered_at IS NULL)
+        OR (client_installation_id IS NOT NULL AND client_installation_id <> installation_id
+            AND last_request_digest IS NOT NULL AND octet_length(last_request_digest)=32
+            AND last_registered_at IS NOT NULL AND app_version IS NOT NULL AND permission_state <> 'UNKNOWN'
+            AND client_sequence BETWEEN 1 AND 9007199254740991)
+    );
+
+-- Tìm đúng installation toàn cục khi POST/rebind mà không đổi khóa server đang được delivery tham chiếu.
+CREATE UNIQUE INDEX uq_push_installations_client_id
+    ON public.push_installations(client_installation_id) WHERE client_installation_id IS NOT NULL;
+
+COMMENT ON COLUMN public.push_installations.client_installation_id IS 'UUID client giữ trong cài đặt Android, khác khóa server và không tự cấp quyền.';
+COMMENT ON COLUMN public.push_installations.last_request_digest IS 'HMAC của intent chuẩn hóa gồm actor/session và payload; chỉ đối chiếu replay cùng sequence.';
+COMMENT ON COLUMN public.push_installations.last_registered_at IS 'Thời điểm server chấp nhận lần đăng ký/đồng bộ mới nhất.';
+COMMENT ON COLUMN public.push_installations.token_invalidated_at IS 'Mốc token hiện hành bị provider đánh dấu không đăng ký; giữ digest để chặn hồi sinh cùng token.';
+COMMENT ON COLUMN public.push_installations.registration_disabled IS 'DELETE chính chủ tắt cài đặt cho binding hiện hành; replay cùng sequence không bật lại.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0043-batch3-read-provenance
+\set migration_checksum 247561a1ff33af94d7de1aa5847f37c6fbd35905560c84a302541fa3e0443103
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Giữ projection có provenance riêng; hàng cũ để NULL, không suy diễn lịch sử.
+ * ALTER thêm cột nullable không rewrite dữ liệu. Index hỗ trợ tenant/keyset và có thể mất thời gian trên bảng lớn.
+ */
+ALTER TABLE public.events
+    ADD COLUMN wire_event_type text,
+    ADD COLUMN wire_payload_digest bytea,
+    ADD COLUMN wire_updated_at timestamptz,
+    ADD COLUMN resolved_by_user_id uuid,
+    ADD COLUMN resolution_reason text,
+    ADD CONSTRAINT ck_events_wire_provenance CHECK (
+        num_nonnulls(wire_event_type,wire_payload_digest,wire_updated_at) = 0 OR
+        (num_nonnulls(wire_event_type,wire_payload_digest,wire_updated_at) = 3
+         AND btrim(wire_event_type) <> '' AND octet_length(wire_payload_digest) = 32)
+    ),
+    ADD FOREIGN KEY (workspace_id,resolved_by_user_id) REFERENCES public.memberships(workspace_id,user_id);
+
+ALTER TABLE public.push_deliveries
+    ADD COLUMN diagnostic_revision bigint,
+    ADD COLUMN diagnostic_updated_at timestamptz,
+    ADD COLUMN diagnostic_reason_code text,
+    ADD CONSTRAINT ck_push_delivery_diagnostic CHECK (
+        num_nonnulls(diagnostic_revision,diagnostic_updated_at)=0 OR
+        (num_nonnulls(diagnostic_revision,diagnostic_updated_at)=2 AND diagnostic_revision > 0)
+    );
+
+ALTER TABLE public.push_delivery_attempts
+    ADD COLUMN diagnostic_http_status integer CHECK(diagnostic_http_status BETWEEN 100 AND 599),
+    ADD COLUMN diagnostic_error_code text,
+    ADD COLUMN diagnostic_latency_ms bigint CHECK(diagnostic_latency_ms >= 0);
+
+-- Các index chỉ chứa hàng có bằng chứng projection, sắp thứ tự theo timestamp rồi ID trong đúng tenant.
+CREATE INDEX ix_push_delivery_diagnostic_page ON public.push_deliveries(workspace_id,created_at DESC,push_delivery_id DESC)
+    WHERE diagnostic_revision IS NOT NULL;
+CREATE INDEX ix_audit_http_projection_page ON public.audit_events(workspace_id,created_at DESC,audit_event_id DESC)
+    WHERE redacted_diff @> '{"http_projection_version":1}'::jsonb AND workspace_id IS NOT NULL;
+
+COMMENT ON COLUMN public.events.wire_event_type IS 'Loại Event từ producer đã xác minh, không suy từ source_kind.';
+COMMENT ON COLUMN public.events.wire_payload_digest IS 'Digest của intent bất biến từ producer Event đã xác minh.';
+COMMENT ON COLUMN public.events.wire_updated_at IS 'Mốc transition Event mà writer ghi, không suy từ thời điểm đọc.';
+COMMENT ON COLUMN public.events.resolved_by_user_id IS 'Actor resolve đã xác minh, null cho lịch sử chưa có bằng chứng.';
+COMMENT ON COLUMN public.events.resolution_reason IS 'Lý do resolve đã validate trước commit, không dựng cho dữ liệu legacy.';
+COMMENT ON COLUMN public.push_deliveries.diagnostic_revision IS 'Phiên bản projection từ delivery ledger; NULL khi thiếu provenance.';
+COMMENT ON COLUMN public.push_deliveries.diagnostic_updated_at IS 'Mốc transition được delivery writer xác nhận.';
+COMMENT ON COLUMN public.push_deliveries.diagnostic_reason_code IS 'Mã lý do hữu hạn, API chỉ đọc các mã đã được duyệt.';
+COMMENT ON COLUMN public.push_delivery_attempts.diagnostic_http_status IS 'HTTP status provider đã quan sát, NULL khi chưa xác nhận.';
+COMMENT ON COLUMN public.push_delivery_attempts.diagnostic_error_code IS 'Mã lỗi đã chuẩn hóa, API chỉ đọc các mã đã được duyệt.';
+COMMENT ON COLUMN public.push_delivery_attempts.diagnostic_latency_ms IS 'Độ trễ provider đã đo thực, tính bằng mili giây.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0044-push-dispatch-fences
+\set migration_checksum dd1dd1b335f13416929dea20e7ce07fb0f50e0966eb79344e84060617c83b2e1
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Bổ sung snapshot phiên và bằng chứng intent cho delivery v1; các hàng legacy giữ NULL.
+ * Chỉ worker dùng snapshot có provenance từ lần admission; không nối phiên hiện hành để backfill.
+ * ALTER khóa catalog ngắn, còn index recovery quét delivery đang SENDING.
+ */
+ALTER TABLE public.push_deliveries
+    ADD COLUMN active_session_id_snapshot uuid,
+    ADD FOREIGN KEY (recipient_user_id,active_session_id_snapshot) REFERENCES public.sessions(user_id,session_id);
+
+ALTER TABLE public.push_delivery_attempts
+    ADD COLUMN dispatch_lease_generation bigint CHECK(dispatch_lease_generation > 0),
+    ADD COLUMN dispatch_token_digest bytea CHECK(octet_length(dispatch_token_digest)=32),
+    ADD COLUMN late_accepted_at timestamptz,
+    ADD CONSTRAINT ck_push_dispatch_attempt_fence CHECK (
+        (dispatch_lease_generation IS NULL)=(dispatch_token_digest IS NULL)
+    );
+
+-- Recovery tìm intent hết lease theo timestamp, vẫn cập nhật đúng khóa workspace/delivery sau guard.
+CREATE INDEX ix_push_delivery_expired_leases
+    ON public.push_deliveries(lease_until,workspace_id,push_delivery_id)
+    WHERE state='SENDING' AND active_session_id_snapshot IS NOT NULL;
+
+-- Cap PUSH_TEST theo account qua nhiều tenant, trong khi namespace idempotency vẫn có workspace.
+CREATE INDEX ix_push_test_account_cap
+    ON public.workspace_idempotency_records(user_id,admitted_at DESC)
+    WHERE route_key='PUSH_TEST_ADMIT_V1' AND state='COMPLETED' AND user_id IS NOT NULL;
+
+COMMENT ON COLUMN public.push_deliveries.active_session_id_snapshot IS 'Phiên của recipient tại fanout admission; rebind không retarget delivery.';
+COMMENT ON COLUMN public.push_delivery_attempts.dispatch_lease_generation IS 'Lease epoch đã commit khi tạo send intent; response cũ không thay parent.';
+COMMENT ON COLUMN public.push_delivery_attempts.dispatch_token_digest IS 'Digest equality tại intent để callback UNREGISTERED không hạ token khác.';
+COMMENT ON COLUMN public.push_delivery_attempts.late_accepted_at IS 'Quan sát provider ACCEPTED tới sau khi lease mất; không ghi đè outcome đã settle hoặc xác nhận banner/read.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;

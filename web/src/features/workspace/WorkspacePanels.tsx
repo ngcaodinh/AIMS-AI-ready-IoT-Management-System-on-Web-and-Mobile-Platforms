@@ -16,6 +16,7 @@ import {
   type WorkspaceDetailDto,
 } from './workspaceContract';
 import { createWorkspaceApi, getWorkspaceDetailApi } from './workspaceDirectoryApi';
+import { formatUtcLabel } from '../preferences/timezoneFormatter';
 import './workspace.css';
 
 export interface WorkspaceCreatePanelProps {
@@ -32,6 +33,7 @@ export interface WorkspaceDetailPanelProps {
   workspaceName: string;
   workspaceRole: 'ADMIN' | 'USER';
   contextId: string;
+  displayTimezone?: string;
   onAuthError: (code: string) => void;
 }
 
@@ -41,19 +43,14 @@ type DetailFetchState =
   | { kind: 'ready'; detail: WorkspaceDetailDto };
 
 /**
- * Định dạng mốc thời gian UTC sang chuỗi dễ đọc theo giờ địa phương kèm hậu tố UTC gốc khi cần.
+ * Định dạng mốc thời gian UTC sang nhãn theo `displayTimezone` của hồ sơ mà không sửa chuỗi UTC gốc.
  * Input
  * Param: isoUtc — chuỗi thời gian RFC3339 kết thúc bằng `Z`, hoặc null.
+ * Param: displayTimezone — múi giờ hiển thị IANA đang chọn ở hồ sơ cá nhân.
  * Output: chuỗi ngày giờ đã định dạng hoặc `Chưa có` nếu null.
  */
-function formatTimestamp(isoUtc: string | null): string {
-  if (!isoUtc) return 'Chưa có';
-  const parsed = Date.parse(isoUtc);
-  if (!Number.isFinite(parsed)) return isoUtc;
-  return new Intl.DateTimeFormat('vi-VN', {
-    dateStyle: 'medium',
-    timeStyle: 'medium',
-  }).format(new Date(parsed));
+function formatTimestamp(isoUtc: string | null, displayTimezone = 'UTC'): string {
+  return formatUtcLabel(isoUtc, displayTimezone, 'Chưa có');
 }
 
 /**
@@ -527,6 +524,7 @@ export function WorkspaceDetailPanel({
   workspaceName,
   workspaceRole,
   contextId,
+  displayTimezone = 'UTC',
   onAuthError,
 }: WorkspaceDetailPanelProps) {
   const [fetchState, setFetchState] = useState<DetailFetchState>({ kind: 'loading' });
@@ -653,7 +651,7 @@ export function WorkspaceDetailPanel({
             </div>
             <div>
               <dt>Ngày tạo</dt>
-              <dd>{formatTimestamp(fetchState.detail.createdAt)}</dd>
+              <dd>{formatTimestamp(fetchState.detail.createdAt, displayTimezone)}</dd>
             </div>
             <div className="ws-field-full">
               <dt>Mô tả</dt>

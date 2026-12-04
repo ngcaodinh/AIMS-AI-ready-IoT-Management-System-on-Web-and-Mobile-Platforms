@@ -1,0 +1,52 @@
+{
+  "valid": [
+    {
+      "id": "event",
+      "data": {
+        "schemaVersion": "1",
+        "notificationId": "00000000-0000-4000-8000-00000000000a",
+        "workspaceId": "00000000-0000-4000-8000-00000000000b",
+        "routeType": "EVENT"
+      }
+    },
+    {
+      "id": "push-test",
+      "data": {
+        "schemaVersion": "1",
+        "notificationId": "00000000-0000-4000-8000-00000000000c",
+        "workspaceId": "00000000-0000-4000-8000-00000000000b",
+        "routeType": "NOTIFICATION"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "id": "forged-action",
+      "data": {
+        "schemaVersion": "1",
+        "notificationId": "00000000-0000-4000-8000-00000000000a",
+        "workspaceId": "00000000-0000-4000-8000-00000000000b",
+        "routeType": "EVENT",
+        "action": "unexpected"
+      }
+    },
+    {
+      "id": "unknown-route",
+      "data": {
+        "schemaVersion": "1",
+        "notificationId": "00000000-0000-4000-8000-00000000000a",
+        "workspaceId": "00000000-0000-4000-8000-00000000000b",
+        "routeType": "COMMAND"
+      }
+    },
+    {
+      "id": "numeric-version",
+      "data": {
+        "schemaVersion": 1,
+        "notificationId": "00000000-0000-4000-8000-00000000000a",
+        "workspaceId": "00000000-0000-4000-8000-00000000000b",
+        "routeType": "EVENT"
+      }
+    }
+  ]
+}

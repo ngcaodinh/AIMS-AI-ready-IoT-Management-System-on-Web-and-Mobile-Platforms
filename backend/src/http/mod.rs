@@ -8,8 +8,11 @@ mod dashboards;
 mod devices;
 mod invitations;
 mod members;
+mod notifications;
+mod preferences;
 #[cfg(feature = "integrated-lab")]
 mod provisioning;
+mod push_installations;
 mod realtime;
 mod security;
 mod sessions;
@@ -21,6 +24,7 @@ mod telemetry_export;
 mod template_wire;
 #[cfg(feature = "integrated-lab")]
 mod templates;
+mod workspace_reads;
 
 use crate::adapters::security::{CryptoService, PasswordService};
 use crate::input;
@@ -83,6 +87,9 @@ pub struct HttpState {
     device_models: Option<ApprovedDeviceModels>,
     realtime: realtime::RealtimeHub,
     realtime_subscriptions: Arc<realtime::SubscriptionSource>,
+    push_vault: Option<Arc<crate::adapters::push_vault::PushVault>>,
+    fixture_push_test_admission: bool,
+    verified_audit_projection: bool,
     pub(super) signing_key: Arc<[u8; 32]>,
     pub(super) origin: Arc<str>,
 }
@@ -157,9 +164,33 @@ impl HttpState {
             auth: IdentityService::new(store, crypto),
             realtime: realtime::RealtimeHub::with_handshake_db_capacity(handshake_db_capacity),
             realtime_subscriptions,
+            push_vault: None,
+            fixture_push_test_admission: false,
+            verified_audit_projection: false,
             signing_key: Arc::new(signing_key),
             origin: Arc::from(origin),
         })
+    }
+
+    /// Cấp vault qua composition rõ ràng cho 045; không bật worker/file credential từ HTTP state.
+    #[must_use]
+    pub fn with_push_vault(mut self, vault: crate::adapters::push_vault::PushVault) -> Self {
+        self.push_vault = Some(Arc::new(vault));
+        self
+    }
+
+    /// Cho fixture explicit ghi PUSH_TEST đã scope; mặc định runtime chưa mở admission.
+    #[must_use]
+    pub fn with_fixture_push_test_admission(mut self) -> Self {
+        self.fixture_push_test_admission = true;
+        self
+    }
+
+    /// Bật projection audit có provenance trong fixture/integration, không chọn chính sách history legacy.
+    #[must_use]
+    pub fn with_verified_audit_projection(mut self) -> Self {
+        self.verified_audit_projection = true;
+        self
     }
 
     /**
@@ -484,6 +515,10 @@ pub(super) fn session_headers(
 pub fn auth_router(state: HttpState) -> Router {
     state.realtime.start_reconciliation(state.auth.clone());
     sessions::routes()
+        .merge(preferences::routes())
+        .merge(push_installations::routes())
+        .merge(notifications::routes())
+        .merge(workspace_reads::routes())
         .merge(members::routes())
         .merge(invitations::routes())
         .merge(realtime::routes())

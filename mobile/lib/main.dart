@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 
@@ -9,6 +10,8 @@ import 'features/auth/data/app_session_state.dart';
 import 'features/auth/data/session_token_store.dart';
 import 'features/auth/presentation/app_auth_application.dart';
 import 'features/auth/presentation/app_auth_coordinator.dart';
+import 'features/batch3/data/batch3_http_transport.dart';
+import 'features/batch3/presentation/batch3_host_scope.dart';
 import 'core/workspace_read_cache.dart';
 import 'features/dashboards/presentation/workspace_dashboard_flow.dart';
 import 'features/devices/data/device_realtime_client.dart';
@@ -44,6 +47,8 @@ class MainApp extends StatefulWidget {
 class _MainAppState extends State<MainApp> {
   AppAuthCoordinator? _coordinator;
   AppSessionRepository? _session;
+  Uri? _configuredUri;
+  HttpClient Function()? _configuredClientFactory;
   AppDeviceRealtimeClient? _realtimeClient;
   StreamSubscription<AppSessionState>? _scopeSubscription;
   final _cache = WorkspaceReadCache();
@@ -75,6 +80,8 @@ class _MainAppState extends State<MainApp> {
         tokenStore: const SecureSessionTokenStore(),
       );
       _session = session;
+      _configuredUri = uri;
+      _configuredClientFactory = createClient;
       _scopeSubscription = session.changes.listen(_updateCacheScope);
       _coordinator = AppAuthCoordinator(repository: session);
     } on ArgumentError catch (_) {
@@ -121,6 +128,33 @@ class _MainAppState extends State<MainApp> {
     );
   }
 
+  /// Dựng hub Batch 3 gắn chặt với bearer trong `AppSessionRepository` và state hiện hành.
+  /// Input
+  /// Param: state — trạng thái phiên full hiện tại.
+  /// Param: close — callback quay lại màn tóm tắt workspace.
+  /// Output: `Batch3HostScope` cô lập theo `state.generation`.
+  Widget _batch3Builder(AppSessionState state, VoidCallback close) {
+    final session = _session!;
+    final uri = _configuredUri!;
+    final createClient = _configuredClientFactory!;
+    return Batch3HostScope(
+      key: ValueKey('batch3:${state.generation}'),
+      sessionState: state,
+      transport:
+          /// Chuyển tiếp request Batch 3 vào repository giữ bearer bí mật.
+          (request, {isCurrent}) => session.executeBatch3Request(
+            (token, req, {isCurrent}) => HttpBatch3Client(
+              baseUri: uri,
+              tokenProvider: () => token,
+              createClient: createClient,
+            ).send(req, isCurrent: isCurrent),
+            request,
+            isCurrent: isCurrent,
+          ),
+      onClose: close,
+    );
+  }
+
   /// Hiển thị App thật hoặc blocking config page; host chịu dispose/drain coordinator khi bị gỡ.
   /// Input
   /// Param: context — theme/constraints của root, không auth authority.
@@ -131,6 +165,7 @@ class _MainAppState extends State<MainApp> {
       return AppAuthApplication(
         coordinator: coordinator,
         workspaceBuilder: _workspaceBuilder,
+        batch3Builder: _batch3Builder,
       );
     }
     return MaterialApp(

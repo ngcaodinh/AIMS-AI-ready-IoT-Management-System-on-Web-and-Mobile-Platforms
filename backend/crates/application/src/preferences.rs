@@ -3,13 +3,16 @@
 use crate::{
     error::ApplicationError,
     identity::IdentityService,
-    ports::{IdentitySecurity, IdentityStore, IdentityTransaction},
+    ports::{IdentitySecurity, IdentityStore, IdentityTransaction, WorkspaceTransaction},
 };
 use chrono::{DateTime, Utc};
 use iot_domain::{
     audit_write::AuditDetail,
     identity::{AuditRecord, SessionProof},
-    preferences::{DisplayTimezone, PreferenceFailure, PreferenceSnapshot},
+    preferences::{
+        DisplayTimezone, PreferenceFailure, PreferenceSnapshot, WorkspacePushPreference,
+        WorkspacePushPreferencePatch,
+    },
 };
 use std::future::Future;
 use uuid::Uuid;
@@ -36,6 +39,103 @@ pub trait PreferenceTransaction: IdentityTransaction {
         after: &PreferenceSnapshot,
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
+}
+
+pub trait WorkspacePushPreferenceTransaction: PreferenceTransaction + WorkspaceTransaction {
+    /// Đọc hàng preference của đúng khóa tenant/thành viên sau khi authorize và khóa membership.
+    fn lock_workspace_push_preference(
+        &mut self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+    ) -> impl Future<Output = Result<WorkspacePushPreference, ApplicationError>> + Send;
+
+    /// Ghi CAS cho đúng khóa dưới fence hiện hành; revision 0 ánh xạ vào INSERT lần đầu.
+    fn save_workspace_push_preference(
+        &mut self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+        expected_revision: i64,
+        next: &WorkspacePushPreference,
+    ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
+}
+
+impl<S: IdentityStore, C: IdentitySecurity> IdentityService<S, C>
+where
+    S::Transaction: WorkspacePushPreferenceTransaction,
+{
+    /**
+     * Đọc hoặc đổi preference chính chủ trong cùng fence phiên và membership.
+     * Input
+     * Param: proof — bằng chứng phiên đã qua bảo vệ transport.
+     * Param: workspace_id — tenant do client chọn, vẫn phải có membership ACTIVE.
+     * Param: mutation — patch, revision và mã liên kết audit; None chỉ đọc.
+     * Output: snapshot sau commit; GET hàng thiếu chỉ trả trạng thái ảo.
+     * Errors: mất quyền, revision cũ, lỗi storage/audit hoặc commit chưa rõ.
+     */
+    pub async fn workspace_push_preference(
+        &self,
+        proof: &SessionProof,
+        workspace_id: Uuid,
+        mutation: Option<(&WorkspacePushPreferencePatch, i64, Uuid)>,
+    ) -> Result<WorkspacePushPreference, ApplicationError> {
+        let mut transaction = self.store.begin().await?;
+        let locked = transaction.lock_session(proof).await?;
+        let principal =
+            locked
+                .session
+                .authorize(&locked.account, proof, locked.observed_at, false)?;
+        let user_id = principal.user_id();
+        let workspace = transaction.lock_workspace(workspace_id, user_id).await?;
+        workspace.authorize(&principal, false)?;
+        let before = transaction
+            .lock_workspace_push_preference(workspace_id, user_id)
+            .await?;
+        let now = transaction.preferences_now().await?;
+        // Sau mọi lock wait, kiểm lại expiry trước CAS để phiên đã hết hạn không ghi được.
+        locked
+            .session
+            .authorize(&locked.account, proof, now, false)?;
+        let Some((patch, expected_revision, correlation_id)) = mutation else {
+            transaction.commit().await?;
+            return Ok(before);
+        };
+        if expected_revision != before.revision {
+            return Err(ApplicationError::PreferenceRevisionConflict {
+                current_revision: before.revision,
+            });
+        }
+        let next = WorkspacePushPreference {
+            push_enabled: patch.push_enabled.unwrap_or(before.push_enabled),
+            min_severity: patch.min_severity.unwrap_or(before.min_severity),
+            revision: before
+                .revision
+                .checked_add(1)
+                .ok_or(ApplicationError::Unavailable)?,
+            effective_at: Some(now),
+        };
+        transaction
+            .save_workspace_push_preference(workspace_id, user_id, before.revision, &next)
+            .await?;
+        transaction
+            .append_audit(AuditRecord {
+                workspace_id: Some(workspace_id),
+                actor_user_id: Some(user_id),
+                session_id: Some(principal.session_id()),
+                detail: AuditDetail::WorkspacePushPreferenceChanged {
+                    user_id,
+                    revision_before: before.revision,
+                    revision_after: next.revision,
+                    push_enabled_changed: next.push_enabled != before.push_enabled,
+                    min_severity_changed: next.min_severity != before.min_severity,
+                },
+                client_type: principal.client_type(),
+                correlation_id,
+            })
+            .await
+            .map_err(|_| ApplicationError::AuditUnavailable)?;
+        transaction.commit().await?;
+        Ok(next)
+    }
 }
 
 impl From<PreferenceFailure> for ApplicationError {
@@ -114,13 +214,24 @@ where
         if before.user_id != principal.user_id() {
             return Err(ApplicationError::Unavailable);
         }
-        let after = before.change(timezone, expected_revision)?;
-        if !transaction
-            .preference_timezone_exists(timezone.as_str())
-            .await?
+        if !timezone.is_supported()
+            || !transaction
+                .preference_timezone_exists(timezone.as_str())
+                .await?
         {
             return Err(ApplicationError::TimezoneInvalid);
         }
+        let after =
+            before
+                .change(timezone, expected_revision)
+                .map_err(|failure| match failure {
+                    PreferenceFailure::StaleRevision => {
+                        ApplicationError::PreferenceRevisionConflict {
+                            current_revision: before.revision,
+                        }
+                    }
+                    other => other.into(),
+                })?;
         transaction.save_preferences(&before, &after, now).await?;
         transaction
             .append_audit(AuditRecord {
@@ -136,7 +247,8 @@ where
                 client_type: principal.client_type(),
                 correlation_id,
             })
-            .await?;
+            .await
+            .map_err(|_| ApplicationError::AuditUnavailable)?;
         transaction.commit().await?;
         Ok(after)
     }

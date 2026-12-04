@@ -257,7 +257,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một domain event/episode.
 Khóa tối thiểu theo constraints: (workspace_id, event_id).
-Thuộc tính: workspace_id, event_id, source_kind, source_device_id, source_rule_id, source_identity, episode_key, severity, status, title, safe_message, revision, created_at, acknowledged_by_user_id, acknowledged_at, resolved_at.
+Thuộc tính: workspace_id, event_id, source_kind, source_device_id, source_rule_id, source_identity, episode_key, severity, status, title, safe_message, revision, created_at, acknowledged_by_user_id, acknowledged_at, resolved_at, wire_event_type, wire_payload_digest, wire_updated_at, resolved_by_user_id, resolution_reason.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -449,7 +449,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một notification tới installation snapshot.
 Khóa tối thiểu theo constraints: (workspace_id, push_delivery_id); (workspace_id, notification_id, installation_id).
-Thuộc tính: workspace_id, push_delivery_id, notification_id, installation_id, recipient_user_id, binding_generation, state, created_at, expires_at, terminal_at, next_attempt_at, lease_until, lease_generation.
+Thuộc tính: workspace_id, push_delivery_id, notification_id, installation_id, recipient_user_id, binding_generation, state, created_at, expires_at, terminal_at, next_attempt_at, lease_until, lease_generation, diagnostic_revision, diagnostic_updated_at, diagnostic_reason_code, active_session_id_snapshot.
 FD/ngoại lệ: expires_at là deadline lưu bền vững theo policy của aggregate; TTL cố định được CHECK, expiry theo clock vẫn phải kiểm tại admission; snapshot immutable ghi sự thật tại admission, không đồng bộ theo current mutable resource; authority/runtime fence không thay history.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -457,7 +457,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một send intent.
 Khóa tối thiểu theo constraints: (workspace_id, push_delivery_id, attempt_number).
-Thuộc tính: workspace_id, push_delivery_id, attempt_number, intent_at, token_generation, provider_request_id, outcome, observed_at, next_delay_seconds.
+Thuộc tính: workspace_id, push_delivery_id, attempt_number, intent_at, token_generation, provider_request_id, outcome, observed_at, next_delay_seconds, diagnostic_http_status, diagnostic_error_code, diagnostic_latency_ms, dispatch_lease_generation, dispatch_token_digest, late_accepted_at.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -465,7 +465,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một app installation.
 Khóa tối thiểu theo constraints: (installation_id).
-Thuộc tính: installation_id, installation_proof_digest, platform, token_ciphertext, token_digest, encryption_key_reference, token_generation, binding_generation, client_sequence, permission_state, enabled, app_version, active_user_id, active_session_id, updated_at.
+Thuộc tính: installation_id, installation_proof_digest, platform, token_ciphertext, token_digest, encryption_key_reference, token_generation, binding_generation, client_sequence, permission_state, enabled, app_version, active_user_id, active_session_id, updated_at, client_installation_id, last_request_digest, last_registered_at, token_invalidated_at, registration_disabled.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

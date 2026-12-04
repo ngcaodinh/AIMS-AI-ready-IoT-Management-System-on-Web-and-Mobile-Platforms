@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api';
 import { WorkspaceApiError } from '../workspace/workspaceApi';
 import { getDeviceDetailApi } from './deviceDetailApi';
+import { formatUtcLabel } from '../preferences/timezoneFormatter';
 import {
   applyDeviceDetailError,
   applyDeviceDetailSuccess,
@@ -23,6 +24,7 @@ export interface DeviceDetailPanelProps {
   session: SessionMetadata;
   currentUserId: string;
   workspaceRole: 'ADMIN' | 'USER';
+  displayTimezone?: string;
   isRealtimeSynced?: boolean;
   clockEligible?: boolean;
   externalRefreshNonce?: number;
@@ -43,20 +45,15 @@ const BLOCK_REASON_LABELS: Record<DeviceControlBlockReason, string> = {
 };
 
 /**
- * Định dạng mốc thời gian UTC thành chuỗi dễ đọc hoặc trả nhãn mặc định khi giá trị null.
+ * Định dạng mốc thời gian UTC theo `displayTimezone` hồ sơ mà vẫn giữ nguyên instant UTC gốc.
  * Input
  * Param: isoUtc — chuỗi RFC3339 kết thúc bằng `Z` hoặc null.
  * Param: fallback — văn bản hiển thị khi chưa có mốc thời gian.
- * Output: chuỗi thời gian định dạng tiếng Việt hoặc `fallback`.
+ * Param: displayTimezone — múi giờ IANA hiển thị từ `/me`.
+ * Output: chuỗi thời gian định dạng tiếng Việt kèm nhãn múi giờ hoặc `fallback`.
  */
-function formatUtcOrFallback(isoUtc: string | null, fallback: string): string {
-  if (!isoUtc) return fallback;
-  const parsed = Date.parse(isoUtc);
-  if (!Number.isFinite(parsed)) return isoUtc;
-  return new Intl.DateTimeFormat('vi-VN', {
-    dateStyle: 'medium',
-    timeStyle: 'medium',
-  }).format(new Date(parsed));
+function formatUtcOrFallback(isoUtc: string | null, fallback: string, displayTimezone = 'UTC'): string {
+  return formatUtcLabel(isoUtc, displayTimezone, fallback);
 }
 
 /**
@@ -72,6 +69,7 @@ export function DeviceDetailPanel({
   session,
   currentUserId,
   workspaceRole,
+  displayTimezone = 'UTC',
   isRealtimeSynced = false,
   clockEligible = false,
   externalRefreshNonce = 0,
@@ -236,11 +234,11 @@ export function DeviceDetailPanel({
               </div>
               <div>
                 <dt>Lần thấy cuối (lastSeen)</dt>
-                <dd>{formatUtcOrFallback(detail.lastSeen, 'Chưa ghi nhận')}</dd>
+                <dd>{formatUtcOrFallback(detail.lastSeen, 'Chưa ghi nhận', displayTimezone)}</dd>
               </div>
               <div>
                 <dt>Thời điểm đọc server (snapshotAt)</dt>
-                <dd>{formatUtcOrFallback(detail.snapshotAt, 'Chưa có')}</dd>
+                <dd>{formatUtcOrFallback(detail.snapshotAt, 'Chưa có', displayTimezone)}</dd>
               </div>
               <div>
                 <dt>Firmware version</dt>

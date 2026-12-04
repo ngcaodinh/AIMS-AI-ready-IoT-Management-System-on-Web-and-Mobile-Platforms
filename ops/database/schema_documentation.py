@@ -592,11 +592,35 @@ COLUMN_OVERRIDES = {
     "action_executions": {"state": "Trạng thái từng bước BLOCKED/READY/WAITING/DISPATCHING/AWAITING_RESULT/SUCCEEDED/FAILED/CANCELLED/NEEDS_ATTENTION; UNKNOWN không tự unblock bước sau."},
     "action_jobs": {"state": "Trạng thái công việc tương ứng action execution; chỉ một READY/execution, due_at và lease quyết định khi worker được claim."},
     "schedule_occurrences": {"state": "Tiến trình lần lịch PENDING/ADMITTED/SKIPPED/CANCELLED; không tạo occurrence identity mới khi restart đọc lại."},
-    "events": {"status": "Vòng đời Event OPEN/ACKNOWLEDGED/RESOLVED; khác trạng thái read của inbox và outcome của command."},
+    "events": {"status": "Vòng đời Event OPEN/ACKNOWLEDGED/RESOLVED; khác trạng thái read của inbox và outcome của command.",
+        "wire_event_type": "Loại Event từ producer đã xác minh, không suy từ source_kind.",
+        "wire_payload_digest": "Digest của intent bất biến từ producer Event đã xác minh.",
+        "wire_updated_at": "Mốc transition Event mà writer ghi, không suy từ thời điểm đọc.",
+        "resolved_by_user_id": "Actor resolve đã xác minh, null cho lịch sử chưa có bằng chứng.",
+        "resolution_reason": "Lý do resolve đã validate trước commit, không dựng cho dữ liệu legacy.",
+    },
     "notifications": {"kind": "EVENT là inbox từ Event nghiệp vụ; PUSH_TEST là test push không tạo Event giả.", "created_at": "Mốc tạo notification làm gốc expiry push +1 giờ; delivery fanout muộn không được lấy mốc worker mới làm gốc TTL."},
-    "push_installations": {"token_digest": "Digest 32 byte của provider push token hiện hành, phục vụ dedupe token giữa installation; raw token nằm ở ciphertext.", "permission_state": "Permission Android do app báo: UNKNOWN/GRANTED/DENIED/NOT_DETERMINED; không tự nâng preference hoặc session quyền."},
-    "push_deliveries": {"state": "Tiến trình PENDING/SENDING/RETRY_WAIT và terminal ACCEPTED/FAILED/EXPIRED/SUPPRESSED; ACCEPTED chỉ chứng minh provider nhận.", "created_at": "Bản sao Notification.created_at tại fanout, không là thời điểm worker gửi lần đầu.", "expires_at": "Hạn gửi Notification.created_at + 1 giờ, độc lập retention history 30 ngày; rebind/retry không kéo dài TTL."},
-    "push_delivery_attempts": {"outcome": "Kết quả quan sát INTENT/ACCEPTED/TRANSIENT_FAILURE/PERMANENT_FAILURE/UNKNOWN của một send intent; không đồng nghĩa recipient đã đọc."},
+    "push_installations": {"token_digest": "Digest 32 byte của provider push token hiện hành, phục vụ dedupe token giữa installation; raw token nằm ở ciphertext.", "permission_state": "Permission Android do app báo: UNKNOWN/GRANTED/DENIED/NOT_DETERMINED; không tự nâng preference hoặc session quyền.",
+        "client_installation_id": "UUID client giữ trong cài đặt Android, khác khóa server và không tự cấp quyền.",
+        "last_request_digest": "HMAC của intent chuẩn hóa gồm actor/session và payload; chỉ đối chiếu replay cùng sequence.",
+        "last_registered_at": "Thời điểm server chấp nhận lần đăng ký/đồng bộ mới nhất.",
+        "token_invalidated_at": "Mốc token hiện hành bị provider đánh dấu không đăng ký; giữ digest để chặn hồi sinh cùng token.",
+        "registration_disabled": "DELETE chính chủ tắt cài đặt cho binding hiện hành; replay cùng sequence không bật lại.",
+    },
+    "push_deliveries": {"state": "Tiến trình PENDING/SENDING/RETRY_WAIT và terminal ACCEPTED/FAILED/EXPIRED/SUPPRESSED; ACCEPTED chỉ chứng minh provider nhận.", "created_at": "Bản sao Notification.created_at tại fanout, không là thời điểm worker gửi lần đầu.", "expires_at": "Hạn gửi Notification.created_at + 1 giờ, độc lập retention history 30 ngày; rebind/retry không kéo dài TTL.",
+        "diagnostic_revision": "Phiên bản projection từ delivery ledger; NULL khi thiếu provenance.",
+        "diagnostic_updated_at": "Mốc transition được delivery writer xác nhận.",
+        "diagnostic_reason_code": "Mã lý do hữu hạn, API chỉ đọc các mã đã được duyệt.",
+        "active_session_id_snapshot": "Phiên của recipient tại fanout admission; rebind không retarget delivery.",
+    },
+    "push_delivery_attempts": {"outcome": "Kết quả quan sát INTENT/ACCEPTED/TRANSIENT_FAILURE/PERMANENT_FAILURE/UNKNOWN của một send intent; không đồng nghĩa recipient đã đọc.",
+        "diagnostic_http_status": "HTTP status provider đã quan sát, NULL khi chưa xác nhận.",
+        "diagnostic_error_code": "Mã lỗi đã chuẩn hóa, API chỉ đọc các mã đã được duyệt.",
+        "diagnostic_latency_ms": "Độ trễ provider đã đo thực, tính bằng mili giây.",
+        "dispatch_lease_generation": "Lease epoch đã commit khi tạo send intent; response cũ không thay parent.",
+        "dispatch_token_digest": "Digest equality tại intent để callback UNREGISTERED không hạ token khác.",
+        "late_accepted_at": "Quan sát provider ACCEPTED tới sau khi lease mất; không ghi đè outcome đã settle hoặc xác nhận banner/read.",
+    },
     "enrollment_sessions": {"state": "CREATED→BLE_CONNECTED→WIFI_JOINED→CLOUD_CONNECTING→COMPLETED hoặc FAILED/CANCELLED/EXPIRED; chỉ trusted cloud evidence mới được xác nhận COMPLETED.", "expires_at": "Hạn phiên started_at + 10 phút; expiry không tự xóa guard khi broker cleanup còn thiếu proof."},
     "firmware_upload_attempts": {"state": "Kết quả lượt upload UPLOADED/VERIFIED/REJECTED; lần reject không chiếm canonical package identity.", "expires_at": "Mốc created_at + 24 giờ cho artifact upload tạm theo policy; cleanup vẫn phải kiểm reference/lease còn hoạt động."},
     "ota_jobs": {"state": "Vòng đời OTA từ QUEUED tới dispatch/download/verify/reboot/health và terminal hoặc RECOVERY_REQUIRED; recovery vẫn giữ slot.", "deadline_at": "Deadline admitted_at + 10 phút của ý định OTA; hết deadline không tự settlement nếu chưa biết image/board state."},
@@ -614,6 +638,14 @@ HISTORY_VIEWS = {
     "execution_history": ("rule_executions", "View lịch sử execution trong cutoff 30 ngày; operational guard chưa giải quyết vẫn giữ ở ledger gốc."),
     "push_delivery_history": ("push_deliveries", "View lịch sử push trong cutoff 30 ngày từ created_at, khác hạn gửi 1 giờ."),
     "webhook_delivery_history": ("webhook_deliveries", "View lịch sử webhook trong cutoff 30 ngày từ admitted_at, khác expiry BUSINESS/TEST."),
+}
+
+
+# View lịch sử push giữ tập cột đã định khi tạo view, không chiếu thêm metadata nội bộ.
+HISTORY_VIEW_EXCLUSIONS = {
+    "push_delivery_history": {
+        "diagnostic_revision", "diagnostic_updated_at", "diagnostic_reason_code", "active_session_id_snapshot",
+    },
 }
 
 
@@ -643,8 +675,11 @@ def documented_relations(manifest):
                       "columns": {name: COLUMN_DESCRIPTIONS[name] for name in ("version", "checksum", "applied_at")}}
     for view_name, (source_name, description) in HISTORY_VIEWS.items():
         if "public." + source_name in result:
+            excluded = HISTORY_VIEW_EXCLUSIONS.get(view_name, ())
+            source_columns = result["public." + source_name]["columns"]
             result["public." + view_name] = {"kind": "VIEW", "description": description,
-                                              "columns": dict(result["public." + source_name]["columns"])}
+                                              "columns": {name: purpose for name, purpose in source_columns.items()
+                                                          if name not in excluded}}
     return result
 
 

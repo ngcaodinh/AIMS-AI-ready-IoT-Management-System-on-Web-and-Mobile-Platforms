@@ -154,6 +154,19 @@ pub enum AuditDetail {
         revision_after: i64,
         timezone_changed: bool,
     },
+    WorkspacePushPreferenceChanged {
+        user_id: Uuid,
+        revision_before: i64,
+        revision_after: i64,
+        push_enabled_changed: bool,
+        min_severity_changed: bool,
+    },
+    NotificationRead {
+        notification_id: Uuid,
+    },
+    PushTestAdmitted {
+        notification_id: Uuid,
+    },
     TemplateCreated {
         template_id: Uuid,
     },
@@ -210,6 +223,9 @@ impl AuditDetail {
             Self::TemporaryAccountCreated { .. } => "TEMPORARY_ACCOUNT_CREATED",
             Self::MembershipCreated { .. } => "MEMBERSHIP_CREATED",
             Self::PreferencesChanged { .. } => "PREFERENCES_CHANGED",
+            Self::WorkspacePushPreferenceChanged { .. } => "WORKSPACE_PUSH_PREFERENCE_CHANGED",
+            Self::NotificationRead { .. } => "NOTIFICATION_READ",
+            Self::PushTestAdmitted { .. } => "PUSH_TEST_ADMITTED",
             Self::TemplateCreated { .. } => "TEMPLATE_CREATED",
             Self::TemplateDraftChanged { .. } => "TEMPLATE_DRAFT_CHANGED",
             Self::TemplatePublished { .. } => "TEMPLATE_PUBLISHED",
@@ -254,6 +270,9 @@ impl AuditDetail {
             Self::TemporaryAccountCreated { .. } => "ADMIN_TEMPORARY_CREATE",
             Self::MembershipCreated { .. } => "MEMBERSHIP_ADMITTED",
             Self::PreferencesChanged { .. } => "SELF_PREFERENCES_CHANGED",
+            Self::WorkspacePushPreferenceChanged { .. } => "SELF_PUSH_PREFERENCE_CHANGED",
+            Self::NotificationRead { .. } => "SELF_NOTIFICATION_READ",
+            Self::PushTestAdmitted { .. } => "SELF_PUSH_TEST_ADMITTED",
             Self::TemplateCreated { .. } => "TEMPLATE_CREATED",
             Self::TemplateDraftChanged { .. } => "TEMPLATE_DRAFT_REPLACED",
             Self::TemplatePublished { .. } => "TEMPLATE_PUBLISHED",
@@ -285,11 +304,16 @@ impl AuditDetail {
             | Self::TemporaryAccountCreated { user_id }
             | Self::PreferencesChanged { user_id, .. } => Some(("USER", *user_id)),
             Self::WorkspaceCreated { workspace_id } => Some(("WORKSPACE", *workspace_id)),
+            Self::NotificationRead { notification_id }
+            | Self::PushTestAdmitted { notification_id } => {
+                Some(("NOTIFICATION", *notification_id))
+            }
             Self::InvitationCreated { invitation_id, .. }
             | Self::InvitationAccepted { invitation_id, .. }
             | Self::InvitationRevoked { invitation_id, .. } => Some(("INVITATION", *invitation_id)),
             Self::MembershipChanged(member) => Some(("MEMBERSHIP", member.user_id)),
             Self::MembershipResetAdmitted { user_id, .. }
+            | Self::WorkspacePushPreferenceChanged { user_id, .. }
             | Self::MembershipCreated { user_id, .. }
             | Self::MembershipLastAdminDenied { user_id } => Some(("MEMBERSHIP", *user_id)),
             Self::RealtimeTicketIssued { ticket_id } => Some(("WEBSOCKET_TICKET", *ticket_id)),
@@ -312,6 +336,9 @@ impl AuditDetail {
                 | Self::DashboardChanged { .. }
                 | Self::TelemetryExportPrepared(_)
                 | Self::CommandAdmitted { .. }
+                | Self::WorkspacePushPreferenceChanged { .. }
+                | Self::NotificationRead { .. }
+                | Self::PushTestAdmitted { .. }
                 | Self::DeviceRegistered { .. }
                 | Self::DeviceMetadataPatched { .. }
                 | Self::InvitationCreated { .. }

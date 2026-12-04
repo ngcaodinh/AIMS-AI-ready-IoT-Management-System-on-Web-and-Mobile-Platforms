@@ -21,17 +21,22 @@ class AppAuthApplication extends StatefulWidget {
   /// Input
   /// Param: coordinator — chủ presentation lifetime, không bearer/password.
   /// Param: onOpenDashboards — callback tùy chọn mở luồng dashboard khi workspace đã xác minh.
+  /// Param: workspaceBuilder — dựng luồng dashboard trong workspace hiện hành.
+  /// Param: batch3Builder — dựng cài đặt, hộp thư và push trong phiên đã xác minh.
   const AppAuthApplication({
     super.key,
     required this.coordinator,
     this.onOpenDashboards,
     this.workspaceBuilder,
+    this.batch3Builder,
   });
   final AppAuthCoordinator coordinator;
   final void Function(BuildContext context, AppSessionState session)?
   onOpenDashboards;
   final Widget Function(AppSessionState session, VoidCallback close)?
   workspaceBuilder;
+  final Widget Function(AppSessionState state, VoidCallback close)?
+  batch3Builder;
 
   /// Output: host lifecycle/theming, không tái tạo repository khi rebuild.
   @override
@@ -41,13 +46,13 @@ class AppAuthApplication extends StatefulWidget {
 class _AppAuthApplicationState extends State<AppAuthApplication>
     with WidgetsBindingObserver {
   ThemeMode _themeMode = ThemeMode.system;
-  int? _dashboardEpoch;
+  ({int epoch, bool dashboards})? _workspacePanel;
   ({String account, String workspace})? _resumeDashboards;
 
-  /// Đóng dashboard về summary mà không giữ route chứa dữ liệu workspace.
-  void _closeDashboards() {
+  /// Đóng panel về summary mà không giữ route chứa dữ liệu workspace.
+  void _closeWorkspacePanel() {
     setState(() {
-      _dashboardEpoch = null;
+      _workspacePanel = null;
       _resumeDashboards = null;
     });
   }
@@ -95,7 +100,8 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
       unawaited(_resumeWorkspace());
     } else {
       final session = _coordinator.session;
-      if (_dashboardEpoch == _coordinator.generation &&
+      if (_workspacePanel ==
+              (epoch: _coordinator.generation, dashboards: true) &&
           session.profile != null &&
           session.selectedWorkspace != null) {
         _resumeDashboards = (
@@ -130,7 +136,10 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
         _coordinator.session.profile?.userId != previous.account ||
         _coordinator.session.selectedWorkspace?.id != previous.workspace)
       return;
-    setState(() => _dashboardEpoch = _coordinator.generation);
+    setState(
+      () =>
+          _workspacePanel = (epoch: _coordinator.generation, dashboards: true),
+    );
   }
 
   /// Đổi sáng/tối trong RAM theo Nexa, không thay session hoặc giữ cấu hình account.
@@ -168,10 +177,12 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
     final epoch = _coordinator.generation;
     final page = _coordinator.page;
     final state = _coordinator.session;
-    if (page == AppAuthPage.summary &&
-        _dashboardEpoch == epoch &&
-        widget.workspaceBuilder != null) {
-      return widget.workspaceBuilder!(state, _closeDashboards);
+    final panel = _workspacePanel;
+    if (page == AppAuthPage.summary && panel != null && panel.epoch == epoch) {
+      final builder = panel.dashboards
+          ? widget.workspaceBuilder
+          : widget.batch3Builder;
+      if (builder != null) return builder(state, _closeWorkspacePanel);
     }
     // Phân nhánh recovery của thao tác đăng xuất từ trạng thái pending của coordinator để giữ ngữ cảnh qua recover/resume và outbox khôi phục.
     final logoutRequested = _coordinator.logoutPending;
@@ -310,7 +321,12 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
                     () {
                       if (_coordinator.generation != epoch) return;
                       if (widget.workspaceBuilder != null) {
-                        setState(() => _dashboardEpoch = epoch);
+                        setState(
+                          () => _workspacePanel = (
+                            epoch: epoch,
+                            dashboards: true,
+                          ),
+                        );
                       } else {
                         widget.onOpenDashboards!(context, state);
                       }
@@ -331,6 +347,24 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
                 ),
               ),
             _action('session-back', 'Đổi workspace', refresh),
+            if (widget.batch3Builder != null)
+              FilledButton.tonal(
+                key: const ValueKey('session-batch3'),
+                onPressed:
+                    /// Chỉ mở cài đặt và hộp thư khi callback còn thuộc phiên hiện hành.
+                    () {
+                      if (_coordinator.generation != epoch) return;
+                      setState(
+                        () =>
+                            _workspacePanel = (epoch: epoch, dashboards: false),
+                      );
+                    },
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  shape: const StadiumBorder(),
+                ),
+                child: const Text('Cài đặt, Hộp thư & Push'),
+              ),
             OutlinedButton(
               key: const ValueKey('session-password'),
               onPressed:

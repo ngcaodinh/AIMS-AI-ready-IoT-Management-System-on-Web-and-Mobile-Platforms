@@ -1,0 +1,20 @@
+{
+  "profile": {
+    "default": {"displayTimezone":"UTC","preferencesRevision":1},
+    "updated": {"displayTimezone":"Asia/Ho_Chi_Minh","preferencesRevision":2},
+    "canonicalized": {"Asia/Saigon":"Asia/Ho_Chi_Minh","Etc/UTC":"UTC","Etc/GMT+0":"UTC"},
+    "invalidTimezones": ["+07:00","ICT","Etc/GMT+7","Etc/GMT-7","asia/Ho_Chi_Minh"," UTC"," "],
+    "invalidPatches": [{},{"displayTimezone":null},{"displayTimezone":"UTC","userId":"foreign"},{"pushEnabled":true}]
+  },
+  "workspace": {
+    "missing": {"workspaceId":"00000000-0000-4000-8000-00000000000a","pushEnabled":false,"minSeverity":"INFO","revision":0,"effectiveAt":null},
+    "updated": {"workspaceId":"00000000-0000-4000-8000-00000000000a","pushEnabled":true,"minSeverity":"WARNING","revision":1,"effectiveAt":"2026-12-03T18:00:00Z"},
+    "invalidPatches": [{},{"pushEnabled":null},{"minSeverity":"ERROR"},{"permissionStatus":"GRANTED"}]
+  },
+  "failures": {
+    "missingRevision": {"status":428,"code":"PRECONDITION_REQUIRED"},
+    "staleRevision": {"status":412,"code":"VERSION_CONFLICT","details":{"currentRevision":2}},
+    "invalidTimezone": {"status":422,"code":"TIMEZONE_INVALID"},
+    "auditUnavailable": {"status":503,"code":"AUDIT_UNAVAILABLE"}
+  }
+}

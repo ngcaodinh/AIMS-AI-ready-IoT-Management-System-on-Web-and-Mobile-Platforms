@@ -13,6 +13,7 @@ class WorkspaceSelectionScreen extends StatefulWidget {
   /// Param: onLoadMore — host giữ cursor opaque và thứ tự các trang.
   /// Param: onRecover — đối soát riêng, không tự unlock generation khi Future hoàn tất.
   /// Param: onLogout — capability đăng xuất do host cung cấp khi phiên đủ điều kiện.
+  /// Param: createMessage — thông báo lỗi tạo đã được host loại dữ liệu thô.
   /// Param: onCreate — chỉ nối khi dependency065 sẵn sàng, null hiện lý do chưa khả dụng.
   /// Param: onToggleTheme — tùy chọn thị giác, không thay trạng thái phiên.
   /// Param: onChangePassword — full host cấp navigation, không phát mutation hoặc nâng quyền.
@@ -25,6 +26,7 @@ class WorkspaceSelectionScreen extends StatefulWidget {
     this.onRecover,
     this.onLogout,
     this.onCreate,
+    this.createMessage,
     this.onToggleTheme,
     this.onChangePassword,
   });
@@ -36,6 +38,7 @@ class WorkspaceSelectionScreen extends StatefulWidget {
   final Future<void> Function()? onRecover;
   final Future<void> Function()? onLogout;
   final Future<void> Function()? onCreate;
+  final String? createMessage;
   final VoidCallback? onToggleTheme;
   final VoidCallback? onChangePassword;
 
@@ -608,6 +611,11 @@ class _WorkspaceSelectionScreenState extends State<WorkspaceSelectionScreen> {
               padding: const EdgeInsets.only(bottom: 12),
               child: Text(_phase.title),
             ),
+          if (widget.createMessage case final message?)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Semantics(liveRegion: true, child: Text(message)),
+            ),
           if (!_unknown && widget.state.isEmpty) ...[
             FilledButton(
               key: const ValueKey('workspace-create'),
@@ -678,7 +686,8 @@ class _WorkspaceSelectionScreenState extends State<WorkspaceSelectionScreen> {
           ],
           OutlinedButton(
             key: const ValueKey('workspace-refresh'),
-            onPressed: !_working && _phase.canRefresh && widget.onRefresh != null
+            onPressed:
+                !_working && _phase.canRefresh && widget.onRefresh != null
                 ? _refresh
                 : null,
             style: OutlinedButton.styleFrom(minimumSize: const Size(48, 48)),

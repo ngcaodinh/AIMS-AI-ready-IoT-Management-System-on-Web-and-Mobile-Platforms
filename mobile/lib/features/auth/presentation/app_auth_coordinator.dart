@@ -29,6 +29,7 @@ enum AppAuthIntent {
   list,
   more,
   select,
+  createWorkspace,
   recover,
   logout,
   resume,
@@ -296,6 +297,57 @@ final class AppAuthCoordinator extends ChangeNotifier {
 
       /// Chỉ GET detail có thẩm quyền, không replay bất kỳ thao tác dashboard nào.
       () => _repository.selectWorkspace(workspaceId),
+    );
+  }
+
+  /// Output: capability chỉ hiện ở picker rỗng đã được repository xác minh.
+  bool canCreateWorkspace(int expectedGeneration) =>
+      _accept(expectedGeneration, {AppAuthPage.workspaces}) &&
+      _repository.canCreateWorkspace;
+
+  /// Tạo một workspace từ form của epoch hiện hành, rồi tải và chọn bằng GET.
+  /// Input
+  /// Param: name — tên mới, không dùng làm định danh.
+  /// Param: description — mô tả tùy chọn.
+  /// Param: timezone — IANA timezone kiểm tại API.
+  /// Param: expectedGeneration — epoch của form, không chấp nhận callback cũ.
+  Future<void> createWorkspace(
+    String name,
+    String description,
+    String timezone, {
+    required int expectedGeneration,
+  }) {
+    if (!canCreateWorkspace(expectedGeneration)) return Future<void>.value();
+    final lifecycle = _lifecycleVersion;
+    final sessionEpoch = sessionGeneration;
+    return _run(
+      AppAuthIntent.createWorkspace,
+
+      /// Dùng luồng list/select chuẩn, không dựng quyền từ snapshot POST/replay.
+      () async {
+        final id = await _repository.createWorkspace(
+          name,
+          description,
+          timezone,
+        );
+        if (id == null ||
+            _disposed ||
+            _suspended ||
+            lifecycle != _lifecycleVersion ||
+            sessionEpoch != sessionGeneration) {
+          return;
+        }
+        _intent = AppAuthIntent.list;
+        await _repository.loadWorkspaces();
+        if (_disposed ||
+            _suspended ||
+            lifecycle != _lifecycleVersion ||
+            sessionEpoch != sessionGeneration ||
+            session.failure != null) {
+          return;
+        }
+        await _repository.selectWorkspace(id);
+      },
     );
   }
 

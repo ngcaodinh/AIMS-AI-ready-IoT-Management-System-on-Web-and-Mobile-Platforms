@@ -1282,10 +1282,10 @@ Future<void> verifyNativeAccess(
   if (accountBApplication.evaluate().length != 1) {
     throw StateError('NATIVE_ACCOUNT_B_APPLICATION_INVALID');
   }
-  final accountBSession = tester
+  final accountBCoordinator = tester
       .widget<AppAuthApplication>(accountBApplication)
-      .coordinator
-      .session;
+      .coordinator;
+  final accountBSession = accountBCoordinator.session;
   if (accountBSession.phase != AppSessionPhase.full ||
       accountBSession.profile?.email != accountBEmail ||
       accountBSession.workspaces.isNotEmpty ||
@@ -1297,15 +1297,32 @@ Future<void> verifyNativeAccess(
     throw StateError('NATIVE_ACCOUNT_B_CACHE_ISOLATION_INVALID');
   }
   expect(find.text('Không có workspace khả dụng'), findsOneWidget);
-  expect(
-    find.text('Tạo workspace chưa khả dụng trong phiên bản này.'),
-    findsOneWidget,
-  );
   final create = tester.widget<FilledButton>(
     find.byKey(const ValueKey('workspace-create')),
   );
-  if (create.onPressed != null)
-    throw StateError('NATIVE_EMPTY_CREATE_MUST_BE_DISABLED');
+  expect(create.onPressed, isNotNull);
+
+  // Mở và hủy form chỉ đổi giao diện; không bấm submit hoặc phát intent tạo.
+  final accountBGeneration = accountBCoordinator.generation;
+  final accountBIntent = accountBCoordinator.intent;
+  final name = find.byKey(const ValueKey('workspace-create-name'));
+  final submit = find.byKey(const ValueKey('workspace-create-submit'));
+  await tapNative(tester, 'workspace-create');
+  await waitForNative(tester, name);
+  expect(submit, findsOneWidget);
+  final cancel = find.widgetWithText(TextButton, 'Hủy');
+  await waitForNative(tester, cancel);
+  await tester.ensureVisible(cancel);
+  await tester.pump();
+  await tester.tap(cancel.hitTestable());
+  await waitForNative(tester, empty);
+  expect(name, findsNothing);
+  expect(submit, findsNothing);
+  expect(accountBCoordinator.generation, accountBGeneration);
+  expect(accountBCoordinator.intent, accountBIntent);
+  expect(accountBCoordinator.session, same(accountBSession));
+  expect(find.text(accountAEmail), findsNothing);
+  expect(find.text('Phòng vận hành A'), findsNothing);
   expect(find.byKey(const ValueKey('session-summary')), findsNothing);
   await waitForAccessCheckpoint(tester, 'empty-ready');
   await tapNative(tester, 'workspace-refresh');

@@ -1,6 +1,7 @@
 """Run Command authority scenarios on an owned PostgreSQL container."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import secrets
 import subprocess
 import time
 import uuid
+
+from verify_platform import migration_identity, sources
 
 root = Path(__file__).resolve().parents[2]
 image = 'postgres@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27'
@@ -28,7 +31,29 @@ def sql(text, stage, database=db):
     return run(['docker','exec','-i','--user','postgres',container,'psql','-XqAt',
         '-v','ON_ERROR_STOP=1','-v','VERBOSITY=sqlstate','-U','postgres','-d',database],text.encode(), stage)
 
+def verify_canonical_migration_ledger():
+    """Đối chiếu đầy đủ version và checksum trước khi chạy ca fixture Command.
+
+    Output: số migration canonical đã xác minh trong ledger.
+    Errors: RuntimeError nếu ledger thiếu, thừa hoặc khác checksum so với nguồn canonical.
+    """
+    # Bundle được phát hành từ nguồn Git LF; chuẩn hóa checkout Windows để so đúng checksum đã phát hành.
+    expected = []
+    for path in sources():
+        version, _ = migration_identity(path)
+        canonical_bytes = path.read_bytes().replace(b'\r\n', b'\n')
+        expected.append(f'{version}|{hashlib.sha256(canonical_bytes).hexdigest()}')
+    # Đọc metadata phiên bản từ database fixture hiện tại; SQL cố định không nhận tham số bên ngoài.
+    observed = sql(
+        'SELECT version, checksum FROM migration_control.applied_migrations ORDER BY version COLLATE "C";',
+        'canonical migration ledger',
+    ).splitlines()
+    if observed != sorted(expected):
+        raise RuntimeError('Canonical migration ledger mismatch')
+    return len(expected)
+
 def main():
+    """Dựng PostgreSQL dùng một lần, kiểm ledger canonical rồi chạy ca Command đã chọn."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, help='compiled pg_command_dispatch_clock test executable')
     selected = parser.add_mutually_exclusive_group(required=True)
@@ -73,7 +98,7 @@ def main():
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
         sql((migrations/'lab/rule_projection_owner.sql').read_text(encoding='utf-8'),'rule projection owner')
         sql('SET ROLE iot_migrator;\n'+(migrations/'platform.sql').read_text(encoding='utf-8'),'platform bundle')
-        assert sql("SELECT count(*) FROM migration_control.applied_migrations;",'migration count')=='35'
+        print(f'COMMAND_CANONICAL_MIGRATION_LEDGER_PASS count={verify_canonical_migration_ledger()}')
         fixtures=root/'backend/tests/database'
         sql((fixtures/'command_dispatch_authority_fixture.sql').read_text(encoding='utf-8'),'dispatch authority')
         denial = args.denial

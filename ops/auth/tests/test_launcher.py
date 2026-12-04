@@ -19,6 +19,65 @@ launcher = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(launcher)
 
 
+class WorkspaceSeedLifecycleTests(unittest.TestCase):
+    """Kiểm quyền tối thiểu và vòng đời của dữ liệu mặc định do Auth Lab tạo."""
+
+    def test_ordinary_role_grants_only_workspace_seed_insert_columns(self):
+        """Bảo đảm workspace seed không bị chặn và không có quyền rộng hơn các cột INSERT cần thiết."""
+        with patch.object(launcher.lab, "sql", return_value=SimpleNamespace(returncode=0)) as sql, \
+                patch.object(launcher.repository, "scoped_hba"):
+            launcher.provision("a" * 64, uuid4())
+
+        statement, = sql.call_args.args
+        seed_grants = [
+            line for line in statement.splitlines()
+            if line.startswith("GRANT ") and any(
+                table in line for table in ("workspace_runtime_quotas", "workspace_notification_preferences")
+            )
+        ]
+        self.assertCountEqual(seed_grants, [
+            "GRANT INSERT (workspace_id) ON TABLE public.workspace_runtime_quotas TO iot_repository_probe;",
+            "GRANT INSERT (workspace_id, user_id, enabled, minimum_severity) "
+            "ON TABLE public.workspace_notification_preferences TO iot_repository_probe;",
+        ])
+
+    def test_ordinary_role_revokes_workspace_seed_privileges_before_drop(self):
+        """Thu hồi ACL trên hai bảng seed trước DROP ROLE để PostgreSQL không giữ role tạm."""
+        with patch.object(launcher.lab, "sql", return_value=SimpleNamespace(returncode=0)) as sql, \
+                patch.object(launcher.repository, "scoped_hba"), \
+                patch.object(launcher.repository, "owns_probe", return_value=True):
+            launcher.revoke(uuid4())
+
+        statement, = sql.call_args.args
+        before_drop, drop, _ = statement.partition("DROP ROLE iot_repository_probe;")
+        self.assertTrue(drop)
+        revoked_tables = next(
+            line.removeprefix("REVOKE ALL ON ").removesuffix(" FROM iot_repository_probe;").split(",")
+            for line in before_drop.splitlines()
+            if line.startswith("REVOKE ALL ON ") and "audit_events" in line
+        )
+        self.assertIn("public.workspace_runtime_quotas", revoked_tables)
+        self.assertIn("public.workspace_notification_preferences", revoked_tables)
+
+    def test_ordinary_cleanup_deletes_owned_seed_rows_before_parents(self):
+        """Dọn preference theo user và quota theo workspace sở hữu, trước khi xóa bản ghi cha."""
+        user_id = uuid4()
+        with patch.object(launcher.lab, "sql", return_value=SimpleNamespace(returncode=0)) as sql:
+            launcher.cleanup(uuid4(), [user_id], None)
+
+        statement, = sql.call_args.args
+        scope = f"'{user_id}'::uuid"
+        preference_cleanup = f"DELETE FROM workspace_notification_preferences WHERE user_id IN ({scope});"
+        quota_cleanup = (
+            "DELETE FROM workspace_runtime_quotas WHERE workspace_id IN "
+            f"(SELECT workspace_id FROM workspaces WHERE created_by_user_id IN ({scope}));"
+        )
+        self.assertIn(preference_cleanup, statement)
+        self.assertIn(quota_cleanup, statement)
+        self.assertLess(statement.index(preference_cleanup), statement.index("DELETE FROM memberships "))
+        self.assertLess(statement.index(quota_cleanup), statement.index("DELETE FROM workspaces "))
+
+
 class RecoveryOwnershipTests(unittest.TestCase):
     """Chứng minh recovery không chạm DB khi path hoặc quyền sở hữu vòng đời chưa an toàn."""
 

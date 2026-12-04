@@ -16,14 +16,20 @@ struct stored_receipt {
     char payload[96];
 };
 
+struct command_delivery {
+    char attempt[37], connection[37], payload[4097];
+};
+
 struct fixture {
     const char *slot, *term, *incarnation, *workspace, *device, *principal, *alias, *generation;
-    PGconn *control, *producer, *publisher;
+    PGconn *control, *producer, *publisher, *command_publisher;
     const struct mosquitto *client;
     mosquitto_plugin_id_t *plugin;
     char connection[37], attempt[37], body[8192];
     char receipt_topic[80];
     struct stored_receipt receipt;
+    char command_topic[80];
+    struct command_delivery command;
     uint64_t revision;
     int closed;
 };
@@ -115,6 +121,60 @@ static int deliver_stored(struct fixture *f, const struct mosquitto_evt_message 
     if (permit) return MOSQ_ERR_SUCCESS;
     mosquitto_log_printf(MOSQ_LOG_NOTICE, "fixture STORED outgoing binding denied");
     return MOSQ_ERR_ACL_DENIED;
+}
+
+/* The owner handoff contains only an attempt UUID. The broker loads the payload from its scoped
+ * database routine, which consumes the grant before queuing a packet. */
+static void publish_command(struct fixture *f)
+{
+    if (!f->command_publisher || f->closed || !f->client || f->command.payload[0]) return;
+    const char *path = "/run/ingress/command-attempt";
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return;
+    unlink(path);
+    char attempt[39] = {0};
+    ssize_t length = read(fd, attempt, sizeof(attempt) - 1);
+    close(fd);
+    if ((length != 36 && (length != 37 || attempt[36] != '\n')) ||
+        strspn(attempt, "0123456789abcdef-") != 36) return;
+    attempt[36] = '\0';
+    const char *args[] = {attempt, f->connection};
+    PGresult *row = PQexecParams(f->command_publisher,
+        "SELECT command_lab.take_egress($1::uuid,$2::uuid)", 2, NULL, args, NULL, NULL, 0);
+    if (!row || PQresultStatus(row) != PGRES_TUPLES_OK || PQntuples(row) != 1 ||
+        PQgetisnull(row, 0, 0) || PQgetlength(row, 0, 0) <= 0 ||
+        PQgetlength(row, 0, 0) >= (int)sizeof(f->command.payload)) {
+        PQclear(row);
+        return;
+    }
+    memcpy(f->command.attempt, attempt, sizeof(f->command.attempt));
+    memcpy(f->command.connection, f->connection, sizeof(f->command.connection));
+    size_t payload_size = (size_t)PQgetlength(row, 0, 0);
+    memcpy(f->command.payload, PQgetvalue(row, 0, 0), payload_size);
+    f->command.payload[payload_size] = '\0';
+    PQclear(row);
+    if (mosquitto_broker_publish_copy(f->alias, f->command_topic, (int)payload_size,
+            f->command.payload, 1, false, NULL) != MOSQ_ERR_SUCCESS)
+        f->command.payload[0] = '\0';
+}
+
+/* Client ID selects the queue, never the delivery authority. */
+static int deliver_command(struct fixture *f, const struct mosquitto_evt_message *m)
+{
+    if (!f->command_publisher || !m->topic || strcmp(m->topic, f->command_topic)) return MOSQ_ERR_SUCCESS;
+    int matches = f->command.payload[0] && m->payload && m->qos == 1 && !m->retain &&
+        m->payloadlen == strlen(f->command.payload) && memcmp(m->payload, f->command.payload, m->payloadlen) == 0;
+    if (!matches) return MOSQ_ERR_ACL_DENIED;
+    f->command.payload[0] = '\0';
+    if (f->closed || m->client != f->client || strcmp(f->connection, f->command.connection))
+        return MOSQ_ERR_ACL_DENIED;
+    const char *args[] = {f->command.attempt, f->connection};
+    PGresult *row = PQexecParams(f->command_publisher,
+        "SELECT command_lab.egress_current($1::uuid,$2::uuid)", 2, NULL, args, NULL, NULL, 0);
+    int permit = row && PQresultStatus(row) == PGRES_TUPLES_OK && PQntuples(row) == 1 &&
+        !PQgetisnull(row, 0, 0) && strcmp(PQgetvalue(row, 0, 0), "t") == 0;
+    PQclear(row);
+    return permit ? MOSQ_ERR_SUCCESS : MOSQ_ERR_ACL_DENIED;
 }
 
 /* Output: DB monotonic budget dùng cho một lần đợi COMMIT; không đi vào receivedAt. */
@@ -253,9 +313,13 @@ static int callback(int event, void *data, void *userdata)
     struct fixture *f = userdata;
     if (event == MOSQ_EVT_TICK) {
         publish_stored(f);
+        publish_command(f);
         return MOSQ_ERR_SUCCESS;
     }
-    if (event == MOSQ_EVT_MESSAGE_OUT) return deliver_stored(f, data);
+    if (event == MOSQ_EVT_MESSAGE_OUT) {
+        int receipt = deliver_stored(f, data);
+        return receipt == MOSQ_ERR_SUCCESS ? deliver_command(f, data) : receipt;
+    }
     if (event == MOSQ_EVT_CONNECT) {
         struct mosquitto *client = ((struct mosquitto_evt_connect *)data)->client;
         const char *principal = mosquitto_client_username(client);
@@ -357,6 +421,11 @@ int mosquitto_plugin_init(mosquitto_plugin_id_t *plugin, void **userdata,
             ready = f->publisher != NULL;
             snprintf(f->receipt_topic, sizeof(f->receipt_topic), "iot/v1/devices/%s/receipts", f->device);
         }
+        if (getenv("AIMS_FIXTURE_COMMAND")) {
+            f->command_publisher = connect_cert("ingress-fixture-command");
+            ready = ready && f->command_publisher != NULL;
+            snprintf(f->command_topic, sizeof(f->command_topic), "iot/v1/devices/%s/commands", f->device);
+        }
     }
     size_t i = 0;
     if (ready && f->control && f->producer) {
@@ -371,6 +440,7 @@ int mosquitto_plugin_init(mosquitto_plugin_id_t *plugin, void **userdata,
     if (f->control) PQfinish(f->control);
     if (f->producer) PQfinish(f->producer);
     if (f->publisher) PQfinish(f->publisher);
+    if (f->command_publisher) PQfinish(f->command_publisher);
     free(f);
     return MOSQ_ERR_INVAL;
 }
@@ -388,6 +458,7 @@ int mosquitto_plugin_cleanup(void *userdata, struct mosquitto_opt *options, int 
     if (f->control) PQfinish(f->control);
     if (f->producer) PQfinish(f->producer);
     if (f->publisher) PQfinish(f->publisher);
+    if (f->command_publisher) PQfinish(f->command_publisher);
     free(f);
     return MOSQ_ERR_SUCCESS;
 }

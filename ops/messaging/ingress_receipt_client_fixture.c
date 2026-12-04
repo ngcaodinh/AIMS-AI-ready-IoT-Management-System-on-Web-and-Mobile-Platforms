@@ -10,7 +10,7 @@
 struct fixture {
     char receipts[96], hello[96], telemetry[96];
     char hello_payload[4097], telemetry_payload[4097];
-    int sent, received, failed;
+    int sent, received, failed, command_mode;
 };
 
 /* Param: mqtt, context, code — chỉ subscribe chính topic receipt sau CONNECT đã thành công. */
@@ -49,11 +49,12 @@ static void delivered(struct mosquitto *mqtt, void *context, const struct mosqui
     struct fixture *f = context;
     (void)mqtt;
     if (strcmp(event->topic, f->receipts) || event->qos != 1 || event->retain
-        || event->payloadlen <= 0 || event->payloadlen > 96) {
+        || event->payloadlen <= 0 || event->payloadlen > (f->command_mode ? 4096 : 96)) {
         f->failed = 1;
         return;
     }
-    printf("FIXTURE_STORED %.*s\n", event->payloadlen, (const char *)event->payload);
+    printf("%s %.*s\n", f->command_mode ? "FIXTURE_COMMAND" : "FIXTURE_STORED",
+        event->payloadlen, (const char *)event->payload);
     fflush(stdout);
     f->received = 1;
 }
@@ -71,13 +72,15 @@ static int line(char *buffer, size_t size)
 /* Input: username, clientId, Device; mật khẩu/HELLO/telemetry chỉ vào stdin. */
 int main(int argc, char **argv)
 {
-    if (argc != 4 || strlen(argv[3]) != 36) return 2;
+    if ((argc != 4 && (argc != 5 || strcmp(argv[4], "--commands"))) || strlen(argv[3]) != 36) return 2;
     signal(SIGPIPE, SIG_IGN);
     struct fixture f = {0};
+    f.command_mode = argc == 5;
     char password[128];
     if (!line(password, sizeof(password)) || !line(f.hello_payload, sizeof(f.hello_payload))
         || !line(f.telemetry_payload, sizeof(f.telemetry_payload))) return 2;
-    snprintf(f.receipts, sizeof(f.receipts), "iot/v1/devices/%s/receipts", argv[3]);
+    snprintf(f.receipts, sizeof(f.receipts), "iot/v1/devices/%s/%s", argv[3],
+        f.command_mode ? "commands" : "receipts");
     snprintf(f.hello, sizeof(f.hello), "iot/v1/devices/%s/hello", argv[3]);
     snprintf(f.telemetry, sizeof(f.telemetry), "iot/v1/devices/%s/telemetry", argv[3]);
     if (mosquitto_lib_init()) return 2;

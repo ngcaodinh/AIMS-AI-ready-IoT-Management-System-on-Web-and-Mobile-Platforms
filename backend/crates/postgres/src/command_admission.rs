@@ -2,7 +2,8 @@
 
 use iot_application::{
     command_admission::{
-        AdmissionKey, CommandAdmissionTransaction, CommandReplay, OriginalAdmission,
+        AdmissionKey, CommandAdmissionError, CommandAdmissionTransaction, CommandReplay,
+        FreshCommand, OriginalAdmission,
     },
     device_ports::DeviceTransaction,
     error::ApplicationError,
@@ -10,6 +11,7 @@ use iot_application::{
 use iot_domain::{
     audit_write::AuditDetail,
     command_admission::AdmissionFacts,
+    command_clock::{ClockBinding, ClockEvidence, ClockPolicy},
     identity::{AuditRecord, Principal},
     template::{StreamType, StreamValue},
     workspace::WorkspaceAdmission,
@@ -182,6 +184,119 @@ impl PgUnitOfWork {
 }
 
 impl CommandAdmissionTransaction for PgUnitOfWork {
+    async fn lock_fixture_command_clock(
+        &mut self,
+        workspace: Uuid,
+        device: Uuid,
+    ) -> Result<bool, ApplicationError> {
+        sqlx::query_scalar("SELECT command_lab.lock_admission_clock($1,$2)")
+            .bind(workspace)
+            .bind(device)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)
+    }
+
+    async fn fixture_command_clock(
+        &mut self,
+        workspace: Uuid,
+        device: Uuid,
+    ) -> Result<Option<(ClockPolicy, ClockEvidence)>, ApplicationError> {
+        let evidence = sqlx::query("SELECT * FROM command_lab.read_admission_clock($1,$2)")
+            .bind(workspace)
+            .bind(device)
+            .fetch_optional(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?;
+        evidence
+            .map(|row| {
+                let unsigned = |name| {
+                    u64::try_from(row.try_get::<i64, _>(name).map_err(storage_error)?)
+                        .map_err(|_| ApplicationError::Unavailable)
+                };
+                let issuer = row.try_get("issuer").map_err(storage_error)?;
+                let policy = ClockPolicy {
+                    issuer,
+                    max_age_ms: unsigned("max_age_ms")?,
+                    max_uncertainty_ms: unsigned("max_uncertainty_ms")?,
+                };
+                let observation = ClockEvidence {
+                    issuer,
+                    binding: ClockBinding {
+                        workspace,
+                        device,
+                        boot: row.try_get("boot").map_err(storage_error)?,
+                        credential: row.try_get("credential").map_err(storage_error)?,
+                        credential_generation: row
+                            .try_get("credential_generation")
+                            .map_err(storage_error)?,
+                        connection: row.try_get("connection").map_err(storage_error)?,
+                        connection_generation: row
+                            .try_get("connection_generation")
+                            .map_err(storage_error)?,
+                        fence_revision: row.try_get("fence_revision").map_err(storage_error)?,
+                    },
+                    observed_at_ms: row.try_get("observed_ms").map_err(storage_error)?,
+                    device_utc_at_observation_ms: row
+                        .try_get("device_utc_ms")
+                        .map_err(storage_error)?,
+                    device_monotonic_at_observation_ms: unsigned("device_monotonic_ms")?,
+                    uncertainty_ms: unsigned("uncertainty_ms")?,
+                };
+                Ok((policy, observation))
+            })
+            .transpose()
+    }
+
+    async fn stage_fresh_command(
+        &mut self,
+        command: FreshCommand<'_>,
+    ) -> Result<OriginalAdmission, CommandAdmissionError> {
+        let (epoch, unresolved): (i64, Option<Uuid>) = sqlx::query_as(
+            "SELECT manual_epoch,unresolved_command_id FROM public.actuator_states
+             WHERE (workspace_id,device_id,stream_key)=($1,$2,$3) FOR UPDATE",
+        )
+        .bind(command.scope.workspace_id)
+        .bind(command.device)
+        .bind(command.stream)
+        .fetch_optional(&mut *self.transaction)
+        .await
+        .map_err(storage_error)?
+        .ok_or(CommandAdmissionError::InvalidCapability)?;
+        if unresolved.is_some() {
+            return Err(CommandAdmissionError::Busy);
+        }
+        let occupied: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT command_id, origin_type='AUTOMATION' AND state='ADMITTED' AND dispatch_intent_at IS NULL
+             FROM public.commands WHERE (workspace_id,device_id,stream_key)=($1,$2,$3)
+               AND state IN ('ADMITTED','DISPATCHING','DISPATCHED','ACCEPTED')",
+        ).bind(command.scope.workspace_id).bind(command.device).bind(command.stream)
+            .fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
+        let pending = match occupied {
+            None => None,
+            Some((pending, true)) => Some(pending),
+            Some((_, false)) => return Err(CommandAdmissionError::Busy),
+        };
+        let result = self
+            .stage_manual_command(&ManualCommandIntent {
+                scope: command.scope,
+                actor: command.principal,
+                device: command.device,
+                stream: command.stream,
+                stream_type: command.stream_type,
+                value: command.requested,
+                key: command.key,
+                manual_epoch: epoch.checked_add(1).ok_or(ApplicationError::Unavailable)?,
+                correlation_id: Uuid::new_v4(),
+                cancel_pending_command: pending,
+            })
+            .await;
+        result.map_err(|error| match error {
+            ApplicationError::Conflict => CommandAdmissionError::Busy,
+            other => other.into(),
+        })
+    }
+
     /// Read the original Command and retention horizon of an actor-scoped admission.
     async fn command_replay(
         &mut self,

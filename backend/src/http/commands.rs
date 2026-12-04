@@ -82,6 +82,7 @@ async fn admission(
             CommandAdmissionError::Maintenance => HttpError::code(409, "DEVICE_MAINTENANCE"),
             CommandAdmissionError::Offline => HttpError::code(409, "DEVICE_OFFLINE"),
             CommandAdmissionError::ClockUnsynced => HttpError::code(409, "CLOCK_UNSYNCED"),
+            CommandAdmissionError::Busy => HttpError::code(409, "DEVICE_BUSY"),
         })?;
     let requested = match intent.value {
         StreamValue::Number(value) => json!(value.finite_float()),

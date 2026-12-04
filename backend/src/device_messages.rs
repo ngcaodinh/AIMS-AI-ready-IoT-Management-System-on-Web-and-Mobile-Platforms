@@ -1,8 +1,9 @@
 //! Wire FEAT-TN-012/016/017; các hàm chỉ kiểm payload, quyền transport do caller xác minh.
 
 use crate::{device_canonical, input::StrictValue};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use iot_domain::{
+    command_deadline::command_expiry_ms,
     command_result::normalize_manual_resolution_reason,
     telemetry_time::{TelemetrySampleTime, classify_new_sample_time},
     template::{StreamDirection, StreamDraft, StreamType, StreamValue, valid_stream_key},
@@ -300,6 +301,40 @@ pub struct SetValueRequest {
     pub value: StreamValue,
 }
 
+/// MQTT wire projection from an immutable admission; delivery still requires a current attempt.
+pub struct CommandDispatch<'a> {
+    pub command_id: Uuid,
+    pub actuator_key: &'a str,
+    pub requested: &'a Value,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub correlation_id: Uuid,
+}
+
+impl CommandDispatch<'_> {
+    /// Preserve the original TTL and timestamps; this method grants no transport authority.
+    pub fn encode(&self) -> Result<Vec<u8>, DeviceWireError> {
+        if !valid_stream_key(self.actuator_key)
+            || scalar(self.requested).is_none()
+            || self.issued_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || self.expires_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || command_expiry_ms(self.issued_at.timestamp_millis())
+                != Some(self.expires_at.timestamp_millis())
+        {
+            return Err(DeviceWireError::InvalidCommand);
+        }
+        let packet = serde_json::json!({
+            "commandId": self.command_id,
+            "type": "SET_VALUE",
+            "params": {"key": self.actuator_key, "value": self.requested},
+            "issuedAt": self.issued_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+            "expiresAt": self.expires_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+            "correlationId": self.correlation_id,
+        });
+        serde_json::to_vec(&packet).map_err(|_| DeviceWireError::InvalidCommand)
+    }
+}
+
 /// Khóa ghi/tra cùng ý định FEAT018; workspace và actor lấy từ fence, không từ request body.
 pub struct CommandIntentKey {
     pub route: String,
@@ -483,6 +518,32 @@ pub fn valid_idempotency_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_wire_matches_frozen_shape_and_rejects_renewed_ttl() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../contracts/fixtures/api/command.v1.json"))
+                .unwrap();
+        let example = contract["examples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "mqtt-dispatch")
+            .unwrap();
+        let payload = &example["payload"];
+        let mut command = CommandDispatch {
+            command_id: uuid(&payload["commandId"]).unwrap(),
+            actuator_key: "fan",
+            requested: &Value::Bool(true),
+            issued_at: timestamp(&payload["issuedAt"], true).unwrap(),
+            expires_at: timestamp(&payload["expiresAt"], true).unwrap(),
+            correlation_id: uuid(&payload["correlationId"]).unwrap(),
+        };
+        let wire: Value = serde_json::from_slice(&command.encode().unwrap()).unwrap();
+        assert_eq!(&wire, payload);
+        command.expires_at += chrono::TimeDelta::milliseconds(1);
+        assert_eq!(command.encode(), Err(DeviceWireError::InvalidCommand));
+    }
 
     #[test]
     fn acknowledgement_is_strict_and_keeps_manual_provenance_out_of_wire() {

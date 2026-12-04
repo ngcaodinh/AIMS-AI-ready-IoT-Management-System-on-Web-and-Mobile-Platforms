@@ -7,6 +7,7 @@ use iot_platform_backend::{
         command_clock::{CommandClockSource, command_deadline_from_clock},
         error::ApplicationError,
     },
+    device_messages::CommandDispatch,
     domain::command_clock::{ClockBinding, ClockEvidence, ClockPolicy},
 };
 use serde::Deserialize;
@@ -231,18 +232,33 @@ async fn scoped_clock_and_final_claim_are_one_shot() {
         .await
         .unwrap();
     if current && binding.connection == id(9804) && deadline.permits(receiver_tick) {
+        let requested = committed.get("requested");
+        let stream: String = committed.get("stream");
+        let packet = CommandDispatch {
+            command_id: committed.get("command"),
+            actuator_key: &stream,
+            requested: &requested,
+            issued_at: issued,
+            expires_at,
+            correlation_id: committed.get("correlation"),
+        };
         simulated_deliveries.push((
             format!("iot/v1/devices/{}/commands", binding.device),
-            committed.get::<Uuid, _>("command"),
-            committed.get::<serde_json::Value, _>("requested"),
+            serde_json::from_slice::<serde_json::Value>(&packet.encode().unwrap()).unwrap(),
         ));
     }
     assert_eq!(
         simulated_deliveries,
         vec![(
             format!("iot/v1/devices/{}/commands", id(301)),
-            id(9808),
-            serde_json::json!(true),
+            serde_json::json!({
+                "commandId": id(9808),
+                "type": "SET_VALUE",
+                "params": {"key":"fan","value":true},
+                "issuedAt": issued.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "expiresAt": expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "correlationId": id(9810),
+            }),
         )]
     );
     assert!(!deadline.permits(observed_tick + 10_000));

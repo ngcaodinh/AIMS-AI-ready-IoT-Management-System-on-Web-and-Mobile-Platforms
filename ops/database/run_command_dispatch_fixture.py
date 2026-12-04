@@ -31,6 +31,7 @@ def main():
     selected.add_argument('--results', action='store_true')
     selected.add_argument('--crash', action='store_true')
     selected.add_argument('--reconnect', action='store_true')
+    selected.add_argument('--timeout', action='store_true')
     selected.add_argument('--denial', choices=('expired-command', 'stale-clock', 'revoked-actor'))
     args = parser.parse_args()
     if not args.binary.is_file():
@@ -59,6 +60,7 @@ def main():
             CREATE ROLE iot_command_lab_owner NOLOGIN NOINHERIT;
             CREATE ROLE iot_command_lab_issuer LOGIN NOINHERIT PASSWORD '{issuer_password}';
             CREATE ROLE iot_command_lab_claim LOGIN NOINHERIT PASSWORD '{claimant_password}';
+            CREATE ROLE iot_command_lab_publisher NOLOGIN NOINHERIT;
             CREATE DATABASE {db} OWNER iot_migrator;""",'bootstrap','postgres')
         migrations=root/'backend/migrations'
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
@@ -70,16 +72,21 @@ def main():
         seed='\n'.join((fixtures/name).read_text(encoding='utf-8') for name in
             ('platform/fixture.sql','platform/domain_fixture.sql','command_dispatch_seed.sql'))
         if denial=='expired-command':
-            seed=seed.replace("'BOOLEAN',true,now(),now()+interval '10 seconds'",
+            seed=seed.replace("'BOOLEAN',true,date_trunc('milliseconds',now()),date_trunc('milliseconds',now())+interval '10 seconds'",
                               "'BOOLEAN',true,now()-interval '20 seconds',now()-interval '10 seconds'")
         sql(seed,'dispatch seed')
         if denial=='revoked-actor':
             sql("UPDATE public.sessions SET revoked_at=clock_timestamp()", 'revoke actor')
         if args.results:
             sql((fixtures/'command_result_authority_fixture.sql').read_text(encoding='utf-8'),'result authority')
+        if args.reconnect:
+            sql((fixtures/'command_mqtt_egress_fixture.sql').read_text(encoding='utf-8'),'command egress authority')
+            sql("UPDATE command_lab.profile SET publisher_login='iot_command_lab_publisher'", 'bind egress publisher')
+        if args.timeout:
+            sql((fixtures/'command_timeout_fixture.sql').read_text(encoding='utf-8'),'timeout authority')
         port=int(run(['docker','port',child,'5432/tcp'],stage='owned port').split(':')[-1])
         fixture=dict(port=port,issuer_password=issuer_password,claimant_password=claimant_password,
-                     crash_after_commit=args.crash,denial=denial)
+                     crash_after_commit=args.crash or args.timeout,denial=denial)
         command=[str(args.binary.resolve()),'--ignored','--exact','scoped_clock_and_final_claim_are_one_shot','--nocapture']
         result=subprocess.run(command,input=(json.dumps(fixture)+'\n').encode(),capture_output=True,timeout=60)
         print(result.stdout.decode(errors='replace'))
@@ -112,18 +119,55 @@ def main():
         if stored != 't':
             raise RuntimeError('Unexpected owner final claim readback')
         print('COMMAND_FINAL_CLAIM_ONE_ATTEMPT_SCOPED_ACL_PASS')
-        if args.reconnect:
+        if args.timeout:
             readback=sql("""
                 CREATE TEMP TABLE attempt_probe AS SELECT attempt_id FROM public.command_final_attempts;
                 GRANT SELECT ON attempt_probe TO iot_command_lab_claim;
+                SET SESSION AUTHORIZATION iot_command_lab_claim;
+                SELECT command_lab.timeout_attempt((SELECT attempt_id FROM attempt_probe)) IS NULL;
+                RESET SESSION AUTHORIZATION;
+                SELECT pg_sleep(greatest(0,(SELECT extract(epoch FROM deadline_at-clock_timestamp())
+                    FROM public.commands WHERE command_id='00000000-0000-0000-0000-000000009808')));
+                BEGIN;
+                SET LOCAL SESSION AUTHORIZATION iot_command_lab_claim;
+                SELECT command_lab.timeout_attempt((SELECT attempt_id FROM attempt_probe))=3;
+                ROLLBACK;
+                SELECT state='DISPATCHING' AND revision=2 FROM public.commands
+                    WHERE command_id='00000000-0000-0000-0000-000000009808';
+                SET SESSION AUTHORIZATION iot_command_lab_claim;
+                SELECT command_lab.timeout_attempt((SELECT attempt_id FROM attempt_probe))=3;
+                SELECT command_lab.timeout_attempt((SELECT attempt_id FROM attempt_probe)) IS NULL;
+                RESET SESSION AUTHORIZATION;
+                SELECT (SELECT count(*)=1 FROM public.event_occurrences
+                    WHERE public_event_type='command.completed' AND immutable_payload->>'outcome'='UNKNOWN')
+                    AND (SELECT count(*)=1 FROM public.outbox_events WHERE event_type='command.updated')
+                    AND (SELECT state='TIMED_OUT' AND outcome='UNKNOWN' AND revision=3
+                        FROM public.commands WHERE command_id='00000000-0000-0000-0000-000000009808');
+            """,'expiry boundary and one terminal commit')
+            if [line for line in readback.splitlines() if line] != ['t']*6:
+                raise RuntimeError('Unexpected timeout sequence')
+            print('COMMAND_TIMEOUT_ORIGINAL_DEADLINE_ROLLBACK_REPLAY_PASS')
+        if args.reconnect:
+            readback=sql("""
+                CREATE TEMP TABLE attempt_probe AS SELECT attempt_id FROM public.command_final_attempts;
+                GRANT SELECT ON attempt_probe TO iot_command_lab_claim,iot_command_lab_publisher;
+                SET SESSION AUTHORIZATION iot_command_lab_publisher;
+                SELECT command_lab.take_egress((SELECT attempt_id FROM attempt_probe),
+                    '00000000-0000-0000-0000-000000009804')::jsonb->'params'='{"key":"fan","value":true}'::jsonb;
+                SELECT command_lab.take_egress((SELECT attempt_id FROM attempt_probe),
+                    '00000000-0000-0000-0000-000000009804') IS NULL;
+                SELECT command_lab.egress_current((SELECT attempt_id FROM attempt_probe),
+                    '00000000-0000-0000-0000-000000009804');
+                RESET SESSION AUTHORIZATION;
                 UPDATE public.ingress_device_authority SET
                     binding=jsonb_set(binding,'{connectionId}',to_jsonb('00000000-0000-0000-0000-000000009889'::text)),
                     connection_generation=connection_generation+1,fence_revision=fence_revision+1;
-                SET SESSION AUTHORIZATION iot_command_lab_claim;
-                SELECT NOT command_lab.delivery_current((SELECT attempt_id FROM attempt_probe));
+                SET SESSION AUTHORIZATION iot_command_lab_publisher;
+                SELECT NOT command_lab.egress_current((SELECT attempt_id FROM attempt_probe),
+                    '00000000-0000-0000-0000-000000009804');
                 RESET SESSION AUTHORIZATION;
             """,'same client replacement delivery')
-            if readback != 't':
+            if readback.splitlines() != ['t','t','t','t']:
                 raise RuntimeError('Replacement inherited original attempt')
             print('COMMAND_REPLACEMENT_LINEAGE_DENY_PASS')
         if args.results:

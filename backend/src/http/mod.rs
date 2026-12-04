@@ -139,7 +139,7 @@ impl HttpState {
             #[cfg(feature = "integrated-lab")]
             command_read: iot_application::command_read::CommandReadService::new(store.clone()),
             #[cfg(feature = "integrated-lab")]
-            command_admission: iot_application::command_admission::CommandAdmissionService(
+            command_admission: iot_application::command_admission::CommandAdmissionService::new(
                 store.clone(),
             ),
             #[cfg(feature = "integrated-lab")]
@@ -173,6 +173,14 @@ impl HttpState {
     pub fn with_approved_device_models(mut self, models: ApprovedDeviceModels) -> Self {
         self.devices = self.devices.with_models(models.clone());
         self.device_models = Some(models);
+        self
+    }
+
+    /// Enable the owned Command issuer fixture for this router instance.
+    #[cfg(feature = "integrated-lab")]
+    #[must_use]
+    pub fn with_command_admission_fixture(mut self) -> Self {
+        self.command_admission = self.command_admission.with_fixture_clock();
         self
     }
 }

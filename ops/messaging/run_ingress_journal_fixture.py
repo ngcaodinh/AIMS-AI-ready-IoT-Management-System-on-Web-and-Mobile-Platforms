@@ -50,7 +50,7 @@ def digest():
         + b''.join(b''.join(map(length,[key,name,'TELEMETRY','READ','NUMBER'])) + tail for key,name in streams)).hexdigest()
 
 # Tạo DB riêng, áp bundle canonical, seed registry và luôn dọn container sở hữu.
-def main(iid_file, reject_append, lose_commit, stored):
+def main(iid_file, reject_append, lose_commit, stored, command=False):
     secret_env = os.environ.copy()
     secret_env['POSTGRES_PASSWORD'] = secrets.token_hex(32)
     child = run(['docker','run','--detach','--name',container,'--pull','never',
@@ -66,6 +66,13 @@ def main(iid_file, reject_append, lose_commit, stored):
         sql(f"CREATE ROLE iot_ingress_consumer_fixture LOGIN NOINHERIT; CREATE ROLE iot_ingress_producer_fixture LOGIN NOINHERIT; CREATE ROLE iot_ingress_control_fixture LOGIN NOINHERIT;",'fixture roles','postgres')
         if stored:
             sql("CREATE ROLE fixture_receipt_publisher LOGIN NOINHERIT;",'stored publisher login','postgres')
+        if command:
+            sql("""
+                CREATE ROLE iot_command_lab_owner NOLOGIN NOINHERIT;
+                CREATE ROLE iot_command_lab_issuer LOGIN NOINHERIT;
+                CREATE ROLE iot_command_lab_claim LOGIN NOINHERIT;
+                CREATE ROLE iot_command_lab_publisher LOGIN NOINHERIT;
+            """, 'owned command roles', 'postgres')
         sql(f"CREATE ROLE iot_migrator NOLOGIN; CREATE ROLE iot_runtime LOGIN NOINHERIT; CREATE DATABASE {db} OWNER iot_migrator;",'bootstrap','postgres')
         migrations=root/'backend/migrations'
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
@@ -106,7 +113,7 @@ COMMIT;
         incarnation, consumer = [str(uuid.uuid4()) for _ in range(2)]
         alias = ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(22))
         native_smoke(child, workspace, device, credential, boot, version, alias, incarnation, consumer,
-                     iid_file, reject_append, lose_commit, stored)
+                     iid_file, reject_append, lose_commit, stored, command)
     finally:
         run(['docker','rm','-f',child],stage='exact owned cleanup')
         assert not run(['docker','ps','-aq','--filter',f'id={child}'],stage='cleanup assertion')
@@ -114,7 +121,7 @@ COMMIT;
 
 # Các tham số chỉ định DB sở hữu, binding synthetic và boot đã pin trước khi chạy MQTT thật.
 def native_smoke(pg, workspace, device, credential, boot, version, alias, incarnation, consumer,
-                 iid_file, reject_append, lose_commit, stored):
+                 iid_file, reject_append, lose_commit, stored, command=False):
     sys.path.insert(0, str(root / 'ops' / 'messaging'))
     from run_device_acl_tls import DeviceTlsAclLab, generate_certificates
     from device_acl import DEFAULT_ACCESS
@@ -127,6 +134,8 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
     roles = ('iot_ingress_control_fixture','iot_ingress_producer_fixture','iot_ingress_consumer_fixture')
     if stored:
         roles += ('fixture_receipt_publisher',)
+    if command:
+        roles += ('iot_command_lab_publisher',)
     dock = ['docker']
     with tempfile.TemporaryDirectory(prefix='ao-472-native-') as folder:
         stage = Path(folder)
@@ -158,13 +167,16 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
             for ext in ('crt','key'):
                 shutil.copyfile(keys/(role+'.'+ext),bundle/(role+'.'+ext))
         service=''
-        for nick,role in zip(('control','producer','consumer','publisher'),roles):
+        service_names = ('control','producer','consumer')
+        if stored or command:
+            service_names += ('command' if command else 'publisher',)
+        for nick,role in zip(service_names,roles,strict=True):
             loopback = nick == 'producer' and lose_commit
             port = 15432 if loopback else 5432
             service+=f'[ingress-fixture-{nick}]\nhost={server}\nport={port}\ndbname={db}\nuser={role}\nsslmode=verify-full\nsslrootcert=/run/ingress/ca.crt\nsslcert=/run/ingress/{role}.crt\nsslkey=/run/ingress/{role}.key\n'
             if loopback:
                 service += 'hostaddr=127.0.0.1\n'
-            if nick == 'publisher':
+            if nick in ('publisher','command'):
                 service += 'options=-c statement_timeout=500\n'
         (bundle/'services').write_text(service,encoding='ascii')
         hba=stage/'pg_hba.conf'
@@ -212,6 +224,8 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
             args+=['--env','PGSERVICEFILE=/run/ingress/services']
             if stored:
                 args+=['--env','AIMS_FIXTURE_STORED=1']
+            if command:
+                args+=['--env','AIMS_FIXTURE_COMMAND=1']
             if lose_commit:
                 args+=['--env','AIMS_FIXTURE_LOSE_COMMIT=1']
             for k,v in options.items():
@@ -227,6 +241,11 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
             lab.expect_event('native broker ready',r'.*mosquitto version 2\.1\.4 running')
             tls_sql="SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid) WHERE a.usename IN ('"+roles[0]+"','"+roles[1]+"') AND s.ssl AND s.client_dn IS NOT NULL;"
             assert sql(tls_sql,'native mTLS independent monitor')=='2'
+            if command:
+                assert sql("""
+                    SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid)
+                    WHERE a.usename='iot_command_lab_publisher' AND s.ssl AND s.client_dn IS NOT NULL;
+                """, 'command publisher independent mTLS login') == '1'
             lab.control({'command':'setDefaultACLAccess','acls':[{'acltype':k,'allow':v} for k,v in DEFAULT_ACCESS.items()]})
             password=secrets.token_hex(24)
             lab.create_device(uuid.UUID(device),credential,alias,password)
@@ -243,6 +262,10 @@ INSERT INTO public.ingress_issuer_bindings VALUES ('{workspace}','{device}',1,'{
             if lose_commit:
                 verify_lost_commit(lab, broker_id, pg, keys, credential, alias, device, password,
                                    hello, incarnation)
+                return
+            if command:
+                verify_command_wire(broker_id, workspace, device, credential, alias, boot,
+                                    password, hello, incarnation)
                 return
             if stored:
                 stop_renew = Event()
@@ -499,6 +522,136 @@ UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 second
     print('LIVE_TLS_STORED_REPLAY_CURRENT_AND_OLD_CONNECTION_DENIAL_PASS')
 
 
+def verify_command_wire(broker, workspace, device, credential, alias, boot, password, hello, incarnation):
+    """Claim, deliver and refuse reuse of the same immutable Command on an owned TLS broker."""
+    fixtures = root / 'backend/tests/database'
+    for source in ('command_dispatch_authority_fixture.sql', 'command_mqtt_egress_fixture.sql'):
+        sql((fixtures / source).read_text(encoding='utf-8'), source)
+    command, correlation, event, session, issuer = (str(uuid.uuid4()) for _ in range(5))
+    sql(f"""
+        INSERT INTO command_lab.profile
+            (workspace_id,device_id,broker_slot,issuer_login,claimant_login,issuer_id,
+             max_age_ms,max_uncertainty_ms,publisher_login)
+        VALUES ('{workspace}','{device}','fixture-slot','iot_command_lab_issuer','iot_command_lab_claim',
+            '{issuer}',4500,100,'iot_command_lab_publisher');
+        INSERT INTO public.datastream_definitions
+            (workspace_id,template_version_id,stream_key,display_name,data_type,direction,channel_kind)
+        SELECT workspace_id,template_version_id,'fan','Fan','BOOLEAN','READ_WRITE','STATE'
+        FROM public.devices WHERE device_id='{device}';
+        INSERT INTO public.datastream_capabilities
+            (workspace_id,template_version_id,stream_key,command_type,safe_value)
+        SELECT workspace_id,template_version_id,'fan','SET_VALUE','false'::jsonb
+        FROM public.devices WHERE device_id='{device}';
+        INSERT INTO public.actuator_states(workspace_id,device_id,stream_key,pinned_template_version_id,
+            manual_epoch,last_admission_order)
+        SELECT workspace_id,device_id,'fan',template_version_id,1,1 FROM public.devices WHERE device_id='{device}';
+        INSERT INTO public.sessions(session_id,user_id,token_digest,auth_context_id,limited,client_type,issued_at,expires_at)
+        SELECT '{session}',owner_user_id,sha256(convert_to('{session}','UTF8')),gen_random_uuid(),false,'ANDROID',
+            now(),now()+interval '24 hours' FROM public.devices WHERE device_id='{device}';
+        GRANT EXECUTE ON FUNCTION public.stage_ingress_same_boot_hello_v1(text,bigint,uuid,bigint)
+            TO iot_ingress_consumer_fixture;
+        GRANT EXECUTE ON FUNCTION public.settle_ingress_lifecycle_v1(text,bigint,uuid,bigint)
+            TO iot_ingress_consumer_fixture;
+        UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds'
+        WHERE broker_slot='fixture-slot';
+    """, 'owned command fixture capability and roles')
+    packet = dict(bootId=boot, messageId=str(uuid.uuid4()), seq=1, values=[dict(key='temperature', value=0)])
+    payload = ('\n'.join((password,json.dumps(hello),json.dumps(packet)))+'\n').encode()
+
+    def start_client():
+        client = subprocess.Popen(['docker','exec','-i',broker,'ingress_receipt_client_fixture',
+            credential,alias,device,'--commands'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        client.stdin.write(payload)
+        client.stdin.close()
+        client.stdin=None
+        return client
+
+    def await_connection(sequence):
+        for _ in range(30):
+            connection = sql(f"""SELECT record->'binding'->>'connectionId' FROM public.ingress_journal
+                WHERE broker_slot='fixture-slot' AND sequence={sequence} AND record->>'type'='INGRESS'
+                AND record->>'topic'='iot/v1/devices/{device}/hello';""",'owned command HELLO')
+            if connection:
+                return connection
+        raise RuntimeError('No journaled HELLO for Command connection')
+
+    def stage_attempt(attempt):
+        run(['docker','exec','-i',broker,'/bin/sh','-c',
+             'umask 077; cat >/run/ingress/command-attempt.next && '
+             'mv /run/ingress/command-attempt.next /run/ingress/command-attempt'],
+            (attempt+'\n').encode(),'owned command attempt frame')
+
+    client = start_client()
+    try:
+        connection = await_connection(2)
+        values = sql(f"""
+            SET SESSION AUTHORIZATION iot_ingress_consumer_fixture;
+            SELECT public.settle_ingress_lifecycle_v1('fixture-slot',1,'{incarnation}',1)->>'decision';
+            SELECT public.stage_ingress_same_boot_hello_v1('fixture-slot',1,'{incarnation}',2)->>'decision';
+            RESET SESSION AUTHORIZATION;
+            INSERT INTO public.commands(workspace_id,command_id,device_id,stream_key,origin_type,actor_user_id,
+                value_type,boolean_value,admitted_at,deadline_at,manual_epoch_snapshot,admission_order)
+            SELECT workspace_id,'{command}',device_id,'fan','MANUAL',owner_user_id,'BOOLEAN',true,
+                date_trunc('milliseconds',now()),date_trunc('milliseconds',now())+interval '10 seconds',1,1
+            FROM public.devices WHERE device_id='{device}';
+            INSERT INTO public.audit_events(audit_event_id,workspace_id,actor_user_id,session_id,event_type,outcome,
+                resource_type,resource_id,correlation_id,client_type)
+            SELECT gen_random_uuid(),workspace_id,owner_user_id,'{session}','COMMAND_ADMITTED','SUCCESS',
+                'COMMAND','{command}','{correlation}','ANDROID' FROM public.devices WHERE device_id='{device}';
+            INSERT INTO public.outbox_events(outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload)
+            VALUES ('{event}','{workspace}','COMMAND_DISPATCH_REQUESTED:{command}','COMMAND_DISPATCH_REQUESTED',1,
+                jsonb_build_object('commandId','{command}','correlationId','{correlation}'));
+            INSERT INTO public.outbox_consumptions(outbox_event_id,consumer_code,available_at)
+            VALUES ('{event}','COMMAND_DISPATCH',clock_timestamp());
+            SET SESSION AUTHORIZATION iot_command_lab_issuer;
+            SELECT command_lab.observe('{boot}','{connection}',
+                floor(extract(epoch FROM clock_timestamp())*1000)::bigint,10000,75);
+            RESET SESSION AUTHORIZATION;
+            SET SESSION AUTHORIZATION iot_command_lab_claim;
+            SELECT attempt FROM command_lab.claim_final('{event}');
+            RESET SESSION AUTHORIZATION;
+        """, 'owned command scoped final claim').splitlines()
+        if len(values) != 4 or values[:3] != ['ADMITTED','ADMITTED','t']:
+            raise RuntimeError('Command fixture did not commit HELLO, clock and final claim')
+        attempt = str(uuid.UUID(values[3]))
+        stage_attempt(attempt)
+        output, _ = client.communicate(timeout=8)
+        packets = [json.loads(line.removeprefix('FIXTURE_COMMAND ')) for line in output.decode().splitlines()
+                   if line.startswith('FIXTURE_COMMAND ')]
+        if client.returncode != 0 or len(packets) != 1:
+            raise RuntimeError('Expected one live TLS QoS1 Command')
+        sent = packets[0]
+        if (sent['commandId'],sent['type'],sent['params'],sent['correlationId']) != (
+            command,'SET_VALUE',{'key':'fan','value':True},correlation,
+        ) or (datetime.fromisoformat(sent['expiresAt'])-datetime.fromisoformat(sent['issuedAt'])).total_seconds() != 10:
+            raise RuntimeError('Command wire projection differs from the stored intent')
+    finally:
+        if client.poll() is None:
+            client.kill()
+            client.communicate(timeout=5)
+
+    for _ in range(30):
+        if sql("SELECT last_sequence FROM public.ingress_slots WHERE broker_slot='fixture-slot'",'owned CLOSE') == '4':
+            break
+    else:
+        raise RuntimeError('Original Command connection did not close')
+    sql("UPDATE public.ingress_slots SET lease_until=clock_timestamp()+interval '5 seconds' WHERE broker_slot='fixture-slot'",
+        'owned replacement lease')
+    replacement = start_client()
+    try:
+        if await_connection(6) == connection:
+            raise RuntimeError('Replacement connection unexpectedly reused its UUID')
+        stage_attempt(attempt)
+        output, _ = replacement.communicate(timeout=15)
+        if b'FIXTURE_COMMAND ' in output or replacement.returncode != 3:
+            raise RuntimeError('Replacement inherited an already consumed Command')
+    finally:
+        if replacement.poll() is None:
+            replacement.kill()
+            replacement.communicate(timeout=5)
+    print('LIVE_TLS_COMMAND_QOS1_CURRENT_AND_NO_REPUBLISH_PASS')
+
+
 def renew_fixture_slot(stop, incarnation):
     """Chủ fixture gia hạn đúng slot đang live; không mở lại lease cũ hoặc dùng quyền sản phẩm."""
     while not stop.wait(0.8):
@@ -525,5 +678,6 @@ if __name__=='__main__':
     mode.add_argument('--reject-append', action='store_true')
     mode.add_argument('--lose-commit', action='store_true')
     mode.add_argument('--stored', type=Path)
+    mode.add_argument('--command', action='store_true')
     args = parser.parse_args()
-    main(args.iid_file, args.reject_append, args.lose_commit, args.stored)
+    main(args.iid_file, args.reject_append, args.lose_commit, args.stored, args.command)

@@ -40,7 +40,9 @@ CREATE TABLE command_lab.profile (
     issuer_id uuid NOT NULL,
     max_age_ms bigint NOT NULL CHECK (max_age_ms > 0),
     max_uncertainty_ms bigint NOT NULL CHECK (max_uncertainty_ms > 0),
-    CHECK (issuer_login <> claimant_login)
+    publisher_login name UNIQUE,
+    CHECK (issuer_login <> claimant_login AND publisher_login IS DISTINCT FROM issuer_login
+        AND publisher_login IS DISTINCT FROM claimant_login)
 );
 CREATE TABLE command_lab.clock_evidence (
     workspace_id uuid PRIMARY KEY REFERENCES command_lab.profile,
@@ -240,7 +242,8 @@ DECLARE
     profile command_lab.profile%ROWTYPE;
     slot public.ingress_slots%ROWTYPE;
 BEGIN
-    SELECT * INTO STRICT profile FROM command_lab.profile WHERE claimant_login=session_user;
+    SELECT * INTO STRICT profile FROM command_lab.profile
+    WHERE claimant_login=session_user OR publisher_login=session_user;
     SELECT * INTO STRICT slot FROM public.ingress_slots WHERE broker_slot=profile.broker_slot FOR SHARE;
     RETURN EXISTS (
         SELECT FROM public.command_final_attempts a
@@ -253,6 +256,7 @@ BEGIN
         JOIN public.device_runtime r ON (r.workspace_id,r.device_id)=(a.workspace_id,a.device_id)
         JOIN public.device_boot_sessions boot
           ON (boot.workspace_id,boot.device_id,boot.boot_id)=(a.workspace_id,a.device_id,a.boot_id)
+        JOIN command_lab.clock_evidence e ON e.workspace_id=a.workspace_id AND e.binding=b.binding
         WHERE a.attempt_id=delivery_current.attempt_id AND a.workspace_id=profile.workspace_id AND a.device_id=profile.device_id
           AND (a.broker_slot,a.broker_term,a.broker_incarnation)=(slot.broker_slot,slot.term,slot.incarnation)
           AND (b.broker_slot,b.term,b.incarnation)=(slot.broker_slot,slot.term,slot.incarnation)
@@ -262,7 +266,29 @@ BEGIN
           AND r.current_boot_id=a.boot_id AND r.connection_generation=a.connection_generation
           AND boot.connection_generation=a.connection_generation AND boot.retired_at IS NULL
           AND cred.credential_state='ACTIVE' AND cred.revoked_at IS NULL
+          AND e.connection_generation=a.connection_generation AND e.fence_revision=a.fence_revision
+          AND e.uncertainty_ms<=profile.max_uncertainty_ms
+          AND floor(extract(epoch FROM clock_timestamp())*1000)-e.observed_ms>=0
+          AND floor(extract(epoch FROM clock_timestamp())*1000)-e.observed_ms<profile.max_age_ms
+          AND floor(extract(epoch FROM clock_timestamp())*1000)-e.observed_ms+e.device_utc_ms+e.uncertainty_ms
+              < floor(extract(epoch FROM c.deadline_at)*1000)
           AND w.status='ACTIVE' AND d.lifecycle_status='ACTIVE' AND r.maintenance='NONE'
+          AND r.presence_state='ONLINE' AND r.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
+          AND EXISTS (
+              SELECT FROM public.audit_events audit
+              JOIN public.users actor ON actor.user_id=audit.actor_user_id
+              JOIN public.sessions sess ON (sess.session_id,sess.user_id)=(audit.session_id,actor.user_id)
+              JOIN public.memberships m ON (m.workspace_id,m.user_id)=(c.workspace_id,actor.user_id)
+              JOIN public.membership_grants g ON (g.workspace_id,g.user_id,g.grant_generation)
+                  =(m.workspace_id,m.user_id,m.current_grant_generation)
+              WHERE audit.workspace_id=c.workspace_id AND audit.resource_type='COMMAND'
+                AND audit.resource_id=c.command_id::text AND audit.event_type='COMMAND_ADMITTED'
+                AND audit.outcome='SUCCESS' AND actor.user_id=c.actor_user_id
+                AND actor.account_status='ACTIVE' AND NOT actor.must_change_password
+                AND NOT sess.limited AND sess.revoked_at IS NULL AND sess.expires_at>clock_timestamp()
+                AND m.status='ACTIVE' AND g.revoked_at IS NULL
+                AND (m.role='ADMIN' OR d.owner_user_id=actor.user_id)
+          )
           AND slot.lease_until>clock_timestamp() AND c.deadline_at>clock_timestamp() AND c.state='DISPATCHING'
     );
 END

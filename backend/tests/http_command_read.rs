@@ -27,6 +27,7 @@ struct Fixture {
     database_password: String,
     signing_key: [u8; 32],
     tokens: [String; 6],
+    issuer_password: Option<String>,
 }
 
 /// Param: key — phần đuôi UUID của graph dùng một lần.
@@ -91,20 +92,81 @@ async fn fixture_router() -> (Router, [SecretString; 6]) {
         .await
         .unwrap_or_else(|_| panic!("COMMAND_READ_CONNECT"));
     drop(password);
+    let fixture_clock = fixture.issuer_password.is_some();
     let exact_acl:bool=sqlx::query_scalar(
         "SELECT session_user='iot_repository_probe'
-            AND NOT has_column_privilege(session_user,'public.commands','state','UPDATE')
+            AND ($1 OR NOT has_column_privilege(session_user,'public.commands','state','UPDATE'))
             AND NOT has_column_privilege(session_user,'public.command_result_receipts','result_snapshot','SELECT')
             AND NOT has_column_privilege(session_user,'public.command_evidence','sanitized_payload','SELECT')
             AND NOT has_column_privilege(session_user,'public.command_resolutions','manual_observation','SELECT')",
-    ).fetch_one(&pool).await.unwrap();
+    ).bind(fixture_clock).fetch_one(&pool).await.unwrap();
     assert!(exact_acl);
-    let router = integrated_lab_router(
-        HttpState::new(pool, fixture.signing_key, "https://g1.example.invalid")
+    let state = HttpState::new(pool, fixture.signing_key, "https://g1.example.invalid")
+        .await
+        .unwrap();
+    let state = if let Some(issuer_password) = fixture.issuer_password {
+        let issuer_password = SecretString::new(issuer_password);
+        let issuer = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                PgConnectOptions::new_without_pgpass()
+                    .host("127.0.0.1")
+                    .port(fixture.database_port)
+                    .username("iot_command_lab_issuer")
+                    .password(issuer_password.expose())
+                    .database("iot_platform_lab")
+                    .ssl_mode(PgSslMode::Disable)
+                    .disable_statement_logging(),
+            )
             .await
-            .unwrap(),
-    );
+            .unwrap();
+        let observed: bool = sqlx::query_scalar(
+            "SELECT command_lab.observe($1,$2,floor(extract(epoch FROM clock_timestamp())*1000)::bigint,10000,75)",
+        ).bind(id(9805)).bind(id(9804)).fetch_one(&issuer).await.unwrap();
+        assert!(observed, "owned issuer must record a current binding");
+        state.with_command_admission_fixture()
+    } else {
+        state
+    };
+    let router = integrated_lab_router(state);
     (router, fixture.tokens.map(SecretString::new))
+}
+
+/// Twenty fresh concurrent requests must share one committed intent at the real POST route.
+#[tokio::test]
+#[ignore = "requires the owned issuer-backed Command admission fixture"]
+async fn normal_router_admits_once_with_owned_issuer() {
+    const INTENT: &str = r#"{"type":"SET_VALUE","params":{"key":"fan","value":true}}"#;
+    let (router, [_, owner, _, _, _, _]) = fixture_router().await;
+    let owner = std::sync::Arc::new(owner);
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let (router, owner) = (router.clone(), owner.clone());
+        requests.spawn(async move {
+            post(
+                &router,
+                &owner,
+                101,
+                "issuer-intent-0001",
+                INTENT,
+                StatusCode::ACCEPTED,
+            )
+            .await
+        });
+    }
+    let first = requests.join_next().await.unwrap().unwrap();
+    assert_eq!(first["state"], "ADMITTED");
+    assert_eq!(first["outcome"], "PENDING");
+    assert_eq!(first["revision"], 1);
+    let instant =
+        |key: &str| chrono::DateTime::parse_from_rfc3339(first[key].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (instant("expiresAt") - instant("issuedAt")).num_milliseconds(),
+        10_000
+    );
+    while let Some(response) = requests.join_next().await {
+        assert_eq!(response.unwrap(), first);
+    }
 }
 
 /// Kiểm session Admin/owner, foreign/no access, kết quả chưa định dạng và GET không settle TTL.

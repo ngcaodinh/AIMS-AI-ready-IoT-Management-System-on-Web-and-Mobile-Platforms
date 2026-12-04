@@ -29,7 +29,7 @@ WHERE workspace_id=pg_temp.fixture_id(101) AND device_id=pg_temp.fixture_id(301)
 INSERT INTO public.commands (workspace_id,command_id,device_id,stream_key,origin_type,actor_user_id,
     value_type,boolean_value,admitted_at,deadline_at,manual_epoch_snapshot,admission_order)
 VALUES (pg_temp.fixture_id(101),pg_temp.fixture_id(9808),pg_temp.fixture_id(301),'fan','MANUAL',pg_temp.fixture_id(1),
-    'BOOLEAN',true,now(),now()+interval '10 seconds',1,1);
+    'BOOLEAN',true,date_trunc('milliseconds',now()),date_trunc('milliseconds',now())+interval '10 seconds',1,1);
 INSERT INTO public.audit_events(audit_event_id,workspace_id,actor_user_id,session_id,event_type,outcome,
     correlation_id,client_type,resource_type,resource_id,reason_code)
 VALUES(pg_temp.fixture_id(9809),pg_temp.fixture_id(101),pg_temp.fixture_id(1),pg_temp.fixture_id(9806),

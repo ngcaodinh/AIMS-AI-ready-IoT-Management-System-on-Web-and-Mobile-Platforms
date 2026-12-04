@@ -31,6 +31,18 @@ pub enum IngressDecision {
 }
 
 impl PgUnitOfWork {
+    /// Settle a result through the owned fixture routine, which rederives the journal scope.
+    pub async fn stage_fixture_command_result(
+        &mut self,
+        sequence: i64,
+    ) -> Result<String, ApplicationError> {
+        sqlx::query_scalar("SELECT command_lab.accept_result($1)::text")
+            .bind(sequence)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)
+    }
+
     /// Param: slot, workspace, device, credential_generation — binding của head đã lock và eligible.
     /// Output: current OPEN generation và boot đã HELLO; clock của slice này không có positive proof.
     pub async fn journal_telemetry_source(

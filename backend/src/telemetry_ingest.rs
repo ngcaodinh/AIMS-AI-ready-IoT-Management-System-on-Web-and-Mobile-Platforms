@@ -85,6 +85,36 @@ pub enum JournalProgress {
     },
 }
 
+/// Consume one Result head with the separately provisioned lab consumer.
+///
+/// The database routine reads the same head and settles the typed ledger and cursor atomically.
+/// A return value is available for the consumer only after confirmed commit.
+#[cfg(feature = "integrated-lab")]
+pub async fn consume_fixture_command_result(
+    store: &PgIdentityStore,
+    slot: &JournalSlot<'_>,
+    budget: NonZeroUsize,
+) -> Result<Option<String>, IngestError> {
+    let mut tx = store.begin_device().await?;
+    let Some(head) = tx.lock_next_ingress(slot).await? else {
+        return Ok(None);
+    };
+    let Ok(record) = IngressRecord::decode(head.record.as_bytes(), budget) else {
+        return Ok(None);
+    };
+    if !head.eligible
+        || record.topic != IngressTopic::Results
+        || !matches_journal_slot(&record.key, slot)
+    {
+        return Ok(None);
+    }
+    let ack = tx
+        .stage_fixture_command_result(record.key.sequence.get())
+        .await?;
+    tx.commit_device().await?;
+    Ok(Some(ack))
+}
+
 /** Điều phối đúng một head để lifecycle, presence và telemetry giữ nguyên thứ tự prefix.
  * Input
  * Param: store — kho PostgreSQL dùng danh tính consumer.

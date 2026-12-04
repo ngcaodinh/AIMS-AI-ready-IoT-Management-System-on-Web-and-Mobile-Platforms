@@ -24,6 +24,50 @@ struct Fixture {
     claimant_password: String,
     crash_after_commit: bool,
     denial: Option<String>,
+    result_consumer_password: Option<String>,
+}
+
+/// Execute the lab journal worker with a dedicated consumer connection.
+#[tokio::test]
+#[ignore = "requires an owned PostgreSQL results journal head"]
+async fn worker_commits_result_before_returning_ack() {
+    use iot_platform_backend::{
+        postgres::{JournalSlot, PgIdentityStore},
+        telemetry_ingest::consume_fixture_command_result,
+    };
+    use std::num::NonZeroUsize;
+
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let fixture: Fixture =
+        serde_json::from_str(&line).expect("COMMAND_RESULT_WORKER_FIXTURE_INPUT");
+    drop(line);
+    let password = fixture
+        .result_consumer_password
+        .expect("owned consumer login");
+    let consumer = pool(fixture.port, "command_consumer", &password).await;
+    drop(password);
+    let store = PgIdentityStore::new(consumer);
+    let slot = JournalSlot {
+        name: "command-lab",
+        term: 1,
+        incarnation: id(9802),
+    };
+    let budget = NonZeroUsize::new(16_000).unwrap();
+    let ack = consume_fixture_command_result(&store, &slot, budget)
+        .await
+        .unwrap()
+        .unwrap();
+    let wire: serde_json::Value = serde_json::from_str(&ack).unwrap();
+    assert_eq!(wire["cursor"], "1");
+    assert_eq!(wire["decision"], "ADMITTED");
+    assert_eq!(wire["reason"], "APPLIED");
+    assert!(
+        consume_fixture_command_result(&store, &slot, budget)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 fn id(value: u64) -> Uuid {

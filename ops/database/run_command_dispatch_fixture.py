@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import time
@@ -18,11 +19,14 @@ def run(args, data=None, stage='fixture', **kwargs):
     result = subprocess.run(args, input=data, capture_output=True, timeout=90, **kwargs)
     if result.returncode:
         # SQL stdin may include disposable credentials. Keep diagnostic text scoped.
-        raise RuntimeError(f'{stage} failed with exit {result.returncode}')
+        states = re.findall(rb'(?m)^ERROR:\s+([0-9A-Z]{5})\s*$', result.stderr)
+        suffix = f", SQLSTATE {states[0].decode()}" if states else ""
+        raise RuntimeError(f'{stage} failed with exit {result.returncode}{suffix}')
     return result.stdout.decode().strip()
 
 def sql(text, stage, database=db):
-    return run(['docker','exec','-i','--user','postgres',container,'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d',database],text.encode(), stage)
+    return run(['docker','exec','-i','--user','postgres',container,'psql','-XqAt',
+        '-v','ON_ERROR_STOP=1','-v','VERBOSITY=sqlstate','-U','postgres','-d',database],text.encode(), stage)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -32,6 +36,7 @@ def main():
     selected.add_argument('--crash', action='store_true')
     selected.add_argument('--reconnect', action='store_true')
     selected.add_argument('--timeout', action='store_true')
+    selected.add_argument('--late-result', action='store_true')
     selected.add_argument('--denial', choices=('expired-command', 'stale-clock', 'revoked-actor'))
     args = parser.parse_args()
     if not args.binary.is_file():
@@ -54,6 +59,7 @@ def main():
         claimant_password=secrets.token_hex(32)
         consumer_password=secrets.token_hex(32)
         producer_password=secrets.token_hex(32)
+        ack_password=secrets.token_hex(32)
         sql(f"""CREATE ROLE command_consumer LOGIN NOINHERIT PASSWORD '{consumer_password}';
             CREATE ROLE command_producer LOGIN NOINHERIT PASSWORD '{producer_password}';
             CREATE ROLE iot_migrator NOLOGIN; CREATE ROLE iot_runtime NOLOGIN;
@@ -61,6 +67,7 @@ def main():
             CREATE ROLE iot_command_lab_issuer LOGIN NOINHERIT PASSWORD '{issuer_password}';
             CREATE ROLE iot_command_lab_claim LOGIN NOINHERIT PASSWORD '{claimant_password}';
             CREATE ROLE iot_command_lab_publisher NOLOGIN NOINHERIT;
+            CREATE ROLE iot_command_lab_ack LOGIN NOINHERIT PASSWORD '{ack_password}';
             CREATE DATABASE {db} OWNER iot_migrator;""",'bootstrap','postgres')
         migrations=root/'backend/migrations'
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
@@ -77,16 +84,18 @@ def main():
         sql(seed,'dispatch seed')
         if denial=='revoked-actor':
             sql("UPDATE public.sessions SET revoked_at=clock_timestamp()", 'revoke actor')
-        if args.results:
+        if args.results or args.late_result:
             sql((fixtures/'command_result_authority_fixture.sql').read_text(encoding='utf-8'),'result authority')
         if args.reconnect:
             sql((fixtures/'command_mqtt_egress_fixture.sql').read_text(encoding='utf-8'),'command egress authority')
             sql("UPDATE command_lab.profile SET publisher_login='iot_command_lab_publisher'", 'bind egress publisher')
-        if args.timeout:
+        if args.timeout or args.late_result:
             sql((fixtures/'command_timeout_fixture.sql').read_text(encoding='utf-8'),'timeout authority')
+        if args.late_result:
+            sql((fixtures/'command_manual_ack_fixture.sql').read_text(encoding='utf-8'),'manual ACK authority')
         port=int(run(['docker','port',child,'5432/tcp'],stage='owned port').split(':')[-1])
         fixture=dict(port=port,issuer_password=issuer_password,claimant_password=claimant_password,
-                     crash_after_commit=args.crash or args.timeout,denial=denial)
+                     crash_after_commit=args.crash or args.timeout or args.late_result,denial=denial)
         command=[str(args.binary.resolve()),'--ignored','--exact','scoped_clock_and_final_claim_are_one_shot','--nocapture']
         result=subprocess.run(command,input=(json.dumps(fixture)+'\n').encode(),capture_output=True,timeout=60)
         print(result.stdout.decode(errors='replace'))
@@ -119,7 +128,7 @@ def main():
         if stored != 't':
             raise RuntimeError('Unexpected owner final claim readback')
         print('COMMAND_FINAL_CLAIM_ONE_ATTEMPT_SCOPED_ACL_PASS')
-        if args.timeout:
+        if args.timeout or args.late_result:
             readback=sql("""
                 CREATE TEMP TABLE attempt_probe AS SELECT attempt_id FROM public.command_final_attempts;
                 GRANT SELECT ON attempt_probe TO iot_command_lab_claim;
@@ -147,6 +156,39 @@ def main():
             if [line for line in readback.splitlines() if line] != ['t']*6:
                 raise RuntimeError('Unexpected timeout sequence')
             print('COMMAND_TIMEOUT_ORIGINAL_DEADLINE_ROLLBACK_REPLAY_PASS')
+        if args.late_result:
+            prepare, verify = (fixtures/'command_late_result_fixture.sql').read_text(encoding='utf-8').split(
+                '/* RUST_CONSUMER_BOUNDARY */', 1)
+            if sql(prepare, 'owned ACK and late journal append').splitlines() != ['t']*6:
+                raise RuntimeError('ACK or authenticated late append did not commit')
+            fixture['result_consumer_password'] = consumer_password
+            print(run([str(args.binary.resolve()),'--ignored','--exact','worker_commits_result_before_returning_ack'],
+                (json.dumps(fixture)+'\n').encode(),'late result worker'))
+            expected = ('ack-replay','original-outcome-and-revision','one-command-occurrence',
+                        'one-manual-audit','linked-resolution-and-evidence','unmodified-actuator','cursor')
+            observed = sql(verify, 'late result cursor/typed evidence readback').splitlines()
+            if observed != ['t']*len(expected):
+                failed = [label for label, result in zip(expected, observed) if result != 't']
+                raise RuntimeError(f'Late result readback failed: {failed}; checks returned {len(observed)}')
+            print('COMMAND_LATE_RESULT_PRESERVES_UNKNOWN_WITH_ONE_TERMINAL_OCCURRENCE_PASS')
+            ack_replay=run(['docker','exec','-i','--env','PGPASSWORD',child,'psql','-XqAt','-v','ON_ERROR_STOP=1',
+                '-h','127.0.0.1','-U','iot_command_lab_ack','-d',db],
+                data=b"""SELECT session_user='iot_command_lab_ack'
+                    AND command_lab.acknowledge_unknown(
+                        '00000000-0000-0000-0000-000000009808',3,
+                        sha256(convert_to('manual-ack-intent-0001','UTF8')),
+                        sha256(convert_to('{"observedValue":false,"reason":"Owner checked relay"}','UTF8')),
+                        'Owner checked relay',false)->>'revision'='4'
+                    AND command_lab.read_reconciled('00000000-0000-0000-0000-000000009808') @>
+                         '{"state":"TIMED_OUT","outcome":"UNKNOWN","revision":5,"reported":null,
+                           "resolutionStatus":"DEVICE_CONFIRMED_LATE","resolutionReason":"Owner checked relay",
+                           "lateEvidence":[{"state":"SUCCEEDED","source":"DEVICE_RESULT"}]}'::jsonb
+                    AND command_lab.read_reconciled('00000000-0000-0000-0000-000000009814') IS NULL
+                    AND NOT has_column_privilege(session_user,'public.command_resolutions','resolution_reason','SELECT');""",
+                stage='manual ACK actual login original replay',env=dict(os.environ,PGPASSWORD=ack_password))
+            if ack_replay != 't':
+                raise RuntimeError('Manual ACK login lost its original scoped response')
+            print('COMMAND_ACK_ACTUAL_LOGIN_REPLAYS_ORIGINAL_REVISION_PASS')
         if args.reconnect:
             readback=sql("""
                 CREATE TEMP TABLE attempt_probe AS SELECT attempt_id FROM public.command_final_attempts;

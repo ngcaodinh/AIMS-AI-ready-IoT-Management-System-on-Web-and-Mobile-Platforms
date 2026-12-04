@@ -18,6 +18,7 @@ GRANT INSERT (workspace_id,command_id,resolution_status,device_evidence_id,reaso
 GRANT EXECUTE ON FUNCTION public.decide_ingress_v1(text,bigint,uuid,bigint,text,text) TO iot_command_lab_owner;
 REVOKE ALL ON FUNCTION public.decide_ingress_v1(text,bigint,uuid,bigint,text,text) FROM command_consumer;
 GRANT EXECUTE ON FUNCTION public.append_ingress_v1(text,bigint,uuid,bytea) TO command_producer;
+GRANT EXECUTE ON FUNCTION public.lock_next_ingress_v1(text,bigint,uuid) TO command_consumer;
 
 SET ROLE iot_command_lab_owner;
 CREATE FUNCTION command_lab.decide_non_result(sequence_id bigint, verdict text, reason text)

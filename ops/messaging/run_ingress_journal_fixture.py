@@ -42,11 +42,13 @@ def length(text):
     return f'{len(text)}:{text}'.encode()
 
 # Tính digest template synthetic gồm hai stream theo canonical bytes hiện hành.
-def digest():
+def digest(command=False):
     bounds = b'\x00\x01' + struct.pack('>d',-20.0) + b'\x01' + struct.pack('>d',100.0)
     tail = bounds + b'\x00' + length('0') + b'\x00'
     streams = [('pressure','Pressure'),('temperature','Temperature')]
-    return hashlib.sha256(b'TEMPLATE_SNAPSHOT_V1:' + b''.join(map(length,['Fixture Sensor','ESP32','2']))
+    fan = b''.join(map(length,['fan','Fan','STATE','READ_WRITE','BOOLEAN'])) + b'\0'*4 + length('0') + b'\x01\x01\0'
+    return hashlib.sha256(b'TEMPLATE_SNAPSHOT_V1:' + b''.join(map(length,['Fixture Sensor','ESP32','3' if command else '2']))
+        + (fan if command else b'')
         + b''.join(b''.join(map(length,[key,name,'TELEMETRY','READ','NUMBER'])) + tail for key,name in streams)).hexdigest()
 
 # Tạo DB riêng, áp bundle canonical, seed registry và luôn dọn container sở hữu.
@@ -85,6 +87,14 @@ def main(iid_file, reject_append, lose_commit, stored, command=False):
         ) == '3'
         user, workspace, template, version, device, boot = [str(uuid.uuid4()) for _ in range(6)]
         credential=str(uuid.uuid4())
+        command_stream = f"""
+INSERT INTO public.datastream_definitions
+    (workspace_id,template_version_id,stream_key,display_name,data_type,direction,channel_kind)
+VALUES ('{workspace}','{version}','fan','Fan','BOOLEAN','READ_WRITE','STATE');
+INSERT INTO public.datastream_capabilities
+    (workspace_id,template_version_id,stream_key,command_type,safe_value)
+VALUES ('{workspace}','{version}','fan','SET_VALUE','false'::jsonb);
+""" if command else ''
         sql(f"""
 BEGIN;
 SET LOCAL ROLE iot_migrator;
@@ -96,9 +106,10 @@ INSERT INTO membership_grants(workspace_id,user_id,grant_generation) VALUES ('{w
 INSERT INTO templates(workspace_id,template_id,name,model,created_by_user_id)
 VALUES ('{workspace}','{template}','Fixture Sensor','ESP32','{user}');
 INSERT INTO template_versions(workspace_id,template_version_id,template_id,version_number,name,model,published_by_user_id,content_digest)
-VALUES ('{workspace}','{version}','{template}',1,'Fixture Sensor','ESP32','{user}',decode('{digest()}','hex'));
+VALUES ('{workspace}','{version}','{template}',1,'Fixture Sensor','ESP32','{user}',decode('{digest(command)}','hex'));
 INSERT INTO datastream_definitions(workspace_id,template_version_id,stream_key,display_name,data_type,direction,channel_kind,min_value,max_value)
 VALUES ('{workspace}','{version}','temperature','Temperature','NUMBER','READ','TELEMETRY',-20,100), ('{workspace}','{version}','pressure','Pressure','NUMBER','READ','TELEMETRY',-20,100);
+{command_stream}
 INSERT INTO devices(device_id,workspace_id,serial_number,template_version_id,owner_user_id,name,model,lifecycle_status)
 VALUES ('{device}','{workspace}','BATCH-FIXTURE','{version}','{user}','Batch Sensor','ESP32','ACTIVE');
 
@@ -534,14 +545,6 @@ def verify_command_wire(broker, workspace, device, credential, alias, boot, pass
              max_age_ms,max_uncertainty_ms,publisher_login)
         VALUES ('{workspace}','{device}','fixture-slot','iot_command_lab_issuer','iot_command_lab_claim',
             '{issuer}',4500,100,'iot_command_lab_publisher');
-        INSERT INTO public.datastream_definitions
-            (workspace_id,template_version_id,stream_key,display_name,data_type,direction,channel_kind)
-        SELECT workspace_id,template_version_id,'fan','Fan','BOOLEAN','READ_WRITE','STATE'
-        FROM public.devices WHERE device_id='{device}';
-        INSERT INTO public.datastream_capabilities
-            (workspace_id,template_version_id,stream_key,command_type,safe_value)
-        SELECT workspace_id,template_version_id,'fan','SET_VALUE','false'::jsonb
-        FROM public.devices WHERE device_id='{device}';
         INSERT INTO public.actuator_states(workspace_id,device_id,stream_key,pinned_template_version_id,
             manual_epoch,last_admission_order)
         SELECT workspace_id,device_id,'fan',template_version_id,1,1 FROM public.devices WHERE device_id='{device}';

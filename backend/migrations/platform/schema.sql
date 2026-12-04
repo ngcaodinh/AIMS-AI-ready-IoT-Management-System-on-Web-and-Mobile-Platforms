@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict CMNqxRcIlmAkYIVDnTVHjLpewtQSJa7a6G1v5I1wKdtcxgo8ArPMAnXTgxVz5n4
+\restrict gNbdsNP90LixekZiOjUDV20SrNUOK46Wynx1ngobATOHuYX2uACKLEdVlUcsrjg
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -3848,7 +3848,7 @@ CREATE TABLE public.command_final_attempts (
     -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
     device_id uuid NOT NULL,
 
-    -- Actuator đích đã pin.
+    -- Khóa actuator đích từ Command đã pin theo workspace và thiết bị.
     -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
@@ -3888,7 +3888,7 @@ CREATE TABLE public.command_final_attempts (
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
     lease_id uuid NOT NULL,
 
-    -- Slot broker đã kiểm tại claim.
+    -- Slot broker đã đối chiếu với issuer khi ghi final claim của Command.
     -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
@@ -3902,7 +3902,7 @@ CREATE TABLE public.command_final_attempts (
     -- ingress_issuer_bindings(workspace_id, device_id, credential_generation, credential_id, broker_slot)
     broker_slot text NOT NULL,
 
-    -- Term của slot tại claim.
+    -- Term của slot tại claim, dùng với incarnation để giữ lineage của lần gửi.
     -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
     -- giá trị.
     -- NOT NULL: bắt buộc có giá trị.
@@ -3924,7 +3924,7 @@ CREATE TABLE public.command_final_attempts (
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
     connection_id uuid NOT NULL,
 
-    -- Generation của OPEN tại claim.
+    -- Generation của OPEN tại claim, dùng để so phiên điều khiển đã xác thực.
     -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
     -- giá trị.
     -- NOT NULL: bắt buộc có giá trị.
@@ -4032,7 +4032,7 @@ COMMENT ON COLUMN public.command_final_attempts.device_id IS 'Thiết bị đíc
 -- Name: COLUMN command_final_attempts.stream_key; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.command_final_attempts.stream_key IS 'Actuator đích đã pin.';
+COMMENT ON COLUMN public.command_final_attempts.stream_key IS 'Khóa actuator đích từ Command đã pin theo workspace và thiết bị.';
 
 
 --
@@ -4060,14 +4060,14 @@ COMMENT ON COLUMN public.command_final_attempts.lease_id IS 'UUID lease của wo
 -- Name: COLUMN command_final_attempts.broker_slot; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.command_final_attempts.broker_slot IS 'Slot broker đã kiểm tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.broker_slot IS 'Slot broker đã đối chiếu với issuer khi ghi final claim của Command.';
 
 
 --
 -- Name: COLUMN command_final_attempts.broker_term; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.command_final_attempts.broker_term IS 'Term của slot tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.broker_term IS 'Term của slot tại claim, dùng với incarnation để giữ lineage của lần gửi.';
 
 
 --
@@ -4088,7 +4088,7 @@ COMMENT ON COLUMN public.command_final_attempts.connection_id IS 'Connection UUI
 -- Name: COLUMN command_final_attempts.connection_generation; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.command_final_attempts.connection_generation IS 'Generation của OPEN tại claim.';
+COMMENT ON COLUMN public.command_final_attempts.connection_generation IS 'Generation của OPEN tại claim, dùng để so phiên điều khiển đã xác thực.';
 
 
 --
@@ -34462,7 +34462,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict CMNqxRcIlmAkYIVDnTVHjLpewtQSJa7a6G1v5I1wKdtcxgo8ArPMAnXTgxVz5n4
+\unrestrict gNbdsNP90LixekZiOjUDV20SrNUOK46Wynx1ngobATOHuYX2uACKLEdVlUcsrjg
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */

@@ -1177,7 +1177,7 @@
           "type": "text",
           "default": null,
           "nullable": "NO",
-          "description": "Actuator đích đã pin."
+          "description": "Khóa actuator đích từ Command đã pin theo workspace và thiết bị."
         },
         {
           "name": "admission_order",
@@ -1205,14 +1205,14 @@
           "type": "text",
           "default": null,
           "nullable": "NO",
-          "description": "Slot broker đã kiểm tại claim."
+          "description": "Slot broker đã đối chiếu với issuer khi ghi final claim của Command."
         },
         {
           "name": "broker_term",
           "type": "bigint",
           "default": null,
           "nullable": "NO",
-          "description": "Term của slot tại claim."
+          "description": "Term của slot tại claim, dùng với incarnation để giữ lineage của lần gửi."
         },
         {
           "name": "broker_incarnation",
@@ -1233,7 +1233,7 @@
           "type": "bigint",
           "default": null,
           "nullable": "NO",
-          "description": "Generation của OPEN tại claim."
+          "description": "Generation của OPEN tại claim, dùng để so phiên điều khiển đã xác thực."
         },
         {
           "name": "fence_revision",

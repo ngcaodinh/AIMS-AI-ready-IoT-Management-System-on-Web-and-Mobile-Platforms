@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-03T17:59:13.417158+00:00",
+  "timestamp_utc": "2026-12-03T20:27:12.574158+00:00",
   "database": "iot_platform_lab",
   "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
   "migrations": {
@@ -141,7 +141,7 @@
     },
     "0036_command_final_attempt.sql": {
       "status": "APPLIED",
-      "sha256": "0c2dd7dc7e1df7bc88ae94b54ad5f02df43654d7d8460fae9f62700e93c0ae5e"
+      "sha256": "6bfe2ff4bfe9f3c726a2d3b958c37ddd387d3972ec2750dfa0e8ec6c1715a72d"
     }
   },
   "table_count": 97,
@@ -165,7 +165,7 @@
   "fingerprint": [
     "34c0409273d6ae0ceca86440207bc065",
     "1ff91c37668eb344e5fc9429cd88cf95",
-    "d8e9bf90617636cead92e44c7fe7ba4d",
+    "b87a046df0020b0f38a736078f9dccaa",
     "5e88f26c32cdd76aba5b7ec50d171252"
   ],
   "sql_checks": [
@@ -365,7 +365,7 @@
     "PASS:canonical_schema_and_empty_data_preserved"
   ],
   "sql_pass_count": 194,
-  "aggregate_sha256": "d7c1e3daa13fde63c618d1588d6149b29ba61192e146fcca8037fffffafcf889",
+  "aggregate_sha256": "dc12efc7e469646baa7fa505a10abf6a8c0e35105973aeb7cab401a454d3487f",
   "scope": "CANONICAL_DATABASE_DDL_VERIFIED",
   "additional_databases_created": 0,
   "remaining_gates": [

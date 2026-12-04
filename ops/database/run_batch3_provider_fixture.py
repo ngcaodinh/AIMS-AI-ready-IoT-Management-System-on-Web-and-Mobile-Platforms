@@ -154,8 +154,9 @@ GRANT SELECT,INSERT,UPDATE ON users,sessions,workspaces,memberships,membership_g
     login_attempt_buckets,push_installations TO iot_repository_probe;
 GRANT SELECT (user_id,session_id,revoked_at), UPDATE (revoked_at)
     ON websocket_tickets TO iot_repository_probe;
+-- Ghi audit bắt buộc của đăng nhập luôn chèn occurred_at, kể cả khi dùng thời gian giao dịch mặc định.
 GRANT INSERT (audit_event_id,workspace_id,actor_user_id,session_id,event_type,outcome,correlation_id,
-    client_type,resource_type,resource_id,reason_code,redacted_diff),
+    client_type,resource_type,resource_id,reason_code,redacted_diff,occurred_at),
     SELECT(workspace_id,audit_event_id,created_at,actor_user_id,event_type,resource_type,resource_id,
     outcome,correlation_id,reason_code,occurred_at,redacted_diff) ON audit_events TO iot_repository_probe;
 GRANT SELECT ON events,rules,devices,rule_executions,push_deliveries,push_delivery_attempts TO iot_repository_probe;

@@ -1,0 +1,617 @@
+{
+  "contractVersion": "1.0.0",
+  "fixtureKind": "synthetic-candidate",
+  "success": [
+    {
+      "id": "DRAFT-SAMPLES",
+      "request": {
+        "headers": {
+          "If-Match": "\"7\""
+        },
+        "body": {
+          "draft": {
+            "name": "Synthetic rule",
+            "schemaVersion": 1,
+            "trigger": {
+              "type": "MANUAL"
+            },
+            "conditions": {
+              "op": "AND",
+              "children": [
+                {
+                  "type": "VALUE",
+                  "deviceId": "00000000-0000-4000-8000-000000000301",
+                  "stream": "temperature",
+                  "operator": "GT",
+                  "value": 30
+                }
+              ]
+            },
+            "actions": [
+              {
+                "id": "00000000-0000-4000-8000-000000000901",
+                "type": "WAIT",
+                "seconds": 5
+              }
+            ],
+            "policy": {
+              "priority": "NORMAL",
+              "cooldownSeconds": 60,
+              "onFailure": "STOP",
+              "executionDeadlineSeconds": 900
+            }
+          },
+          "samples": [
+            {
+              "deviceId": "00000000-0000-4000-8000-000000000301",
+              "stream": "temperature",
+              "receivedAt": "2026-01-01T00:00:00Z",
+              "observedAt": "2026-01-01T00:00:00Z",
+              "quality": "GOOD",
+              "timeBasis": "DEVICE",
+              "value": 32
+            }
+          ],
+          "simulatedClock": "2026-01-01T00:00:00Z"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "schemaVersion": 1,
+          "traceVersion": 1,
+          "simulation": true,
+          "workspaceId": "00000000-0000-4000-8000-000000000101",
+          "source": {
+            "kind": "DRAFT",
+            "ruleId": "00000000-0000-4000-8000-000000000701",
+            "revision": 7
+          },
+          "input": {
+            "mode": "SAMPLES",
+            "snapshotAt": "2026-01-01T00:00:00Z",
+            "inputHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sampleCount": 1,
+            "pointRefs": []
+          },
+          "conditionTrace": {
+            "traceVersion": 1,
+            "evaluationAt": "2026-01-01T00:00:00Z",
+            "rootTruth": "TRUE",
+            "nodes": [
+              {
+                "path": "/conditions",
+                "kind": "AND",
+                "truth": "TRUE",
+                "reasonCode": "AND_TRUE"
+              },
+              {
+                "path": "/conditions/children/0",
+                "kind": "VALUE",
+                "truth": "TRUE",
+                "reasonCode": "COMPARISON_TRUE",
+                "inputRef": {
+                  "kind": "STREAM",
+                  "deviceId": "00000000-0000-4000-8000-000000000301",
+                  "stream": "temperature"
+                }
+              }
+            ]
+          },
+          "triggerTrace": {
+            "type": "MANUAL",
+            "outcome": "ELIGIBLE",
+            "reasonCode": "MANUAL_SIMULATION"
+          },
+          "actionTimeline": [
+            {
+              "index": 0,
+              "type": "WAIT",
+              "plannedAt": "2026-01-01T00:00:00Z",
+              "predictedOutcome": "WOULD_WAIT",
+              "reasonCode": "SIMULATED_WAIT",
+              "waitUntil": "2026-01-01T00:00:05Z"
+            }
+          ],
+          "warnings": [],
+          "evaluatedAt": "2026-01-01T00:00:00Z"
+        }
+      },
+      "expect": {
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "PUBLISHED-LIVE",
+      "request": {
+        "headers": {},
+        "body": {
+          "versionId": "00000000-0000-4000-8000-000000000810",
+          "liveSnapshot": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "schemaVersion": 1,
+          "traceVersion": 1,
+          "simulation": true,
+          "workspaceId": "00000000-0000-4000-8000-000000000101",
+          "source": {
+            "kind": "PUBLISHED",
+            "ruleId": "00000000-0000-4000-8000-000000000701",
+            "versionId": "00000000-0000-4000-8000-000000000810"
+          },
+          "input": {
+            "mode": "LIVE_SNAPSHOT",
+            "snapshotAt": "2026-01-01T00:00:00Z",
+            "inputHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "sampleCount": 1,
+            "pointRefs": [
+              {
+                "deviceId": "00000000-0000-4000-8000-000000000301",
+                "stream": "temperature",
+                "envelopeId": "00000000-0000-4000-8000-000000000450",
+                "pointIndex": 0,
+                "receivedAt": "2026-01-01T00:00:00Z"
+              }
+            ]
+          },
+          "conditionTrace": {
+            "traceVersion": 1,
+            "evaluationAt": "2026-01-01T00:00:00Z",
+            "rootTruth": "TRUE",
+            "nodes": [
+              {
+                "path": "/conditions",
+                "kind": "AND",
+                "truth": "TRUE",
+                "reasonCode": "AND_TRUE"
+              },
+              {
+                "path": "/conditions/children/0",
+                "kind": "VALUE",
+                "truth": "TRUE",
+                "reasonCode": "COMPARISON_TRUE",
+                "inputRef": {
+                  "kind": "STREAM",
+                  "deviceId": "00000000-0000-4000-8000-000000000301",
+                  "stream": "temperature"
+                }
+              }
+            ]
+          },
+          "triggerTrace": {
+            "type": "MANUAL",
+            "outcome": "ELIGIBLE",
+            "reasonCode": "MANUAL_SIMULATION"
+          },
+          "actionTimeline": [
+            {
+              "index": 0,
+              "type": "WAIT",
+              "plannedAt": "2026-01-01T00:00:00Z",
+              "predictedOutcome": "WOULD_WAIT",
+              "reasonCode": "SIMULATED_WAIT",
+              "waitUntil": "2026-01-01T00:00:05Z"
+            }
+          ],
+          "warnings": [],
+          "evaluatedAt": "2026-01-01T00:00:00Z"
+        }
+      },
+      "expect": {
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "DRAFT-SERVER-TIME",
+      "request": {
+        "headers": {
+          "If-Match": "\"7\""
+        },
+        "body": {
+          "draft": {
+            "name": "Synthetic rule",
+            "schemaVersion": 1,
+            "trigger": {
+              "type": "MANUAL"
+            },
+            "conditions": {
+              "op": "AND",
+              "children": [
+                {
+                  "type": "VALUE",
+                  "deviceId": "00000000-0000-4000-8000-000000000301",
+                  "stream": "temperature",
+                  "operator": "GT",
+                  "value": 30
+                }
+              ]
+            },
+            "actions": [
+              {
+                "id": "00000000-0000-4000-8000-000000000901",
+                "type": "WAIT",
+                "seconds": 5
+              }
+            ],
+            "policy": {
+              "priority": "NORMAL",
+              "cooldownSeconds": 60,
+              "onFailure": "STOP",
+              "executionDeadlineSeconds": 900
+            }
+          },
+          "samples": [
+            {
+              "deviceId": "00000000-0000-4000-8000-000000000301",
+              "stream": "temperature",
+              "receivedAt": "2026-01-01T00:00:00Z",
+              "observedAt": null,
+              "quality": "SERVER_TIME",
+              "timeBasis": "SERVER",
+              "value": 32
+            }
+          ],
+          "simulatedClock": "2026-01-01T00:00:00Z"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Cache-Control": "no-store"
+        },
+        "body": {
+          "schemaVersion": 1,
+          "traceVersion": 1,
+          "simulation": true,
+          "workspaceId": "00000000-0000-4000-8000-000000000101",
+          "source": {
+            "kind": "DRAFT",
+            "ruleId": "00000000-0000-4000-8000-000000000701",
+            "revision": 7
+          },
+          "input": {
+            "mode": "SAMPLES",
+            "snapshotAt": "2026-01-01T00:00:00Z",
+            "inputHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "sampleCount": 1,
+            "pointRefs": []
+          },
+          "conditionTrace": {
+            "traceVersion": 1,
+            "evaluationAt": "2026-01-01T00:00:00Z",
+            "rootTruth": "UNKNOWN",
+            "nodes": [
+              {
+                "path": "/conditions",
+                "kind": "AND",
+                "truth": "UNKNOWN",
+                "reasonCode": "AND_UNKNOWN"
+              },
+              {
+                "path": "/conditions/children/0",
+                "kind": "VALUE",
+                "truth": "UNKNOWN",
+                "reasonCode": "CLOCK_UNSYNCED",
+                "inputRef": {
+                  "kind": "STREAM",
+                  "deviceId": "00000000-0000-4000-8000-000000000301",
+                  "stream": "temperature"
+                }
+              }
+            ]
+          },
+          "triggerTrace": {
+            "type": "MANUAL",
+            "outcome": "ELIGIBLE",
+            "reasonCode": "MANUAL_SIMULATION"
+          },
+          "actionTimeline": [],
+          "warnings": [],
+          "evaluatedAt": "2026-01-01T00:00:00Z"
+        }
+      },
+      "expect": {
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    }
+  ],
+  "policyCases": [
+    {
+      "id": "BOTH-SOURCES",
+      "given": {
+        "draft": true,
+        "versionId": true
+      },
+      "expected": {
+        "status": 422,
+        "code": "SIMULATION_INPUT_INVALID",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "BOTH-INPUTS",
+      "given": {
+        "samples": true,
+        "liveSnapshot": true
+      },
+      "expected": {
+        "status": 422,
+        "code": "SIMULATION_INPUT_INVALID",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "MISSING-IF-MATCH",
+      "given": {
+        "draft": true,
+        "ifMatch": null,
+        "currentRevision": 7
+      },
+      "expected": {
+        "status": 428,
+        "code": "PRECONDITION_REQUIRED",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "STALE-IF-MATCH",
+      "given": {
+        "draft": true,
+        "ifMatch": "\"6\"",
+        "currentRevision": 7
+      },
+      "expected": {
+        "status": 412,
+        "code": "VERSION_CONFLICT",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "NON-OWNER-ADMIN",
+      "given": {
+        "sameWorkspace": true,
+        "owner": false,
+        "role": "ADMIN"
+      },
+      "expected": {
+        "status": 404,
+        "code": "RULE_NOT_FOUND",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "FOREIGN-RULE",
+      "given": {
+        "sameWorkspace": false
+      },
+      "expected": {
+        "status": 404,
+        "code": "RULE_NOT_FOUND",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "FOREIGN-VERSION",
+      "given": {
+        "versionBelongsToRule": false
+      },
+      "expected": {
+        "status": 404,
+        "code": "RULE_NOT_FOUND",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "REVOKED-OWNER",
+      "given": {
+        "currentOwnerMembership": false
+      },
+      "expected": {
+        "status": 404,
+        "code": "RULE_NOT_FOUND",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "UNAUTHORIZED-BINDING",
+      "given": {
+        "bindingAuthorized": false,
+        "liveSnapshot": true
+      },
+      "expected": {
+        "status": 404,
+        "code": "RULE_NOT_FOUND",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "OVER-BODY",
+      "given": {
+        "bodyBytes": 65537
+      },
+      "expected": {
+        "status": 413,
+        "code": "VALIDATION_ERROR",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0,
+        "reason": "BODY_TOO_LARGE"
+      }
+    },
+    {
+      "id": "OVER-COUNT",
+      "given": {
+        "sampleCount": 1001
+      },
+      "expected": {
+        "status": 422,
+        "code": "SIMULATION_INPUT_INVALID",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "TYPE-MISMATCH",
+      "given": {
+        "streamType": "BOOLEAN",
+        "value": 32
+      },
+      "expected": {
+        "status": 422,
+        "code": "SIMULATION_INPUT_INVALID",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "DESCENDING-TIMESTAMP",
+      "given": {
+        "receivedAt": [
+          "2026-01-01T00:00:05Z",
+          "2026-01-01T00:00:00Z"
+        ]
+      },
+      "expected": {
+        "status": 422,
+        "code": "SIMULATION_INPUT_INVALID",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0
+      }
+    },
+    {
+      "id": "BUDGET-EXCEEDED",
+      "given": {
+        "acceptedInput": true,
+        "budgetExceeded": true
+      },
+      "expected": {
+        "status": 503,
+        "code": "SERVICE_UNAVAILABLE",
+        "cacheControl": "no-store",
+        "traceVisible": false,
+        "domainWrites": 0,
+        "auditWrites": 0,
+        "outboxWrites": 0,
+        "dispatchCalls": 0,
+        "details": {
+          "reason": "SIMULATION_BUDGET_EXCEEDED"
+        }
+      }
+    }
+  ],
+  "inputHashVector": {
+    "status": "proposed",
+    "normalized": [
+      "aims/rule-dry-run-input/v1",
+      "00000000-0000-4000-8000-000000000101",
+      [
+        "PUBLISHED",
+        "00000000-0000-4000-8000-000000000701",
+        "00000000-0000-4000-8000-000000000810"
+      ],
+      "2026-01-01T00:00:00Z",
+      "2026-01-01T00:00:00Z",
+      "fixture-tzdb",
+      [
+        "SAMPLES",
+        [
+          [
+            "00000000-0000-4000-8000-000000000301",
+            "temperature",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+            "GOOD",
+            "DEVICE",
+            [
+              "NUMBER",
+              "32"
+            ]
+          ]
+        ],
+        [],
+        [],
+        []
+      ]
+    ],
+    "canonicalUtf8": "[\"aims/rule-dry-run-input/v1\",\"00000000-0000-4000-8000-000000000101\",[\"PUBLISHED\",\"00000000-0000-4000-8000-000000000701\",\"00000000-0000-4000-8000-000000000810\"],\"2026-01-01T00:00:00Z\",\"2026-01-01T00:00:00Z\",\"fixture-tzdb\",[\"SAMPLES\",[[\"00000000-0000-4000-8000-000000000301\",\"temperature\",\"2026-01-01T00:00:00Z\",\"2026-01-01T00:00:00Z\",\"GOOD\",\"DEVICE\",[\"NUMBER\",\"32\"]]],[],[],[]]]",
+    "sha256": "8f9457fb253cf072f3f31a6a1541b4a1b547bbfed52560d48c9fb281a7ce07b1"
+  }
+}

@@ -23,6 +23,9 @@ This directory is the versioned source of truth shared by backend, web, mobile, 
 - [028-A/031-A/034-A rule action runtime v1](rule-action-runtime.v1.md) defines the shared action/job and guard/failure contracts consumed by 033-A.
 - [033-A manual override outbox v1](manual-override-outbox.v1.md) defines the internal coordination event, target epoch cutoff and Command handoff.
 - [FEAT017/019 result persistence v1](command-result-persistence.v1.md) defines classified receipts, late evidence and the scoped CommandDTO read projection.
+- [FEAT023 draft write effects v1](rule-draft-write-effects.v1.md) defines the typed audit and private RULE invalidation produced by a committed draft save.
+- [FEAT029 dry-run v1 candidate](rule-dry-run.v1.md) records the proposed wire shape and the decisions required before the route is mounted.
+- [FEAT040 audit read provenance](audit-read-provenance-candidate.md) records producer mappings and legacy compatibility decisions required before the route is mounted.
 
 ## Authentication/bootstrap contract 0.2.2 (draft)
 

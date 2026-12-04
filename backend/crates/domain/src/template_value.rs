@@ -6,6 +6,62 @@ pub struct DecimalLiteral(String);
 
 impl DecimalLiteral {
     /**
+     * So sánh giá trị decimal chính xác cho điều kiện NUMBER, không làm tròn qua float8.
+     * Input
+     * Param: self — literal bên trái đã chuẩn hóa.
+     * Param: other — literal bên phải đã chuẩn hóa.
+     * Output: thứ tự số học, độc lập với thứ tự chuỗi canonical dùng cho identity.
+     */
+    #[must_use]
+    pub fn numeric_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        let (left_sign, left_digits, left_places) = self.numeric_parts();
+        let (right_sign, right_digits, right_places) = other.numeric_parts();
+        match left_sign.cmp(&right_sign) {
+            Ordering::Equal if left_sign != 0 => {
+                // Cùng bậc thập phân thì hệ số canonical so theo chữ số; phần đuôi ngầm là số 0.
+                let magnitude = left_places
+                    .cmp(&right_places)
+                    .then_with(|| left_digits.cmp(right_digits));
+                if left_sign < 0 {
+                    magnitude.reverse()
+                } else {
+                    magnitude
+                }
+            }
+            sign_order => sign_order,
+        }
+    }
+
+    /**
+     * Tách dấu, hệ số và bậc decimal để so sánh mà không mở rộng các số mũ lớn.
+     * Input
+     * Param: self — literal sinh từ bộ chuẩn hóa `DecimalLiteral`.
+     * Output: dấu −1/0/1, chữ số hệ số và vị trí dấu thập phân tương đối.
+     */
+    fn numeric_parts(&self) -> (i8, &str, i64) {
+        if self.0 == "0" {
+            return (0, "0", 0);
+        }
+        let (sign, unsigned) = self
+            .0
+            .strip_prefix('-')
+            .map_or((1, self.0.as_str()), |text| (-1, text));
+        let (digits, exponent) =
+            unsigned
+                .split_once('e')
+                .map_or((unsigned, 0), |(digits, exponent)| {
+                    (
+                        digits,
+                        exponent.parse::<i64>().expect("canonical decimal exponent"),
+                    )
+                });
+        let length = i64::try_from(digits.len()).expect("canonical decimal digit count");
+        (sign, digits, length + exponent)
+    }
+
+    /**
      * Kiểm cú pháp JSON number và chuẩn hóa hệ số/số mũ bằng chuỗi để không mất integer precision.
      * Input
      * Param: text — token số nguyên bản, không bao gồm khoảng trắng hoặc dấu nháy JSON string.

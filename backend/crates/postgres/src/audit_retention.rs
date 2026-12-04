@@ -19,6 +19,7 @@ impl AuditRetentionStore for PgIdentityStore {
      */
     async fn begin_retention(&self) -> Result<PgUnitOfWork, ApplicationError> {
         Ok(PgUnitOfWork {
+            threshold_point_provenance: false,
             transaction: self.pool.begin().await.map_err(storage_error)?,
             // Worker retention có vòng đời riêng; không trộn sample với auth batch của lab.
             diagnostics: None,

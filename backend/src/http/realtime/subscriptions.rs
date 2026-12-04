@@ -33,6 +33,7 @@ const MAX_REQUEST_ID_BYTES: usize = 64;
 // Giới hạn notice chờ xử lý; chậm hơn bộ đệm phải reconnect và đọc lại snapshot.
 const OUTBOX_BUFFER: usize = 128;
 const OUTBOX_CHANNEL: &str = "iot_realtime_outbox_v1";
+const PUBLICATION_CHANNEL: &str = "iot_rule_publication_outbox_v2";
 const STORAGE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, Hash, PartialEq)]
@@ -41,6 +42,7 @@ enum ResourceType {
     Dashboard,
     Device,
     Command,
+    Rule,
 }
 
 impl ResourceType {
@@ -50,6 +52,7 @@ impl ResourceType {
             Self::Dashboard => "DASHBOARD",
             Self::Device => "DEVICE",
             Self::Command => "COMMAND",
+            Self::Rule => "RULE",
         }
     }
 }
@@ -91,6 +94,8 @@ pub(in crate::http) struct SubscriptionSource {
     sender: broadcast::Sender<Option<Uuid>>,
     ready: Arc<AtomicBool>,
     started: OnceCell<watch::Sender<()>>,
+    rule_projection_enabled: bool,
+    rule_publication_enabled: bool,
 }
 
 impl SubscriptionSource {
@@ -103,7 +108,36 @@ impl SubscriptionSource {
             sender,
             ready: Arc::new(AtomicBool::new(false)),
             started: OnceCell::new(),
+            rule_projection_enabled: false,
+            rule_publication_enabled: false,
         }
+    }
+
+    /// Bật RULE tại composition local sau kiểm quyền đọc projection và cột owner.
+    #[cfg(feature = "integrated-lab")]
+    pub(in crate::http) async fn with_rule_projection(
+        &self,
+        publication: bool,
+    ) -> Result<Self, sqlx::Error> {
+        sqlx::query("SELECT event_id FROM public.read_rule_realtime_outbox_v1($1,$1)")
+            .bind(Uuid::nil())
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("SELECT workspace_id,rule_id,owner_user_id FROM public.rules WHERE false")
+            .execute(&self.pool)
+            .await?;
+        if publication {
+            sqlx::query(
+                "SELECT event_id FROM public.read_rule_publication_outbox_fixture_v2($1,$1)",
+            )
+            .bind(Uuid::nil())
+            .execute(&self.pool)
+            .await?;
+        }
+        let mut source = Self::new(self.pool.clone());
+        source.rule_projection_enabled = true;
+        source.rule_publication_enabled = publication;
+        Ok(source)
     }
 
     /// Đăng ký receiver trước ACK; nếu feed chưa sẵn sàng thì caller đóng để đồng bộ lại.
@@ -115,7 +149,7 @@ impl SubscriptionSource {
         time::timeout(
             STORAGE_TIMEOUT,
             self.started.get_or_try_init(|| async {
-                let listener = open_listener(&self.pool).await?;
+                let listener = open_listener(&self.pool, self.rule_publication_enabled).await?;
                 let (stop, stopped) = watch::channel(());
                 self.ready.store(true, Ordering::Release);
                 tokio::spawn(run_listener(
@@ -124,6 +158,7 @@ impl SubscriptionSource {
                     self.sender.clone(),
                     self.ready.clone(),
                     stopped,
+                    self.rule_publication_enabled,
                 ));
                 Ok::<_, sqlx::Error>(stop)
             }),
@@ -159,8 +194,13 @@ impl SubscriptionSource {
             .collect();
         time::timeout(
             STORAGE_TIMEOUT,
-            self.store
-                .authorize_realtime_resources(binding, &kinds, &ids, deleted_dashboard),
+            self.store.authorize_realtime_resources(
+                binding,
+                &kinds,
+                &ids,
+                deleted_dashboard,
+                self.rule_projection_enabled,
+            ),
         )
         .await
         .ok()?
@@ -173,7 +213,7 @@ impl SubscriptionSource {
  * Param: pool — pool backend đang chạy với role runtime.
  * Output: listener nhận thông báo sau commit; Errors: thiếu schema/quyền/kết nối.
  */
-async fn open_listener(pool: &PgPool) -> Result<PgListener, sqlx::Error> {
+async fn open_listener(pool: &PgPool, publication: bool) -> Result<PgListener, sqlx::Error> {
     let mut listener = PgListener::connect_with(pool).await?;
     // Dùng cùng checkout để xác nhận quyền đọc projection mà không mượn slot thứ hai.
     sqlx::query("SELECT event_id FROM public.read_realtime_outbox_v1($1,$1)")
@@ -182,6 +222,13 @@ async fn open_listener(pool: &PgPool) -> Result<PgListener, sqlx::Error> {
         .await?;
     listener.eager_reconnect(false);
     listener.listen(OUTBOX_CHANNEL).await?;
+    if publication {
+        sqlx::query("SELECT event_id FROM public.read_rule_publication_outbox_fixture_v2($1,$1)")
+            .bind(Uuid::nil())
+            .execute(&mut listener)
+            .await?;
+        listener.listen(PUBLICATION_CHANNEL).await?;
+    }
     Ok(listener)
 }
 
@@ -199,6 +246,7 @@ async fn run_listener(
     sender: broadcast::Sender<Option<Uuid>>,
     ready: Arc<AtomicBool>,
     mut stopped: watch::Receiver<()>,
+    publication: bool,
 ) {
     loop {
         let notice = tokio::select! {
@@ -222,7 +270,8 @@ async fn run_listener(
                 _ = pool.close_event() => return,
                 () = time::sleep(Duration::from_secs(1)) => {}
             }
-            if let Ok(Ok(reconnected)) = time::timeout(STORAGE_TIMEOUT, open_listener(&pool)).await
+            if let Ok(Ok(reconnected)) =
+                time::timeout(STORAGE_TIMEOUT, open_listener(&pool, publication)).await
             {
                 listener = reconnected;
                 ready.store(true, Ordering::Release);
@@ -249,6 +298,14 @@ impl Subscriptions {
         let Ok(request) = serde_json::from_str::<Request>(text) else {
             return Some(error(None, "INVALID_SUBSCRIPTION"));
         };
+        if !source.rule_projection_enabled
+            && request
+                .resources
+                .iter()
+                .any(|resource| resource.resource_type == ResourceType::Rule)
+        {
+            return Some(error(None, "INVALID_SUBSCRIPTION"));
+        }
         let request_id = request.request_id.as_str();
         let id_valid = !request_id.is_empty()
             && request_id.len() <= MAX_REQUEST_ID_BYTES
@@ -336,8 +393,40 @@ impl Subscriptions {
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;
-        let Some((resource, event)) = row.and_then(|row| event_frame(binding.workspace_id, row))
-        else {
+        let mut frame = row.and_then(|row| event_frame(binding.workspace_id, row));
+        if frame.is_none()
+            && source.rule_projection_enabled
+            && self
+                .resources
+                .iter()
+                .any(|resource| resource.resource_type == ResourceType::Rule)
+        {
+            let mut row = time::timeout(
+                STORAGE_TIMEOUT,
+                source
+                    .store
+                    .rule_realtime_outbox_event(binding.workspace_id, id),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+            if row.is_none() && source.rule_publication_enabled {
+                row = time::timeout(
+                    STORAGE_TIMEOUT,
+                    source
+                        .store
+                        .rule_publication_outbox_event(binding.workspace_id, id),
+                )
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            }
+            frame = row.map(|row| (Resource{resource_type:ResourceType::Rule,resource_id:row.rule_id},
+                json!({"eventId":row.event_id,"type":"config.updated","workspaceId":binding.workspace_id,
+                    "resourceId":row.rule_id,"revision":row.revision,"occurredAt":row.occurred_at,
+                    "data":{"resourceType":"RULE","changeKind":"UPDATED"}})));
+        }
+        let Some((resource, event)) = frame else {
             return Ok(None);
         };
         if !self.resources.contains(&resource) {

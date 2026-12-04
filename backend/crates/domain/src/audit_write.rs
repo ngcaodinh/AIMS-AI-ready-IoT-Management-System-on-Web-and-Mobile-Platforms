@@ -85,6 +85,8 @@ pub struct TelemetryExportAudit {
 /// Mỗi variant là một điểm audit đã triển khai; không có API nhận JSON, tên, email hoặc credential.
 #[derive(Debug)]
 pub enum AuditDetail {
+    RuleDraftSaved(RuleDraftAudit),
+    RulePublished(RulePublicationAudit),
     TelemetryExportPrepared(TelemetryExportAudit),
     CommandAdmitted {
         command_id: Uuid,
@@ -110,6 +112,14 @@ pub enum AuditDetail {
         revision_after: i64,
         changed_fields: Vec<DeviceMetadataField>,
         no_op: bool,
+    },
+    DeviceSuspendAdmitted {
+        device_id: Uuid,
+        operation_id: Uuid,
+        revision_before: i64,
+        revision_after: i64,
+        lifecycle_epoch: i64,
+        occurred_at: chrono::DateTime<chrono::Utc>,
     },
     LoginFailed,
     LoginSucceeded {
@@ -204,6 +214,8 @@ impl AuditDetail {
     #[must_use]
     pub const fn event_type(&self) -> &'static str {
         match self {
+            Self::RuleDraftSaved(audit) => audit.event_type(),
+            Self::RulePublished(_) => "RULE_PUBLISHED",
             Self::TelemetryExportPrepared(_) => "DATA_EXPORTED",
             Self::CommandAdmitted { .. } => "COMMAND_ADMITTED",
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
@@ -211,6 +223,7 @@ impl AuditDetail {
             Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
             Self::DeviceRegistered { .. } => "DEVICE_REGISTERED",
             Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
+            Self::DeviceSuspendAdmitted { .. } => "DEVICE_SUSPEND_ADMITTED",
             Self::LoginFailed => "LOGIN_FAILED",
             Self::LoginSucceeded { .. } => "LOGIN_SUCCEEDED",
             Self::Logout { .. } => "LOGOUT",
@@ -252,6 +265,8 @@ impl AuditDetail {
     #[must_use]
     pub const fn reason_code(&self) -> &'static str {
         match self {
+            Self::RuleDraftSaved(audit) => audit.event_type(),
+            Self::RulePublished(_) => "RULE_PUBLISHED",
             Self::TelemetryExportPrepared(_) => "EXPORT_PREPARED",
             Self::CommandAdmitted { .. } => "COMMAND_ADMITTED",
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
@@ -259,6 +274,7 @@ impl AuditDetail {
             Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
             Self::DeviceRegistered { .. } => "DEVICE_REGISTRY_CREATED",
             Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
+            Self::DeviceSuspendAdmitted { .. } => "DEVICE_SUSPEND_ADMITTED",
             Self::LoginFailed | Self::PasswordChangeFailed { .. } => "INVALID_CREDENTIALS",
             Self::LoginSucceeded { .. } => "CREDENTIALS_VERIFIED",
             Self::Logout { .. } => "SELF_LOGOUT",
@@ -288,12 +304,15 @@ impl AuditDetail {
     #[must_use]
     pub const fn resource(&self) -> Option<(&'static str, Uuid)> {
         match self {
+            Self::RuleDraftSaved(audit) => Some(("RULE", audit.rule_id)),
+            Self::RulePublished(audit) => Some(("RULE", audit.rule_id)),
             Self::TelemetryExportPrepared(export) => Some(("DEVICE", export.device_id)),
             Self::CommandAdmitted { command_id } => Some(("COMMAND", *command_id)),
             Self::DashboardCreated { dashboard_id }
             | Self::DashboardChanged { dashboard_id, .. } => Some(("DASHBOARD", *dashboard_id)),
             Self::DeviceRegistered { device_id, .. }
-            | Self::DeviceMetadataPatched { device_id, .. } => Some(("DEVICE", *device_id)),
+            | Self::DeviceMetadataPatched { device_id, .. }
+            | Self::DeviceSuspendAdmitted { device_id, .. } => Some(("DEVICE", *device_id)),
             Self::LoginFailed => None,
             Self::LoginSucceeded { session_id, .. } | Self::Logout { session_id } => {
                 Some(("SESSION", *session_id))
@@ -332,6 +351,8 @@ impl AuditDetail {
         matches!(
             self,
             Self::WorkspaceCreated { .. }
+                | Self::RuleDraftSaved(_)
+                | Self::RulePublished(_)
                 | Self::DashboardCreated { .. }
                 | Self::DashboardChanged { .. }
                 | Self::TelemetryExportPrepared(_)
@@ -341,6 +362,7 @@ impl AuditDetail {
                 | Self::PushTestAdmitted { .. }
                 | Self::DeviceRegistered { .. }
                 | Self::DeviceMetadataPatched { .. }
+                | Self::DeviceSuspendAdmitted { .. }
                 | Self::InvitationCreated { .. }
                 | Self::InvitationAccepted { .. }
                 | Self::InvitationRevoked { .. }
@@ -353,5 +375,65 @@ impl AuditDetail {
                 | Self::TemplateDraftChanged { .. }
                 | Self::TemplatePublished { .. }
         )
+    }
+}
+
+/// Field audit khóa theo thứ tự canonical, không chứa dữ liệu draft do người dùng gửi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleDraftField {
+    Name,
+    Trigger,
+    Conditions,
+    Actions,
+    Policy,
+}
+
+impl RuleDraftField {
+    /// Chuyển field nội bộ thành tên v1 để serialize diff đã redacted.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Trigger => "trigger",
+            Self::Conditions => "conditions",
+            Self::Actions => "actions",
+            Self::Policy => "policy",
+        }
+    }
+}
+
+/// Chỉ giữ provenance và metadata finite của một draft save.
+#[derive(Debug)]
+pub struct RuleDraftAudit {
+    pub rule_id: Uuid,
+    pub previous_revisions: Option<(i64, i64)>,
+    pub revision: i64,
+    pub draft_revision: i64,
+    pub changed: Vec<RuleDraftField>,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Metadata hữu hạn của publication, tách khỏi definition và digest.
+#[derive(Debug)]
+pub struct RulePublicationAudit {
+    pub rule_id: Uuid,
+    pub revision_before: i64,
+    pub revision_after: i64,
+    pub source_draft_revision: i64,
+    pub published_before: Option<Uuid>,
+    pub published_after: Uuid,
+    pub status_before: crate::rule_lifecycle::RuleStatus,
+    pub status_after: crate::rule_lifecycle::RuleStatus,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl RuleDraftAudit {
+    /// Phân biệt create với PATCH hợp lệ, kể cả no-op đã tăng revision.
+    const fn event_type(&self) -> &'static str {
+        if self.previous_revisions.is_some() {
+            "RULE_DRAFT_CHANGED"
+        } else {
+            "RULE_DRAFT_CREATED"
+        }
     }
 }

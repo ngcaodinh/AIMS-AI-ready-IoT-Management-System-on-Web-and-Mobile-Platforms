@@ -29,6 +29,7 @@ impl DeviceStore for PgIdentityStore {
     async fn begin_device(&self) -> Result<PgUnitOfWork, ApplicationError> {
         Ok(PgUnitOfWork {
             transaction: self.pool.begin().await.map_err(storage_error)?,
+            threshold_point_provenance: self.threshold_point_provenance,
             // Transaction thiết bị không phải measurement auth; không gắn sink/window của login.
             diagnostics: None,
             fenced_work: None,

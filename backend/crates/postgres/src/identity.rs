@@ -208,6 +208,7 @@ impl IdentityStore for PgIdentityStore {
             .map_err(storage_error);
         let transaction = complete_auth_stage(begin_span, result)?;
         Ok(PgUnitOfWork {
+            threshold_point_provenance: false,
             transaction,
             diagnostics: self.diagnostics.clone(),
             fenced_work: None,
@@ -349,12 +350,22 @@ impl IdentityTransaction for PgUnitOfWork {
         let resource = audit.detail.resource();
         let metadata =
             crate::audit_write::redacted_metadata(&audit.detail, audit.actor_user_id.is_some());
+        let occurred_at = match &audit.detail {
+            iot_domain::audit_write::AuditDetail::RuleDraftSaved(saved) => Some(saved.occurred_at),
+            iot_domain::audit_write::AuditDetail::RulePublished(published) => {
+                Some(published.occurred_at)
+            }
+            iot_domain::audit_write::AuditDetail::DeviceSuspendAdmitted { occurred_at, .. } => {
+                Some(*occurred_at)
+            }
+            _ => None,
+        };
         // Tất cả giá trị đều bind; ::jsonb kiểm encoding từ writer hữu hạn, không nhận raw request JSON.
-        sqlx::query("INSERT INTO audit_events(audit_event_id,workspace_id,actor_user_id,session_id,event_type,outcome,correlation_id,client_type,resource_type,resource_id,reason_code,redacted_diff) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)")
+        sqlx::query("INSERT INTO audit_events(audit_event_id,workspace_id,actor_user_id,session_id,event_type,outcome,correlation_id,client_type,resource_type,resource_id,reason_code,redacted_diff,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,COALESCE($13,transaction_timestamp()))")
             .bind(Uuid::new_v4()).bind(audit.workspace_id).bind(audit.actor_user_id).bind(audit.session_id).bind(audit.detail.event_type())
             .bind(audit.detail.outcome()).bind(audit.correlation_id).bind(client_value(audit.client_type))
             .bind(resource.map(|(kind, _)|kind)).bind(resource.map(|(_,id)|id.to_string()))
-            .bind(audit.detail.reason_code()).bind(metadata)
+            .bind(audit.detail.reason_code()).bind(metadata).bind(occurred_at)
             .execute(&mut *self.transaction).await.map_err(storage_error)?;
         Ok(())
     }

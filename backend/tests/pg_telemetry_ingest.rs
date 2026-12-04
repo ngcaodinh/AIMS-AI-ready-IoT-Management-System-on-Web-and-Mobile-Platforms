@@ -13,6 +13,14 @@ use iot_platform_backend::{
         template_ports::TemplateDigest,
     },
     device_messages::TelemetryEnvelope,
+    domain::{
+        rule_condition::{NumericOperator, ValuePredicate},
+        rule_threshold::{
+            HoldReset, SampleReading, ThresholdDecision, ThresholdPhase, ThresholdPolicy,
+            ThresholdState,
+        },
+        template_value::DecimalLiteral,
+    },
     postgres::{IngressDecision, JournalSlot, PgIdentityStore},
     telemetry_ingest::{StagedTelemetry, stage_telemetry, store_telemetry},
 };
@@ -68,6 +76,184 @@ fn packet(
         "values":[{"key":"temperature","value":value}]
     }))
     .unwrap()
+}
+
+/// Exercise normal ingest commit, scope and sidecar replay under the disposable role.
+#[tokio::test]
+#[ignore = "requires owned 025 provenance overlay"]
+async fn threshold_provenance_keeps_original_marker_disposition() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let fixture: Fixture = serde_json::from_str(&line).unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            PgConnectOptions::new_without_pgpass()
+                .host("127.0.0.1")
+                .port(fixture.database_port)
+                .username("iot_repository_probe")
+                .password(&fixture.database_password)
+                .database("iot_platform_lab")
+                .ssl_mode(PgSslMode::Disable),
+        )
+        .await
+        .unwrap();
+    let base = PgIdentityStore::new(pool.clone());
+    let writer = base.clone().with_threshold_point_provenance();
+    let place = |n| fixture.time + TimeDelta::seconds(n);
+    let mut ingress = TelemetryIngress {
+        workspace: fixture.workspace,
+        device: fixture.device,
+        boot: fixture.boot,
+        received_at: fixture.time,
+        credential_generation: 1,
+        connection_generation: 1,
+        clock_synced: true,
+    };
+    let mut events = Vec::new();
+    for (seq, observed, received, value) in [
+        (1, 0, 0, json!(30)),
+        (2, 2, 2, json!(null)),
+        (3, 1, 3, json!(null)),
+        (4, 4, 4, json!(33)),
+        (5, 5, 5, json!(34)),
+    ] {
+        let message = Uuid::new_v4();
+        ingress.received_at = place(received);
+        let payload = packet(fixture.boot, message, place(observed), seq, value);
+        let store = if seq == 5 { &base } else { &writer };
+        assert_eq!(
+            store_telemetry(store, &FixtureDigest, &ingress, &payload)
+                .await
+                .unwrap(),
+            IngestOutcome::Stored {
+                message_id: message,
+                replay: false
+            }
+        );
+        assert_eq!(
+            store_telemetry(&writer, &FixtureDigest, &ingress, &payload)
+                .await
+                .unwrap(),
+            IngestOutcome::Stored {
+                message_id: message,
+                replay: true
+            }
+        );
+        let event: Uuid = sqlx::query_scalar(
+            "SELECT outbox_event_id FROM outbox_events WHERE workspace_id=$1 AND event_type='telemetry.stored'
+             AND payload->>'messageId'=$2"
+        ).bind(fixture.workspace).bind(message.to_string()).fetch_one(&pool).await.unwrap();
+        events.push(event);
+    }
+    let classifications = [
+        ("ELIGIBLE", 0),
+        ("UNUSABLE_MARKER", 2),
+        ("HISTORY_ONLY", 3),
+        ("ELIGIBLE", 4),
+    ];
+    let policy = ThresholdPolicy {
+        trigger: ValuePredicate::Number(NumericOperator::Gt, DecimalLiteral::new("28").unwrap()),
+        clear: ValuePredicate::Number(NumericOperator::Lte, DecimalLiteral::new("28").unwrap()),
+        hold_seconds: 20,
+        cooldown_seconds: 60,
+    };
+    let mut hold = ThresholdState {
+        phase: ThresholdPhase::Armed,
+        last_seen_sample: None,
+        cooldown_until: None,
+    };
+    for (event, (expected, received)) in events.iter().zip(classifications) {
+        let sample = writer
+            .read_committed_threshold_sample(
+                fixture.workspace,
+                *event,
+                fixture.device,
+                "temperature",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample.order.received_at, place(received));
+        match (expected, &sample.reading) {
+            ("ELIGIBLE", SampleReading::Eligible { .. })
+            | ("UNUSABLE_MARKER", SampleReading::UnusableMarker)
+            | ("HISTORY_ONLY", SampleReading::HistoryOnly) => (),
+            _ => panic!("original 025 classification was lost"),
+        }
+        match received {
+            0 => {
+                let (next, decision) = hold.consume(&policy, &sample, place(5)).unwrap();
+                assert_eq!(decision, ThresholdDecision::HoldStarted);
+                hold = next;
+            }
+            2 => {
+                let (next, decision) = hold.consume(&policy, &sample, place(5)).unwrap();
+                assert_eq!(decision, ThresholdDecision::HoldReset(HoldReset::Invalid));
+                assert_eq!(next.phase, ThresholdPhase::Armed);
+            }
+            3 => assert_eq!(
+                hold.consume(&policy, &sample, place(5)).unwrap(),
+                (hold, ThresholdDecision::Ineligible)
+            ),
+            _ => (),
+        }
+    }
+    assert!(
+        writer
+            .read_committed_threshold_sample(
+                fixture.workspace,
+                events[4],
+                fixture.device,
+                "temperature"
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        writer
+            .read_committed_threshold_sample(Uuid::nil(), events[0], fixture.device, "temperature")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        writer
+            .read_committed_threshold_sample(
+                fixture.workspace,
+                events[0],
+                Uuid::nil(),
+                "temperature"
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    ingress.received_at = place(6);
+    let rejected = packet(
+        fixture.boot,
+        fixture.rollback_message,
+        place(6),
+        6,
+        json!(35),
+    );
+    assert!(
+        store_telemetry(&writer, &FixtureDigest, &ingress, &rejected)
+            .await
+            .is_err()
+    );
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT (SELECT count(*)=5 FROM telemetry_receipts)
+          AND (SELECT count(*)=5 FROM telemetry_envelopes)
+          AND (SELECT count(*)=5 FROM telemetry_points)
+          AND (SELECT count(*)=4 FROM rule_threshold_point_provenance)
+          AND (SELECT count(*)=5 FROM outbox_events WHERE event_type='telemetry.stored')
+          AND (SELECT latest_marker_sequence=5 FROM device_latest_values)
+          AND NOT has_column_privilege(current_user,'rule_threshold_point_provenance','classification','UPDATE')",
+    ).fetch_one(&pool).await.unwrap();
+    assert!(unchanged);
+    pool.close().await;
+    println!("PASS:025_committed_marker_provenance_replay_and_rollback");
 }
 
 /// Kiểm đúng consumer role và commit chung record, receipt, outbox và cursor.

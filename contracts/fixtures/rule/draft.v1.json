@@ -1,0 +1,382 @@
+{
+  "schemaVersion": 1,
+  "valid": [
+    {
+      "id": "manual-trigger-only",
+      "target": "Create",
+      "payload": {
+        "name": "Synthetic rule",
+        "schemaVersion": 1,
+        "trigger": {
+          "type": "MANUAL"
+        },
+        "conditions": {
+          "op": "AND",
+          "children": []
+        },
+        "actions": [
+          {
+            "type": "NOTIFY",
+            "id": "00000000-0000-4000-8000-000000000001",
+            "message": "{{rule.name}}"
+          }
+        ],
+        "policy": {
+          "priority": "NORMAL",
+          "cooldownSeconds": 60,
+          "onFailure": "STOP",
+          "executionDeadlineSeconds": 900
+        }
+      }
+    },
+    {
+      "id": "threshold-with-nested-conditions",
+      "target": "Create",
+      "payload": {
+        "name": "Synthetic rule",
+        "schemaVersion": 1,
+        "trigger": {
+          "type": "THRESHOLD",
+          "deviceId": "00000000-0000-4000-8000-000000000005",
+          "stream": "temperature",
+          "operator": "GT",
+          "value": 32,
+          "clearOperator": "LTE",
+          "clearValue": 30,
+          "holdSeconds": 20
+        },
+        "conditions": {
+          "op": "AND",
+          "children": [
+            {
+              "op": "OR",
+              "children": [
+                {
+                  "type": "VALUE",
+                  "deviceId": "00000000-0000-4000-8000-000000000005",
+                  "stream": "temperature",
+                  "operator": "GTE",
+                  "value": 0
+                },
+                {
+                  "type": "DEVICE_STATE",
+                  "deviceId": "00000000-0000-4000-8000-000000000005",
+                  "operator": "NE",
+                  "value": "OFFLINE"
+                }
+              ]
+            },
+            {
+              "type": "TIME_WINDOW",
+              "timezone": "Asia/Bangkok",
+              "start": "22:00",
+              "end": "02:00",
+              "weekdays": [
+                1
+              ]
+            }
+          ]
+        },
+        "actions": [
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "type": "SET_VALUE",
+            "deviceId": "00000000-0000-4000-8000-000000000005",
+            "stream": "fan",
+            "value": true
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "type": "WAIT",
+            "seconds": 20
+          },
+          {
+            "type": "NOTIFY",
+            "id": "00000000-0000-4000-8000-000000000001",
+            "message": "{{rule.name}}"
+          }
+        ],
+        "policy": {
+          "priority": "NORMAL",
+          "cooldownSeconds": 60,
+          "onFailure": "STOP",
+          "executionDeadlineSeconds": 900
+        }
+      }
+    },
+    {
+      "id": "connectivity-patch",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "type": "CONNECTIVITY",
+          "deviceId": "00000000-0000-4000-8000-000000000005",
+          "transition": "ONLINE_TO_OFFLINE"
+        }
+      }
+    },
+    {
+      "id": "weekly-patch",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "type": "SCHEDULE",
+          "mode": "WEEKLY",
+          "timezone": "Asia/Bangkok",
+          "localTime": "09:00",
+          "weekdays": [
+            1,
+            5
+          ]
+        }
+      }
+    },
+    {
+      "id": "once-patch",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "type": "SCHEDULE",
+          "mode": "ONCE",
+          "timezone": "Asia/Bangkok",
+          "localTime": "09:00",
+          "date": "2027-01-01"
+        }
+      }
+    },
+    {
+      "id": "daily-patch",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "type": "SCHEDULE",
+          "mode": "DAILY",
+          "timezone": "Asia/Bangkok",
+          "localTime": "09:00"
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "id": "empty-patch",
+      "target": "Patch",
+      "payload": {}
+    },
+    {
+      "id": "client-owned-revision",
+      "target": "Patch",
+      "payload": {
+        "revision": 42
+      }
+    },
+    {
+      "id": "partial-trigger",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "holdSeconds": 20
+        }
+      }
+    },
+    {
+      "id": "threshold-boolean-ordering",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "type": "THRESHOLD",
+          "deviceId": "00000000-0000-4000-8000-000000000005",
+          "stream": "temperature",
+          "operator": "GT",
+          "value": true,
+          "clearOperator": "LTE",
+          "clearValue": 30,
+          "holdSeconds": 20
+        }
+      }
+    },
+    {
+      "id": "empty-or",
+      "target": "Patch",
+      "payload": {
+        "conditions": {
+          "op": "OR",
+          "children": []
+        }
+      }
+    },
+    {
+      "id": "nested-empty-and",
+      "target": "Patch",
+      "payload": {
+        "conditions": {
+          "op": "OR",
+          "children": [
+            {
+              "op": "AND",
+              "children": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "depth-three",
+      "target": "Patch",
+      "payload": {
+        "conditions": {
+          "op": "OR",
+          "children": [
+            {
+              "op": "AND",
+              "children": [
+                {
+                  "op": "AND",
+                  "children": [
+                    {
+                      "op": "OR",
+                      "children": [
+                        {
+                          "type": "VALUE",
+                          "deviceId": "00000000-0000-4000-8000-000000000005",
+                          "stream": "temperature",
+                          "operator": "GTE",
+                          "value": 0
+                        },
+                        {
+                          "type": "DEVICE_STATE",
+                          "deviceId": "00000000-0000-4000-8000-000000000005",
+                          "operator": "NE",
+                          "value": "OFFLINE"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "TIME_WINDOW",
+                      "timezone": "Asia/Bangkok",
+                      "start": "22:00",
+                      "end": "02:00",
+                      "weekdays": [
+                        1
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "conflicting-schedule-fields",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "type": "SCHEDULE",
+          "mode": "WEEKLY",
+          "timezone": "Asia/Bangkok",
+          "localTime": "09:00",
+          "weekdays": [
+            1,
+            5
+          ],
+          "date": "2027-01-01"
+        }
+      }
+    },
+    {
+      "id": "duplicate-weekday",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "type": "SCHEDULE",
+          "mode": "WEEKLY",
+          "timezone": "Asia/Bangkok",
+          "localTime": "09:00",
+          "weekdays": [
+            0,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "id": "wrong-window-time",
+      "target": "Patch",
+      "payload": {
+        "conditions": {
+          "op": "AND",
+          "children": [
+            {
+              "type": "TIME_WINDOW",
+              "timezone": "Asia/Bangkok",
+              "start": "22:00",
+              "end": "24:00",
+              "weekdays": [
+                1
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "connectivity-shortcut",
+      "target": "Patch",
+      "payload": {
+        "trigger": {
+          "type": "CONNECTIVITY",
+          "deviceId": "00000000-0000-4000-8000-000000000005",
+          "transition": "ONLINE"
+        }
+      }
+    },
+    {
+      "id": "short-wait",
+      "target": "Patch",
+      "payload": {
+        "actions": [
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "type": "WAIT",
+            "seconds": 4
+          }
+        ]
+      }
+    },
+    {
+      "id": "arbitrary-notify-recipient",
+      "target": "Patch",
+      "payload": {
+        "actions": [
+          {
+            "type": "NOTIFY",
+            "id": "00000000-0000-4000-8000-000000000001",
+            "message": "{{rule.name}}",
+            "recipientId": "00000000-0000-4000-8000-000000000005"
+          }
+        ]
+      }
+    },
+    {
+      "id": "nullable-name",
+      "target": "Patch",
+      "payload": {
+        "name": null
+      }
+    },
+    {
+      "id": "longer-execution",
+      "target": "Patch",
+      "payload": {
+        "policy": {
+          "priority": "NORMAL",
+          "cooldownSeconds": 60,
+          "onFailure": "STOP",
+          "executionDeadlineSeconds": 901
+        }
+      }
+    }
+  ]
+}

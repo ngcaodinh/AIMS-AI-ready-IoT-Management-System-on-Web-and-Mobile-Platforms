@@ -1,0 +1,347 @@
+//! Decision staged 025/027: lease, 024 snapshot/receipt và source ACK.
+
+use chrono::{DateTime, Utc};
+use iot_application::{
+    error::ApplicationError,
+    ports::{IdentityStore, IdentityTransaction},
+    rule_evaluation::{ReceiptDecision, RuleEvaluationTransaction, RuleTriggerIntake},
+};
+use iot_domain::{
+    rule_condition::{Connectivity, Truth, evaluate_conditions},
+    rule_connectivity::{ConnectivityDecision, Direction, evaluate_transition},
+};
+use uuid::Uuid;
+
+use crate::{
+    ConnectivitySourceReason, PgIdentityStore, PgUnitOfWork, rule_connectivity::read_source,
+    storage_error,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleSourceKind {
+    Threshold,
+    Connectivity,
+}
+
+impl RuleSourceKind {
+    /// Chọn consumer cố định phía server, không dùng chuỗi từ request.
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Threshold => "THRESHOLD",
+            Self::Connectivity => "CONNECTIVITY",
+        }
+    }
+}
+
+/// Định danh lease để worker phải xác thực lại cùng scope dưới transaction.
+#[derive(Clone, Copy)]
+pub struct RuleSourceLease {
+    pub workspace: Uuid,
+    pub device: Uuid,
+    pub event: Uuid,
+    pub generation: i64,
+    pub kind: RuleSourceKind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RuleSourceDecision {
+    Pending,
+    /// IF TRUE dưới snapshot đã khóa; lần admission phải xác thực lại, chưa được ACK.
+    RequiresAdmission,
+    Stale,
+    Terminal {
+        execution_id: Option<Uuid>,
+        acknowledged: bool,
+    },
+}
+
+impl PgIdentityStore {
+    /// Claim head của Device/source đã scope; không nhận quyền admission từ giá trị lease.
+    pub async fn claim_rule_source(
+        &self,
+        workspace: Uuid,
+        device: Uuid,
+        kind: RuleSourceKind,
+        seconds: i32,
+    ) -> Result<Option<RuleSourceLease>, ApplicationError> {
+        let row=sqlx::query_as::<_,(Uuid,i64)>("SELECT event_id,lease_generation FROM public.claim_rule_source_fixture_v1($1,$2,$3,$4)")
+            .bind(workspace).bind(device).bind(kind.code()).bind(seconds)
+            .fetch_optional(&self.pool).await.map_err(storage_error)?;
+        Ok(row.map(|(event, generation)| RuleSourceLease {
+            workspace,
+            device,
+            event,
+            generation,
+            kind,
+        }))
+    }
+
+    /// Đóng tập fanout theo lease và source đã commit trong PostgreSQL fixture.
+    pub async fn freeze_rule_source_fanout(
+        &self,
+        lease: RuleSourceLease,
+    ) -> Result<Option<i64>, ApplicationError> {
+        let mut transaction = self.pool.begin().await.map_err(storage_error)?;
+        if lease.kind == RuleSourceKind::Connectivity
+            && read_source(&mut *transaction, lease.workspace, lease.event)
+                .await?
+                .is_none_or(|source| source.transition.device_id != lease.device)
+        {
+            return Ok(None);
+        }
+        let count = sqlx::query_scalar(
+            "SELECT public.freeze_rule_source_fanout_fixture_v1($1,$2,$3,$4,$5)",
+        )
+        .bind(lease.workspace)
+        .bind(lease.device)
+        .bind(lease.kind.code())
+        .bind(lease.event)
+        .bind(lease.generation)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(storage_error)?;
+        transaction.commit().await.map_err(crate::commit_error)?;
+        Ok(count)
+    }
+
+    /// Stage terminal decision của target đã freeze và ACK nếu đủ toàn bộ fanout.
+    pub async fn decide_rule_source(
+        &self,
+        lease: RuleSourceLease,
+        version: Uuid,
+    ) -> Result<RuleSourceDecision, ApplicationError> {
+        let mut tx = self.begin().await?;
+        let result = tx.decide_rule_source_locked(lease, version).await;
+        match result {
+            Ok(outcome @ RuleSourceDecision::Terminal { .. }) => {
+                tx.commit().await?;
+                Ok(outcome)
+            }
+            outcome => {
+                tx.rollback_evaluation().await?;
+                outcome
+            }
+        }
+    }
+}
+
+impl PgUnitOfWork {
+    /// Giữ User → Workspace → Rule → Device, rồi mới xác thực và giữ source lease để commit.
+    async fn decide_rule_source_locked(
+        &mut self,
+        lease: RuleSourceLease,
+        version: Uuid,
+    ) -> Result<RuleSourceDecision, ApplicationError> {
+        let target=sqlx::query_as::<_,(Uuid,i64,String,Option<i32>)>(
+            "SELECT t.rule_id,t.generation,t.trigger_key,t.point_index FROM public.rule_source_target_fixture t
+             JOIN public.rule_source_fanout_fixture f USING(workspace_id,event_id)
+             WHERE t.workspace_id=$1 AND t.event_id=$2 AND t.version_id=$3 AND f.device_id=$4 AND f.source_kind=$5",
+        ).bind(lease.workspace).bind(lease.event).bind(version).bind(lease.device).bind(lease.kind.code())
+            .fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
+        let Some((rule, generation, stable_trigger_id, point)) = target else {
+            return Ok(RuleSourceDecision::Stale);
+        };
+        let intake = RuleTriggerIntake {
+            workspace_id: lease.workspace,
+            rule_id: rule,
+            rule_version_id: version,
+            generation,
+            stable_trigger_id,
+            intake_expires_at: DateTime::<Utc>::MAX_UTC,
+        };
+        let fence = self.lock_evaluation_rule(&intake).await?;
+        // Owner hiện hành vẫn phải có quyền, nhưng đổi generation không xóa quyết định đã commit.
+        let receipt = self.evaluation_receipt(&intake).await?;
+        if let Some(receipt) = receipt {
+            let supported = receipt.decision == ReceiptDecision::NoMatch
+                || (lease.kind == RuleSourceKind::Connectivity
+                    && receipt.decision == ReceiptDecision::Suppressed);
+            if !supported || !self.lock_rule_source_lease(lease).await? {
+                return Ok(RuleSourceDecision::Stale);
+            }
+            return self
+                .finish_terminal_source(lease, receipt.execution_id)
+                .await;
+        }
+        if !fence.current {
+            return Ok(RuleSourceDecision::Stale);
+        }
+        let frame = self.evaluation_snapshot(&intake, &fence).await?;
+        if !self.lock_rule_source_lease(lease).await? {
+            return Ok(RuleSourceDecision::Stale);
+        }
+        // Source có thể hết hạn lúc chờ lease; dùng clock DB sau lock để kiểm guard connectivity.
+        let now = self.evaluation_now().await?;
+        match lease.kind {
+            RuleSourceKind::Connectivity => {
+                let source = read_source(&mut *self.transaction, lease.workspace, lease.event)
+                    .await?
+                    .ok_or(ApplicationError::Unavailable)?;
+                let transition = source.transition;
+                let Some(device_fence) = frame.evidence.connectivity_fence(lease.device) else {
+                    return Ok(RuleSourceDecision::Pending);
+                };
+                let direction = match (transition.from, transition.to) {
+                    (Connectivity::Online, Connectivity::Offline) => Direction::OnlineToOffline,
+                    (Connectivity::Offline, Connectivity::Online) => Direction::OfflineToOnline,
+                    _ => return Ok(RuleSourceDecision::Pending),
+                };
+                if transition.device_id != lease.device
+                    || source.reason != ConnectivitySourceReason::Normal
+                    || source.maintenance_job_id.is_some()
+                {
+                    return Ok(RuleSourceDecision::Pending);
+                }
+                match evaluate_transition(direction, transition, device_fence, now) {
+                    ConnectivityDecision::Evaluate => {}
+                    ConnectivityDecision::SkippedStaleTrigger => {
+                        return self
+                            .stage_connectivity_skip(lease, &intake, now, "SKIPPED_STALE_TRIGGER")
+                            .await;
+                    }
+                    ConnectivityDecision::SkippedStateStale => {
+                        return self
+                            .stage_connectivity_skip(lease, &intake, now, "SKIPPED_STATE_STALE")
+                            .await;
+                    }
+                    _ => return Ok(RuleSourceDecision::Pending),
+                }
+            }
+            RuleSourceKind::Threshold
+                if !self
+                    .pending_threshold_matches(&intake, lease, point, now)
+                    .await? =>
+            {
+                // Raw point chưa thành FIRED episode không được dùng làm một lần đánh giá IF.
+                return Ok(RuleSourceDecision::Pending);
+            }
+            RuleSourceKind::Threshold => {}
+        }
+        let trace = evaluate_conditions(&frame.conditions, &frame.snapshot)
+            .map_err(|_| ApplicationError::Unavailable)?;
+        if trace.root_truth == Truth::True {
+            // Caller chỉ nhận tín hiệu phối hợp; snapshot và quyền phải được đọc lại khi admission.
+            return Ok(RuleSourceDecision::RequiresAdmission);
+        }
+        let id = match lease.kind {
+            RuleSourceKind::Connectivity => {
+                self.stage_no_match(&intake, &fence, trace, frame.evidence)
+                    .await?
+            }
+            RuleSourceKind::Threshold => {
+                let decided_at = trace.evaluation_at;
+                let id = self
+                    .stage_no_match_execution(&intake, &fence, trace, frame.evidence)
+                    .await?;
+                let count=sqlx::query("UPDATE public.rule_trigger_receipts SET phase='FINAL',decision='NO_MATCH',
+                        decided_at=$5,rule_execution_id=$6,reason_code='NO_MATCH'
+                     WHERE workspace_id=$1 AND rule_version_id=$2 AND trigger_key=$3 AND generation=$4 AND phase='PENDING'")
+                    .bind(lease.workspace).bind(version).bind(&intake.stable_trigger_id).bind(generation)
+                    .bind(decided_at).bind(id).execute(&mut *self.transaction).await.map_err(storage_error)?.rows_affected();
+                if count != 1 {
+                    return Err(ApplicationError::Conflict);
+                }
+                id
+            }
+        };
+        self.finish_terminal_source(lease, Some(id)).await
+    }
+
+    /// Lưu skip 027 có authority; giữ reason cùng target và không tạo RuleExecution.
+    async fn stage_connectivity_skip(
+        &mut self,
+        lease: RuleSourceLease,
+        intake: &RuleTriggerIntake,
+        now: DateTime<Utc>,
+        reason: &'static str,
+    ) -> Result<RuleSourceDecision, ApplicationError> {
+        sqlx::query(
+            "UPDATE public.rule_source_target_fixture SET connectivity_skip=$4
+            WHERE workspace_id=$1 AND event_id=$2 AND version_id=$3",
+        )
+        .bind(lease.workspace)
+        .bind(lease.event)
+        .bind(intake.rule_version_id)
+        .bind(reason)
+        .execute(&mut *self.transaction)
+        .await
+        .map_err(storage_error)?;
+        sqlx::query("INSERT INTO public.rule_trigger_receipts(workspace_id,rule_version_id,trigger_key,decision,decided_at)
+            VALUES($1,$2,$3,'SUPPRESSED',$4)")
+            .bind(lease.workspace).bind(intake.rule_version_id).bind(&intake.stable_trigger_id).bind(now)
+            .execute(&mut *self.transaction).await.map_err(storage_error)?;
+        self.finish_terminal_source(lease, None).await
+    }
+
+    /// Chỉ episode FIRED thật và reservation current được evaluate; giữ tuple nguyên gốc để replay.
+    async fn pending_threshold_matches(
+        &mut self,
+        intake: &RuleTriggerIntake,
+        lease: RuleSourceLease,
+        point: Option<i32>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ApplicationError> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM public.rule_trigger_receipts r
+            JOIN public.rule_runtime rt ON (rt.workspace_id,rt.rule_id)=(r.workspace_id,$2)
+            JOIN public.rule_source_order_fixture s ON s.workspace_id=r.workspace_id AND s.outbox_event_id=$8
+                 AND s.device_id=$6 AND s.source_kind='THRESHOLD'
+            JOIN public.devices d ON (d.workspace_id,d.device_id)=(s.workspace_id,s.device_id)
+            JOIN public.telemetry_points p ON (p.workspace_id,p.device_id,p.envelope_id,p.point_index)
+                 =(s.workspace_id,s.device_id,s.first_id,r.last_sample_point_index)
+            JOIN public.rule_threshold_point_provenance provenance
+                ON (provenance.workspace_id,provenance.device_id,provenance.envelope_id,provenance.point_index)
+                   =(p.workspace_id,p.device_id,p.envelope_id,p.point_index)
+            WHERE r.workspace_id=$1 AND r.rule_version_id=$3 AND r.trigger_key=$4 AND r.generation=$5
+              AND r.phase='PENDING' AND r.source_device_id=$6 AND r.last_sample_point_index=$7
+              AND r.last_sample_envelope_id=s.first_id AND r.last_sample_received_at=s.first_at
+              AND d.lifecycle_status='ACTIVE' AND p.stream_key=r.source_stream_key AND p.quality='GOOD'
+              AND provenance.schema_version=1 AND provenance.classification='ELIGIBLE'
+              AND (rt.cooldown_until IS NULL OR rt.cooldown_until<=$9
+                OR (rt.cooldown_rule_version_id,rt.cooldown_trigger_key,rt.cooldown_generation)
+                    =(r.rule_version_id,r.trigger_key,r.generation)))")
+            .bind(lease.workspace).bind(intake.rule_id).bind(intake.rule_version_id).bind(&intake.stable_trigger_id)
+            .bind(intake.generation).bind(lease.device).bind(point).bind(lease.event).bind(now)
+            .fetch_one(&mut *self.transaction).await.map_err(storage_error)
+    }
+
+    /// Kiểm lại generation, deadline và head sau khi giữ tất cả khóa nghiệp vụ.
+    pub(crate) async fn lock_rule_source_lease(
+        &mut self,
+        lease: RuleSourceLease,
+    ) -> Result<bool, ApplicationError> {
+        sqlx::query_scalar("SELECT public.lock_rule_source_lease_fixture_v1($1,$2,$3,$4,$5)")
+            .bind(lease.workspace)
+            .bind(lease.device)
+            .bind(lease.kind.code())
+            .bind(lease.event)
+            .bind(lease.generation)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)
+    }
+
+    /// Source chỉ ACK khi đủ terminal; mất lease sẽ rollback toàn bộ quyết định vừa stage.
+    pub(crate) async fn finish_terminal_source(
+        &mut self,
+        lease: RuleSourceLease,
+        id: Option<Uuid>,
+    ) -> Result<RuleSourceDecision, ApplicationError> {
+        let acknowledged: bool =
+            sqlx::query_scalar("SELECT public.settle_rule_source_fixture_v1($1,$2,$3,$4,$5)")
+                .bind(lease.workspace)
+                .bind(lease.device)
+                .bind(lease.kind.code())
+                .bind(lease.event)
+                .bind(lease.generation)
+                .fetch_one(&mut *self.transaction)
+                .await
+                .map_err(storage_error)?;
+        if !acknowledged && !self.lock_rule_source_lease(lease).await? {
+            return Ok(RuleSourceDecision::Stale);
+        }
+        Ok(RuleSourceDecision::Terminal {
+            execution_id: id,
+            acknowledged,
+        })
+    }
+}

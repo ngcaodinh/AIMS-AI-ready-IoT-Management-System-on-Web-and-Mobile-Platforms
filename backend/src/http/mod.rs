@@ -1,6 +1,8 @@
 //! HTTP adapter cho IAM; business rule vẫn thuộc application/domain, không mở CORS ambient.
 
 #[cfg(feature = "integrated-lab")]
+pub mod audit_cursor;
+#[cfg(feature = "integrated-lab")]
 mod commands;
 #[cfg(feature = "integrated-lab")]
 mod dashboards;
@@ -11,9 +13,13 @@ mod members;
 mod notifications;
 mod preferences;
 #[cfg(feature = "integrated-lab")]
+mod owner_config;
+#[cfg(feature = "integrated-lab")]
 mod provisioning;
 mod push_installations;
 mod realtime;
+#[cfg(feature = "integrated-lab")]
+mod rules;
 mod security;
 mod sessions;
 #[cfg(feature = "integrated-lab")]
@@ -55,6 +61,8 @@ pub(super) type AuthService = IdentityService<PgIdentityStore, CryptoService>;
 #[cfg(feature = "integrated-lab")]
 type DashboardService = iot_application::dashboard::DashboardService<PgIdentityStore>;
 #[cfg(feature = "integrated-lab")]
+type RuleDraftService = iot_application::rule_draft::RuleDraftService<PgIdentityStore>;
+#[cfg(feature = "integrated-lab")]
 type HistoryService =
     iot_application::telemetry_history::HistoryService<PgIdentityStore, CryptoService>;
 #[cfg(feature = "integrated-lab")]
@@ -75,6 +83,8 @@ pub struct HttpState {
     command_admission: iot_application::command_admission::CommandAdmissionService<PgIdentityStore>,
     #[cfg(feature = "integrated-lab")]
     dashboards: DashboardService,
+    #[cfg(feature = "integrated-lab")]
+    rules: RuleDraftService,
     #[cfg(feature = "integrated-lab")]
     telemetry_history: HistoryService,
     #[cfg(feature = "integrated-lab")]
@@ -152,6 +162,8 @@ impl HttpState {
             #[cfg(feature = "integrated-lab")]
             dashboards: DashboardService::new(store.clone()),
             #[cfg(feature = "integrated-lab")]
+            rules: RuleDraftService::new(store.clone()),
+            #[cfg(feature = "integrated-lab")]
             telemetry_history: HistoryService::new(store.clone(), crypto.clone()),
             #[cfg(feature = "integrated-lab")]
             templates: TemplateService::new(store.clone(), crypto.clone()),
@@ -191,6 +203,33 @@ impl HttpState {
     pub fn with_verified_audit_projection(mut self) -> Self {
         self.verified_audit_projection = true;
         self
+    }
+
+    /// Bật projection RULE chỉ tại composition local có routine/quyền; launcher mặc định giữ tắt.
+    #[cfg(feature = "integrated-lab")]
+    pub async fn with_rule_realtime_projection(self) -> Result<Self, ApplicationError> {
+        self.enable_rule_realtime_projection(false).await
+    }
+
+    /// Bật thêm publication v2 cho owned socket fixture, giữ launch mặc định tắt.
+    #[cfg(feature = "integrated-lab")]
+    pub async fn with_rule_publication_projection(self) -> Result<Self, ApplicationError> {
+        self.enable_rule_realtime_projection(true).await
+    }
+
+    /// Preflight feed được chọn qua pool runtime trước khi router phục vụ subscription.
+    #[cfg(feature = "integrated-lab")]
+    async fn enable_rule_realtime_projection(
+        mut self,
+        publication: bool,
+    ) -> Result<Self, ApplicationError> {
+        let source = self
+            .realtime_subscriptions
+            .with_rule_projection(publication)
+            .await
+            .map_err(|_| ApplicationError::Unavailable)?;
+        self.realtime_subscriptions = Arc::new(source);
+        Ok(self)
     }
 
     /**
@@ -543,8 +582,17 @@ pub fn integrated_lab_router(state: HttpState) -> Router {
     auth_router(state.clone())
         .merge(commands::routes().with_state(state.clone()))
         .merge(dashboards::routes().with_state(state.clone()))
+        .merge(rules::routes().with_state(state.clone()))
         .merge(telemetry::routes().with_state(state.clone()))
         .merge(templates::routes().with_state(state.clone()))
         .merge(devices::routes().with_state(state.clone()))
         .merge(provisioning::routes().with_state(state))
+}
+
+/// Dựng router fixture publication bằng cùng IAM và pool đã cấp quyền cho lab.
+/// Param: state — state của disposable lab với publication writer ACL đã kiểm.
+/// Output: router có thêm POST publish inactive, chỉ dùng khi composition chủ động chọn.
+#[cfg(feature = "integrated-lab")]
+pub fn integrated_lab_rule_publication_router(state: HttpState) -> Router {
+    integrated_lab_router(state.clone()).merge(rules::publication_routes().with_state(state))
 }

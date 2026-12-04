@@ -10,4 +10,6 @@ pub mod credential_identity;
 pub mod ingress_record;
 pub mod push_observation;
 pub mod push_vault;
+pub mod rule_schedule_key;
+pub mod rule_version_digest;
 pub mod security;

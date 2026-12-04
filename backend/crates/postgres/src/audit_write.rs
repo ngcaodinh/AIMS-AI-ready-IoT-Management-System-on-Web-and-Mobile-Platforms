@@ -43,6 +43,55 @@ fn status_value(status: MembershipStatus) -> &'static str {
  */
 pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String {
     let fields = match detail {
+        AuditDetail::DeviceSuspendAdmitted {
+            operation_id,
+            revision_before,
+            revision_after,
+            lifecycle_epoch,
+            ..
+        } => format!(
+            r#","operation_id":"{operation_id}","revision_before":{revision_before},"revision_after":{revision_after},"lifecycle_epoch":{lifecycle_epoch}"#
+        ),
+        AuditDetail::RulePublished(audit) => {
+            let before = audit
+                .published_before
+                .map_or_else(|| "null".to_owned(), |id| format!(r#""{id}""#));
+            let status = if audit.status_before == audit.status_after {
+                String::new()
+            } else {
+                format!(
+                    r#",{{"path":"status","before":"{}","after":"{}"}}"#,
+                    audit.status_before.as_str(),
+                    audit.status_after.as_str()
+                )
+            };
+            format!(
+                r#","entry_point":"HTTP","revision_before":{},"revision_after":{},"source_draft_revision":{},"diff":[{{"path":"publishedVersionId","before":{before},"after":"{}"}}{status}]"#,
+                audit.revision_before,
+                audit.revision_after,
+                audit.source_draft_revision,
+                audit.published_after
+            )
+        }
+        AuditDetail::RuleDraftSaved(audit) => {
+            // Shape cố định của v1: chỉ tên field allowlist và hai cặp revision.
+            let before = audit.previous_revisions;
+            let revision_before =
+                before.map_or_else(|| "null".to_owned(), |pair| pair.0.to_string());
+            let draft_before = before.map_or_else(|| "null".to_owned(), |pair| pair.1.to_string());
+            let diff = audit
+                .changed
+                .iter()
+                .map(|field| format!("\"{}\"", field.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#", "revision_before":{revision_before},"revision_after":{},"draft_revision_before":{draft_before},"draft_revision_after":{},"noOp":{},"diff":[{diff}]"#,
+                audit.revision,
+                audit.draft_revision,
+                audit.changed.is_empty()
+            )
+        }
         AuditDetail::DashboardChanged {
             revision,
             deleted,

@@ -4,6 +4,8 @@ mod audit;
 mod audit_retention;
 mod audit_write;
 mod auth_read;
+mod command_admission;
+pub use command_admission::ManualCommandIntent;
 mod command_expiry;
 mod command_read;
 pub mod connection;

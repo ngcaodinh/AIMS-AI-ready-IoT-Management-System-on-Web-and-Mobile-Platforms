@@ -244,6 +244,16 @@ impl StreamDraft {
         }
     }
 
+    /// Validate a command against the pinned writable state capability.
+    #[must_use]
+    pub fn accepts_set_value(&self, value: &StreamValue) -> bool {
+        self.direction != StreamDirection::Read
+            && self.channel_kind == ChannelKind::State
+            && self.safe_value.is_some()
+            && (self.data_type != StreamType::Enum || matches!(value, StreamValue::Text(_)))
+            && self.accepts_value(value)
+    }
+
     /// Kiểm scalar theo datatype, bound và tập ENUM; giữ decimal identity khi so thành viên.
     fn accepts_value(&self, value: &StreamValue) -> bool {
         match (self.data_type, value) {

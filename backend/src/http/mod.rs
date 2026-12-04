@@ -68,6 +68,8 @@ pub struct HttpState {
     #[cfg(feature = "integrated-lab")]
     command_read: iot_application::command_read::CommandReadService<PgIdentityStore>,
     #[cfg(feature = "integrated-lab")]
+    command_admission: iot_application::command_admission::CommandAdmissionService<PgIdentityStore>,
+    #[cfg(feature = "integrated-lab")]
     dashboards: DashboardService,
     #[cfg(feature = "integrated-lab")]
     telemetry_history: HistoryService,
@@ -136,6 +138,10 @@ impl HttpState {
         Ok(Self {
             #[cfg(feature = "integrated-lab")]
             command_read: iot_application::command_read::CommandReadService::new(store.clone()),
+            #[cfg(feature = "integrated-lab")]
+            command_admission: iot_application::command_admission::CommandAdmissionService(
+                store.clone(),
+            ),
             #[cfg(feature = "integrated-lab")]
             dashboards: DashboardService::new(store.clone()),
             #[cfg(feature = "integrated-lab")]

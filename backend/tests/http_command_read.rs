@@ -69,10 +69,8 @@ async fn get(
     data
 }
 
-/// Kiểm session Admin/owner, foreign/no access, kết quả chưa định dạng và GET không settle TTL.
-#[tokio::test]
-#[ignore = "requires owned PostgreSQL command read fixture"]
-async fn normal_router_reads_scoped_command_ledger() {
+/// Connect the router as the transient runtime role using fixture input on stdin.
+async fn fixture_router() -> (Router, [SecretString; 6]) {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input).unwrap();
     let mut fixture: Fixture =
@@ -106,8 +104,14 @@ async fn normal_router_reads_scoped_command_ledger() {
             .await
             .unwrap(),
     );
-    let [admin, owner, other, foreign, revoked, removed_admin] =
-        fixture.tokens.map(SecretString::new);
+    (router, fixture.tokens.map(SecretString::new))
+}
+
+/// Kiểm session Admin/owner, foreign/no access, kết quả chưa định dạng và GET không settle TTL.
+#[tokio::test]
+#[ignore = "requires owned PostgreSQL command read fixture"]
+async fn normal_router_reads_scoped_command_ledger() {
+    let (router, [admin, owner, other, foreign, revoked, removed_admin]) = fixture_router().await;
     let expired = get(&router, owner.expose(), Some(101), 9701, StatusCode::OK).await;
     let contract: Value =
         serde_json::from_str(include_str!("../../contracts/fixtures/api/command.v1.json")).unwrap();
@@ -232,5 +236,159 @@ async fn normal_router_reads_scoped_command_ledger() {
             .await["error"]["code"],
             "FORBIDDEN"
         );
+    }
+}
+
+/// Send POST through the scoped router without direct database access.
+async fn post(
+    router: &Router,
+    token: &SecretString,
+    workspace: u64,
+    key: &str,
+    body: &'static str,
+    status: StatusCode,
+) -> Value {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/devices/{}/commands", id(331)))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-workspace-id", id(workspace).to_string())
+                .header("idempotency-key", key)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    let actual = response.status();
+    let data: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(
+        actual, status,
+        "COMMAND_POST_STATUS error={}",
+        data["error"]["code"]
+    );
+    data
+}
+
+/// Verify FEAT018 direct replay and fail-closed fresh admission on real PostgreSQL.
+#[tokio::test]
+#[ignore = "requires owned PostgreSQL command admission replay fixture"]
+async fn normal_router_replays_original_admission_and_denies_unverified_clock() {
+    const INTENT: &str = r#"{"type":"SET_VALUE","params":{"key":"fan","value":true}}"#;
+    const CHANGED: &str = r#"{"type":"SET_VALUE","params":{"key":"fan","value":false}}"#;
+    let (router, [admin, owner, other, foreign, revoked, _]) = fixture_router().await;
+    let original = post(
+        &router,
+        &owner,
+        101,
+        "replay-intent-0001",
+        INTENT,
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(original["id"], id(9780).to_string());
+    assert_eq!(original["state"], "ADMITTED");
+    assert_eq!(original["outcome"], "PENDING");
+    assert_eq!(original["revision"], 1);
+    let timestamp =
+        |key: &str| chrono::DateTime::parse_from_rfc3339(original[key].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (timestamp("expiresAt") - timestamp("issuedAt")).num_seconds(),
+        10
+    );
+    let (left, right) = tokio::join!(
+        post(
+            &router,
+            &owner,
+            101,
+            "replay-intent-0001",
+            INTENT,
+            StatusCode::ACCEPTED
+        ),
+        post(
+            &router,
+            &owner,
+            101,
+            "replay-intent-0001",
+            INTENT,
+            StatusCode::ACCEPTED
+        ),
+    );
+    assert_eq!(left, original);
+    assert_eq!(right, original);
+    for (actor, workspace, key, body, status, code) in [
+        (
+            &owner,
+            101,
+            "replay-intent-0001",
+            CHANGED,
+            StatusCode::CONFLICT,
+            "IDEMPOTENCY_CONFLICT",
+        ),
+        (
+            &admin,
+            101,
+            "replay-intent-0001",
+            INTENT,
+            StatusCode::CONFLICT,
+            "CLOCK_UNSYNCED",
+        ),
+        (
+            &owner,
+            101,
+            "fresh-intent-0001",
+            INTENT,
+            StatusCode::CONFLICT,
+            "CLOCK_UNSYNCED",
+        ),
+        (
+            &admin,
+            101,
+            "expired-intent-0001",
+            INTENT,
+            StatusCode::CONFLICT,
+            "IDEMPOTENCY_KEY_EXPIRED",
+        ),
+        (
+            &owner,
+            101,
+            "incomplete-intent-0001",
+            INTENT,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+        ),
+        (
+            &other,
+            101,
+            "replay-intent-0001",
+            INTENT,
+            StatusCode::NOT_FOUND,
+            "RESOURCE_NOT_FOUND",
+        ),
+        (
+            &foreign,
+            101,
+            "replay-intent-0001",
+            INTENT,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+        ),
+        (
+            &revoked,
+            101,
+            "replay-intent-0001",
+            INTENT,
+            StatusCode::UNAUTHORIZED,
+            "SESSION_REVOKED",
+        ),
+    ] {
+        let data = post(&router, actor, workspace, key, body, status).await;
+        assert_eq!(data["error"]["code"], code);
     }
 }

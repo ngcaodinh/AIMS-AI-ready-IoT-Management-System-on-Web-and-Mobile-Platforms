@@ -41,21 +41,49 @@ async fn lock(tx: &mut PgUnitOfWork, device: Uuid, execution: bool) {
     }
 }
 
-/// Param: tx — seed admission nội bộ sau lock; không dùng làm route hay proof clock.
-async fn stage_winner(tx: &mut PgUnitOfWork) {
-    sqlx::query("WITH at AS (SELECT clock_timestamp() AS stamp), admitted AS (
-         INSERT INTO public.commands (workspace_id,command_id,device_id,stream_key,origin_type,actor_user_id,
-             value_type,boolean_value,admitted_at,deadline_at,manual_epoch_snapshot)
-         SELECT $1,$2,$3,'fan','MANUAL',$4,'BOOLEAN',true,stamp,stamp+interval '10s',1 FROM at
-         RETURNING workspace_id,command_id,actor_user_id,admitted_at,deadline_at
-     ) INSERT INTO public.workspace_idempotency_records
-         (workspace_id,idempotency_record_id,user_id,route_key,key_digest,request_digest,admitted_at,
-          expires_at,state,response_status,sanitized_result,command_id)
-       SELECT workspace_id,$5,actor_user_id,'fixture',decode(repeat('11',32),'hex'),decode(repeat('22',32),'hex'),
-          admitted_at,admitted_at+interval '24h','COMPLETED',202,
-          jsonb_build_object('id',command_id,'expiresAt',deadline_at),command_id FROM admitted")
-        .bind(id(101)).bind(id(9611)).bind(id(301)).bind(id(1)).bind(id(9612))
-        .execute(&mut *tx.transaction).await.unwrap();
+/// Stage the fixture result after checking the real session and workspace.
+async fn stage_winner(
+    tx: &mut PgUnitOfWork,
+    fault: bool,
+) -> Result<iot_application::command_admission::OriginalAdmission, ApplicationError> {
+    use crate::ManualCommandIntent;
+    use iot_application::command_admission::AdmissionKey;
+    use iot_domain::{
+        identity::SessionProof,
+        template::{StreamType, StreamValue},
+    };
+
+    let proof = SessionProof {
+        token_digest: [0x4a; 32],
+        expected_context: None,
+    };
+    let locked = tx.lock_device_actor(&proof, None).await?;
+    let actor =
+        locked
+            .session
+            .authorize_actor(&locked.account, &proof, locked.observed_at, false)?;
+    let scope = tx
+        .lock_device_scope(id(101), actor.user_id())
+        .await?
+        .authorize(&actor, false)?;
+    lock(tx, id(301), true).await;
+    tx.stage_manual_command(&ManualCommandIntent {
+        scope: &scope,
+        actor: &actor,
+        device: id(301),
+        stream: "fan",
+        stream_type: StreamType::Boolean,
+        value: &StreamValue::Boolean(true),
+        key: &AdmissionKey {
+            route: "POST /api/v1/devices/00000000-0000-0000-0000-000000000301/commands",
+            key_digest: &[0x11; 32],
+            request_digest: &[0x22; 32],
+        },
+        manual_epoch: 1,
+        correlation_id: id(if fault { 9699 } else { 9698 }),
+        cancel_pending_command: Some(id(9610)),
+    })
+    .await
 }
 
 /// Kiểm staging, rollback, replay và lease/cutoff thật trên fixture role.
@@ -72,19 +100,22 @@ fn stages_scoped_override_and_live_receipt() {
         let pool=PgPoolOptions::new().max_connections(3).connect_with(options.clone())
             .await.unwrap_or_else(|_| panic!("MANUAL_OVERRIDE_FIXTURE_CONNECTION"));
         let store=PgIdentityStore::new(pool.clone());
-        for commit in [false,true] {
-            let mut tx=store.begin_device().await.unwrap();
-            lock(&mut tx,id(301),false).await;
-            assert_eq!(tx.stage_cancel_preclaim_automation(id(101),id(301),"fan",id(9610)).await.unwrap(),Some(2));
-            stage_winner(&mut tx).await;
-            assert_eq!(tx.stage_manual_override_epoch(id(101),id(301),"fan",id(9611)).await.unwrap(),Some(1));
-            assert_eq!(tx.stage_manual_override_epoch(id(101),id(301),"fan",id(9611)).await.unwrap(),None);
-            let externally_visible: bool=sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM public.outbox_events WHERE event_type='ACTUATOR_MANUAL_EPOCH_ADVANCED')",
-            ).fetch_one(&pool).await.unwrap();
-            assert!(!externally_visible);
-            if commit { tx.commit_device().await.unwrap(); }
-        }
+        let mut fault = store.begin_device().await.unwrap();
+        assert!(stage_winner(&mut fault, true).await.is_err());
+        fault.commit_device().await.unwrap();
+        let mut rolled_back = store.begin_device().await.unwrap();
+        let staged = stage_winner(&mut rolled_back, false).await.unwrap();
+        assert_eq!((staged.expires_at - staged.issued_at).num_seconds(), 10);
+        let externally_visible: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM public.outbox_events WHERE event_type='ACTUATOR_MANUAL_EPOCH_ADVANCED')",
+        ).fetch_one(&pool).await.unwrap();
+        assert!(!externally_visible);
+        drop(rolled_back);
+        let mut winner = store.begin_device().await.unwrap();
+        let admitted = stage_winner(&mut winner, false).await.unwrap();
+        assert_ne!(admitted.command, staged.command);
+        assert_eq!(winner.stage_manual_override_epoch(id(101),id(301),"fan",admitted.command).await.unwrap(),None);
+        winner.commit_device().await.unwrap();
         let (event,old_lease):(Uuid,i64)=sqlx::query_as(
             "SELECT claimed_event_id,claimed_generation FROM public.claim_outbox('AUTOMATION_MANUAL_OVERRIDE',30,1)",
         ).fetch_one(&pool).await.unwrap();

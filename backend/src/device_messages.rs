@@ -213,7 +213,7 @@ impl TelemetryEnvelope {
                     .find(|stream| stream.key == reading.key)
                     .ok_or_else(error)?;
                 if let Some(value) = &reading.value {
-                    if !accepted(stream, value, false) {
+                    if !accepts_telemetry_scalar(stream, value) {
                         return Err(error());
                     }
                 }
@@ -231,7 +231,7 @@ impl TelemetryEnvelope {
 }
 
 /** Kiểm scalar theo đúng pin; enum dùng nguyên text, không xấp xỉ number thành enum. */
-fn accepted(stream: &StreamDraft, value: &StreamValue, control: bool) -> bool {
+fn accepts_telemetry_scalar(stream: &StreamDraft, value: &StreamValue) -> bool {
     match (stream.data_type, value) {
         (StreamType::Number, StreamValue::Number(number)) => {
             number.finite_float().is_some_and(|n| {
@@ -242,7 +242,7 @@ fn accepted(stream: &StreamDraft, value: &StreamValue, control: bool) -> bool {
         (StreamType::Boolean, StreamValue::Boolean(_)) => true,
         (StreamType::Enum, StreamValue::Text(_)) => stream.enum_values.contains(value),
         (StreamType::String, StreamValue::Text(text))
-            if !control && stream.direction == StreamDirection::Read =>
+            if stream.direction == StreamDirection::Read =>
         {
             text.chars().count()
                 <= usize::try_from(stream.string_max_length.unwrap_or(256).min(256)).unwrap_or(0)
@@ -320,10 +320,7 @@ impl SetValueRequest {
     /** Require pinned writable capability; không suy quyền thực thi từ direction của stream. */
     #[must_use]
     pub fn matches_writable_stream(&self, stream: &StreamDraft) -> bool {
-        self.key == stream.key
-            && stream.direction != StreamDirection::Read
-            && stream.channel_kind == iot_domain::template::ChannelKind::State
-            && accepted(stream, &self.value, true)
+        self.key == stream.key && stream.accepts_set_value(&self.value)
     }
 }
 

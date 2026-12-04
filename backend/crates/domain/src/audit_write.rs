@@ -86,6 +86,9 @@ pub struct TelemetryExportAudit {
 #[derive(Debug)]
 pub enum AuditDetail {
     TelemetryExportPrepared(TelemetryExportAudit),
+    CommandAdmitted {
+        command_id: Uuid,
+    },
     DashboardCreated {
         dashboard_id: Uuid,
     },
@@ -189,6 +192,7 @@ impl AuditDetail {
     pub const fn event_type(&self) -> &'static str {
         match self {
             Self::TelemetryExportPrepared(_) => "DATA_EXPORTED",
+            Self::CommandAdmitted { .. } => "COMMAND_ADMITTED",
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
             Self::DashboardChanged { deleted: true, .. } => "DASHBOARD_DELETED",
             Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
@@ -233,6 +237,7 @@ impl AuditDetail {
     pub const fn reason_code(&self) -> &'static str {
         match self {
             Self::TelemetryExportPrepared(_) => "EXPORT_PREPARED",
+            Self::CommandAdmitted { .. } => "COMMAND_ADMITTED",
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
             Self::DashboardChanged { deleted: true, .. } => "DASHBOARD_DELETED",
             Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
@@ -265,6 +270,7 @@ impl AuditDetail {
     pub const fn resource(&self) -> Option<(&'static str, Uuid)> {
         match self {
             Self::TelemetryExportPrepared(export) => Some(("DEVICE", export.device_id)),
+            Self::CommandAdmitted { command_id } => Some(("COMMAND", *command_id)),
             Self::DashboardCreated { dashboard_id }
             | Self::DashboardChanged { dashboard_id, .. } => Some(("DASHBOARD", *dashboard_id)),
             Self::DeviceRegistered { device_id, .. }
@@ -305,6 +311,7 @@ impl AuditDetail {
                 | Self::DashboardCreated { .. }
                 | Self::DashboardChanged { .. }
                 | Self::TelemetryExportPrepared(_)
+                | Self::CommandAdmitted { .. }
                 | Self::DeviceRegistered { .. }
                 | Self::DeviceMetadataPatched { .. }
                 | Self::InvitationCreated { .. }

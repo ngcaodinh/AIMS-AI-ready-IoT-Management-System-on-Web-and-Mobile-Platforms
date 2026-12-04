@@ -23,14 +23,29 @@ SELECT pg_temp.fixture_id(101),pg_temp.fixture_id(cmd),pg_temp.fixture_id(device
     'BOOLEAN',false,now(),now()+interval '10s',0
 FROM (VALUES (9610,301,9601),(9620,302,9603)) AS v(cmd,device,action);
 
-GRANT SELECT (user_id), UPDATE (user_id) ON public.users TO iot_manual_override_fixture;
-GRANT SELECT (workspace_id), UPDATE (workspace_id) ON public.workspaces TO iot_manual_override_fixture;
-GRANT SELECT (workspace_id,device_id), UPDATE (updated_at) ON public.devices TO iot_manual_override_fixture;
-GRANT SELECT, UPDATE (manual_epoch) ON public.actuator_states TO iot_manual_override_fixture;
+INSERT INTO public.sessions(session_id,user_id,token_digest,auth_context_id,limited,client_type,issued_at,expires_at)
+VALUES(pg_temp.fixture_id(9630),pg_temp.fixture_id(1),decode(repeat('4a',32),'hex'),
+       pg_temp.fixture_id(9631),false,'ANDROID',now(),now()+interval '24 hours');
+ALTER TABLE public.audit_events ADD CONSTRAINT fixture_reject_command_audit
+    CHECK (correlation_id <> '00000000-0000-0000-0000-000000009699');
+GRANT SELECT (user_id,account_status,must_change_password), UPDATE (user_id) ON public.users TO iot_manual_override_fixture;
+GRANT SELECT (session_id,user_id,auth_context_id,limited,client_type,token_digest,revoked_at,expires_at),
+    UPDATE (session_id) ON public.sessions TO iot_manual_override_fixture;
+GRANT SELECT (workspace_id,status,authorization_version), UPDATE (workspace_id)
+    ON public.workspaces TO iot_manual_override_fixture;
+GRANT SELECT (workspace_id,user_id,status,role,authorization_version,current_grant_generation),
+    UPDATE (user_id) ON public.memberships TO iot_manual_override_fixture;
+GRANT SELECT (workspace_id,user_id,grant_generation,revoked_at),
+    UPDATE (user_id) ON public.membership_grants TO iot_manual_override_fixture;
+GRANT SELECT (workspace_id,device_id,owner_user_id,lifecycle_status), UPDATE (updated_at)
+    ON public.devices TO iot_manual_override_fixture;
+GRANT SELECT, UPDATE (manual_epoch,last_admission_order) ON public.actuator_states TO iot_manual_override_fixture;
 GRANT SELECT, INSERT, UPDATE (state,outcome,dispatch_intent_at,terminal_at,revision) ON public.commands TO iot_manual_override_fixture;
 GRANT SELECT, INSERT ON public.workspace_idempotency_records TO iot_manual_override_fixture;
 GRANT SELECT, INSERT ON public.outbox_events TO iot_manual_override_fixture;
 GRANT SELECT, INSERT, UPDATE ON public.outbox_consumptions TO iot_manual_override_fixture;
+GRANT INSERT (audit_event_id,workspace_id,actor_user_id,session_id,event_type,outcome,correlation_id,
+    client_type,resource_type,resource_id,reason_code,redacted_diff) ON public.audit_events TO iot_manual_override_fixture;
 GRANT SELECT ON public.rule_version_actions, public.execution_actuator_snapshots TO iot_manual_override_fixture;
 GRANT SELECT (workspace_id,rule_id), UPDATE (active_generation) ON public.rule_runtime TO iot_manual_override_fixture;
 GRANT SELECT (workspace_id,rule_execution_id), UPDATE (next_action_position) ON public.rule_executions TO iot_manual_override_fixture;

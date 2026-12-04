@@ -48,3 +48,42 @@ export async function getDeviceDetailApi(
   }
   return detail;
 }
+
+/**
+ * Thăm dò read-only xem route `GET /api/v1/devices/{id}` (WB-06) có được mount và cho phép truy cập ở workspace hiện hành hay không.
+ * Handler thật trả `400 VALIDATION_ERROR` ở `/id` cho segment không phải UUID (cả ADMIN và USER đều gọi được), còn route chưa mount trả `404`.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và metadata phiên hiện hành.
+ * Param: signal — tín hiệu hủy khi đổi scope hoặc khi probe khác phát hiện lỗi phiên.
+ * Output: true khi route `GET /devices/{id}` khả dụng, false khi route không khả dụng (`404`/`405`/`503`/mạng).
+ * Errors: ném lại `WorkspaceApiError` cho lỗi phiên/bối cảnh (`401`/`409`) hoặc `AbortError` khi bị hủy.
+ */
+export async function probeDeviceDetailCapabilityApi(
+  ctx: LiveDeviceContext,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await workspaceRequest('/devices/runtime-availability-probe', {
+      method: 'GET',
+      workspaceId: ctx.workspaceId,
+      session: ctx.session,
+      signal,
+    });
+    return true;
+  } catch (error) {
+    if (error instanceof WorkspaceApiError) {
+      if (error.status === 400 && error.code === 'VALIDATION_ERROR') {
+        return true;
+      }
+      if (
+        error.status === 404
+        || error.status === 405
+        || error.status >= 500
+        || error.code === 'NETWORK_ERROR'
+      ) {
+        return false;
+      }
+    }
+    throw error;
+  }
+}

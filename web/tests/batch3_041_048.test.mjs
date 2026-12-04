@@ -15,6 +15,7 @@ import {
 import {
   listAuditLogsApi,
   patchProfilePreferencesApi,
+  probeProfilePreferencesCapabilityApi,
 } from '../src/features/preferences/preferencesApi.ts';
 import {
   buildPatchWorkspacePushPreferencePayload,
@@ -595,5 +596,30 @@ test('037/038/047/048 Inbox Notification union, readAt isolation, and Event ACK/
     );
     assert.equal(WB11_BLOCKED_CAPABILITIES.notifications.status, 'BLOCKED_DEPENDENCY');
     assert.equal(WB11_BLOCKED_CAPABILITIES.events.status, 'BLOCKED_DEPENDENCY');
+  },
+);
+
+test('041 probeProfilePreferencesCapabilityApi detects mounted 405/200 vs unmounted 404 without X-Workspace-Id and propagates 401/409',
+  async () => {
+    const calls = mockFetchQueue([
+      jsonResponse({}, 405),
+      jsonResponse({ displayTimezone: 'UTC', preferencesRevision: 1 }, 200),
+      jsonResponse({ error: { code: 'RESOURCE_NOT_FOUND', message: 'Not mounted', details: {}, correlationId: 'c404' } }, 404),
+      jsonResponse({ error: { code: 'AUTH_CONTEXT_MISMATCH', message: 'Mismatch', details: {}, correlationId: 'c409' } }, 409),
+    ]);
+
+    assert.equal(await probeProfilePreferencesCapabilityApi(SESSION_A), true);
+    assert.equal(calls[0].url, '/api/v1/me/preferences');
+    assert.equal(calls[0].init.method, 'GET');
+    assert.equal(calls[0].init.headers['X-Auth-Context-Id'], CONTEXT_A);
+    assert.equal(Object.hasOwn(calls[0].init.headers, 'X-Workspace-Id'), false);
+
+    assert.equal(await probeProfilePreferencesCapabilityApi(SESSION_A), true);
+    assert.equal(await probeProfilePreferencesCapabilityApi(SESSION_A), false);
+
+    await assert.rejects(
+      () => probeProfilePreferencesCapabilityApi(SESSION_A),
+      (err) => err instanceof WorkspaceApiError && err.status === 409 && err.code === 'AUTH_CONTEXT_MISMATCH',
+    );
   },
 );

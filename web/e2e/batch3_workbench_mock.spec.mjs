@@ -24,10 +24,12 @@ async function installBatch3MockApi(page, options = {}) {
   const {
     mountBatch3 = true,
     revokeOnWorkspaceBProbe = false,
+    onCustomRoute = null,
   } = options;
   let loggedIn = false;
   let displayTimezone = 'Asia/Ho_Chi_Minh';
   let preferencesRevision = 1;
+  let meGetCount = 0;
   const scopedProbeHeaders = [];
 
   await page.route('**/api/v1/**', async (route) => {
@@ -52,6 +54,7 @@ async function installBatch3MockApi(page, options = {}) {
     }
 
     if (path === '/api/v1/me' && method === 'GET') {
+      meGetCount += 1;
       if (!loggedIn || !req.headers()['x-auth-context-id']) {
         await route.fulfill({
           status: 401,
@@ -121,6 +124,18 @@ async function installBatch3MockApi(page, options = {}) {
       return;
     }
 
+    if (onCustomRoute) {
+      const handled = await onCustomRoute({
+        route,
+        req,
+        path,
+        method,
+        workspaceHeader,
+        invalidateSession: () => { loggedIn = false; },
+      });
+      if (handled === true) return;
+    }
+
     if (!mountBatch3) {
       await route.fulfill({
         status: 404,
@@ -148,6 +163,22 @@ async function installBatch3MockApi(page, options = {}) {
             message: 'Revoked',
             details: {},
             correlationId: '55555555-5555-4555-8555-555555555553',
+          },
+        }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/me/preferences' && method === 'GET') {
+      await route.fulfill({
+        status: 405,
+        headers: AUTH_HEADERS,
+        body: JSON.stringify({
+          error: {
+            code: 'METHOD_NOT_ALLOWED',
+            message: 'Method not allowed',
+            details: {},
+            correlationId: '55555555-5555-4555-8555-555555555555',
           },
         }),
       });
@@ -235,7 +266,10 @@ async function installBatch3MockApi(page, options = {}) {
     });
   });
 
-  return { scopedProbeHeaders };
+  return {
+    scopedProbeHeaders,
+    getMeGetCount: () => meGetCount,
+  };
 }
 
 test('Batch 3 tabs appear when supported, preserve workspace scopes, and update global timezone', async ({ page }) => {
@@ -319,4 +353,291 @@ test('401 SESSION_REVOKED from Batch 3 capability probe locks the single session
   await expect(page.getByRole('heading', { name: 'Xác nhận trạng thái phiên' })).toBeVisible();
   await expect(page.getByRole('alert')).toContainText('Phiên đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại.');
   await expect(page.getByRole('navigation', { name: /Chức năng/ })).toHaveCount(0);
+});
+
+test('DEMO40-01 dashboard-only hides unusable WB-06 device detail tab', async ({ page }) => {
+  await installBatch3MockApi(page, {
+    mountBatch3: false,
+    onCustomRoute: async ({ route, path, method }) => {
+      if (path === '/api/v1/dashboards' && method === 'GET') {
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify({ items: [], nextCursor: null }) });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Beta' }).click();
+
+  const userNav = page.getByRole('navigation', { name: 'Chức năng workspace' });
+  await expect(userNav.getByRole('button', { name: 'Dashboards (WB-08)' })).toBeVisible();
+  await expect(userNav.getByRole('button', { name: 'Vận hành & Lịch sử (014–019)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Chi tiết thiết bị (WB-06)' })).toHaveCount(0);
+});
+
+test('DEMO40-01 USER detail-only with failing dashboard exposes WB-06 via GET /devices/{id}', async ({ page }) => {
+  await installBatch3MockApi(page, {
+    mountBatch3: false,
+    onCustomRoute: async ({ route, path, method }) => {
+      if (path === '/api/v1/dashboards' && method === 'GET') {
+        await route.fulfill({
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            error: {
+              code: 'SERVICE_UNAVAILABLE',
+              message: 'Dashboards down',
+              details: {},
+              correlationId: '55555555-5555-4555-8555-555555555556',
+            },
+          }),
+        });
+        return true;
+      }
+      if (path === '/api/v1/devices/runtime-availability-probe' && method === 'GET') {
+        await route.fulfill({
+          status: 400,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: 'Invalid UUID',
+              details: { fieldErrors: [{ path: '/id', code: 'FORMAT' }] },
+              correlationId: '55555555-5555-4555-8555-555555555557',
+            },
+          }),
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Beta' }).click();
+
+  const userNav = page.getByRole('navigation', { name: 'Chức năng workspace' });
+  await expect(userNav.getByRole('button', { name: 'Chi tiết thiết bị (WB-06)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Dashboards (WB-08)' })).toHaveCount(0);
+
+  await userNav.getByRole('button', { name: 'Chi tiết thiết bị (WB-06)' }).click();
+  await expect(page.getByRole('heading', { name: 'Mở chi tiết thiết bị theo UUID' })).toBeVisible();
+});
+
+test('DEMO40-02 USER WB-12 profile stays accessible via /me + PATCH /me/preferences (405 probe) when Push/Inbox/Events return 404', async ({ page }) => {
+  await installBatch3MockApi(page, {
+    mountBatch3: false,
+    onCustomRoute: async ({ route, req, path, method }) => {
+      if (path === '/api/v1/me/preferences' && method === 'GET') {
+        await route.fulfill({ status: 405, headers: AUTH_HEADERS, body: '{}' });
+        return true;
+      }
+      if (path === '/api/v1/me/preferences' && method === 'PATCH') {
+        const body = req.postDataJSON();
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({ displayTimezone: body.displayTimezone, preferencesRevision: 2 }),
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Beta' }).click();
+
+  const userNav = page.getByRole('navigation', { name: 'Chức năng workspace' });
+  await expect(userNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Chi tiết thiết bị (WB-06)' })).toHaveCount(0);
+
+  await userNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
+  await page.getByLabel(/Múi giờ hiển thị IANA/).fill('UTC');
+  await page.getByRole('button', { name: 'Lưu múi giờ' }).click();
+  await expect(page.locator('.auth-session-summary')).toContainText('UTC');
+});
+
+test('DEMO40-02 ADMIN audit-only runtime keeps WB-12 tab accessible independently of preferences/push/inbox', async ({ page }) => {
+  await installBatch3MockApi(page, {
+    mountBatch3: false,
+    onCustomRoute: async ({ route, path, method }) => {
+      if (path === '/api/v1/audit-logs' && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({ items: [], nextCursor: null }),
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Alpha' }).click();
+
+  const adminNav = page.getByRole('navigation', { name: 'Chức năng quản trị workspace' });
+  await expect(adminNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' })).toHaveCount(0);
+  await adminNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
+  await expect(page.getByRole('heading', { name: 'Nhật ký kiểm toán workspace (Workspace Alpha)' })).toBeVisible();
+});
+
+test('true Rules-only runtime exposes WB-09 while Dashboard and Batch 3 routes return 404', async ({ page }) => {
+  await installBatch3MockApi(page, {
+    mountBatch3: false,
+    onCustomRoute: async ({ route, path, method }) => {
+      if (path === '/api/v1/rules' && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({ items: [], nextCursor: null }),
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Beta' }).click();
+
+  const userNav = page.getByRole('navigation', { name: 'Chức năng workspace' });
+  await expect(userNav.getByRole('button', { name: 'Luật tự động (WB-09)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Dashboards (WB-08)' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Chi tiết thiết bị (WB-06)' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' })).toHaveCount(0);
+
+  await userNav.getByRole('button', { name: 'Luật tự động (WB-09)' }).click();
+  await expect(page.getByText('Chưa có Rule nào thuộc quyền sở hữu của bạn trong workspace này.')).toBeVisible();
+});
+
+test('DEMO40-03 immediate 409 lock while slow optional probe is held open, invalidating once and aborting siblings', async ({ page }) => {
+  let heldDashboardRoute = null;
+  let dashboardAborted = false;
+  let restoreMeCountAfterLock = 0;
+  let lockedAt = false;
+
+  page.on('requestfailed', (failedReq) => {
+    if (new URL(failedReq.url()).pathname === '/api/v1/dashboards') {
+      dashboardAborted = true;
+    }
+  });
+
+  const tracker = await installBatch3MockApi(page, {
+    mountBatch3: false,
+    onCustomRoute: async ({ route, path, method, invalidateSession }) => {
+      if (path === '/api/v1/dashboards' && method === 'GET') {
+        heldDashboardRoute = route;
+        return true;
+      }
+      if (path === '/api/v1/me/workspace-notification-preferences' && method === 'GET') {
+        lockedAt = true;
+        invalidateSession();
+        await route.fulfill({
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            error: {
+              code: 'AUTH_CONTEXT_MISMATCH',
+              message: 'Context mismatch',
+              details: {},
+              correlationId: '55555555-5555-4555-8555-555555555558',
+            },
+          }),
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await expect(page.getByRole('button', { name: 'Chọn workspace Workspace Beta' })).toBeVisible();
+  const meCallsBeforeSelect = tracker.getMeGetCount();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Beta' }).click();
+
+  // Không đợi probe /dashboards đang treo; phiên phải khóa ngay khi /me/workspace-notification-preferences trả 409.
+  await expect(page.getByRole('heading', { name: 'Xác nhận trạng thái phiên' })).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('Phiên đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại.');
+  await expect(page.getByRole('navigation', { name: /Chức năng/ })).toHaveCount(0);
+
+  restoreMeCountAfterLock = tracker.getMeGetCount() - meCallsBeforeSelect;
+  expect(lockedAt).toBe(true);
+  expect(restoreMeCountAfterLock).toBe(1);
+  expect(Boolean(heldDashboardRoute)).toBe(true);
+  await expect.poll(() => dashboardAborted).toBe(true);
+});
+
+test('DEMO40-03 scope fencing ignores stale aborted/401 probes from workspace A after switching to workspace B', async ({ page }) => {
+  let resolveSlowWorkspaceA = null;
+  const slowWorkspaceAPromise = new Promise((resolve) => {
+    resolveSlowWorkspaceA = resolve;
+  });
+
+  await installBatch3MockApi(page, {
+    mountBatch3: false,
+    onCustomRoute: async ({ route, path, method, workspaceHeader }) => {
+      if (workspaceHeader === WS_A_ID && path === '/api/v1/dashboards' && method === 'GET') {
+        await slowWorkspaceAPromise;
+        await route.fulfill({
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            error: {
+              code: 'SESSION_EXPIRED',
+              message: 'Stale scope A error',
+              details: {},
+              correlationId: '55555555-5555-4555-8555-555555555559',
+            },
+          }),
+        }).catch(() => {});
+        return true;
+      }
+      if (workspaceHeader === WS_B_ID && path === '/api/v1/rules' && method === 'GET') {
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify({ items: [], nextCursor: null }) });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Alpha' }).click();
+  await page.getByRole('button', { name: 'Chuyển workspace' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Beta' }).click();
+
+  resolveSlowWorkspaceA?.();
+  const userNav = page.getByRole('navigation', { name: 'Chức năng workspace' });
+  await expect(userNav.getByRole('button', { name: 'Luật tự động (WB-09)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Dashboards (WB-08)' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Workspace Beta' })).toBeVisible();
 });

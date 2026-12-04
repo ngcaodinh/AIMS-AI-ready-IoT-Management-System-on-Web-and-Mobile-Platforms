@@ -185,6 +185,27 @@ async function setupRuleRoutes(page, options = {}) {
       return;
     }
 
+    if (pathname === '/api/v1/devices/runtime-availability-probe' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({}),
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/me/preferences' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          displayTimezone: 'Asia/Bangkok',
+          preferencesRevision: 1,
+        }),
+      });
+      return;
+    }
+
     if (pathname === '/api/v1/me/workspace-notification-preferences' && method === 'GET') {
       await route.fulfill({
         status: 200,

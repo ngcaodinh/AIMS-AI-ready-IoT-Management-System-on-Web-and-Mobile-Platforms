@@ -8,9 +8,10 @@ import { formatWorkspaceShortId } from '../workspace/workspaceContract';
 import { WorkspaceCreatePanel, WorkspaceDetailPanel } from '../workspace/WorkspacePanels';
 import { listTemplatesApi } from '../templates/templateApi';
 import { recoverDeviceBySerialApi } from '../devices/deviceApi';
+import { probeDeviceDetailCapabilityApi } from '../devices/deviceDetailApi';
 import { listDashboardsApi } from '../dashboards/dashboardApi';
 import { listRulesApi } from '../rules/ruleApi';
-import { listAuditLogsApi } from '../preferences/preferencesApi';
+import { listAuditLogsApi, probeProfilePreferencesCapabilityApi } from '../preferences/preferencesApi';
 import { getWorkspacePushPreferenceApi } from '../push/pushApi';
 import { listEventsApi, listNotificationsApi } from '../inbox/inboxApi';
 import './auth.css';
@@ -309,8 +310,39 @@ export function AuthPage() {
 
     const controller = new AbortController();
     let active = true;
+    let authInvalidated = false;
     const session = activeSession;
     const ctx = { workspaceId: selectedWorkspaceId, session };
+
+    /** Xác nhận lỗi thuộc nhóm khóa/thu hồi phiên hoặc sai context để chặn ngay lập tức. */
+    function isSessionLockError(error: unknown): error is WorkspaceApiError {
+      return error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code);
+    }
+
+    /** Hủy toàn bộ sibling probe và khóa phiên đúng một lần cho scope đang hoạt động. */
+    function handleProbeAuthLock(): void {
+      if (!active || authInvalidated || controller.signal.aborted) return;
+      authInvalidated = true;
+      active = false;
+      controller.abort();
+      coordinator.invalidate();
+      void coordinator.restore();
+    }
+
+    /** Bọc từng probe để xử lý 401/409 ngay khi settle mà không chờ các probe chậm hoặc tùy chọn khác. */
+    function trackProbe<T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> {
+      return promise.then(
+        (value) => ({ status: 'fulfilled' as const, value }),
+        (reason: unknown) => {
+          if (isSessionLockError(reason)) {
+            handleProbeAuthLock();
+          }
+          return { status: 'rejected' as const, reason };
+        },
+      );
+    }
 
     /** Chạy tập GET thăm dò chỉ đọc cho quyền/route khả dụng trong phạm vi workspace hiện hành. */
     async function probeRuntimeWorkbenches(): Promise<void> {
@@ -318,80 +350,83 @@ export function AuthPage() {
       const [
         templatesResult,
         devicesResult,
+        deviceDetailResult,
         dashboardsResult,
         rulesResult,
+        preferencesResult,
         pushPreferenceResult,
         notificationsResult,
         eventsResult,
         auditLogsResult,
-      ] = await Promise.allSettled([
-        isAdmin
-          ? listTemplatesApi(ctx, { limit: 1, signal: controller.signal })
-          : Promise.reject(new Error('NON_ADMIN')),
-        isAdmin
-          ? recoverDeviceBySerialApi(ctx, 'runtime-availability-probe', controller.signal)
-          : Promise.reject(new Error('NON_ADMIN')),
-        listDashboardsApi(ctx, { limit: 1, signal: controller.signal }),
-        listRulesApi(ctx, { limit: 1, signal: controller.signal }),
-        getWorkspacePushPreferenceApi({
-          workspaceId: selectedWorkspaceId,
-          session,
-          signal: controller.signal,
-        }),
-        listNotificationsApi({
-          workspaceId: selectedWorkspaceId,
-          session,
-          currentUserId: activeProfileId || undefined,
-          limit: 1,
-          signal: controller.signal,
-        }),
-        listEventsApi({
-          workspaceId: selectedWorkspaceId,
-          session,
-          limit: 1,
-          signal: controller.signal,
-        }),
-        isAdmin
-          ? listAuditLogsApi({
-              workspaceId: selectedWorkspaceId,
-              session,
-              filters: { limit: 1 },
-              signal: controller.signal,
-            })
-          : Promise.reject(new Error('NON_ADMIN')),
+      ] = await Promise.all([
+        trackProbe(
+          isAdmin
+            ? listTemplatesApi(ctx, { limit: 1, signal: controller.signal })
+            : Promise.reject(new Error('NON_ADMIN')),
+        ),
+        trackProbe(
+          isAdmin
+            ? recoverDeviceBySerialApi(ctx, 'runtime-availability-probe', controller.signal)
+            : Promise.reject(new Error('NON_ADMIN')),
+        ),
+        trackProbe(probeDeviceDetailCapabilityApi(ctx, controller.signal)),
+        trackProbe(listDashboardsApi(ctx, { limit: 1, signal: controller.signal })),
+        trackProbe(listRulesApi(ctx, { limit: 1, signal: controller.signal })),
+        trackProbe(
+          hasProfilePreferences
+            ? probeProfilePreferencesCapabilityApi(session, controller.signal)
+            : Promise.resolve(false),
+        ),
+        trackProbe(
+          getWorkspacePushPreferenceApi({
+            workspaceId: selectedWorkspaceId,
+            session,
+            signal: controller.signal,
+          }),
+        ),
+        trackProbe(
+          listNotificationsApi({
+            workspaceId: selectedWorkspaceId,
+            session,
+            currentUserId: activeProfileId || undefined,
+            limit: 1,
+            signal: controller.signal,
+          }),
+        ),
+        trackProbe(
+          listEventsApi({
+            workspaceId: selectedWorkspaceId,
+            session,
+            limit: 1,
+            signal: controller.signal,
+          }),
+        ),
+        trackProbe(
+          isAdmin
+            ? listAuditLogsApi({
+                workspaceId: selectedWorkspaceId,
+                session,
+                filters: { limit: 1 },
+                signal: controller.signal,
+              })
+            : Promise.reject(new Error('NON_ADMIN')),
+        ),
       ]);
-      if (!active || controller.signal.aborted) return;
-
-      const results = [
-        templatesResult,
-        devicesResult,
-        dashboardsResult,
-        rulesResult,
-        pushPreferenceResult,
-        notificationsResult,
-        eventsResult,
-        auditLogsResult,
-      ];
-      for (const result of results) {
-        if (result.status === 'rejected' && result.reason instanceof WorkspaceApiError
-          && [401, 409].includes(result.reason.status)
-          && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(result.reason.code)) {
-          coordinator.invalidate();
-          void coordinator.restore();
-          return;
-        }
-      }
+      if (!active || authInvalidated || controller.signal.aborted) return;
 
       const templatesReady = isAdmin && templatesResult.status === 'fulfilled';
       const devicesReady = isAdmin && devicesResult.status === 'fulfilled';
+      const deviceDetailReady = deviceDetailResult.status === 'fulfilled' && deviceDetailResult.value;
       const dashboardsReady = dashboardsResult.status === 'fulfilled';
       const operationsReady = devicesReady || dashboardsReady;
       const rulesReady = rulesResult.status === 'fulfilled';
-      const deviceDetailReady = devicesReady || dashboardsReady;
+      const preferencesReady = hasProfilePreferences
+        && preferencesResult.status === 'fulfilled'
+        && preferencesResult.value;
       const pushReady = pushPreferenceResult.status === 'fulfilled';
       const inboxReady = notificationsResult.status === 'fulfilled' || eventsResult.status === 'fulfilled';
       const auditReady = isAdmin && auditLogsResult.status === 'fulfilled';
-      const profileReady = hasProfilePreferences && (pushReady || inboxReady || auditReady);
+      const profileReady = preferencesReady || auditReady;
       const nextAvailability: RuntimeAvailability = {
         templates: templatesReady,
         devices: devicesReady,

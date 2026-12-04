@@ -11,7 +11,7 @@ python ops/database/run_batch3_provider_fixture.py --disposable --serve
 python ops/database/run_batch3_provider_fixture.py --disposable --migration-upgrade
 ```
 
-The first command runs the focused HTTP router assertions. The second uses an OS-assigned HTTP port, logs in over real HTTP, checks the provider routes and closes the port. The third starts a fixture you can use for client QA. It requires an interactive terminal. Enter a new disposable password at the hidden prompt. All three synthetic accounts use that password for this run only.
+The first command runs the focused HTTP router assertions. The second uses an OS-assigned HTTP port and checks the provider routes with real bearer and cookie sessions. It also checks bearer logout replay, continued access from a second session of the same account, and Web cookie clearing. The third starts a fixture you can use for client QA. It requires an interactive terminal. Enter a new disposable password at the hidden prompt. All three synthetic accounts use that password for this run only.
 
 The migration command seeds synthetic rows immediately before 0041. It checks preservation and backfill, replays the in-memory candidate bundle using the canonical renderer, rejects checksum drift, and compares the catalog fingerprint. It starts no HTTP listener and writes no canonical bundle or snapshot.
 

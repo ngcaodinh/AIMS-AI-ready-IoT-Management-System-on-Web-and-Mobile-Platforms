@@ -152,6 +152,8 @@ GRANT USAGE ON SCHEMA public TO iot_repository_probe, iot_batch3_observer;
 GRANT SELECT,INSERT,UPDATE ON users,sessions,workspaces,memberships,membership_grants,user_preferences,
     workspace_runtime_quotas,workspace_notification_preferences,global_idempotency_records,
     login_attempt_buckets,push_installations TO iot_repository_probe;
+GRANT SELECT (user_id,session_id,revoked_at), UPDATE (revoked_at)
+    ON websocket_tickets TO iot_repository_probe;
 GRANT INSERT (audit_event_id,workspace_id,actor_user_id,session_id,event_type,outcome,correlation_id,
     client_type,resource_type,resource_id,reason_code,redacted_diff),
     SELECT(workspace_id,audit_event_id,created_at,actor_user_id,event_type,resource_type,resource_id,
@@ -221,16 +223,21 @@ def smoke_http(ready, password):
             headers['Content-Type'] = 'application/json'
         try:
             with urlopen(Request(base_url + path, headers=headers, data=data, method=method), timeout=10) as response:
-                return response.status, json.load(response), response.headers
+                payload = response.read() if response.status == 204 else json.load(response)
+                return response.status, payload, response.headers
         except HTTPError as error:
             return error.code, {}, {}
 
-    status, login, _ = request('/auth/login', body={
-        'email': ready['personas']['admin'], 'password': password, 'clientType': 'ANDROID',
-    })
-    if status != 200 or not isinstance(login.get('token'), str):
-        raise ProbeError(f'BATCH3_HTTP_LOGIN_{status}')
-    auth = {'Authorization': 'Bearer ' + login['token']}
+    def login_android():
+        """Mở bearer session riêng của cùng Admin để kiểm scope logout."""
+        status, login, _ = request('/auth/login', body={
+            'email': ready['personas']['admin'], 'password': password, 'clientType': 'ANDROID',
+        })
+        if status != 200 or not isinstance(login.get('token'), str):
+            raise ProbeError(f'BATCH3_HTTP_LOGIN_{status}')
+        return {'Authorization': 'Bearer ' + login['token']}
+
+    auth = login_android()
     scoped = {**auth, 'X-Workspace-Id': ready['workspaceA']}
     for path in ('/me', '/workspaces', '/notifications', '/events', '/push-deliveries', '/audit-logs'):
         status, _, _ = request(path, auth if path in ('/me', '/workspaces') else scoped)
@@ -264,6 +271,25 @@ def smoke_http(ready, password):
                            {'displayTimezone': 'Asia/Saigon'}, 'PATCH')
     if status != 200:
         raise ProbeError(f'BATCH3_HTTP_WEB_MUTATION_{status}')
+    sibling = login_android()
+    for _ in range(2):
+        status, payload, headers = request('/auth/logout', auth, method='POST')
+        if status != 204 or payload != b'' or headers.get('Cache-Control') != 'no-store' or headers.get('Set-Cookie'):
+            raise ProbeError(f'BATCH3_HTTP_APP_LOGOUT_{status}')
+    status, _, _ = request('/me', auth)
+    if status != 401:
+        raise ProbeError(f'BATCH3_HTTP_REVOKED_SESSION_{status}')
+    status, _, _ = request('/me', sibling)
+    if status != 200:
+        raise ProbeError(f'BATCH3_HTTP_OTHER_SESSION_{status}')
+    status, payload, headers = request('/auth/logout', browser, method='POST')
+    clear_cookie = 'iot_session=; Path=/api/v1; Secure; HttpOnly; SameSite=Lax; Max-Age=0'
+    if (status != 204 or payload != b'' or headers.get('Cache-Control') != 'no-store'
+            or headers.get('Set-Cookie') != clear_cookie):
+        raise ProbeError(f'BATCH3_HTTP_WEB_LOGOUT_{status}')
+    status, _, _ = request('/me', browser)
+    if status != 401:
+        raise ProbeError(f'BATCH3_HTTP_REVOKED_WEB_SESSION_{status}')
     status, _, _ = request('/me', {'Host': 'fixture.invalid'})
     if status != 421:
         raise ProbeError('BATCH3_HTTP_FOREIGN_HOST_NOT_REJECTED')

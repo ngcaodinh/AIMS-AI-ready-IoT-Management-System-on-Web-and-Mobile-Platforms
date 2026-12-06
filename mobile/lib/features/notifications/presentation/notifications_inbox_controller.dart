@@ -34,11 +34,13 @@ final class NotificationsInboxController extends ChangeNotifier {
   bool _disposed = false;
 
   bool _loadingNotifications = false;
+  Object? _notificationsRequest;
   List<NotificationDto> _notifications = const [];
   String? _notificationsNextCursor;
   String? _notificationsMessage;
 
   bool _loadingEvents = false;
+  Object? _eventsRequest;
   List<EventDto> _events = const [];
   String? _eventsNextCursor;
   String? _eventsMessage;
@@ -97,9 +99,13 @@ final class NotificationsInboxController extends ChangeNotifier {
     _workspaceId = workspaceId;
     _sessionGeneration = sessionGeneration;
     _contextGeneration = contextGeneration;
+    _notificationsRequest = null;
+    _loadingNotifications = false;
     _notifications = const [];
     _notificationsNextCursor = null;
     _notificationsMessage = null;
+    _eventsRequest = null;
+    _loadingEvents = false;
     _events = const [];
     _eventsNextCursor = null;
     _eventsMessage = null;
@@ -109,7 +115,13 @@ final class NotificationsInboxController extends ChangeNotifier {
   }
 
   /// Tải lại hộp thư từ trang đầu (khi resume luôn invalidate page cũ thay vì dùng cursor cũ làm changefeed, `RC-RESUME-013`).
-  Future<void> loadNotifications({bool loadMore = false}) async {
+  /// Input
+  /// Param: loadMore — nạp trang sau bằng con trỏ hiện tại.
+  /// Param: reportFailure — chuyển lỗi cho bộ điều phối resume để retry hoặc báo đồng bộ một phần.
+  Future<void> loadNotifications({
+    bool loadMore = false,
+    bool reportFailure = false,
+  }) async {
     if (_disposed) return;
     if (!capabilities.isReady(Batch3CapabilityId.notificationsInbox)) {
       _notificationsMessage = capabilities
@@ -119,12 +131,15 @@ final class NotificationsInboxController extends ChangeNotifier {
       return;
     }
     final cursor = loadMore ? _notificationsNextCursor : null;
-    if (loadMore && cursor == null) return;
+    if (loadMore && (cursor == null || _loadingNotifications)) return;
 
-    final capturedAccount = _accountId;
     final capturedWorkspace = _workspaceId;
-    final capturedSession = _sessionGeneration;
-    final capturedContext = _contextGeneration;
+    final request = Object();
+    _notificationsRequest = request;
+
+    /// Kiểm tra yêu cầu còn sở hữu trạng thái hộp thư trước khi xác nhận phản hồi.
+    /// Tải lại và đổi workspace đều hủy quyền cập nhật của yêu cầu cũ.
+    bool isCurrent() => !_disposed && identical(_notificationsRequest, request);
     _loadingNotifications = true;
     _notificationsMessage = 'Đang tải hộp thư thông báo...';
     notifyListeners();
@@ -133,20 +148,9 @@ final class NotificationsInboxController extends ChangeNotifier {
       final page = await _repository.listNotifications(
         capturedWorkspace,
         cursor: cursor,
-        isCurrent: () =>
-            !_disposed &&
-            _accountId == capturedAccount &&
-            _workspaceId == capturedWorkspace &&
-            _sessionGeneration == capturedSession &&
-            _contextGeneration == capturedContext,
+        isCurrent: isCurrent,
       );
-      if (_disposed ||
-          _accountId != capturedAccount ||
-          _workspaceId != capturedWorkspace ||
-          _sessionGeneration != capturedSession ||
-          _contextGeneration != capturedContext) {
-        return;
-      }
+      if (!isCurrent()) return;
       _notifications = loadMore
           ? List<NotificationDto>.unmodifiable([
               ..._notifications,
@@ -158,13 +162,16 @@ final class NotificationsInboxController extends ChangeNotifier {
           ? 'Chưa có thông báo nào trong workspace này.'
           : null;
     } on Batch3ApiException catch (e) {
-      if (_disposed || _contextGeneration != capturedContext) return;
+      if (!isCurrent()) return;
       _notificationsMessage = e.message;
+      if (reportFailure) rethrow;
     } catch (_) {
-      if (_disposed) return;
+      if (!isCurrent()) return;
       _notificationsMessage = 'Không thể tải hộp thư thông báo.';
+      if (reportFailure) rethrow;
     } finally {
-      if (!_disposed) {
+      if (isCurrent()) {
+        _notificationsRequest = null;
         _loadingNotifications = false;
         notifyListeners();
       }
@@ -172,6 +179,8 @@ final class NotificationsInboxController extends ChangeNotifier {
   }
 
   /// Tải danh sách sự kiện của workspace (`GET /api/v1/events`).
+  /// Input
+  /// Param: loadMore — nạp trang sau bằng con trỏ hiện tại.
   Future<void> loadEvents({bool loadMore = false}) async {
     if (_disposed) return;
     if (!capabilities.isReady(Batch3CapabilityId.workspaceEvents)) {
@@ -182,12 +191,14 @@ final class NotificationsInboxController extends ChangeNotifier {
       return;
     }
     final cursor = loadMore ? _eventsNextCursor : null;
-    if (loadMore && cursor == null) return;
+    if (loadMore && (cursor == null || _loadingEvents)) return;
 
-    final capturedAccount = _accountId;
     final capturedWorkspace = _workspaceId;
-    final capturedSession = _sessionGeneration;
-    final capturedContext = _contextGeneration;
+    final request = Object();
+    _eventsRequest = request;
+
+    /// Kiểm tra yêu cầu còn sở hữu danh sách và trạng thái tải sự kiện.
+    bool isCurrent() => !_disposed && identical(_eventsRequest, request);
     _loadingEvents = true;
     _eventsMessage = 'Đang tải danh sách sự kiện...';
     notifyListeners();
@@ -196,20 +207,9 @@ final class NotificationsInboxController extends ChangeNotifier {
       final page = await _repository.listEvents(
         capturedWorkspace,
         cursor: cursor,
-        isCurrent: () =>
-            !_disposed &&
-            _accountId == capturedAccount &&
-            _workspaceId == capturedWorkspace &&
-            _sessionGeneration == capturedSession &&
-            _contextGeneration == capturedContext,
+        isCurrent: isCurrent,
       );
-      if (_disposed ||
-          _accountId != capturedAccount ||
-          _workspaceId != capturedWorkspace ||
-          _sessionGeneration != capturedSession ||
-          _contextGeneration != capturedContext) {
-        return;
-      }
+      if (!isCurrent()) return;
       _events = loadMore
           ? List<EventDto>.unmodifiable([..._events, ...page.items])
           : page.items;
@@ -218,13 +218,14 @@ final class NotificationsInboxController extends ChangeNotifier {
           ? 'Chưa có sự kiện nào trong workspace này.'
           : null;
     } on Batch3ApiException catch (e) {
-      if (_disposed || _contextGeneration != capturedContext) return;
+      if (!isCurrent()) return;
       _eventsMessage = e.message;
     } catch (_) {
-      if (_disposed) return;
+      if (!isCurrent()) return;
       _eventsMessage = 'Không thể tải danh sách sự kiện.';
     } finally {
-      if (!_disposed) {
+      if (isCurrent()) {
+        _eventsRequest = null;
         _loadingEvents = false;
         notifyListeners();
       }

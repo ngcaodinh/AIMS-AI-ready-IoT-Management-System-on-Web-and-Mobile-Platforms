@@ -96,6 +96,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
 
   // Trạng thái Admin Diagnostics (`GET /push-deliveries`) theo workspace.
   bool _diagnosticsLoading = false;
+  Object? _diagnosticsRequest;
   PushDeliveryStatus? _diagnosticsFilterStatus;
   List<PushDeliveryDiagnosticDto> _diagnostics = const [];
   String? _diagnosticsNextCursor;
@@ -202,6 +203,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
         accountId != _accountId || sessionGeneration != _sessionGeneration;
     final workspaceChanged =
         workspaceId != _workspaceId || contextGeneration != _contextGeneration;
+    final adminAccessLost = _isWorkspaceAdmin && !isWorkspaceAdmin;
     _accountId = accountId;
     _sessionGeneration = sessionGeneration;
     _workspaceId = workspaceId;
@@ -216,14 +218,15 @@ final class PushInstallationCoordinator extends ChangeNotifier {
       _lastPushTestStatus = null;
       _pushTestRetryAfterSeconds = 0;
       _pushTestMessage = null;
-      _diagnostics = const [];
-      _diagnosticsNextCursor = null;
-      _diagnosticsMessage = null;
     } else if (workspaceChanged) {
       _pendingPushTestKey = null;
       _lastPushTestAdmission = null;
       _lastPushTestStatus = null;
       _pushTestMessage = null;
+    }
+    if (accountChanged || workspaceChanged || adminAccessLost) {
+      _diagnosticsRequest = null;
+      _diagnosticsLoading = false;
       _diagnostics = const [];
       _diagnosticsNextCursor = null;
       _diagnosticsMessage = null;
@@ -415,8 +418,11 @@ final class PushInstallationCoordinator extends ChangeNotifier {
     _pendingPushTestKey = null;
     _lastPushTestAdmission = null;
     _lastPushTestStatus = null;
+    _diagnosticsRequest = null;
+    _diagnosticsLoading = false;
     _diagnostics = const [];
     _diagnosticsNextCursor = null;
+    _diagnosticsMessage = null;
     notifyListeners();
   }
 
@@ -622,10 +628,12 @@ final class PushInstallationCoordinator extends ChangeNotifier {
   /// Input
   /// Param: status — bộ lọc trạng thái (tùy chọn); đổi filter tự động bắt đầu lại trang đầu.
   /// Param: loadMore — true để nạp trang kế tiếp bằng `nextCursor`.
+  /// Param: reportFailure — chuyển lỗi cho bộ điều phối resume để retry hoặc báo đồng bộ một phần.
   Future<void> loadAdminDiagnostics({
     PushDeliveryStatus? status,
     bool updateFilter = false,
     bool loadMore = false,
+    bool reportFailure = false,
   }) async {
     final targetWorkspace = _workspaceId;
     if (_disposed || targetWorkspace == null) return;
@@ -648,11 +656,16 @@ final class PushInstallationCoordinator extends ChangeNotifier {
       _diagnosticsNextCursor = null;
     }
     final cursor = loadMore ? _diagnosticsNextCursor : null;
-    if (loadMore && cursor == null) return;
+    if (loadMore && (cursor == null || _diagnosticsLoading)) return;
 
-    final capturedAccount = _accountId;
-    final capturedSession = _sessionGeneration;
-    final capturedContext = _contextGeneration;
+    final request = Object();
+    _diagnosticsRequest = request;
+
+    /// Kiểm tra quyền Admin và quyền cập nhật danh sách sau khi đổi bộ lọc hoặc ngữ cảnh.
+    bool isCurrent() =>
+        !_disposed &&
+        _isWorkspaceAdmin &&
+        identical(_diagnosticsRequest, request);
     _diagnosticsLoading = true;
     _diagnosticsMessage = 'Đang tải nhật ký chẩn đoán push...';
     notifyListeners();
@@ -662,20 +675,9 @@ final class PushInstallationCoordinator extends ChangeNotifier {
         targetWorkspace,
         status: _diagnosticsFilterStatus,
         cursor: cursor,
-        isCurrent: () =>
-            !_disposed &&
-            _accountId == capturedAccount &&
-            _sessionGeneration == capturedSession &&
-            _workspaceId == targetWorkspace &&
-            _contextGeneration == capturedContext,
+        isCurrent: isCurrent,
       );
-      if (_disposed ||
-          _accountId != capturedAccount ||
-          _sessionGeneration != capturedSession ||
-          _workspaceId != targetWorkspace ||
-          _contextGeneration != capturedContext) {
-        return;
-      }
+      if (!isCurrent()) return;
       _diagnostics = loadMore
           ? List<PushDeliveryDiagnosticDto>.unmodifiable([
               ..._diagnostics,
@@ -687,13 +689,16 @@ final class PushInstallationCoordinator extends ChangeNotifier {
           ? 'Chưa có bản ghi gửi push nào khớp bộ lọc.'
           : null;
     } on Batch3ApiException catch (e) {
-      if (_disposed || _contextGeneration != capturedContext) return;
+      if (!isCurrent()) return;
       _diagnosticsMessage = e.message;
+      if (reportFailure) rethrow;
     } catch (_) {
-      if (_disposed) return;
+      if (!isCurrent()) return;
       _diagnosticsMessage = 'Không thể tải nhật ký chẩn đoán push.';
+      if (reportFailure) rethrow;
     } finally {
-      if (!_disposed) {
+      if (isCurrent()) {
+        _diagnosticsRequest = null;
         _diagnosticsLoading = false;
         notifyListeners();
       }

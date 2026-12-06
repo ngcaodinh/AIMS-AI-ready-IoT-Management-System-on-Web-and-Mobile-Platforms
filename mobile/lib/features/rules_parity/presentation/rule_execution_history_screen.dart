@@ -65,6 +65,20 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
 
 class _RuleExecutionHistoryScreenState
     extends State<RuleExecutionHistoryScreen> {
+  String? _reconcilingKey;
+
+  /// ??i so?t intent qua GET v? kh?a thao t?c ??n khi ho?n t?t.
+  Future<void> _handleReconcileIntent(AmbiguousIntentDescriptor item) async {
+    final reconcile = widget.onReconcileIntent;
+    if (reconcile == null) return;
+    setState(() => _reconcilingKey = item.idempotencyKey);
+    try {
+      await reconcile(item);
+    } finally {
+      if (mounted) setState(() => _reconcilingKey = null);
+    }
+  }
+
   String _dryRunSourceKind = 'DRAFT';
   String _dryRunInputMode = 'LIVE_SNAPSHOT';
   DryRunSampleQuality _sampleQuality = DryRunSampleQuality.good;

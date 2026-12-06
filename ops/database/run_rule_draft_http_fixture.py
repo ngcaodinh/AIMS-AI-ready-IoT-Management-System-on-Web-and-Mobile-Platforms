@@ -732,6 +732,10 @@ def provision_publication_guard():
             ON public.rule_version_actions TO {launcher.ROLE};
         GRANT SELECT (reference_kind,device_id,stream_key)
             ON public.rule_version_references TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,maintenance,presence_state,last_seen_at)
+            ON public.device_runtime TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,transition_sequence)
+            ON public.connectivity_transitions TO {launcher.ROLE};
         GRANT SELECT (workspace_id,device_id,stream_key,template_version_id,latest_marker_sequence,
             rule_eligible_marker_sequence,latest_received_at,eligibility_reason)
             ON public.device_latest_values TO {launcher.ROLE};

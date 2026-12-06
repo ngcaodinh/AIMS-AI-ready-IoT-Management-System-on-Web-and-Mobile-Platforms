@@ -794,8 +794,8 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
         assert_eq!(saved["draftRevision"], 1);
         assert_eq!(saved["status"], "DISABLED");
         assert!(saved["activeVersionId"].is_null() && saved["nextRunAt"].is_null());
+        stage(&mut input, "RULE_PREVIEW_BEFORE");
         if manual {
-            stage(&mut input, "RULE_PREVIEW_BEFORE");
             verify_dry_run(
                 &preview_router,
                 &fixture,
@@ -804,8 +804,26 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
                 draft,
             )
             .await;
-            stage(&mut input, "RULE_PREVIEW_AFTER");
+        } else {
+            let path = format!("/api/v1/rules/{new_rule}/dry-run");
+            let (status, headers, preview) = call(
+                &preview_router,
+                &fixture.owner,
+                101,
+                &path,
+                Method::POST,
+                Some(json!({"versionId":saved["publishedVersionId"],"liveSnapshot":true})),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{preview:?}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(preview["triggerTrace"]["type"], "THRESHOLD");
+            assert_eq!(preview["triggerTrace"]["outcome"], "UNKNOWN");
+            assert_eq!(preview["input"]["pointRefs"], json!([]));
+            assert_eq!(preview["actionTimeline"], json!([]));
         }
+        stage(&mut input, "RULE_PREVIEW_AFTER");
     }
 
     stage(&mut input, "RULE_PUBLISH_DENY_AUDIT");

@@ -316,10 +316,7 @@ async fn verify_integrated_denial_acl(
  * # Errors
  * `Unavailable` nếu identity/runtime ACL không khớp; READY sẽ không phát.
  */
-async fn attest_integrated_pool(
-    pool: &PgPool,
-    denial_smoke: bool,
-) -> Result<(), ApplicationError> {
+async fn attest_integrated_pool(pool: &PgPool, denial_smoke: bool) -> Result<(), ApplicationError> {
     if !denial_smoke {
         // Giữ nguyên attestation pool query hiện hành cho các mode integrated khác.
         let row = sqlx::query(

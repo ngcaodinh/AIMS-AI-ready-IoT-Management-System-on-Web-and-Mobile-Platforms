@@ -127,12 +127,10 @@ impl SubscriptionSource {
             .execute(&self.pool)
             .await?;
         if publication {
-            sqlx::query(
-                "SELECT event_id FROM public.read_rule_publication_outbox_v2($1,$1)",
-            )
-            .bind(Uuid::nil())
-            .execute(&self.pool)
-            .await?;
+            sqlx::query("SELECT event_id FROM public.read_rule_publication_outbox_v2($1,$1)")
+                .bind(Uuid::nil())
+                .execute(&self.pool)
+                .await?;
         }
         let mut source = Self::new(self.pool.clone());
         source.rule_projection_enabled = true;

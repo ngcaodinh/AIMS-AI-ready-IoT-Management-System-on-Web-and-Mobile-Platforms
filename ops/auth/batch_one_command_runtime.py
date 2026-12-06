@@ -61,13 +61,15 @@ class CommandSimulator:
         roles = (self.issuer, self.claimant, self.publisher, *self.ingress_roles)
         self.sql('CREATE ROLE iot_command_lab_owner NOLOGIN NOINHERIT;\n' + '\n'.join(
             f'CREATE ROLE {role} LOGIN NOINHERIT;' for role in roles
-        ) + f'\nGRANT CONNECT ON DATABASE {DATABASE} TO {",".join(roles)};\n'
+        ) + '\nCREATE ROLE iot_command_lab_ack NOLOGIN NOINHERIT;'
+            f'\nGRANT CONNECT ON DATABASE {DATABASE} TO {",".join(roles)};\n'
             f'GRANT USAGE ON SCHEMA public TO {",".join(self.ingress_roles)};',
             'COMMAND_SIMULATOR_ROLE_SETUP')
         fixtures = ROOT / 'backend/tests/database'
         for name in ('command_dispatch_authority_fixture.sql', 'command_http_clock_fixture.sql',
                      'command_mqtt_egress_fixture.sql', 'command_result_authority_fixture.sql',
-                     'command_result_projection_fixture.sql'):
+                     'command_timeout_fixture.sql', 'command_manual_ack_fixture.sql',
+                     'command_result_projection_fixture.sql', 'command_http_ack_fixture.sql'):
             self.sql((fixtures / name).read_text(encoding='utf-8'), name)
         self.sql("""
             GRANT EXECUTE ON FUNCTION public.settle_ingress_lifecycle_v1(text,bigint,uuid,bigint),
@@ -114,6 +116,7 @@ class CommandSimulator:
             'email': fixture['adminEmail'], 'password': self.password, 'clientType': 'ANDROID',
         })
         self.workspace = str(UUID(fixture['workspaceId']))
+        self.other_workspace = str(UUID(fixture['userWorkspaceId']))
         self.headers = {
             'Authorization': 'Bearer ' + login['token'], 'X-Workspace-Id': self.workspace,
         }
@@ -285,17 +288,7 @@ class CommandSimulator:
             headers = {'Idempotency-Key': 'batch-one-tls-' + uuid4().hex}
             accepted = self.request(target, 202, body, headers)
             command = str(UUID(accepted['id']))
-            event = str(UUID(self.sql(f"""
-                SELECT outbox_event_id FROM public.outbox_events
-                WHERE workspace_id='{self.workspace}' AND event_key='COMMAND_DISPATCH_REQUESTED:{command}';
-            """, 'COMMAND_SIMULATOR_DISPATCH_EVENT')))
-            attempt = str(UUID(self.role_sql(
-                self.claimant, f"SELECT attempt FROM command_lab.claim_final('{event}');",
-            )))
-            native.run(['docker', 'exec', '-i', broker, '/bin/sh', '-c',
-                        'umask 077; cat >/run/ingress/command-attempt.next && '
-                        'mv /run/ingress/command-attempt.next /run/ingress/command-attempt'],
-                       (attempt + '\n').encode(), 'COMMAND_SIMULATOR_EGRESS_FRAME')
+            event, attempt = self.dispatch(broker, command)
             line = self.read_command(proc)
             if (line['commandId'], line['type'], line['params']) != (command, body['type'], body['params']):
                 raise RuntimeError('COMMAND_SIMULATOR_COMMAND_MISMATCH')
@@ -424,8 +417,83 @@ class CommandSimulator:
             """, 'COMMAND_SIMULATOR_NO_UNQUALIFIED_WRITES')
             if count != '1':
                 raise RuntimeError('COMMAND_SIMULATOR_UNQUALIFIED_WRITE')
+            self.verify_unknown_ack(broker, replacement, target, connection)
         finally:
             self.stop_client(replacement)
+
+    def dispatch(self, broker, command):
+        """Claim đúng outbox của Command rồi bàn giao duy nhất attempt UUID cho native publisher."""
+        event = str(UUID(self.sql(f"""
+            SELECT outbox_event_id FROM public.outbox_events
+            WHERE workspace_id='{self.workspace}' AND event_key='COMMAND_DISPATCH_REQUESTED:{command}';
+        """, 'COMMAND_SIMULATOR_DISPATCH_EVENT')))
+        attempt = str(UUID(self.role_sql(
+            self.claimant, f"SELECT attempt FROM command_lab.claim_final('{event}');",
+        )))
+        native.run(['docker', 'exec', '-i', broker, '/bin/sh', '-c',
+                    'umask 077; cat >/run/ingress/command-attempt.next && '
+                    'mv /run/ingress/command-attempt.next /run/ingress/command-attempt'],
+                   (attempt + '\n').encode(), 'COMMAND_SIMULATOR_EGRESS_FRAME')
+        return event, attempt
+
+    def verify_unknown_ack(self, broker, process, target, connection):
+        """Bỏ result của Command thứ hai, để timeout thật rồi ACK qua HTTP với replay và denial."""
+        self.observe_clock(connection)
+        pending = self.request(target, 202, {
+            'type': 'SET_VALUE', 'params': {'key': 'fan', 'value': False},
+        }, {'Idempotency-Key': 'command-for-unknown-ack'})
+        command = str(UUID(pending['id']))
+        _, attempt = self.dispatch(broker, command)
+        if self.read_command(process)['commandId'] != command:
+            raise RuntimeError('COMMAND_SIMULATOR_UNKNOWN_EGRESS_MISMATCH')
+        # Đóng stdin khi simulator đang chờ payload result; MQTT không phát result giả để timeout.
+        process.stdin.close()
+        process.stdin = None
+        process.wait(timeout=6)
+        expires_at = datetime.fromisoformat(pending['expiresAt'])
+        time.sleep(max(0, (expires_at - datetime.now(timezone.utc)).total_seconds()) + .15)
+        revision = int(self.role_sql(self.claimant, f"SELECT command_lab.timeout_attempt('{attempt}');"))
+        get_path = f'/api/v1/commands/{command}'
+        path = get_path + '/acknowledge-unknown'
+        body = {'reason': 'Simulator result was intentionally dropped', 'observedValue': False}
+        key = 'unknown-ack-' + uuid4().hex
+        headers = {'If-Match': f'"{revision}"', 'Idempotency-Key': key}
+        before = self.request(get_path, 200)
+        if (before['outcome'], before['resolutionStatus']) != ('UNKNOWN', 'UNRESOLVED'):
+            raise RuntimeError('COMMAND_SIMULATOR_TIMEOUT_NOT_UNKNOWN')
+        self.request(path, 404, body, {**headers, 'X-Workspace-Id': self.other_workspace})
+        self.request(path, 401, body, {**headers, 'Authorization': ''})
+        conflict = self.request(path, 412, body, {**headers, 'If-Match': '"1"'})
+        if conflict['error']['code'] != 'VERSION_CONFLICT' or conflict['error']['details']['currentRevision'] != revision:
+            raise RuntimeError('COMMAND_SIMULATOR_ACK_CAS')
+        ack = self.request(path, 200, body, headers)
+        if (ack['id'], ack['state'], ack['outcome'], ack['revision'], ack['resolutionStatus'],
+            ack['manualObservation']['value'], ack['reported']) != (
+            command, 'TIMED_OUT', 'UNKNOWN', revision + 1, 'ACKNOWLEDGED_UNKNOWN', False, None,
+        ):
+            raise RuntimeError('COMMAND_SIMULATOR_ACK_DTO')
+        if self.request(path, 200, body, headers) != ack:
+            raise RuntimeError('COMMAND_SIMULATOR_ACK_REPLAY')
+        changed = self.request(path, 409, {**body, 'reason': 'Different intent'}, headers)
+        if changed['error']['code'] != 'IDEMPOTENCY_CONFLICT':
+            raise RuntimeError('COMMAND_SIMULATOR_ACK_CHANGED_INTENT')
+        if self.request(get_path, 200) != ack:
+            raise RuntimeError('COMMAND_SIMULATOR_ACK_CURRENT_GET')
+        effects = self.sql(f"""
+            SELECT
+                (SELECT count(*) FROM public.audit_events
+                    WHERE workspace_id='{self.workspace}' AND resource_id='{command}'
+                      AND event_type='COMMAND_UNKNOWN_ACKNOWLEDGED')=1
+                AND (SELECT count(*) FROM public.workspace_idempotency_records
+                    WHERE workspace_id='{self.workspace}' AND command_id='{command}'
+                      AND route_key='POST {path}')=1
+                AND (SELECT last_reported_value='true'::jsonb FROM public.actuator_states
+                    WHERE workspace_id='{self.workspace}' AND device_id='{self.device}'
+                      AND stream_key='fan');
+        """, 'COMMAND_SIMULATOR_ACK_EFFECTS')
+        if effects != 't':
+            raise RuntimeError('COMMAND_SIMULATOR_ACK_DUPLICATED_OR_MUTATED_REPORTED_STATE')
+        print('COMMAND_SIMULATOR_HTTP_UNKNOWN_ACK_REPLAY_DENIAL_PASS', flush=True)
 
     @staticmethod
     def stop_client(process):

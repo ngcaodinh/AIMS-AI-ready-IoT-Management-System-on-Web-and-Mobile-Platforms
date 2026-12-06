@@ -716,7 +716,8 @@ async fn run() -> Result<(), ApplicationError> {
         let available: bool = sqlx::query_scalar(
             "SELECT has_function_privilege('command_lab.lock_admission_clock(uuid,uuid)', 'EXECUTE')
                  AND has_function_privilege('command_lab.read_admission_clock(uuid,uuid)', 'EXECUTE')
-                 AND has_function_privilege('command_lab.read_result_projection(uuid,uuid,uuid)', 'EXECUTE')",
+                 AND has_function_privilege('command_lab.read_result_projection(uuid,uuid,uuid)', 'EXECUTE')
+                 AND has_function_privilege('command_lab.acknowledge_unknown_http(uuid,uuid,uuid,bigint,bytea,bytea,text,jsonb)', 'EXECUTE')",
         )
         .fetch_one(&pool)
         .await

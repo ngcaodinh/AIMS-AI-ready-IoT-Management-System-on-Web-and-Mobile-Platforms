@@ -89,6 +89,7 @@ final class _WorkspaceRulesFlowState extends State<WorkspaceRulesFlow> {
     unawaited(_controller.loadRules());
   }
 
+  /// Cập nhật subscription WS `RULE` khi host truyền stream mới.
   @override
   void didUpdateWidget(WorkspaceRulesFlow oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -98,6 +99,7 @@ final class _WorkspaceRulesFlowState extends State<WorkspaceRulesFlow> {
     }
   }
 
+  /// Đăng ký lắng nghe khung invalidation `config.updated` cho `RULE`, bảo toàn bản nháp khi đang sửa.
   void _subscribeRuleRealtime(Stream<Object?>? stream) {
     if (stream == null) return;
     _ruleWsSubscription = stream.listen((raw) {
@@ -134,6 +136,7 @@ final class _WorkspaceRulesFlowState extends State<WorkspaceRulesFlow> {
     }, onError: (_) {});
   }
 
+  /// Theo dõi bộ đếm sửa draft để đánh dấu kết quả dry-run cũ và đóng panel parity khi rời editor.
   void _handleEditorStateChange() {
     if (!mounted) return;
     final nextGen = _controller.editor.editGeneration;

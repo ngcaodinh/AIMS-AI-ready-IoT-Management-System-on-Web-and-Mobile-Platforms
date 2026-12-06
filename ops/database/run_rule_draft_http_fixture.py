@@ -354,7 +354,7 @@ def publication_snapshot():
     return snapshot(), versions
 
 
-def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False, source_decision=False):
+def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False, source_decision=False, rule_lifecycle=False):
     """Mở loopback ngẫu nhiên cho đúng transient role và đóng bridge sau khi pool đã đóng."""
     bridge = launcher.bridge
     with bridge.InspectionServer(("127.0.0.1", 0), bridge.InspectionHandler) as server:
@@ -373,6 +373,9 @@ def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=F
                 verify_device_suspend(binary, input_data)
             elif source_decision:
                 verify_rule_source_decision(binary, input_data)
+            elif rule_lifecycle:
+                input_data.update(owner=tokens[0], admin=tokens[1], foreign=tokens[2])
+                verify_rule_lifecycle(binary, input_data)
             elif publication and rule_realtime:
                 input_data.update(owner=tokens[0], admin=tokens[1], foreign=tokens[2], publication_socket=True)
                 run_test(binary, input_data, False, rule_realtime=True)
@@ -688,6 +691,19 @@ def verify_device_suspend(binary, input_data):
     print("PASS:039_revoke_claim_expiry_reacquire_and_consumer_receipt_fencing", flush=True)
 
 
+def verify_rule_lifecycle(binary, input_data):
+    """Chạy lifecycle qua HTTP thật và đối chiếu đúng một audit/occurrence mỗi CAS."""
+    setup = source("rule_lifecycle_fixture.sql").replace("TO iot_runtime", f"TO {launcher.ROLE}")
+    verifier.sql(setup)
+    result = subprocess.run([str(binary), "--ignored", "--exact",
+                             "rule_lifecycle_cas_cancels_wait_without_removing_history", "--nocapture"],
+                            input=json.dumps(input_data) + "\n", encoding="utf-8", capture_output=True, timeout=35)
+    if result.returncode or "1 passed" not in result.stdout:
+        raise RuntimeError(result.stdout + result.stderr)
+    check_sql(source("rule_lifecycle_effects.sql"), "RULE_LIFECYCLE_EFFECTS")
+    print("PASS:030_rule_disable_archive_owner_cas_generation_wait_audit", flush=True)
+
+
 def provision_publication_guard():
     """Cài guard sau seed để kiểm dữ liệu lịch sử, ghi inventory ACL builtin trước rollout."""
     inventory = verifier.sql(f"""SELECT jsonb_build_object(
@@ -894,6 +910,7 @@ def main():
     mode.add_argument("--rule-realtime", action="store_true")
     mode.add_argument("--rule-realtime-v2", action="store_true")
     mode.add_argument("--publication", action="store_true")
+    mode.add_argument("--rule-lifecycle", action="store_true")
     args = parser.parse_args()
     if args.binary is None and not args.threshold_schema:
         parser.error("binary is required outside --threshold-schema")
@@ -906,12 +923,12 @@ def main():
         lab.DOCKER_CLI_CONFIG = Path(docker_config)
         with owned_rule_cluster():
             rule_socket = args.rule_realtime or args.rule_realtime_v2
-            publication = args.publication or args.rule_realtime_v2
+            publication = args.publication or args.rule_realtime_v2 or args.rule_lifecycle
             provision(args.write, password, tokens, run_id, args.evaluation or args.source_decision, args.threshold_schema, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend)
             if args.source_decision:
                 provision_source_decision()
             if not args.threshold_schema:
-                use_bridge(binary, password, tokens, args.write, args.evaluation, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend, args.source_decision)
+                use_bridge(binary, password, tokens, args.write, args.evaluation, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend, args.source_decision, args.rule_lifecycle)
             if args.publication:
                 verify_publication_cross_cluster_restore()
 

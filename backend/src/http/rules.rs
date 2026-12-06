@@ -183,16 +183,20 @@ async fn lifecycle(
     let headers = request.headers().clone();
     let (proof, workspace) = rule_session(&state, &headers, true).await?;
     let id = templates::exact_uuid(&id, "/id", 400)?;
-    let body = if headers.contains_key(axum::http::header::CONTENT_TYPE) {
-        read_json(request).await?
+    let json_body = headers.contains_key(axum::http::header::CONTENT_TYPE);
+    let bytes = if json_body {
+        super::read_json_bytes(request).await?
     } else {
-        let bytes = axum::body::to_bytes(request.into_body(), 65_536)
+        axum::body::to_bytes(request.into_body(), 65_536)
             .await
-            .map_err(|_| HttpError::validation(413, "", "BODY_TOO_LARGE"))?;
-        if !bytes.is_empty() {
-            return Err(HttpError::validation(422, "", "TYPE"));
-        }
+            .map_err(|_| HttpError::validation(413, "", "BODY_TOO_LARGE"))?
+    };
+    let body = if bytes.is_empty() {
         Map::new()
+    } else if json_body {
+        super::parse_json_object(&bytes)?
+    } else {
+        return Err(HttpError::validation(422, "", "TYPE"));
     };
     let correlation = Uuid::new_v4();
     let saved = state

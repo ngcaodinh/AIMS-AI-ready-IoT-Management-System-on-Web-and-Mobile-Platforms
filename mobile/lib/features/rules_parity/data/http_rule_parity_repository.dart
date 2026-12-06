@@ -243,6 +243,13 @@ final class HttpRuleParityRepository implements RuleParityRepository {
     );
   }
 
+  /// Giải mã phản hồi `RuleLifecycleSummaryDto` và đối chiếu scope `(workspaceId, ruleId)` cùng header `ETag`.
+  /// Input
+  /// Param: res — phản hồi HTTP 200 từ server.
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: ruleId — UUID rule đang thao tác.
+  /// Param: requirePayload — true khi endpoint bắt buộc trả body summary (ví dụ `publish`).
+  /// Output: `RuleLifecycleSummaryDto` hợp lệ hoặc null nếu endpoint trả body rỗng khi không bắt buộc.
   RuleLifecycleSummaryDto? _decodeAndVerifyLifecycleSummary(
     Batch3HttpResponse res, {
     required String workspaceId,

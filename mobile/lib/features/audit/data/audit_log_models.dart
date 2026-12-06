@@ -45,7 +45,7 @@ final class AuditEventDto {
     required this.result,
     required this.reasonCode,
     required this.revisionBefore,
-    required this.revisionAfter,
+    this.revisionAfter,
     required this.changes,
     required this.occurredAtUtc,
     required this.createdAtUtc,
@@ -65,7 +65,7 @@ final class AuditEventDto {
   final String result;
   final String reasonCode;
   final int? revisionBefore;
-  final int revisionAfter;
+  final int? revisionAfter;
   final List<AuditChangeFieldDto> changes;
   final String occurredAtUtc;
   final String createdAtUtc;
@@ -92,8 +92,6 @@ final class AuditEventDto {
         'phase',
         'result',
         'reasonCode',
-        'revisionBefore',
-        'revisionAfter',
         'changes',
         'links',
         'occurredAt',
@@ -101,6 +99,7 @@ final class AuditEventDto {
         'correlationId',
         'entryPoint',
       },
+      optionalKeys: const {'revisionBefore', 'revisionAfter'},
     );
     if (map['schemaVersion'] != 1) {
       throw const FormatException('INVALID_AUDIT_SCHEMA_VERSION');
@@ -134,6 +133,7 @@ final class AuditEventDto {
       throw const FormatException('INVALID_AUDIT_CHANGES');
     }
     final rawRevBefore = map['revisionBefore'];
+    final rawRevAfter = map['revisionAfter'];
     return AuditEventDto(
       schemaVersion: 1,
       id: requireWireUuid(map['id']),
@@ -149,7 +149,9 @@ final class AuditEventDto {
       revisionBefore: rawRevBefore == null
           ? null
           : requireWireInt(rawRevBefore, min: 0),
-      revisionAfter: requireWireInt(map['revisionAfter'], min: 1),
+      revisionAfter: rawRevAfter == null
+          ? null
+          : requireWireInt(rawRevAfter, min: 1),
       changes: List<AuditChangeFieldDto>.unmodifiable(
         rawChanges.map(AuditChangeFieldDto.fromJson),
       ),

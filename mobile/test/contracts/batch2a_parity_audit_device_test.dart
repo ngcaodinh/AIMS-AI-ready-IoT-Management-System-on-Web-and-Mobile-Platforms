@@ -534,6 +534,39 @@ void main() {
       await memberCtrl.loadAuditLogs();
       expect(calls.length, 1);
       expect(memberCtrl.items, isEmpty);
+
+      // NOTIFICATION_READ từ backend dùng jsonb_strip_nulls nên lược bỏ revisionBefore/revisionAfter.
+      final strippedPage = AuditLogPageDto.fromJson(
+        {
+          'items': [
+            {
+              'schemaVersion': 1,
+              'id': '77777777-7777-4777-8777-777777777777',
+              'workspaceId': _wsId,
+              'actorType': 'USER',
+              'actorId': _acctId,
+              'action': 'NOTIFICATION_READ',
+              'resourceType': 'NOTIFICATION',
+              'resourceId': '88888888-8888-4888-8888-888888888888',
+              'phase': 'MUTATION',
+              'result': 'COMMITTED',
+              'reasonCode': 'SELF_NOTIFICATION_READ',
+              'changes': const <Object?>[],
+              'links': const <Object?>[],
+              'occurredAt': '2026-12-06T10:01:00Z',
+              'createdAt': '2026-12-06T10:01:00Z',
+              'correlationId': _corrId,
+              'entryPoint': 'POST /api/v1/notifications/{id}/read',
+            },
+          ],
+          'nextCursor': null,
+        },
+        expectedWorkspaceId: _wsId,
+        coverageHeader: 'verified-batch3-http-v1',
+      );
+      expect(strippedPage.items.single.action, 'NOTIFICATION_READ');
+      expect(strippedPage.items.single.revisionBefore, isNull);
+      expect(strippedPage.items.single.revisionAfter, isNull);
     },
   );
 

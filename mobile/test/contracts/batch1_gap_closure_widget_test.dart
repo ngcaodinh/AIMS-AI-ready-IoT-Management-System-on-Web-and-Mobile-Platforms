@@ -994,6 +994,84 @@ void main() {
   );
 
   testWidgets(
+    'ScopedDeviceDetailPanel waits for current presence after reconnect',
+
+    /// Kiểm tra snapshot từ kết nối cũ không mở điều khiển trong lúc chờ lần đọc mới.
+    (tester) async {
+      final snapshot = DeviceDetailSnapshot.fromJson(_fullDeviceJson());
+      final cache = WorkspaceReadCache();
+      final store = _TestPendingStore();
+      final presenceRequests = <Completer<WorkspaceResponse>>[];
+
+      /// Giữ từng phản hồi presence để kiểm soát thứ tự ngắt kết nối và đồng bộ.
+      Future<WorkspaceResponse> transport(
+        String workspaceId,
+        WorkspaceRequest request,
+      ) async {
+        if (request.path.join('/') == 'devices/$_devId/presence') {
+          final response = Completer<WorkspaceResponse>();
+          presenceRequests.add(response);
+          return response.future;
+        }
+        throw const WorkspaceFailure('UNEXPECTED', status: 404);
+      }
+
+      /// Đổi trạng thái kết nối của cùng panel mà không thay thế phiên thiết bị.
+      Future<void> render(RealtimeConnectionPhase phase) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: nexaAuthTheme(Brightness.light),
+            home: ScopedDeviceDetailPanel(
+              state: DeviceDetailState(
+                contextGeneration: 1,
+                phase: DeviceDetailPhase.ready,
+                workspaceId: _wsId,
+                deviceId: _devId,
+                detail: snapshot,
+                realtimePhase: phase,
+              ),
+              transport: transport,
+              accountId: _acctId,
+              workspaceId: _wsId,
+              workspaceName: 'Workspace Test',
+              workspaceRole: 'ADMIN',
+              workspaceRoleLabel: 'Quản trị viên',
+              workspaceOperational: true,
+              cache: cache,
+              pendingStore: store,
+              onBack: () {},
+              onRefresh: () async {},
+              onReconnectRealtime: () async {},
+              onSwitchWorkspace: (_) async {},
+              onChangeWorkspace: () async {},
+            ),
+          ),
+        );
+      }
+
+      await render(RealtimeConnectionPhase.authenticated);
+      expect(presenceRequests, hasLength(1));
+      await render(RealtimeConnectionPhase.disconnected);
+      await render(RealtimeConnectionPhase.authenticated);
+      presenceRequests.first.complete(_resp(_presenceSyncedJson()));
+      await tester.pumpAndSettle();
+      expect(presenceRequests, hasLength(2));
+
+      final fanControl = find.byKey(const ValueKey('device-control-fan'));
+      await tester.scrollUntilVisible(
+        fanControl,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(tester.widget<FilledButton>(fanControl).onPressed, isNull);
+
+      presenceRequests.last.complete(_resp(_presenceSyncedJson()));
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(fanControl).onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
     'ScopedDeviceDetailPanel wires latest RAW telemetry, ScopedTelemetryHistory navigation, and preflighted SET_VALUE control',
 
     /// Xác minh DeviceDetailScreen khi gắn transport hỗ trợ đọc RAW telemetry, mở Lịch sử/CSV và gửi lệnh có preflight 589.

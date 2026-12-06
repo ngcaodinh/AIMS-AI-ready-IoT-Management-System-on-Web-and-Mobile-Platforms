@@ -183,7 +183,7 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
     if (oldS.lastPresenceRevision != newS.lastPresenceRevision &&
         newS.lastPresenceRevision != null) {
       // Mọi chuyển đổi presence v1 qua WS xóa hiệu lực clockStatus cho tới khi snapshot v2 mới về.
-      _clearGateReadiness(bumpRecovery: false);
+      _clearGateReadiness(bumpRecovery: true);
       _scheduleResync();
       return;
     }
@@ -236,6 +236,7 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
     }());
   }
 
+  /// Đọc presence và dữ liệu hiển thị trong scope hiện hành, bỏ snapshot từ trước lần phục hồi.
   Future<void> _runScopedSync() async {
     final detail = widget.state.detail;
     final devId = detail?.id;
@@ -245,10 +246,10 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
     final fetchWorkspace = widget.workspaceId;
     final runtime = _runtimeFromDetail(detail);
 
-    DevicePresenceGateState nextGate = _gate.withWsReady(
+    _gate = _gate.withWsReady(
       _isTransportReady(widget.state, widget.workspaceOperational),
     );
-    final fetchRecovery = nextGate.recoveryGeneration;
+    final fetchRecovery = _gate.recoveryGeneration;
     try {
       final snap = await fetchDevicePresenceSnapshot(
         widget.transport,
@@ -257,20 +258,22 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
         clock: _monotonicClock,
       );
       if (!mounted || epoch != _presenceEpoch) return;
-      final applied = nextGate.applySnapshot(
+      // Áp dụng trên gate hiện hành để kết quả cũ không mở lại điều khiển sau disconnect.
+      final applied = _gate.applySnapshot(
         snap,
         fetchAuthGeneration: fetchAuthGen,
         fetchWorkspaceId: fetchWorkspace,
         fetchDeviceId: devId,
         fetchRecoveryGeneration: fetchRecovery,
       );
-      nextGate = applied.state;
-      if (applied.outcome == PresenceSnapshotOutcome.foreignRejected) {
-        nextGate = nextGate.clearReadiness();
-      }
+      _gate = applied.outcome == PresenceSnapshotOutcome.foreignRejected
+          ? applied.state.clearReadiness()
+          : applied.state;
     } on Exception {
       if (!mounted || epoch != _presenceEpoch) return;
-      nextGate = nextGate.clearReadiness();
+      if (_gate.recoveryGeneration == fetchRecovery) {
+        _gate = _gate.clearReadiness();
+      }
     }
 
     final readings = await _dashboards.loadLatestReadings(
@@ -323,7 +326,6 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
     if (!mounted || epoch != _presenceEpoch) return;
 
     setState(() {
-      _gate = nextGate;
       _latestReadings = readings;
       if (restoredActuators.isNotEmpty) {
         _actuators = {..._actuators, ...restoredActuators};

@@ -22,6 +22,7 @@ TEST_ROOT = ROOT / "backend/tests/database/platform"
 TEMPLATE_GUARD_MIGRATION_NAME = "0026_template_publication_guard.sql"
 RULE_PROJECTION_MIGRATION_NAME = "0038_rule_realtime_projection.sql"
 RULE_PUBLICATION_MIGRATION_NAME = "0045_rule_inactive_publication.sql"
+DEVICE_SUSPEND_MIGRATION_NAME = "0047_device_suspend_intent.sql"
 SOURCE_NAMES = (
     "0001_identity.sql", "0002_devices.sql", "0003_automation.sql", "0004_events.sql",
     "0005_mobile.sql", "0006_integrations.sql", "0007_guards.sql",
@@ -57,6 +58,7 @@ SOURCE_NAMES = (
     "0044_push_dispatch_fences.sql",
     RULE_PUBLICATION_MIGRATION_NAME,
     "0046_rule_calendar_profile.sql",
+    DEVICE_SUSPEND_MIGRATION_NAME,
     "0053_rule_execution_history.sql",
     "0054_event_commit_targets.sql",
     "0055_rule_runtime_admission.sql",

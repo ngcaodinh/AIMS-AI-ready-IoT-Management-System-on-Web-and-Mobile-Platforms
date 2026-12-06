@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict 7XXEuYMv6mBqpCCybCj0aDd3TJ3N2huRgdGrJK2gtG23n6Hdgkmu9mWJAusaec1
+\restrict rBxJfQ5kvJ9a0wCcq3Dq3uKxQ4IogGIgtbxTOBbFQEBMBlFjyMl1iAOJHMoEjvR
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -6978,6 +6978,10 @@ CREATE TABLE public.device_operations (
     -- Ràng buộc hiện hành device_operations_workspace_id_device_operation_id_device_i_key: không trùng tổ hợp giá trị
     -- được nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
     -- UNIQUE (workspace_id, device_operation_id, device_id)
+    -- Ràng buộc hiện hành fk_device_operations_superseded: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, superseded_by_operation, device_id) REFERENCES device_operations(workspace_id,
+    -- device_operation_id, device_id) DEFERRABLE INITIALLY DEFERRED
     workspace_id uuid NOT NULL,
 
     -- Identity lifecycle operation của thiết bị; khi tham chiếu cùng device_id phải khớp đúng thiết bị đó.
@@ -6990,6 +6994,10 @@ CREATE TABLE public.device_operations (
     -- Ràng buộc hiện hành device_operations_workspace_id_device_operation_id_device_i_key: không trùng tổ hợp giá trị
     -- được nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
     -- UNIQUE (workspace_id, device_operation_id, device_id)
+    -- Ràng buộc hiện hành fk_device_operations_superseded: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, superseded_by_operation, device_id) REFERENCES device_operations(workspace_id,
+    -- device_operation_id, device_id) DEFERRABLE INITIALLY DEFERRED
     device_operation_id uuid NOT NULL,
 
     -- Identity thiết bị toàn cục để resolve MQTT và registry; kết hợp workspace_id bảo vệ mọi tham chiếu trong đúng
@@ -7003,6 +7011,10 @@ CREATE TABLE public.device_operations (
     -- Ràng buộc hiện hành device_operations_workspace_id_device_operation_id_device_i_key: không trùng tổ hợp giá trị
     -- được nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột.
     -- UNIQUE (workspace_id, device_operation_id, device_id)
+    -- Ràng buộc hiện hành fk_device_operations_superseded: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, superseded_by_operation, device_id) REFERENCES device_operations(workspace_id,
+    -- device_operation_id, device_id) DEFERRABLE INITIALLY DEFERRED
     device_id uuid NOT NULL,
 
     -- Loại lifecycle mutation được yêu cầu, để worker thực hiện đúng thao tác và kiểm proof tương ứng.
@@ -7010,6 +7022,17 @@ CREATE TABLE public.device_operations (
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_device_operations_superseded: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((superseded_by_operation IS NULL) OR ((operation_type = 'RESUME'::text) AND (state =
+    -- 'NEEDS_ATTENTION'::text) AND (settled_at IS NOT NULL))))
+    -- Ràng buộc hiện hành ck_device_operations_suspend_intent: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 0) OR
+    -- ((operation_type = 'SUSPEND'::text) AND (num_nonnulls(intent_lifecycle_epoch, private_reason,
+    -- revoke_generations, cancellation_pending) = 4) AND ((char_length(private_reason) >= 1) AND
+    -- (char_length(private_reason) <= 500)) AND (array_position(revoke_generations, NULL::bigint) IS NULL) AND (0 <
+    -- ALL (revoke_generations)))))
     -- Ràng buộc hiện hành device_operations_operation_type_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
     -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((operation_type = ANY (ARRAY['SUSPEND'::text, 'RESUME'::text, 'ARCHIVE'::text,
@@ -7021,6 +7044,10 @@ CREATE TABLE public.device_operations (
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_device_operations_superseded: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((superseded_by_operation IS NULL) OR ((operation_type = 'RESUME'::text) AND (state =
+    -- 'NEEDS_ATTENTION'::text) AND (settled_at IS NOT NULL))))
     -- Ràng buộc hiện hành device_operations_state_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((state = ANY (ARRAY['PENDING'::text, 'RUNNING'::text, 'SUCCEEDED'::text, 'FAILED'::text,
@@ -7058,6 +7085,10 @@ CREATE TABLE public.device_operations (
     -- quyết.
     -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_device_operations_superseded: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((superseded_by_operation IS NULL) OR ((operation_type = 'RESUME'::text) AND (state =
+    -- 'NEEDS_ATTENTION'::text) AND (settled_at IS NOT NULL))))
     settled_at timestamp with time zone,
 
     -- Bằng chứng đã redact về broker xác nhận thu hồi; không suy chỉ ghi trạng thái DB là broker đã chặn credential.
@@ -7072,6 +7103,82 @@ CREATE TABLE public.device_operations (
     -- nghiệp vụ.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     disconnect_receipt jsonb,
+
+    -- Epoch Device tại admission suspend; worker kiểm lại trước khi nhận hoặc settle việc.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_device_operations_suspend_intent: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 0) OR
+    -- ((operation_type = 'SUSPEND'::text) AND (num_nonnulls(intent_lifecycle_epoch, private_reason,
+    -- revoke_generations, cancellation_pending) = 4) AND ((char_length(private_reason) >= 1) AND
+    -- (char_length(private_reason) <= 500)) AND (array_position(revoke_generations, NULL::bigint) IS NULL) AND (0 <
+    -- ALL (revoke_generations)))))
+    -- Ràng buộc hiện hành device_operations_intent_lifecycle_epoch_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((intent_lifecycle_epoch > 0))
+    intent_lifecycle_epoch bigint,
+
+    -- Lý do Admin đã chuẩn hóa dùng cho custody vận hành; không chiếu qua API hoặc tài khoản inspection.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_device_operations_suspend_intent: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 0) OR
+    -- ((operation_type = 'SUSPEND'::text) AND (num_nonnulls(intent_lifecycle_epoch, private_reason,
+    -- revoke_generations, cancellation_pending) = 4) AND ((char_length(private_reason) >= 1) AND
+    -- (char_length(private_reason) <= 500)) AND (array_position(revoke_generations, NULL::bigint) IS NULL) AND (0 <
+    -- ALL (revoke_generations)))))
+    private_reason text,
+
+    -- Operation suspend cùng Device nhận nghĩa vụ cleanup khi thay RESUME đang chờ.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_device_operations_superseded: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((superseded_by_operation IS NULL) OR ((operation_type = 'RESUME'::text) AND (state =
+    -- 'NEEDS_ATTENTION'::text) AND (settled_at IS NOT NULL))))
+    -- Ràng buộc hiện hành fk_device_operations_superseded: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành phần
+    -- NULL; CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, superseded_by_operation, device_id) REFERENCES device_operations(workspace_id,
+    -- device_operation_id, device_id) DEFERRABLE INITIALLY DEFERRED
+    superseded_by_operation uuid,
+
+    -- Các generation cần đối soát thu hồi; mảng rỗng không tự xác nhận tình trạng broker.
+    -- Kiểu PostgreSQL ARRAY: lưu giá trị theo miền kiểu, kết hợp ràng buộc bên dưới.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_device_operations_suspend_intent: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 0) OR
+    -- ((operation_type = 'SUSPEND'::text) AND (num_nonnulls(intent_lifecycle_epoch, private_reason,
+    -- revoke_generations, cancellation_pending) = 4) AND ((char_length(private_reason) >= 1) AND
+    -- (char_length(private_reason) <= 500)) AND (array_position(revoke_generations, NULL::bigint) IS NULL) AND (0 <
+    -- ALL (revoke_generations)))))
+    revoke_generations bigint[],
+
+    -- Ý định dọn việc chưa dispatch đã commit; giữ true tới khi worker đối soát xong.
+    -- boolean: cờ logic true/false; NULL là trạng thái riêng nếu cột cho phép.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_device_operations_suspend_intent: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 0) OR
+    -- ((operation_type = 'SUSPEND'::text) AND (num_nonnulls(intent_lifecycle_epoch, private_reason,
+    -- revoke_generations, cancellation_pending) = 4) AND ((char_length(private_reason) >= 1) AND
+    -- (char_length(private_reason) <= 500)) AND (array_position(revoke_generations, NULL::bigint) IS NULL) AND (0 <
+    -- ALL (revoke_generations)))))
+    cancellation_pending boolean,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_device_operations_superseded CHECK (((superseded_by_operation IS NULL) OR ((operation_type = 'RESUME'::text) AND (state = 'NEEDS_ATTENTION'::text) AND (settled_at IS NOT NULL)))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_device_operations_suspend_intent CHECK (((num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 0) OR ((operation_type = 'SUSPEND'::text) AND (num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 4) AND ((char_length(private_reason) >= 1) AND (char_length(private_reason) <= 500)) AND (array_position(revoke_generations, NULL::bigint) IS NULL) AND (0 < ALL (revoke_generations))))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT device_operations_intent_lifecycle_epoch_check CHECK ((intent_lifecycle_epoch > 0)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT device_operations_operation_type_check CHECK ((operation_type = ANY (ARRAY['SUSPEND'::text, 'RESUME'::text, 'ARCHIVE'::text, 'REVOKE_CREDENTIAL'::text]))),
@@ -7166,6 +7273,41 @@ COMMENT ON COLUMN public.device_operations.broker_revoke_receipt IS 'Bằng ch�
 --
 
 COMMENT ON COLUMN public.device_operations.disconnect_receipt IS 'Bằng chứng đã redact về kết nối thiết bị bị ngắt theo cleanup/lifecycle protocol; cần giữ để settlement có căn cứ.';
+
+
+--
+-- Name: COLUMN device_operations.intent_lifecycle_epoch; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.device_operations.intent_lifecycle_epoch IS 'Epoch Device tại admission suspend; worker kiểm lại trước khi nhận hoặc settle việc.';
+
+
+--
+-- Name: COLUMN device_operations.private_reason; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.device_operations.private_reason IS 'Lý do Admin đã chuẩn hóa dùng cho custody vận hành; không chiếu qua API hoặc tài khoản inspection.';
+
+
+--
+-- Name: COLUMN device_operations.superseded_by_operation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.device_operations.superseded_by_operation IS 'Operation suspend cùng Device nhận nghĩa vụ cleanup khi thay RESUME đang chờ.';
+
+
+--
+-- Name: COLUMN device_operations.revoke_generations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.device_operations.revoke_generations IS 'Các generation cần đối soát thu hồi; mảng rỗng không tự xác nhận tình trạng broker.';
+
+
+--
+-- Name: COLUMN device_operations.cancellation_pending; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.device_operations.cancellation_pending IS 'Ý định dọn việc chưa dispatch đã commit; giữ true tới khi worker đối soát xong.';
 
 
 --
@@ -7568,6 +7710,17 @@ CREATE TABLE public.devices (
     -- CHECK (((cardinality(tags) <= 10) AND (array_position(tags, NULL::text) IS NULL)))
     tags text[] DEFAULT ARRAY[]::text[] NOT NULL,
 
+    -- Generation của lifecycle application; độc lập với generation credential và fence của phiên broker.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- DEFAULT 1: giá trị dùng khi INSERT bỏ qua cột; không thay NULL được truyền tường minh và không tự áp lại khi
+    -- UPDATE.
+    -- Ràng buộc hiện hành ck_devices_lifecycle_epoch: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên
+    -- phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((lifecycle_epoch > 0))
+    lifecycle_epoch bigint DEFAULT 1 NOT NULL,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_device_lifecycle CHECK ((lifecycle_status = ANY (ARRAY['REGISTERED'::text, 'ACTIVE'::text, 'SUSPENDED'::text, 'ARCHIVED'::text]))),
 
@@ -7579,6 +7732,9 @@ CREATE TABLE public.devices (
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_device_tags_shape CHECK (((cardinality(tags) <= 10) AND (array_position(tags, NULL::text) IS NULL))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_devices_lifecycle_epoch CHECK ((lifecycle_epoch > 0)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT devices_authorization_version_check CHECK ((authorization_version > 0)),
@@ -7722,6 +7878,13 @@ COMMENT ON COLUMN public.devices.room IS 'Cloud metadata room label; NULL means 
 --
 
 COMMENT ON COLUMN public.devices.tags IS 'Cloud metadata tags in caller-supplied order; empty array means cleared. PATCH normalizes NFC+trim, rejects normalized duplicates, and limits to10 tags of1..30 Unicode code points.';
+
+
+--
+-- Name: COLUMN devices.lifecycle_epoch; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.devices.lifecycle_epoch IS 'Generation của lifecycle application; độc lập với generation credential và fence của phiên broker.';
 
 
 --
@@ -28139,6 +28302,14 @@ ALTER TABLE ONLY public.commands
 
 
 --
+-- Name: device_operations fk_device_operations_superseded; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.device_operations
+    ADD CONSTRAINT fk_device_operations_superseded FOREIGN KEY (workspace_id, superseded_by_operation, device_id) REFERENCES public.device_operations(workspace_id, device_operation_id, device_id) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
 -- Name: device_runtime fk_device_runtime_boot; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -31033,6 +31204,34 @@ GRANT SELECT(disconnect_receipt) ON TABLE public.device_operations TO iot_dbeave
 
 
 --
+-- Name: COLUMN device_operations.intent_lifecycle_epoch; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(intent_lifecycle_epoch) ON TABLE public.device_operations TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN device_operations.superseded_by_operation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(superseded_by_operation) ON TABLE public.device_operations TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN device_operations.revoke_generations; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(revoke_generations) ON TABLE public.device_operations TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN device_operations.cancellation_pending; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(cancellation_pending) ON TABLE public.device_operations TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN device_runtime.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -31229,6 +31428,13 @@ GRANT SELECT(room) ON TABLE public.devices TO iot_dbeaver_reader;
 
 GRANT SELECT(tags),UPDATE(tags) ON TABLE public.devices TO iot_runtime;
 GRANT SELECT(tags) ON TABLE public.devices TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN devices.lifecycle_epoch; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(lifecycle_epoch) ON TABLE public.devices TO iot_dbeaver_reader;
 
 
 --
@@ -36300,7 +36506,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 7XXEuYMv6mBqpCCybCj0aDd3TJ3N2huRgdGrJK2gtG23n6Hdgkmu9mWJAusaec1
+\unrestrict rBxJfQ5kvJ9a0wCcq3Dq3uKxQ4IogGIgtbxTOBbFQEBMBlFjyMl1iAOJHMoEjvR
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */

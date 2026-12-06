@@ -93,3 +93,17 @@ class RuleDryRunContractTests(unittest.TestCase):
         canonical = json.dumps(vector["normalized"], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self.assertEqual(canonical, vector["canonicalUtf8"].encode("utf-8"))
         self.assertEqual(hashlib.sha256(canonical).hexdigest(), vector["sha256"])
+
+    def test_live_hash_binds_latest_marker_and_exact_origin(self):
+        """Kiểm digest của snapshot LIVE kể cả provenance khi payload mới nhất là NULL."""
+        vector = self.fixture["liveInputHashVector"]
+        normalized = vector["normalized"]
+        canonical = json.dumps(normalized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.assertEqual(canonical, vector["canonicalUtf8"].encode("utf-8"))
+        self.assertEqual(hashlib.sha256(canonical).hexdigest(), vector["sha256"])
+        # Chỉ đổi marker mới nhất; bản ghi eligible cũ và payload đang dùng vẫn như trước.
+        updated = json.loads(canonical)
+        updated[6][1][0][3] = "7"
+        changed = json.dumps(updated, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.assertEqual(hashlib.sha256(changed).hexdigest(), vector["changedMarkerSequenceSha256"])
+        self.assertNotEqual(hashlib.sha256(changed).hexdigest(), vector["sha256"])

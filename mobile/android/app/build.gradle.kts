@@ -39,3 +39,22 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // Pin Firebase BoM 35.2.0 -> firebase-messaging 26.0.2 theo PoC đã kiểm chứng từ session 502.
+    implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
+    implementation("com.google.firebase:firebase-messaging")
+}
+
+// Chỉ kích hoạt Google Services plugin khi môi trường ngoài cung cấp google-services.json khớp variant.
+// Build không có config vẫn biên dịch SDK và fail closed tại runtime (sdkAvailable=false, không crash).
+val hasExternalGoogleServicesConfig = listOf(
+    "google-services.json",
+    "src/debug/google-services.json",
+    "src/release/google-services.json",
+    "src/profile/google-services.json",
+).any { layout.projectDirectory.file(it).asFile.isFile }
+
+if (hasExternalGoogleServicesConfig) {
+    apply(plugin = "com.google.gms.google-services")
+}

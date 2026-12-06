@@ -29,6 +29,7 @@ class WorkspaceSelectionScreen extends StatefulWidget {
     this.createMessage,
     this.onToggleTheme,
     this.onChangePassword,
+    this.onOpenPreferences,
   });
 
   final WorkspaceSelectionState state;
@@ -41,6 +42,7 @@ class WorkspaceSelectionScreen extends StatefulWidget {
   final String? createMessage;
   final VoidCallback? onToggleTheme;
   final VoidCallback? onChangePassword;
+  final VoidCallback? onOpenPreferences;
 
   /// Output: controller UI chỉ sống cùng generation, không repository hoặc cache account.
   @override
@@ -701,10 +703,33 @@ class _WorkspaceSelectionScreenState extends State<WorkspaceSelectionScreen> {
               ],
             ),
           ),
-          if (widget.onChangePassword != null || widget.onLogout != null) ...[
+          if (widget.onOpenPreferences != null ||
+              widget.onChangePassword != null ||
+              widget.onLogout != null) ...[
             const SizedBox(height: 20),
             Divider(height: 1, color: tokens.line),
             const SizedBox(height: 16),
+          ],
+          if (widget.onOpenPreferences != null) ...[
+            OutlinedButton(
+              key: const ValueKey('workspace-preferences'),
+              onPressed: !_working && !_unknown && _phase.canRefresh
+                  ? widget.onOpenPreferences
+                  : null,
+              style: OutlinedButton.styleFrom(minimumSize: const Size(48, 48)),
+              child: const Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                children: [
+                  ExcludeSemantics(
+                    child: Icon(Icons.schedule_outlined, size: 18),
+                  ),
+                  Text('Múi giờ cá nhân'),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
           ],
           if (widget.onChangePassword != null) ...[
             OutlinedButton(

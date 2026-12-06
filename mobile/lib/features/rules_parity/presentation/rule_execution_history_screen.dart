@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../../../core/validation/uuid_validation.dart';
 import '../../../ui/nexa_auth_theme.dart';
 import '../../../ui/nexa_status_badge.dart';
 import '../../batch3/data/batch3_capability_gates.dart';
 import '../../preferences/data/timezone_formatter.dart';
+import '../../sync/data/ambiguous_intent_tracker.dart';
 import '../../rules/data/rule_draft_models.dart';
 import '../../rules/data/rule_draft_validator.dart';
 import '../data/rule_parity_models.dart';
@@ -21,6 +23,10 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
   /// Param: workingDraftContent — nội dung nháp hiện hành (bao gồm thay đổi chưa lưu) để dry-run `DRAFT`.
   /// Param: draftEditGeneration — bộ đếm sửa đổi draft để đánh dấu kết quả dry-run cũ khi sửa tiếp.
   /// Param: onRuleLifecycleChanged — callback đồng bộ lại `RuleEditorController` sau publish/enable/disable/archive.
+  /// Param: ambiguousIntents — danh sách descriptor lệnh/RunNow chưa rõ kết quả thuộc workspace hiện tại.
+  /// Param: onReconcileIntent — callback đối soát chỉ đọc (`GET`) cho một descriptor cụ thể (không tự replay POST).
+  /// Param: onDismissReconciledIntent — callback xóa descriptor sau khi đã về trạng thái terminal.
+  /// Param: onOpenRuleEditor — callback mở màn hình soạn thảo `RuleDraft` 5 bước khi host hỗ trợ.
   const RuleExecutionHistoryScreen({
     super.key,
     required this.controller,
@@ -30,6 +36,10 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
     this.workingDraftContent,
     this.draftEditGeneration = 0,
     this.onRuleLifecycleChanged,
+    this.ambiguousIntents = const [],
+    this.onReconcileIntent,
+    this.onDismissReconciledIntent,
+    this.onOpenRuleEditor,
   });
 
   final RuleParityController controller;
@@ -39,6 +49,13 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
   final RuleDraftContent? workingDraftContent;
   final int draftEditGeneration;
   final ValueChanged<RuleLifecycleSummaryDto>? onRuleLifecycleChanged;
+  final List<AmbiguousIntentDescriptor> ambiguousIntents;
+  final Future<void> Function(AmbiguousIntentDescriptor descriptor)?
+  onReconcileIntent;
+  final Future<void> Function(AmbiguousIntentDescriptor descriptor)?
+  onDismissReconciledIntent;
+  final VoidCallback? onOpenRuleEditor;
+
 
   /// Tạo state giữ bộ điều khiển nhập liệu và cấu hình mô phỏng Dry-run cục bộ.
   @override
@@ -377,6 +394,18 @@ class _RuleExecutionHistoryScreenState
                   const Text(
                     'Trình mô phỏng đánh giá điều kiện/timeline (`dry-run.v1.json`, luôn gắn `simulation: true`, không phát lệnh thật).',
                   ),
+                  if (widget.onOpenRuleEditor != null) ...[
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: OutlinedButton.icon(
+                        key: const ValueKey('rule-parity-open-editor-btn'),
+                        onPressed: widget.onOpenRuleEditor,
+                        icon: const Icon(Icons.edit_note_outlined),
+                        label: const Text('Mở trình soạn thảo Rule 5 bước'),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   if (!dryRunGate.isReady)
                     _RuleGateBox(
@@ -685,6 +714,57 @@ class _RuleExecutionHistoryScreenState
                 ],
               ),
             ),
+            if (widget.ambiguousIntents.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              _RuleCard(
+                title: 'Đối soát thao tác chưa rõ kết quả (FEAT-TN-043 / 044)',
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      'Các lệnh hoặc RunNow mất phản hồi chỉ được tra cứu chỉ đọc (`GET`), tuyệt đối không tự động gửi lại `POST`.',
+                    ),
+                    const SizedBox(height: 8),
+                    for (final item in widget.ambiguousIntents)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '${item.kind.name} · Trạng thái: ${item.uiState.name}${item.serverState != null ? ' (${item.serverState})' : ''}',
+                        ),
+                        subtitle: Text(
+                          'Thời điểm gửi: ${TimezoneDisplayFormatter.formatUtcInstant(item.submittedAtUtc, widget.displayTimezone).label}\n'
+                          'Target: ${item.targetId}'
+                          '${item.clockUntrusted ? '\nCảnh báo: phát hiện đồng hồ thiết bị bị lùi sau khi khởi động lại.' : ''}',
+                        ),
+                        trailing: Wrap(
+                          spacing: 6,
+                          children: [
+                            if (widget.onReconcileIntent != null)
+                              OutlinedButton(
+                                key: ValueKey(
+                                  'intent-reconcile-${item.idempotencyKey}',
+                                ),
+                                onPressed:
+                                    _reconcilingKey == item.idempotencyKey
+                                    ? null
+                                    : () => _handleReconcileIntent(item),
+                                child: const Text('Đối soát GET'),
+                              ),
+                            if (item.uiState ==
+                                    AmbiguousIntentState.reconciledTerminal &&
+                                widget.onDismissReconciledIntent != null)
+                              TextButton(
+                                onPressed: () =>
+                                    widget.onDismissReconciledIntent!(item),
+                                child: const Text('Đóng'),
+                              ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
             _RuleCard(
               title: 'Lịch sử thực thi Rule (MB-08 · FEAT-TN-035/044)',
@@ -747,6 +827,7 @@ class _RuleExecutionHistoryScreenState
                       subtitle: Text(
                         'Trigger: ${exec.triggerType} · Tạo: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.createdAtUtc), widget.displayTimezone).label}\n'
                         'Deadline: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.deadlineUtc), widget.displayTimezone).label}'
+                        '${exec.reason != null ? '\nL? do: ${exec.reason}' : ''}'
                         '${exec.actionTimeline.any((s) => s.isCancelledByManualOverride) ? '\nCó bước bị hủy do điều khiển thủ công (CANCELLED_MANUAL_OVERRIDE)' : ''}',
                       ),
                     ),
@@ -887,13 +968,16 @@ class _RuleCard extends StatelessWidget {
         border: Border.all(color: tokens.line),
         boxShadow: tokens.shadow,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(title, style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 10),
-          child,
-        ],
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 10),
+            child,
+          ],
+        ),
       ),
     );
   }

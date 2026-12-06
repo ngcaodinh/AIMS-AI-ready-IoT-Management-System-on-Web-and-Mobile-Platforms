@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../batch3/data/batch3_capability_gates.dart';
 import '../../batch3/data/batch3_http_transport.dart';
+import '../../notifications/data/notification_models.dart';
 import '../data/http_push_repository.dart';
 import '../data/push_installation_store.dart';
 import '../data/push_models.dart';
@@ -34,6 +35,12 @@ final class PushInstallationCoordinator extends ChangeNotifier {
     int contextGeneration = 0,
     bool Function()? isOnline,
     String Function()? uuidGenerator,
+    Future<PushTestStatusDto?> Function(
+      String workspaceId,
+      String notificationId,
+      bool Function() isCurrent,
+    )?
+    fetchPushTestStatus,
   }) : _repository = repository,
        _store = store,
        _platform = platform,
@@ -43,7 +50,8 @@ final class PushInstallationCoordinator extends ChangeNotifier {
        _isWorkspaceAdmin = isWorkspaceAdmin,
        _contextGeneration = contextGeneration,
        _isOnline = isOnline ?? _alwaysOnline,
-       _uuidGenerator = uuidGenerator ?? _generateUuidV4;
+       _uuidGenerator = uuidGenerator ?? _generateUuidV4,
+       _fetchPushTestStatus = fetchPushTestStatus;
 
   static bool _alwaysOnline() => true;
 
@@ -52,6 +60,12 @@ final class PushInstallationCoordinator extends ChangeNotifier {
   final PushPlatformAdapter _platform;
   final bool Function() _isOnline;
   final String Function() _uuidGenerator;
+  final Future<PushTestStatusDto?> Function(
+    String workspaceId,
+    String notificationId,
+    bool Function() isCurrent,
+  )?
+  _fetchPushTestStatus;
 
   String? _accountId;
   int _sessionGeneration;
@@ -76,6 +90,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
   bool _pushTestBusy = false;
   String? _pendingPushTestKey;
   PushTestAdmissionDto? _lastPushTestAdmission;
+  PushTestStatusDto? _lastPushTestStatus;
   int _pushTestRetryAfterSeconds = 0;
   String? _pushTestMessage;
 
@@ -116,6 +131,12 @@ final class PushInstallationCoordinator extends ChangeNotifier {
 
   /// Output: kết quả tiếp nhận push-test 202 gần nhất (chưa phải đã hiển thị trên OS).
   PushTestAdmissionDto? get lastPushTestAdmission => _lastPushTestAdmission;
+
+  /// Output: trạng thái giao gần nhất từ projection `GET /notifications/{id}` của chính test.
+  PushTestStatusDto? get lastPushTestStatus => _lastPushTestStatus;
+
+  /// Output: có bộ đọc trạng thái push-test qua own Notification hay không.
+  bool get canRefreshPushTestStatus => _fetchPushTestStatus != null;
 
   /// Output: số giây còn lại nếu push-test đang bị giới hạn 429 (1 lần/phút).
   int get pushTestRetryAfterSeconds => _pushTestRetryAfterSeconds;
@@ -192,6 +213,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
       _serverStatus = null;
       _pendingPushTestKey = null;
       _lastPushTestAdmission = null;
+      _lastPushTestStatus = null;
       _pushTestRetryAfterSeconds = 0;
       _pushTestMessage = null;
       _diagnostics = const [];
@@ -200,6 +222,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
     } else if (workspaceChanged) {
       _pendingPushTestKey = null;
       _lastPushTestAdmission = null;
+      _lastPushTestStatus = null;
       _pushTestMessage = null;
       _diagnostics = const [];
       _diagnosticsNextCursor = null;
@@ -326,29 +349,42 @@ final class PushInstallationCoordinator extends ChangeNotifier {
 
   /// Khi FCM token refresh hoặc session thay đổi, đồng bộ atomic lên server (`AT-WF-045-01`, `03`).
   Future<void> onTokenRefreshed(String newToken) async {
-    if (_disposed || newToken.trim().isEmpty) return;
+    final normalized = newToken.trim();
+    if (_disposed || normalized.isEmpty) return;
     final capturedAccount = _accountId;
     final capturedSession = _sessionGeneration;
+    if (capturedAccount == null ||
+        !_platformSnapshot.sdkAvailable ||
+        _platformSnapshot.permissionStatus != PushPermissionStatus.granted) {
+      // Không cập nhật hay tiết lộ token khi chưa đăng nhập hoặc chưa có quyền OS GRANTED.
+      return;
+    }
+    _record ??= await _store.readRecord() ?? await _initializeNewRecord();
+    if (_disposed ||
+        _accountId != capturedAccount ||
+        _sessionGeneration != capturedSession ||
+        _record!.recoveryRequired) {
+      return;
+    }
     _platformSnapshot = PushPlatformStatusSnapshot(
       sdkAvailable: _platformSnapshot.sdkAvailable,
       permissionStatus: _platformSnapshot.permissionStatus,
       channelEnabled: _platformSnapshot.channelEnabled,
-      fcmToken: newToken,
+      fcmToken: normalized,
     );
-    if (capturedAccount == null ||
-        !capabilities.isReady(Batch3CapabilityId.pushInstallations)) {
+    if (!capabilities.isReady(Batch3CapabilityId.pushInstallations)) {
       notifyListeners();
       return;
     }
     await _reconcileBindingWithServer(
       capturedAccount: capturedAccount,
       capturedSession: capturedSession,
-      explicitToken: newToken,
+      explicitToken: normalized,
     );
     if (!_disposed) notifyListeners();
   }
 
-  /// Xử lý logout phiên A: vô hiệu binding A nếu biết `serverId`, nhưng GIỮ NGUYÊN `installationId`/`proof`/`sequence` cho B (`UT-PUSHREG-005`).
+  /// Xử lý logout phiên A: vô hiệu binding A nếu biết `serverId`, tắt auto-init native nhưng GIỮ NGUYÊN `installationId`/`proof`/`sequence` cho B (`UT-PUSHREG-005`).
   Future<void> handleLogout() async {
     if (_disposed) return;
     final serverId = _record?.serverId;
@@ -360,6 +396,10 @@ final class PushInstallationCoordinator extends ChangeNotifier {
       } catch (_) {
         // Logout route phía backend cũng CAS vô hiệu binding theo `activeSessionId`; không chặn logout cục bộ.
       }
+    }
+    final platform = _platform;
+    if (platform is PushPlatformMessagingPort) {
+      await platform.revokeSessionPushState();
     }
     if (_record != null) {
       final clearedBinding = _record!.copyWith(clearBoundAccount: true);
@@ -374,6 +414,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
     _serverStatus = null;
     _pendingPushTestKey = null;
     _lastPushTestAdmission = null;
+    _lastPushTestStatus = null;
     _diagnostics = const [];
     _diagnosticsNextCursor = null;
     notifyListeners();
@@ -473,6 +514,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
     _pendingPushTestKey = key;
     _pushTestBusy = true;
     _pushTestRetryAfterSeconds = 0;
+    _lastPushTestStatus = null;
     _pushTestMessage = 'Đang gửi yêu cầu kiểm thử push...';
     notifyListeners();
 
@@ -518,6 +560,56 @@ final class PushInstallationCoordinator extends ChangeNotifier {
     } catch (_) {
       if (_disposed) return;
       _pushTestMessage = 'Không thể gửi yêu cầu kiểm thử push.';
+    } finally {
+      if (!_disposed) {
+        _pushTestBusy = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Đọc trạng thái giao gần nhất từ own Notification `GET /api/v1/notifications/{id}` cho push-test 202 (`FEAT-TN-048` §8.4).
+  Future<void> refreshPushTestStatus() async {
+    final targetWorkspace = _workspaceId;
+    final admission = _lastPushTestAdmission;
+    final fetcher = _fetchPushTestStatus;
+    if (_disposed ||
+        targetWorkspace == null ||
+        admission == null ||
+        fetcher == null) {
+      return;
+    }
+    final capturedAccount = _accountId;
+    final capturedSession = _sessionGeneration;
+    final capturedContext = _contextGeneration;
+    _pushTestBusy = true;
+    notifyListeners();
+    try {
+      final status = await fetcher(
+        targetWorkspace,
+        admission.notificationId,
+        () =>
+            !_disposed &&
+            _accountId == capturedAccount &&
+            _sessionGeneration == capturedSession &&
+            _workspaceId == targetWorkspace &&
+            _contextGeneration == capturedContext,
+      );
+      if (_disposed ||
+          _accountId != capturedAccount ||
+          _sessionGeneration != capturedSession ||
+          _workspaceId != targetWorkspace ||
+          _contextGeneration != capturedContext) {
+        return;
+      }
+      _lastPushTestStatus = status;
+      if (status != null) {
+        _pushTestMessage =
+            'Trạng thái server của test ${admission.notificationId}: ${status.status.wireValue} (attempt ${status.attemptCount}/4). ${status.status == PushDeliveryStatus.accepted ? 'FCM đã nhận request; chưa chứng minh banner OS đã hiện.' : ''}';
+      }
+    } on Batch3ApiException catch (e) {
+      if (_disposed || _contextGeneration != capturedContext) return;
+      _pushTestMessage = e.message;
     } finally {
       if (!_disposed) {
         _pushTestBusy = false;
@@ -635,7 +727,9 @@ final class PushInstallationCoordinator extends ChangeNotifier {
         !needsCreateOrRebind &&
         ((token != null && token != currentRecord.lastRegisteredToken) ||
             (_serverStatus != null &&
-                _serverStatus!.permissionStatus != permission));
+                _serverStatus!.permissionStatus != permission) ||
+            (currentRecord.lastRegisteredPermission != null &&
+                currentRecord.lastRegisteredPermission != permission));
 
     if (!needsCreateOrRebind && !needsTokenOrPermissionPatch) {
       // Không upsert lặp vô cớ khi token/permission/account binding không đổi (`FEAT-TN-042` §8.0).
@@ -686,6 +780,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
           lastRegisteredToken: token,
           boundAccountId: capturedAccount,
           recoveryRequired: false,
+          lastRegisteredPermission: permission,
         );
         try {
           await _store.writeRecord(committed);
@@ -745,6 +840,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
         final committed = reserved.copyWith(
           lastAcceptedSequence: dto.lastAcceptedSequence,
           lastRegisteredToken: token,
+          lastRegisteredPermission: permission,
         );
         await _store.writeRecord(committed);
         _record = committed;
@@ -795,6 +891,7 @@ final class PushInstallationCoordinator extends ChangeNotifier {
     }
     final committed = reserved.copyWith(
       lastAcceptedSequence: dto.lastAcceptedSequence,
+      lastRegisteredPermission: permissionStatus,
     );
     await _store.writeRecord(committed);
     _record = committed;

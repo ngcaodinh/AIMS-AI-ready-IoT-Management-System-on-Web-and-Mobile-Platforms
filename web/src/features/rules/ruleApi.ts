@@ -6,14 +6,22 @@ import {
 } from '../workspace/workspaceApi.ts';
 import {
   buildRuleCreatePayload,
+  buildRuleDryRunPayload,
   buildRulePatchPayload,
   parseRuleDraftDto,
   parseRuleDraftJsonText,
+  parseRuleDryRunResult,
   parseRulePageDto,
+  parseRuleRunNowResponse,
+  parseRuleSummaryDto,
   type PinnedRuleDeviceSource,
   type RuleDraftContentDto,
   type RuleDraftDto,
+  type RuleDryRunRequestInput,
+  type RuleDryRunResultDto,
   type RulePageDto,
+  type RuleRunNowResponseDto,
+  type RuleSummaryDto,
 } from './ruleContract.ts';
 
 export interface RuleRequestContext {
@@ -144,4 +152,212 @@ export async function patchRuleDraftApi(
     signal: options.signal,
   });
   return parseRuleDraftDto(body);
+}
+
+/**
+ * Chuẩn hóa lỗi route chưa được backend mount (Axum trả 404/405 thân rỗng -> `PROTOCOL_ERROR`) thành `ENDPOINT_NOT_READY`,
+ * đồng thời giữ nguyên 404 nghiệp vụ như `RULE_NOT_FOUND`.
+ * Input
+ * Param: error — ngoại lệ thu được từ `workspaceRequest`.
+ * Output: ném lại lỗi đã phân loại.
+ */
+function rethrowRuleRouteError(error: unknown): never {
+  if (
+    error instanceof WorkspaceApiError
+    && (error.status === 405 || (error.status === 404 && error.code === 'PROTOCOL_ERROR'))
+  ) {
+    throw new WorkspaceApiError('ENDPOINT_NOT_READY', error.status, [], error.correlationId);
+  }
+  throw error;
+}
+
+/**
+ * Thăm dò không gây mutation xem endpoint `POST /api/v1/rules/{id}/publish` (hoặc sub-route khác) có được mount hay không.
+ * Axum chỉ mount POST trả `405 Method Not Allowed` với header `Allow: POST` cho lời gọi `GET`.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và phiên trong RAM.
+ * Param: ruleId — UUID rule hợp lệ.
+ * Param: subPath — đường dẫn con dưới `/rules/{id}` (ví dụ `'publish'` hoặc `'dry-run'`).
+ * Param: signal — tín hiệu hủy khi đổi rule/workspace.
+ * Output: true khi server trả 405 có `Allow` chứa `POST`; ngược lại false (chưa mount hoặc lỗi tạm thời).
+ */
+export async function probeRuleMutationCapabilityApi(
+  ctx: RuleRequestContext,
+  ruleId: string,
+  subPath: 'publish' | 'enable' | 'disable' | 'archive' | 'run' | 'dry-run',
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!isContractUuid(ctx.workspaceId) || !isContractUuid(ctx.session.contextId) || !ctx.session.csrfToken || !isContractUuid(ruleId)) {
+    return false;
+  }
+  try {
+    const response = await fetch(`/api/v1/rules/${encodeURIComponent(ruleId)}/${subPath}`, {
+      method: 'GET',
+      headers: {
+        'X-Workspace-Id': ctx.workspaceId,
+        'X-Auth-Context-Id': ctx.session.contextId,
+      },
+      credentials: 'include',
+      cache: 'no-store',
+      signal,
+    });
+    if (response.status === 405) {
+      return response.headers
+        .get('Allow')
+        ?.split(',')
+        .some((method) => method.trim().toUpperCase() === 'POST') ?? false;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Phát hành (publish) bản nháp đã lưu thành một `RuleVersion` bất biến qua `POST /api/v1/rules/{id}/publish`
+ * kèm header `If-Match` aggregate revision và `{ activate }`.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và phiên trong RAM.
+ * Param: ruleId — UUID rule cần publish.
+ * Param: expectedAggregateRevision — revision aggregate hiện tại cho header `If-Match`.
+ * Param: activate — `false` (chỉ tạo version bất biến) hoặc `true` (chuyển sang version mới đang chạy nếu runtime mở).
+ * Param: signal — tín hiệu hủy.
+ * Output: `RuleSummaryDto` mới (có `publishedVersionId`, `status`, `revision`).
+ * Errors: `428`, `412 VERSION_CONFLICT`, `409 RULE_STATE_CONFLICT`, `422 RULE_BINDING_INVALID`, `503` hoặc `ENDPOINT_NOT_READY`.
+ */
+export async function publishRuleApi(
+  ctx: RuleRequestContext,
+  ruleId: string,
+  expectedAggregateRevision: number,
+  activate: boolean,
+  signal?: AbortSignal,
+): Promise<RuleSummaryDto> {
+  if (!isContractUuid(ruleId)) {
+    throw new WorkspaceApiError('RULE_NOT_FOUND', 404);
+  }
+  try {
+    const { body } = await workspaceRequest(`/rules/${encodeURIComponent(ruleId)}/publish`, {
+      method: 'POST',
+      workspaceId: ctx.workspaceId,
+      session: ctx.session,
+      ifMatchRevision: expectedAggregateRevision,
+      body: { activate },
+      signal,
+    });
+    return parseRuleSummaryDto(body);
+  } catch (error) {
+    rethrowRuleRouteError(error);
+  }
+}
+
+/**
+ * Chuyển trạng thái vòng đời Rule (`enable`, `disable`, `archive`) kèm `If-Match` aggregate revision (`FEAT-TN-030`).
+ * Input
+ * Param: ctx — ngữ cảnh workspace và phiên trong RAM.
+ * Param: ruleId — UUID rule cần chuyển trạng thái.
+ * Param: action — `'enable'`, `'disable'` hoặc `'archive'`.
+ * Param: expectedAggregateRevision — revision aggregate cho `If-Match`.
+ * Param: signal — tín hiệu hủy.
+ * Output: `RuleSummaryDto` mới sau chuyển trạng thái.
+ */
+export async function transitionRuleLifecycleApi(
+  ctx: RuleRequestContext,
+  ruleId: string,
+  action: 'enable' | 'disable' | 'archive',
+  expectedAggregateRevision: number,
+  signal?: AbortSignal,
+): Promise<RuleSummaryDto> {
+  if (!isContractUuid(ruleId)) {
+    throw new WorkspaceApiError('RULE_NOT_FOUND', 404);
+  }
+  try {
+    const { body } = await workspaceRequest(`/rules/${encodeURIComponent(ruleId)}/${action}`, {
+      method: 'POST',
+      workspaceId: ctx.workspaceId,
+      session: ctx.session,
+      ifMatchRevision: expectedAggregateRevision,
+      body: {},
+      signal,
+    });
+    return parseRuleSummaryDto(body);
+  } catch (error) {
+    rethrowRuleRouteError(error);
+  }
+}
+
+/**
+ * Kích hoạt chạy ngay có chủ đích (`POST /api/v1/rules/{id}/run`) với `Idempotency-Key` bền vững theo ý định người dùng.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và phiên trong RAM.
+ * Param: ruleId — UUID rule đang `ENABLED`.
+ * Param: idempotencyKey — khóa ASCII 16–128 ký tự (giữ nguyên khi retry thủ công sau mất phản hồi).
+ * Param: versionId — UUID `activeVersionId` đang hiển thị để khóa ý định.
+ * Param: signal — tín hiệu hủy.
+ * Output: `RuleRunNowResponseDto` (`ADMITTED` hoặc `SKIPPED`).
+ */
+export async function runRuleNowApi(
+  ctx: RuleRequestContext,
+  ruleId: string,
+  idempotencyKey: string,
+  versionId?: string,
+  signal?: AbortSignal,
+): Promise<RuleRunNowResponseDto> {
+  if (!isContractUuid(ruleId)) {
+    throw new WorkspaceApiError('RULE_NOT_FOUND', 404);
+  }
+  const bodyPayload = versionId !== undefined ? { versionId } : {};
+  try {
+    const { body } = await workspaceRequest(`/rules/${encodeURIComponent(ruleId)}/run`, {
+      method: 'POST',
+      workspaceId: ctx.workspaceId,
+      session: ctx.session,
+      idempotencyKey,
+      body: bodyPayload,
+      signal,
+    });
+    return parseRuleRunNowResponse(body);
+  } catch (error) {
+    rethrowRuleRouteError(error);
+  }
+}
+
+/**
+ * Gửi kịch bản mô phỏng không tác dụng phụ (`POST /api/v1/rules/{id}/dry-run`) theo hợp đồng ứng viên v1 (`FEAT-TN-029`).
+ * Gắn `If-Match` khi mô phỏng `draft` và không gửi `If-Match` khi mô phỏng `versionId` đã publish.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và phiên trong RAM.
+ * Param: ruleId — UUID rule cần chạy thử.
+ * Param: request — cặp `draft`/`versionId` và `liveSnapshot`/`samples`.
+ * Param: options — `ifMatchRevision` (bắt buộc khi `draft`), `deviceSources` và `signal`.
+ * Output: `RuleDryRunResultDto` mang `simulation: true`.
+ */
+export async function dryRunRuleApi(
+  ctx: RuleRequestContext,
+  ruleId: string,
+  request: RuleDryRunRequestInput,
+  options: {
+    ifMatchRevision?: number;
+    deviceSources?: ReadonlyMap<string, PinnedRuleDeviceSource>;
+    signal?: AbortSignal;
+  } = {},
+): Promise<RuleDryRunResultDto> {
+  if (!isContractUuid(ruleId)) {
+    throw new WorkspaceApiError('RULE_NOT_FOUND', 404);
+  }
+  const payload = buildRuleDryRunPayload(request, options.deviceSources);
+  try {
+    const { body } = await workspaceRequest(`/rules/${encodeURIComponent(ruleId)}/dry-run`, {
+      method: 'POST',
+      workspaceId: ctx.workspaceId,
+      session: ctx.session,
+      ...('draft' in request && options.ifMatchRevision !== undefined
+        ? { ifMatchRevision: options.ifMatchRevision }
+        : {}),
+      body: payload,
+      signal: options.signal,
+    });
+    return parseRuleDryRunResult(body, ctx.workspaceId);
+  } catch (error) {
+    rethrowRuleRouteError(error);
+  }
 }

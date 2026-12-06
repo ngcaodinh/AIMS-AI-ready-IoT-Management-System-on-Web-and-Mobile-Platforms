@@ -306,12 +306,25 @@ export function formatRuleApiError(error: unknown): string {
     case 'SCOPE_REQUIRED':
       return '403 SCOPE_REQUIRED: Thao tác quản lý Rule chỉ chấp nhận phiên đăng nhập Web hợp lệ.';
     case 'AUDIT_UNAVAILABLE':
-      return '503 AUDIT_UNAVAILABLE: Hệ thống kiểm toán tạm gián đoạn; giao dịch lưu nháp đã được rollback an toàn.';
+      return '503 AUDIT_UNAVAILABLE: Hệ thống kiểm toán tạm gián đoạn; giao dịch đã được rollback an toàn.';
+    case 'SIMULATION_INPUT_INVALID':
+      return `422 SIMULATION_INPUT_INVALID: Dữ liệu mẫu mô phỏng không hợp lệ (kiểu giá trị, thứ tự thời gian hoặc vượt 1000 mẫu)${firstPath}.`;
+    case 'RULE_NOT_PUBLISHED':
+      return '409 RULE_NOT_PUBLISHED: Rule chưa có phiên bản đã publish để bật (enable).';
+    case 'RULE_DISABLED':
+      return '409 RULE_DISABLED: Rule chưa được bật (ENABLED), không thể chạy RunNow.';
+    case 'RULE_VERSION_CONFLICT':
+      return '409 RULE_VERSION_CONFLICT: Phiên bản đang kích hoạt trên server vừa thay đổi. Hãy tải lại Rule trước khi gửi RunNow.';
+    case 'IDEMPOTENCY_CONFLICT':
+      return '409 IDEMPOTENCY_CONFLICT: Idempotency-Key vừa dùng cho một tham số khác. Hãy tạo ý định RunNow mới.';
     case 'NETWORK_ERROR':
     case 'SERVICE_UNAVAILABLE':
-      return `${error.code}: Chưa xác nhận được kết quả lưu từ server. Hãy tải lại bản nháp để đối soát trạng thái thực tế.`;
+      if (error.detailsReason === 'SIMULATION_BUDGET_EXCEEDED') {
+        return '503 SIMULATION_BUDGET_EXCEEDED: Kịch bản mô phỏng vượt ngân sách xử lý giới hạn; không tạo tác dụng phụ.';
+      }
+      return `${error.code}: Dịch vụ chưa sẵn sàng hoặc mất phản hồi (nếu vừa publish/RunNow, hãy tải lại trạng thái Rule để đối soát trước khi thử lại).`;
     case 'ENDPOINT_NOT_READY':
-      return 'API RuleDraft chưa được mount trên backend hiện hành (404/405).';
+      return 'ENDPOINT_NOT_READY: Endpoint tương ứng chưa được mở trên backend hiện tại (capability gate).';
     default:
       return `${error.code} (HTTP ${error.status || 0})`;
   }

@@ -67,6 +67,7 @@ export interface AuditLogDto {
 export interface AuditLogsPageDto {
   items: AuditLogDto[];
   nextCursor: string | null;
+  coverage?: string | null;
 }
 
 /** Bộ lọc truy vấn hợp lệ cho `GET /api/v1/audit-logs`. */
@@ -276,6 +277,20 @@ export function validateAuditLogQueryFilters(filters: AuditLogQueryFilters): voi
       throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: `/${key}`, code: 'FORMAT' }]);
     }
   }
+  // Giữ đồng bộ ràng buộc allowlist ASCII [A-Za-z0-9_.-] (1–96 ký tự) với backend audit_logs.
+  for (const [key, value] of [
+    ['action', filters.action],
+    ['resourceType', filters.resourceType],
+  ] as const) {
+    if (value !== undefined && value !== '') {
+      if (value.length > 96 || !/^[A-Za-z0-9_.-]{1,96}$/.test(value)) {
+        throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: `/${key}`, code: 'FORMAT' }]);
+      }
+    }
+  }
+  if (filters.correlationId !== undefined && filters.correlationId !== '' && !isContractUuid(filters.correlationId)) {
+    throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '/correlationId', code: 'FORMAT' }]);
+  }
   if (filters.limit !== undefined) {
     if (!Number.isInteger(filters.limit) || filters.limit < 1 || filters.limit > AUDIT_MAX_LIMIT) {
       throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '/limit', code: 'FORMAT' }]);
@@ -389,10 +404,15 @@ export function parseAuditLogDto(raw: unknown, expectedWorkspaceId: string): Aud
  * Input
  * Param: raw — JSON response chưa tin cậy.
  * Param: expectedWorkspaceId — UUID workspace hiện hành.
- * Output: `AuditLogsPageDto` chứa danh sách bản ghi đã xác thực và `nextCursor`.
+ * Param: coverageHeader — giá trị header `X-Audit-Coverage` (nếu máy chủ gửi kèm).
+ * Output: `AuditLogsPageDto` chứa danh sách bản ghi đã xác thực, `nextCursor` và thông tin coverage nếu có.
  * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu sai schema hoặc có phần tử ngoại phạm vi.
  */
-export function parseAuditLogsPageDto(raw: unknown, expectedWorkspaceId: string): AuditLogsPageDto {
+export function parseAuditLogsPageDto(
+  raw: unknown,
+  expectedWorkspaceId: string,
+  coverageHeader?: string | null,
+): AuditLogsPageDto {
   if (!isJsonRecord(raw)) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
@@ -400,11 +420,15 @@ export function parseAuditLogsPageDto(raw: unknown, expectedWorkspaceId: string)
   if (!Array.isArray(raw.items) || !(raw.nextCursor === null || typeof raw.nextCursor === 'string')) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
+  const normalizedCoverage = typeof coverageHeader === 'string' && coverageHeader.trim().length > 0
+    ? coverageHeader.trim()
+    : null;
   return {
     items: raw.items.map(
       /** Xác thực từng row audit thuộc đúng workspace hiện tại và không chứa trường bí mật. */
       (item) => parseAuditLogDto(item, expectedWorkspaceId),
     ),
     nextCursor: raw.nextCursor,
+    ...(normalizedCoverage !== null ? { coverage: normalizedCoverage } : {}),
   };
 }

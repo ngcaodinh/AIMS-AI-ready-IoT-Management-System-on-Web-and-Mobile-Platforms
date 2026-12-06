@@ -53,24 +53,40 @@ function makeDeviceDetail(workspaceId) {
   };
 }
 
-/** Thiết lập route giả lập cho luồng login/picker và API `/rules`, `/devices`; chặn tạo WS RULE. */
+/** Thiết lập route giả lập cho luồng login/picker và API `/rules`, `/devices`; theo dõi WS RULE và cho phép mở rộng từng kịch bản. */
 async function setupRuleRoutes(page, options = {}) {
   let loggedIn = false;
   let rulesById = new Map();
   let wsAttempted = 0;
+  const activeSockets = [];
 
   await page.route('https://fonts.googleapis.com/**', (route) => route.fulfill({ status: 200, contentType: 'text/css', body: '' }));
   await page.route('https://fonts.gstatic.com/**', (route) => route.fulfill({ status: 200, contentType: 'font/woff2', body: '' }));
 
   await page.routeWebSocket('**/api/v1/realtime*', (ws) => {
+    activeSockets.push(ws);
     ws.onMessage((raw) => {
+      const text = String(raw);
+      if (/^[0-9a-f]{64}$/.test(text)) {
+        if (options.enableWsProtocol) {
+          ws.send('AUTHENTICATED');
+        }
+        return;
+      }
       try {
-        const frame = JSON.parse(String(raw));
+        const frame = JSON.parse(text);
         if (Array.isArray(frame.resources) && frame.resources.some((r) => r.resourceType === 'RULE')) {
           wsAttempted += 1;
         }
+        if (options.enableWsProtocol && frame.action === 'subscribe' && typeof frame.requestId === 'string') {
+          ws.send(JSON.stringify({
+            type: 'subscribe.ack',
+            requestId: frame.requestId,
+            resources: frame.resources,
+          }));
+        }
       } catch {
-        // Bỏ qua frame auth hex ban đầu.
+        // Bỏ qua frame không phải JSON.
       }
     });
   });
@@ -142,7 +158,7 @@ async function setupRuleRoutes(page, options = {}) {
         headers: { 'Cache-Control': 'no-store' },
         body: JSON.stringify({
           items: [
-            { id: WS_A_ID, name: 'Nhà kính A', status: 'ACTIVE', role: 'USER', revision: 1 },
+            { id: WS_A_ID, name: 'Nhà kính A', status: 'ACTIVE', role: options.roleA ?? 'USER', revision: 1 },
             { id: WS_B_ID, name: 'Kho B', status: 'ACTIVE', role: 'USER', revision: 1 },
           ],
           nextCursor: null,
@@ -163,7 +179,7 @@ async function setupRuleRoutes(page, options = {}) {
           defaultTimezone: 'Asia/Bangkok',
           status: 'ACTIVE',
           revision: 1,
-          role: 'USER',
+          role: id === WS_A_ID ? (options.roleA ?? 'USER') : 'USER',
           creatorId: USER_ID,
           membershipStatus: 'ACTIVE',
           authzVersion: 1,
@@ -173,6 +189,10 @@ async function setupRuleRoutes(page, options = {}) {
           archivedAt: null,
         }),
       });
+      return;
+    }
+
+    if (options.customHandler && (await options.customHandler(route, req, url, { workspaceId, rulesById }))) {
       return;
     }
 
@@ -372,6 +392,19 @@ async function setupRuleRoutes(page, options = {}) {
       return;
     }
 
+    if (pathname === '/api/v1/realtime/tickets' && method === 'POST' && options.enableWsProtocol) {
+      await route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ticket: 'a'.repeat(64),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          workspaceId,
+        }),
+      });
+      return;
+    }
+
     await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'NOT_FOUND', message: 'unmapped', details: {}, correlationId: USER_ID } }) });
   });
 
@@ -386,6 +419,7 @@ async function setupRuleRoutes(page, options = {}) {
         draftRevision: current.draftRevision + 1,
       });
     },
+    getActiveSockets: () => activeSockets,
     getWsRuleAttempts: () => wsAttempted,
   };
 }
@@ -553,5 +587,323 @@ test('023-E/F SCHEDULE/CONNECTIVITY, nested OR group, 422 invalid binding, 409 A
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
   expect(harness.getWsRuleAttempts()).toBe(0);
+  expect(consoleErrors).toEqual([]);
+});
+
+test('029/030 + opt-in WS RULE: Publish activate=false, BLOCKED_DEPENDENCY gate, WS config.updated refetch, and SIMULATION Dry-Run', async ({ page }) => {
+  const consoleErrors = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      if (!/^Failed to load resource: the server responded with a status of (400|401|405)\b/.test(text)) {
+        consoleErrors.push(text);
+      }
+    }
+  });
+  page.on('pageerror', (err) => consoleErrors.push(String(err)));
+
+  const publishBodies = [];
+  const harness = await setupRuleRoutes(page, {
+    enableWsProtocol: true,
+    customHandler: async (route, req, url, { rulesById }) => {
+      const p = url.pathname;
+      const m = req.method();
+      if (p === `/api/v1/rules/${RULE_ID}/publish` && m === 'POST') {
+        const body = req.postDataJSON();
+        publishBodies.push({ ifMatch: req.headers()['if-match'], body });
+        const cur = rulesById.get(RULE_ID);
+        const updated = {
+          ...cur,
+          status: 'DISABLED',
+          publishedVersionId: PUB_VER_ID,
+          activeVersionId: null,
+          revision: cur.revision + 1,
+        };
+        rulesById.set(RULE_ID, updated);
+        const { schemaVersion, trigger, conditions, actions, policy, ...summary } = updated;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { ETag: `"${updated.revision}"` },
+          body: JSON.stringify(summary),
+        });
+        return true;
+      }
+      if (p.startsWith(`/api/v1/rules/${RULE_ID}/`) && m === 'GET') {
+        // Báo 405 Allow: POST cho tất cả sub-route 029/030 khi bấm Kiểm tra cổng 029/030.
+        await route.fulfill({
+          status: 405,
+          headers: { Allow: 'POST' },
+          body: '',
+        });
+        return true;
+      }
+      if (p === `/api/v1/rules/${RULE_ID}/dry-run` && m === 'POST') {
+        const cur = rulesById.get(RULE_ID);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store' },
+          body: JSON.stringify({
+            schemaVersion: 1,
+            traceVersion: 1,
+            simulation: true,
+            workspaceId: WS_A_ID,
+            source: { kind: 'DRAFT', ruleId: RULE_ID, revision: cur.revision },
+            input: {
+              mode: 'SAMPLES',
+              snapshotAt: '2026-12-06T12:00:00Z',
+              inputHash: 'b'.repeat(64),
+              sampleCount: 1,
+              pointRefs: [],
+            },
+            conditionTrace: {
+              traceVersion: 1,
+              evaluationAt: '2026-12-06T12:00:00Z',
+              rootTruth: 'TRUE',
+              nodes: [
+                { path: '/conditions', kind: 'AND', truth: 'TRUE', reasonCode: 'EMPTY_GROUP_TRUE' },
+              ],
+            },
+            triggerTrace: {
+              type: 'MANUAL',
+              outcome: 'ELIGIBLE',
+              reasonCode: 'MANUAL_TRIGGER',
+            },
+            actionTimeline: [
+              {
+                index: 0,
+                type: 'NOTIFY',
+                plannedAt: '2026-12-06T12:00:00Z',
+                predictedOutcome: 'WOULD_ADMIT',
+                reasonCode: 'ACTION_SIMULATED',
+              },
+            ],
+            warnings: [],
+            evaluatedAt: '2026-12-06T12:00:00Z',
+          }),
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/login');
+  await page.getByRole('textbox', { name: 'Email' }).fill('owner@nexa.local');
+  await page.getByRole('textbox', { name: 'Mật khẩu' }).fill('ValidPass!2026');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+
+  await page.getByRole('button', { name: 'Chọn workspace Nhà kính A' }).click();
+  await page.getByRole('button', { name: 'Luật tự động (WB-09)' }).click();
+
+  await page.getByLabel('UUID thiết bị cần nạp').fill(DEVICE_A_ID);
+  await page.getByRole('button', { name: 'Nạp UUID' }).click();
+  await expect(page.getByText(/Cảm biến & Quạt A1/)).toBeVisible();
+
+  await page.getByLabel('Tên Rule').fill('Rule Publish & DryRun');
+  await page.getByRole('button', { name: 'Tạo Rule mới (POST)' }).click();
+  await expect(page.getByText(/Đã tạo mới Rule "Rule Publish & DryRun"/)).toBeVisible();
+
+  // Mặc định 029 Dry-Run và 030 Enable/RunNow đóng gate; Publish activate=false mở sẵn.
+  await expect(page.getByText(/BLOCKED_DEPENDENCY/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Bật (Enable)' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Chạy ngay (RunNow)' })).toBeDisabled();
+
+  await page.getByRole('button', { name: 'Publish phiên bản (activate=false)' }).click();
+  await expect(page.getByText(/Đã publish phiên bản bất biến/)).toBeVisible();
+  expect(publishBodies).toEqual([{ ifMatch: '"1"', body: { activate: false } }]);
+  await expect(page.getByText(PUB_VER_ID, { exact: true })).toBeVisible();
+
+  // Bật WS RULE opt-in -> đẩy config.updated UPDATED rev 3 -> refetch giữ activeVersionId = null.
+  await page.getByRole('button', { name: 'Bật đồng bộ WS RULE' }).click();
+  await expect.poll(() => harness.getWsRuleAttempts()).toBeGreaterThan(0);
+  harness.simulateRemoteEdit({ name: 'Rule Updated Via WS' });
+  const ws = harness.getActiveSockets().at(-1);
+  ws.send(JSON.stringify({
+    eventId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee10',
+    type: 'config.updated',
+    workspaceId: WS_A_ID,
+    resourceId: RULE_ID,
+    revision: 3,
+    occurredAt: '2026-12-06T12:01:00Z',
+    data: { resourceType: 'RULE', changeKind: 'UPDATED' },
+  }));
+  await expect(page.getByText(/Nhận WS config\.updated UPDATED/)).toBeVisible();
+
+  // Bấm Kiểm tra cổng 029/030 -> mở khóa Dry-Run mô phỏng SIMULATION.
+  await page.getByRole('button', { name: 'Kiểm tra cổng 029/030' }).click();
+  await expect(page.getByRole('button', { name: /Chạy mô phỏng SIMULATION/ })).toBeEnabled();
+  await page.getByRole('button', { name: /Chạy mô phỏng SIMULATION/ }).click();
+  await expect(page.getByText('SIMULATION READY')).toBeVisible();
+  await expect(page.getByText(/SIMULATION \(DRAFT rev/)).toBeVisible();
+  await expect(page.getByText(/WOULD_ADMIT/)).toBeVisible();
+
+  expect(consoleErrors).toEqual([]);
+});
+
+test('039 + 040 Admin UI: REVOCATION_PENDING + gated 039 probe/suspend and Rule X-Audit-Coverage UI', async ({ page }) => {
+  const consoleErrors = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      if (!/^Failed to load resource: the server responded with a status of (400|401|405)\b/.test(text)) {
+        consoleErrors.push(text);
+      }
+    }
+  });
+  page.on('pageerror', (err) => consoleErrors.push(String(err)));
+
+  let deviceLifecycle = 'ACTIVE';
+  let deviceCred = 'ACTIVE';
+  let deviceRev = 2;
+  let capturedAuditUrl = '';
+
+  await setupRuleRoutes(page, {
+    roleA: 'ADMIN',
+    enableWsProtocol: true,
+    customHandler: async (route, req, url) => {
+      const p = url.pathname;
+      const m = req.method();
+      if ((p === '/api/v1/templates' || p === '/api/v1/devices') && m === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ items: [], nextCursor: null }),
+        });
+        return true;
+      }
+      if (p === '/api/v1/devices/runtime-availability-probe' && m === 'GET') {
+        await route.fulfill({
+          status: 400,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: 'Invalid UUID',
+              details: { fieldErrors: [{ path: '/id', code: 'FORMAT' }] },
+              correlationId: USER_ID,
+            },
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}` && m === 'GET') {
+        const base = makeDeviceDetail(WS_A_ID);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ...base,
+            lifecycle: deviceLifecycle,
+            credentialStatus: deviceCred,
+            revision: deviceRev,
+          }),
+        });
+        return true;
+      }
+      if (p.startsWith(`/api/v1/devices/${DEVICE_A_ID}/`) && m === 'GET') {
+        await route.fulfill({ status: 405, headers: { Allow: 'POST' }, body: '' });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/suspend` && m === 'POST') {
+        deviceLifecycle = 'SUSPENDED';
+        deviceCred = 'REVOCATION_PENDING';
+        deviceRev = 3;
+        await route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            kind: 'DEVICE_LIFECYCLE',
+            operationId: '00000000-0000-4000-8000-000000000950',
+            deviceId: DEVICE_A_ID,
+            type: 'SUSPEND',
+            status: 'PENDING',
+            lifecycle: 'SUSPENDED',
+            connectivity: 'OFFLINE',
+            credentialStatus: 'REVOCATION_PENDING',
+            brokerStatus: 'PENDING',
+            revision: 3,
+          }),
+        });
+        return true;
+      }
+      if (p === '/api/v1/audit-logs' && m === 'GET') {
+        capturedAuditUrl = req.url();
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: {
+            'Cache-Control': 'no-store',
+            'X-Audit-Coverage': 'verified-batch3-rule-http-v1',
+          },
+          body: JSON.stringify({
+            items: [
+              {
+                schemaVersion: 1,
+                id: '00000000-0000-4000-8000-000000000960',
+                workspaceId: WS_A_ID,
+                actorType: 'USER',
+                actorId: USER_ID,
+                initiatedBy: USER_ID,
+                ruleOwnerId: USER_ID,
+                action: 'RULE_PUBLISHED',
+                resourceType: 'RULE',
+                resourceId: RULE_ID,
+                phase: 'MUTATION',
+                result: 'COMMITTED',
+                reasonCode: null,
+                revisionBefore: 1,
+                revisionAfter: 2,
+                changes: [{ field: 'publishedVersionId', before: null, after: PUB_VER_ID }],
+                links: [],
+                occurredAt: '2026-12-06T12:00:00Z',
+                createdAt: '2026-12-06T12:00:00Z',
+                correlationId: 'corr_e2e_audit_1',
+                entryPoint: 'POST /api/v1/rules/{id}/publish',
+              },
+            ],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/login');
+  await page.getByRole('textbox', { name: 'Email' }).fill('owner@nexa.local');
+  await page.getByRole('textbox', { name: 'Mật khẩu' }).fill('ValidPass!2026');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+
+  await page.getByRole('button', { name: 'Chọn workspace Nhà kính A' }).click();
+
+  // 039: Mở Chi tiết thiết bị WB-06 với vai trò ADMIN.
+  await page.getByRole('button', { name: 'Chi tiết thiết bị (WB-06)' }).click();
+  await page.getByLabel('UUID thiết bị').fill(DEVICE_A_ID);
+  await page.getByRole('button', { name: 'Mở chi tiết thiết bị' }).click();
+  await expect(page.getByText('BLOCKED_DEPENDENCY (Broker Proof)')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Kiểm tra cổng 039' }).click();
+  await expect(page.getByText('LIFECYCLE READY')).toBeVisible();
+  await page.getByLabel(/Lý do thao tác/).fill('Thu hồi chứng chỉ bảo trì định kỳ');
+  await page.getByRole('button', { name: 'Tạm ngừng (Suspend)' }).click();
+  await expect(page.getByText(/Đã tạm ngừng ở tầng ứng dụng/)).toBeVisible();
+  await expect(page.getByText(/Đang chờ xác nhận thu hồi trên Broker MQTT/)).toBeVisible();
+  await expect(page.getByText('Credential: REVOCATION_PENDING')).toBeVisible();
+
+  // 040: Mở Hồ sơ & Audit (WB-12) -> kiểm tra verified-batch3-rule-http-v1 + filter actorId/action.
+  await page.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
+  await expect(page.getByText('verified-batch3-rule-http-v1')).toBeVisible();
+  await expect(page.getByText('RULE_PUBLISHED')).toBeVisible();
+  await page.getByLabel('Actor UUID (actorId)').fill(USER_ID);
+  await page.getByLabel('Hành động (action)').fill('RULE_PUBLISHED');
+  await page.getByRole('button', { name: 'Lọc nhật ký' }).click();
+  await expect.poll(() => capturedAuditUrl).toContain(`actorId=${USER_ID}`);
+  expect(capturedAuditUrl).toContain('action=RULE_PUBLISHED');
+
   expect(consoleErrors).toEqual([]);
 });

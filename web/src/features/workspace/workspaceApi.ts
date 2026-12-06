@@ -16,6 +16,7 @@ export class WorkspaceApiError extends Error {
     public correlationId?: string,
     public currentRevision?: number,
     public operationId?: string,
+    public detailsReason?: string,
   ) {
     super(code);
   }
@@ -143,6 +144,7 @@ export function parseErrorEnvelope(status: number, body: unknown): WorkspaceApiE
   const fieldErrors: ApiFieldError[] = [];
   let currentRevision: number | undefined;
   let operationId: string | undefined;
+  let detailsReason: string | undefined;
 
   if (isJsonRecord(err.details)) {
     if (Array.isArray(err.details.fieldErrors)) {
@@ -158,6 +160,9 @@ export function parseErrorEnvelope(status: number, body: unknown): WorkspaceApiE
     if (isContractUuid(err.details.operationId)) {
       operationId = err.details.operationId;
     }
+    if (typeof err.details.reason === 'string' && err.details.reason.length > 0) {
+      detailsReason = err.details.reason;
+    }
   }
 
   return new WorkspaceApiError(
@@ -167,6 +172,7 @@ export function parseErrorEnvelope(status: number, body: unknown): WorkspaceApiE
     correlationId,
     currentRevision,
     operationId,
+    detailsReason,
   );
 }
 
@@ -181,7 +187,7 @@ export function parseErrorEnvelope(status: number, body: unknown): WorkspaceApiE
 export async function workspaceRequest(
   path: string,
   options: WorkspaceRequestOptions,
-): Promise<{ status: number; body: unknown }> {
+): Promise<{ status: number; body: unknown; headers: Headers }> {
   const method = options.method ?? 'GET';
   if (!isContractUuid(options.workspaceId) || !isContractUuid(options.session.contextId) || !options.session.csrfToken) {
     throw new WorkspaceApiError('AUTH_CONTEXT_MISMATCH', 409);
@@ -254,7 +260,7 @@ export async function workspaceRequest(
       signal: controller.signal,
     });
     if (response.status === 204) {
-      return { status: 204, body: null };
+      return { status: 204, body: null, headers: response.headers };
     }
     if (!response.ok) {
       let errorBody: unknown;
@@ -289,7 +295,7 @@ export async function workspaceRequest(
         if (parseError instanceof WorkspaceApiError) throw parseError;
         throw new WorkspaceApiError('PROTOCOL_ERROR', response.status);
       }
-      return { status: response.status, body: parsedBody };
+      return { status: response.status, body: parsedBody, headers: response.headers };
     }
     let parsedBody: unknown;
     try {
@@ -298,7 +304,7 @@ export async function workspaceRequest(
       if (parseError instanceof WorkspaceApiError) throw parseError;
       throw new WorkspaceApiError('PROTOCOL_ERROR', response.status);
     }
-    return { status: response.status, body: parsedBody };
+    return { status: response.status, body: parsedBody, headers: response.headers };
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
       if (options.signal?.aborted) throw error;

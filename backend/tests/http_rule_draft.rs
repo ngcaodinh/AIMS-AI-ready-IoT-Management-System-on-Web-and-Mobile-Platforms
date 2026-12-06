@@ -25,7 +25,8 @@ use iot_platform_backend::{
     },
     http::{
         DryRunBudget, HttpState, audit_cursor, integrated_lab_router,
-        integrated_lab_rule_dry_run_router, integrated_lab_rule_publication_router,
+        integrated_lab_rule_dry_run_router, integrated_lab_rule_lifecycle_router,
+        integrated_lab_rule_publication_router,
     },
     postgres::PgIdentityStore,
 };
@@ -933,6 +934,98 @@ async fn verify_dry_run(
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(huge["error"]["code"], "SIMULATION_INPUT_INVALID");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+}
+
+/// Kiểm archive yêu cầu disable trước, dùng owner CAS và trả đúng hai con trỏ version.
+#[tokio::test]
+#[ignore = "requires the owned rule lifecycle PostgreSQL fixture"]
+async fn rule_lifecycle_cas_cancels_wait_without_removing_history() {
+    let (fixture, pool) = fixture_connection(&mut std::io::stdin().lock()).await;
+    let state = HttpState::new(pool, [31; 32], "https://rule-fixture.invalid")
+        .await
+        .expect("lifecycle fixture state");
+    let router = integrated_lab_rule_lifecycle_router(state);
+    let disable = format!("/api/v1/rules/{}/disable", id(701));
+    let archive = format!("/api/v1/rules/{}/archive", id(701));
+
+    let (status, _, _) = call(
+        &router,
+        &fixture.admin,
+        101,
+        &disable,
+        Method::POST,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &disable,
+        Method::POST,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let (status, _, body) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &disable,
+        Method::POST,
+        None,
+        Some("\"8\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(body["error"]["details"]["currentRevision"], 9);
+    let (status, _, body) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &archive,
+        Method::POST,
+        Some(json!({})),
+        Some("\"9\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "RULE_STATE_CONFLICT");
+
+    let (status, headers, body) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &disable,
+        Method::POST,
+        None,
+        Some("\"9\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(headers[header::ETAG], "\"10\"");
+    assert_eq!(body["status"], "DISABLED");
+    assert_eq!(body["publishedVersionId"], json!(id(802)));
+    assert!(body["activeVersionId"].is_null() && body["nextRunAt"].is_null());
+
+    let (status, headers, body) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &archive,
+        Method::POST,
+        Some(json!({})),
+        Some("\"10\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(headers[header::ETAG], "\"11\"");
+    assert_eq!(body["status"], "ARCHIVED");
+    assert_eq!(body["publishedVersionId"], json!(id(802)));
+    assert_eq!(body["draftRevision"], 4);
 }
 
 /// Kiểm POST, CAS/no-op, audit và outbox không thể commit riêng, cùng quyền hiện hành.

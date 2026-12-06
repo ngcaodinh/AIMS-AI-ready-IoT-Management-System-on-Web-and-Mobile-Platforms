@@ -16,7 +16,8 @@ class TelemetryHistoryScreen extends StatefulWidget {
   /// Param: onRefresh — tải lại truy vấn hiện tại (hoặc reset khi CURSOR_INVALID).
   /// Param: onToggleExportStream — bật/tắt stream trong danh sách xuất CSV (1..64).
   /// Param: onExportCsv — tải đủ bytes CSV vào tệp tạm rồi mở lưu/chia sẻ OS.
-  /// Param: onSharePreparedCsv — mở lại hộp thoại lưu/chia sẻ OS nếu đã tải xong tệp tạm.
+  /// Param: onSavePreparedCsv — mở lưu tệp CSV vào Downloads/tài liệu trên thiết bị.
+  /// Param: onSharePreparedCsv — mở trình chia sẻ OS cho tệp CSV đã tải xong.
   /// Param: onBack — quay lại màn trước.
   /// Param: onToggleTheme — đổi sáng/tối ở host.
   const TelemetryHistoryScreen({
@@ -27,6 +28,7 @@ class TelemetryHistoryScreen extends StatefulWidget {
     this.onRefresh,
     this.onToggleExportStream,
     this.onExportCsv,
+    this.onSavePreparedCsv,
     this.onSharePreparedCsv,
     this.onBack,
     this.onToggleTheme,
@@ -46,6 +48,7 @@ class TelemetryHistoryScreen extends StatefulWidget {
   final void Function(String streamKey, int expectedGeneration)?
   onToggleExportStream;
   final Future<void> Function(int expectedGeneration)? onExportCsv;
+  final Future<void> Function(int expectedGeneration)? onSavePreparedCsv;
   final Future<void> Function(int expectedGeneration)? onSharePreparedCsv;
   final VoidCallback? onBack;
   final VoidCallback? onToggleTheme;
@@ -530,17 +533,32 @@ class _TelemetryHistoryScreenState extends State<TelemetryHistoryScreen> {
               if ((state.exportPhase == CsvExportPhase.downloadedToAppTemp ||
                       state.exportPhase == CsvExportPhase.zeroRows) &&
                   receipt != null &&
+                  widget.onSavePreparedCsv != null)
+                OutlinedButton.icon(
+                  key: const ValueKey('telemetry-save-csv'),
+                  onPressed:
+                      /// Lưu tệp CSV đã tải đủ bytes vào Downloads hoặc trình lưu tài liệu OS.
+                      () => widget.onSavePreparedCsv!(state.generation),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  icon: const Icon(Icons.save_alt_outlined),
+                  label: const Text('Lưu vào thiết bị'),
+                ),
+              if ((state.exportPhase == CsvExportPhase.downloadedToAppTemp ||
+                      state.exportPhase == CsvExportPhase.zeroRows) &&
+                  receipt != null &&
                   widget.onSharePreparedCsv != null)
                 OutlinedButton.icon(
                   key: const ValueKey('telemetry-share-csv'),
                   onPressed:
-                      /// Mở trình lưu hoặc chia sẻ hệ điều hành cho tệp CSV đã tải đủ bytes.
+                      /// Mở hộp thoại chia sẻ hệ điều hành cho tệp CSV đã tải đủ bytes.
                       () => widget.onSharePreparedCsv!(state.generation),
                   style: OutlinedButton.styleFrom(
                     minimumSize: const Size(48, 48),
                   ),
                   icon: const Icon(Icons.share_outlined),
-                  label: const Text('Lưu tệp CSV'),
+                  label: const Text('Chia sẻ CSV'),
                 ),
             ],
           ),
@@ -572,7 +590,7 @@ class _TelemetryHistoryScreenState extends State<TelemetryHistoryScreen> {
         return NexaInlineBanner(
           title: 'Đã tải CSV vào bộ nhớ tạm (${receipt?.rowCount ?? 0} dòng)',
           description:
-              'Tệp ${receipt?.filename ?? ''} đã sẵn sàng. Bấm "Lưu tệp CSV" để lưu trên thiết bị.',
+              'Tệp ${receipt?.filename ?? ''} đã sẵn sàng. Bấm "Lưu vào thiết bị" hoặc "Chia sẻ CSV" trên Android.',
           tone: NexaStatusTone.info,
           icon: Icons.file_present_rounded,
         );

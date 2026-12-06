@@ -99,6 +99,7 @@ final class DashboardDeviceRuntime {
     this.streams = const {},
     this.latestByStream = const {},
     this.authorized = true,
+    this.presenceControlBlockReason,
   });
 
   final String deviceId;
@@ -115,11 +116,56 @@ final class DashboardDeviceRuntime {
   final Map<String, TelemetryStreamDescriptor> streams;
   final Map<String, LatestStreamReading> latestByStream;
   final bool authorized;
+  final String? presenceControlBlockReason;
+
+  /// Kiểm tra stream/actuator có cho phép ghi lệnh hay chỉ đọc (READ).
+  /// Input
+  /// Param: streamKey — khóa stream/actuator cần kiểm tra.
+  /// Output: `true` chỉ khi tìm thấy stream trong pinned snapshot và `writable == true`.
+  bool isStreamWritable(String streamKey) =>
+      streams[streamKey]?.writable ?? false;
+
+  /// Tạo bản sao cập nhật các trường presence/telemetry mới nhất mà không làm rơi metadata đã pin.
+  DashboardDeviceRuntime copyWith({
+    DeviceLifecycleState? lifecycle,
+    DeviceConnectivityState? connectivity,
+    DeviceMaintenanceState? maintenance,
+    DeviceCredentialState? credentialStatus,
+    DeviceClockStatus? clockStatus,
+    String? lastSeen,
+    int? presenceVersion,
+    String? snapshotAt,
+    Map<String, LatestStreamReading>? latestByStream,
+    bool? authorized,
+    String? presenceControlBlockReason,
+    bool clearPresenceControlBlockReason = false,
+  }) => DashboardDeviceRuntime(
+    deviceId: deviceId,
+    deviceName: deviceName,
+    ownerId: ownerId,
+    lifecycle: lifecycle ?? this.lifecycle,
+    connectivity: connectivity ?? this.connectivity,
+    maintenance: maintenance ?? this.maintenance,
+    credentialStatus: credentialStatus ?? this.credentialStatus,
+    clockStatus: clockStatus ?? this.clockStatus,
+    lastSeen: lastSeen ?? this.lastSeen,
+    presenceVersion: presenceVersion ?? this.presenceVersion,
+    snapshotAt: snapshotAt ?? this.snapshotAt,
+    streams: streams,
+    latestByStream: latestByStream ?? this.latestByStream,
+    authorized: authorized ?? this.authorized,
+    presenceControlBlockReason: clearPresenceControlBlockReason
+        ? null
+        : (presenceControlBlockReason ?? this.presenceControlBlockReason),
+  );
 
   /// Kiểm tra toàn bộ điều kiện phần cứng/phiên thiết bị trước khi cho phép gửi SET_VALUE.
   /// Output: null nếu đủ điều kiện, hoặc lý do khóa hiển thị rõ ràng trên widget điều khiển.
   String? get controlBlockReason {
     if (!authorized) return 'Không còn quyền truy cập thiết bị';
+    if (presenceControlBlockReason != null) {
+      return presenceControlBlockReason;
+    }
     if (lifecycle != DeviceLifecycleState.active) {
       return 'Thiết bị chưa ở trạng thái ACTIVE';
     }

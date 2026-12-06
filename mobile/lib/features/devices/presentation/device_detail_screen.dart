@@ -3,6 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../../ui/nexa_auth_theme.dart';
+import '../../commands/data/command_models.dart';
+import '../../dashboards/data/dashboard_runtime_models.dart';
+import '../../dashboards/presentation/dashboard_view_state.dart';
+import '../../telemetry/data/telemetry_history_models.dart';
 import '../../workspaces/presentation/workspace_selection_state.dart';
 import '../data/device_detail_snapshot.dart';
 import '../data/device_realtime_client.dart';
@@ -38,6 +42,13 @@ class DeviceDetailScreen extends StatelessWidget {
     required this.onChangeWorkspace,
     this.onLogout,
     this.onToggleTheme,
+    this.commandApiAvailable = false,
+    this.presenceControlBlockReason,
+    this.latestReadings = const {},
+    this.actuatorSnapshots = const {},
+    this.onOpenStreamHistory,
+    this.onSendCommand,
+    this.onOpenCommandDetail,
   });
 
   final DeviceDetailState state;
@@ -52,6 +63,13 @@ class DeviceDetailScreen extends StatelessWidget {
   final Future<void> Function() onChangeWorkspace;
   final Future<void> Function()? onLogout;
   final VoidCallback? onToggleTheme;
+  final bool commandApiAvailable;
+  final String? presenceControlBlockReason;
+  final Map<String, LatestStreamReading> latestReadings;
+  final Map<String, ActuatorCommandSnapshot> actuatorSnapshots;
+  final void Function(PinnedTemplateStream stream)? onOpenStreamHistory;
+  final Future<void> Function(DeviceCapabilityCommand cap)? onSendCommand;
+  final void Function(DeviceCapabilityCommand cap)? onOpenCommandDetail;
 
   /// Dựng bố cục responsive hỗ trợ textScale 2.0, màn hình ngang và vùng chạm tối thiểu 48dp.
   /// Input
@@ -349,6 +367,7 @@ class DeviceDetailScreen extends StatelessWidget {
           state.realtimePhase == RealtimeConnectionPhase.authenticated &&
           !state.isPresenceStale &&
           !state.isCachedSnapshot,
+      commandApiAvailable: commandApiAvailable,
     );
 
     return Column(
@@ -605,19 +624,45 @@ class DeviceDetailScreen extends StatelessWidget {
           _metadataRow(context, 'Schema version', 'v${pin.schemaVersion}'),
           _metadataRow(context, 'Model pin', pin.model),
           const SizedBox(height: 12),
-          Container(
-            key: const ValueKey('device-telemetry-empty'),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: tokens.surfaceAlt,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: tokens.line),
+          if (latestReadings.isEmpty)
+            Container(
+              key: const ValueKey('device-telemetry-empty'),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: tokens.surfaceAlt,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: tokens.line),
+              ),
+              child: Text(
+                onOpenStreamHistory != null
+                    ? 'Chưa có dữ liệu telemetry mới nhất trong 24 giờ qua. Không suy giá trị mặc định thành dữ liệu thực.'
+                    : 'Chưa có dữ liệu telemetry mới nhất (endpoint telemetry/latest chưa kích hoạt trong bản dựng hiện tại). Không suy giá trị mặc định thành dữ liệu thực.',
+                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
+              ),
+            )
+          else
+            Column(
+              key: const ValueKey('device-telemetry-latest'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final entry in latestReadings.entries)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      '${entry.key}: ${entry.value.value ?? 'NULL'}'
+                      '${pin.streams.where((s) => s.key == entry.key).firstOrNull?.unit != null ? ' ${pin.streams.firstWhere((s) => s.key == entry.key).unit}' : ''}'
+                      ' (${entry.value.timeBasis == TelemetryTimeBasis.server ? 'SERVER_TIME' : 'DEVICE'})',
+                      style: TextStyle(
+                        color: entry.value.isStale
+                            ? colors.error
+                            : colors.onSurface,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+              ],
             ),
-            child: Text(
-              'Chưa có dữ liệu telemetry mới nhất (endpoint telemetry/latest chưa kích hoạt trong bản dựng hiện tại). Không suy giá trị mặc định thành dữ liệu thực.',
-              style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
-            ),
-          ),
           const SizedBox(height: 14),
           Text(
             'Streams (${pin.streams.length})',
@@ -637,9 +682,25 @@ class DeviceDetailScreen extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    stream.key,
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          stream.key,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      if (onOpenStreamHistory != null)
+                        OutlinedButton.icon(
+                          key: ValueKey('device-stream-history-${stream.key}'),
+                          onPressed: () => onOpenStreamHistory!(stream),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                          ),
+                          icon: const Icon(Icons.timeline_rounded, size: 18),
+                          label: const Text('Lịch sử & CSV'),
+                        ),
+                    ],
                   ),
                   const SizedBox(height: 4),
                   Text(
@@ -711,7 +772,9 @@ class DeviceDetailScreen extends StatelessWidget {
               border: Border.all(color: tokens.line),
             ),
             child: Text(
-              controlState.message,
+              controlState.canSendCommand && presenceControlBlockReason != null
+                  ? presenceControlBlockReason!
+                  : controlState.message,
               style: TextStyle(color: colors.onSurface, height: 1.4),
             ),
           ),
@@ -722,43 +785,110 @@ class DeviceDetailScreen extends StatelessWidget {
               style: TextStyle(color: colors.onSurfaceVariant),
             )
           else
-            for (final cap in detail.capabilities)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Wrap(
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 12,
-                  runSpacing: 8,
-                  children: [
-                    Column(
+            for (final cap in detail.capabilities) ...[
+              Builder(
+                /// Đánh giá guard khả năng ghi và lệnh đang chờ cho từng capability.
+                builder: (context) {
+                  final matchingStream = detail.templateSnapshot.streams
+                      .where((s) => s.key == cap.stream)
+                      .firstOrNull;
+                  final writable =
+                      matchingStream != null &&
+                      matchingStream.direction != TemplateStreamDirection.read;
+                  final snapshot =
+                      actuatorSnapshots[actuatorSnapshotKey(
+                        detail.id,
+                        cap.stream,
+                      )];
+                  final inFlight = snapshot?.hasInFlightOrUncertain ?? false;
+                  final canDispatch =
+                      controlState.canSendCommand &&
+                      presenceControlBlockReason == null &&
+                      writable &&
+                      !inFlight &&
+                      onSendCommand != null;
+                  final cmd = snapshot?.activeCommand;
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          '${cap.type} → ${cap.stream}',
-                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 12,
+                          runSpacing: 8,
+                          children: [
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${cap.type} → ${cap.stream}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                Text(
+                                  'Giá trị an toàn: ${cap.safeValue}',
+                                  style: TextStyle(
+                                    color: colors.onSurfaceVariant,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (onOpenCommandDetail != null &&
+                                    (cmd != null ||
+                                        snapshot?.pendingDescriptor != null))
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: OutlinedButton(
+                                      key: ValueKey(
+                                        'device-command-detail-${cap.stream}',
+                                      ),
+                                      onPressed: () =>
+                                          onOpenCommandDetail!(cap),
+                                      style: OutlinedButton.styleFrom(
+                                        minimumSize: const Size(48, 48),
+                                      ),
+                                      child: const Text('Chi tiết lệnh'),
+                                    ),
+                                  ),
+                                FilledButton(
+                                  key: ValueKey('device-control-${cap.stream}'),
+                                  // Giữ null khi bị chặn để không gửi lệnh giả hoặc vượt rào runtime/OTA/OFFLINE/589.
+                                  onPressed: canDispatch
+                                      ? () => onSendCommand!(cap)
+                                      : null,
+                                  style: FilledButton.styleFrom(
+                                    minimumSize: const Size(48, 48),
+                                  ),
+                                  child: const Text('Gửi lệnh'),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
-                        Text(
-                          'Giá trị an toàn: ${cap.safeValue}',
-                          style: TextStyle(
-                            color: colors.onSurfaceVariant,
-                            fontSize: 13,
+                        if (cmd != null) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            'Yêu cầu: ${cmd.requestedValue} • Trạng thái: ${cmd.resolutionStatus.name}'
+                            '${cmd.reported?[cap.stream] != null ? ' • Đã xác nhận: ${cmd.reported![cap.stream]}' : ''}',
+                            style: TextStyle(
+                              color: colors.onSurfaceVariant,
+                              fontSize: 12,
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
-                    FilledButton(
-                      key: ValueKey('device-control-${cap.stream}'),
-                      // Giữ null khi bị chặn để không gửi lệnh giả hoặc vượt rào runtime/OTA/OFFLINE.
-                      onPressed: controlState.canSendCommand ? () {} : null,
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                      ),
-                      child: const Text('Gửi lệnh'),
-                    ),
-                  ],
-                ),
+                  );
+                },
               ),
+            ],
         ],
       ),
     );

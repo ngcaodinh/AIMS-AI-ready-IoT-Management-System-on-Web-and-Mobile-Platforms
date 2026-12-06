@@ -54,15 +54,24 @@ final class TelemetryStreamDescriptor {
   /// Param: key — định danh stream bất biến trong templateVersion.
   /// Param: valueType — kiểu dữ liệu quy định quyền dùng aggregate số học.
   /// Param: unit — đơn vị đo gốc của stream, null nếu không có.
+  /// Param: min — cận dưới hiển thị/thang đo từ templateSnapshot nếu có.
+  /// Param: max — cận trên hiển thị/thang đo từ templateSnapshot nếu có.
+  /// Param: writable — true khi direction là WRITE hoặc READ_WRITE (dùng cho guard actuator).
   const TelemetryStreamDescriptor({
     required this.key,
     required this.valueType,
     this.unit,
+    this.min,
+    this.max,
+    this.writable = true,
   });
 
   final String key;
   final TelemetryStreamValueType valueType;
   final String? unit;
+  final num? min;
+  final num? max;
+  final bool writable;
 
   /// Output: chỉ stream NUMBER mới hợp lệ với min/max/avg/count theo FEAT-TN-014.
   bool get supportsNumericAggregate =>

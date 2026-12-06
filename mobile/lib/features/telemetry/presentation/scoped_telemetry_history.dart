@@ -21,6 +21,7 @@ final class ScopedTelemetryHistory extends StatefulWidget {
     required this.initialStream,
     required this.cache,
     required this.onBack,
+    this.onToggleTheme,
     this.externalRefreshNonce = 0,
   });
   final HttpTelemetryRepository repository;
@@ -30,6 +31,7 @@ final class ScopedTelemetryHistory extends StatefulWidget {
   final String initialStream;
   final WorkspaceReadCache cache;
   final VoidCallback onBack;
+  final VoidCallback? onToggleTheme;
   final int externalRefreshNonce;
 
   /// Giữ filter, cursor và CSV trong vòng đời màn history.
@@ -288,8 +290,12 @@ final class _ScopedTelemetryHistoryState extends State<ScopedTelemetryHistory> {
     }
   }
 
-  /// Lưu vào Downloads; chỉ báo thành công sau khi Android công bố tệp hoàn chỉnh.
-  Future<void> _save(int generation) async {
+  /// Chuyển tệp CSV tạm qua MethodChannel (`saveCsv` hoặc `shareCsv`), giữ metadata sau khi xong.
+  Future<void> _dispatchPreparedCsv(
+    int generation, {
+    required String method,
+    required String failureMessage,
+  }) async {
     final receipt = _receipt;
     if (!_current(generation) ||
         _saving ||
@@ -298,30 +304,54 @@ final class _ScopedTelemetryHistoryState extends State<ScopedTelemetryHistory> {
       return;
     _saving = true;
     try {
-      final saved = await _channel.invokeMethod<bool>('saveCsv', {
+      final completed = await _channel.invokeMethod<bool>(method, {
         'path': receipt.tempFilePath,
         'filename': receipt.filename,
       });
-      await widget.repository.discardCsv(receipt);
-      if (!_current(generation)) return;
-      setState(() {
-        _receipt = null;
-        _export = saved == true
-            ? CsvExportPhase.sharedOrSaved
-            : CsvExportPhase.idle;
-      });
+      if (!_current(generation)) {
+        await widget.repository.discardCsv(receipt);
+        return;
+      }
+      if (completed == true) {
+        await widget.repository.discardCsv(receipt);
+        if (!_current(generation)) return;
+        setState(() {
+          _receipt = CsvExportReceipt(
+            requestedRange: receipt.requestedRange,
+            coverageRange: receipt.coverageRange,
+            retentionTruncated: receipt.retentionTruncated,
+            rowCount: receipt.rowCount,
+            filename: receipt.filename,
+          );
+          _export = CsvExportPhase.sharedOrSaved;
+        });
+      }
     } on Exception {
       await widget.repository.discardCsv(receipt);
       if (!_current(generation)) return;
       setState(() {
         _receipt = null;
         _export = CsvExportPhase.failed;
-        _exportError = 'Không thể lưu tệp CSV trên thiết bị này.';
+        _exportError = failureMessage;
       });
     } finally {
       _saving = false;
     }
   }
+
+  /// Lưu vào Downloads; chỉ báo thành công sau khi Android công bố tệp hoàn chỉnh.
+  Future<void> _save(int generation) => _dispatchPreparedCsv(
+    generation,
+    method: 'saveCsv',
+    failureMessage: 'Không thể lưu tệp CSV trên thiết bị này.',
+  );
+
+  /// Tạo bản sao cache hợp lệ và mở hộp thoại chia sẻ hệ điều hành Android.
+  Future<void> _share(int generation) => _dispatchPreparedCsv(
+    generation,
+    method: 'shareCsv',
+    failureMessage: 'Không thể chia sẻ tệp CSV trên thiết bị này.',
+  );
 
   /// Chiếu snapshot và callback có fence xuống UI history đã bàn giao.
   @override
@@ -347,9 +377,11 @@ final class _ScopedTelemetryHistoryState extends State<ScopedTelemetryHistory> {
     ),
     onChangeFilter: _changeFilter,
     onBack: widget.onBack,
+    onToggleTheme: widget.onToggleTheme,
     onToggleExportStream: _toggleExport,
     onExportCsv: _download,
-    onSharePreparedCsv: _save,
+    onSavePreparedCsv: _save,
+    onSharePreparedCsv: _share,
 
     /// Tải mới range khi người dùng chủ động refresh.
     onRefresh: (generation) async {

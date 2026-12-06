@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +20,7 @@ final class TrackedCommandDetail extends StatefulWidget {
     required this.canAcknowledge,
     required this.onBack,
     this.externalRefreshNonce = 0,
+    this.pendingRequestedValue,
     this.onCommandIdKnown,
   });
   final PendingCommandScope scope;
@@ -28,6 +30,8 @@ final class TrackedCommandDetail extends StatefulWidget {
   final bool canAcknowledge;
   final VoidCallback onBack;
   final int externalRefreshNonce;
+  // Chỉ giữ trong RAM khi user vừa bấm điều khiển ở phiên hiện tại để cho phép retry cùng key.
+  final Object? pendingRequestedValue;
   final void Function(String commandId)? onCommandIdKnown;
 
   /// Tạo view theo dõi riêng cho actuator đang mở.
@@ -139,10 +143,19 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
     _busy = true;
     setState(() => _phase = CommandDetailPhase.submittingAck);
     try {
-      final normalized = await _platform.invokeMethod<String>(
-        'normalizeReason',
-        reason.trim(),
-      );
+      String? normalized;
+      if (!Platform.isAndroid) {
+        normalized = reason.trim();
+      } else {
+        try {
+          normalized = await _platform.invokeMethod<String>(
+            'normalizeReason',
+            reason.trim(),
+          );
+        } on MissingPluginException {
+          normalized = reason.trim();
+        }
+      }
       if (!_current(expectedGeneration)) return;
       if (normalized == null)
         throw const FormatException('UNAVAILABLE_REASON_NORMALIZATION');
@@ -227,6 +240,55 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
     });
   }
 
+  /// Chủ động phát lại cùng Idempotency-Key và body khi người dùng bấm xác nhận trong phiên.
+  Future<void> _retrySameKey(int generation) async {
+    final pendingValue = widget.pendingRequestedValue;
+    final descriptor = _descriptor;
+    if (!_current(generation) ||
+        _busy ||
+        pendingValue == null ||
+        descriptor == null ||
+        !descriptor.submissionUncertain)
+      return;
+    _busy = true;
+    setState(() => _phase = CommandDetailPhase.loading);
+    try {
+      final result = await widget.tracker.submit(
+        widget.scope,
+        pendingValue,
+        explicitRetry: true,
+      );
+      final latestDescriptor = await widget.tracker.pending(widget.scope);
+      if (!_current(generation)) return;
+      widget.onCommandIdKnown?.call(result.id);
+      setState(() {
+        _command = result;
+        _descriptor = latestDescriptor;
+        _inconclusive = false;
+        _phase = CommandDetailPhase.ready;
+      });
+      if (result.isPending) {
+        _poll?.cancel();
+        _poll = Timer(
+          const Duration(seconds: 2),
+
+          /// Poll trạng thái lệnh sau khi phát lại cùng key thành công.
+          () => unawaited(_refresh(generation)),
+        );
+      }
+    } on CommandRepositoryException catch (error) {
+      final latestDescriptor = await widget.tracker.pending(widget.scope);
+      if (!_current(generation)) return;
+      if (latestDescriptor != null) _descriptor = latestDescriptor;
+      _showFailure(error);
+    } on Exception {
+      if (_current(generation))
+        setState(() => _phase = CommandDetailPhase.error);
+    } finally {
+      _busy = false;
+    }
+  }
+
   /// Đưa dữ liệu có thẩm quyền xuống UI hiện có, không khôi phục POST từ payload cũ.
   @override
   Widget build(BuildContext context) => CommandDetailScreen(
@@ -249,6 +311,11 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
     onBack: widget.onBack,
     onRefresh: _refresh,
     onLookupIntent: _refresh,
+    onRetrySameKey:
+        widget.pendingRequestedValue != null &&
+            (_descriptor?.submissionUncertain ?? false)
+        ? _retrySameKey
+        : null,
     onAcknowledgeUnknown: widget.canAcknowledge ? _acknowledge : null,
   );
 }

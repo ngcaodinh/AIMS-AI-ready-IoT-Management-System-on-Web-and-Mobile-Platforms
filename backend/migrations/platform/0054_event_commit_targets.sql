@@ -41,6 +41,17 @@ COMMENT ON TABLE public.event_webhook_targets IS
     'Đích webhook đóng băng lúc commit occurrence; worker chỉ được thu hẹp quyền của snapshot này.';
 COMMENT ON TABLE public.event_episode_clears IS
     'Quyết định clear từ nguồn đã xác minh; ACK, read và resolve thủ công không được ghi bảng này.';
+COMMENT ON COLUMN public.event_episode_clears.workspace_id IS 'Tenant sở hữu episode đã clear.';
+COMMENT ON COLUMN public.event_episode_clears.episode_key IS 'Khóa nguồn bất biến dùng lại khi NOTIFY chạy sau clear.';
+COMMENT ON COLUMN public.event_episode_clears.cleared_at IS 'Mốc clear ghi lần đầu từ nguồn đã xác minh.';
+COMMENT ON COLUMN public.event_webhook_targets.workspace_id IS 'Tenant chung của occurrence và đích nhận.';
+COMMENT ON COLUMN public.event_webhook_targets.occurrence_id IS 'Occurrence đã commit làm nguồn của đích nhận.';
+COMMENT ON COLUMN public.event_webhook_targets.webhook_subscription_id IS 'Subscription đủ điều kiện tại thời điểm commit.';
+COMMENT ON COLUMN public.event_webhook_targets.subscription_revision IS 'Revision subscription đã kiểm lúc khóa đích.';
+COMMENT ON COLUMN public.event_webhook_targets.endpoint_revision IS 'Revision endpoint đã xác minh để worker giữ đúng authority.';
+COMMENT ON COLUMN public.event_webhook_targets.secret_version IS 'Version ký đã chọn, chỉ giữ tham chiếu ở bảng này.';
+COMMENT ON COLUMN public.event_webhook_targets.owner_grant_generation IS 'Generation quyền của chủ subscription lúc tạo đích.';
+COMMENT ON COLUMN public.event_webhook_targets.owner_authorization_version IS 'Revision quyền của chủ subscription khi khóa đích nhận.';
 COMMENT ON COLUMN public.events.recipient_decision IS
     'Quyết định recipient đóng băng lần đầu, NULL chỉ cho Event không có provenance từ writer 037.';
 COMMENT ON COLUMN public.events.notify_execution_id IS

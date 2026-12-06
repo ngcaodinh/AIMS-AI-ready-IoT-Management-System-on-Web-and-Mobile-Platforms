@@ -1,6 +1,7 @@
 /* Chiếu invalidation Event/Notification/Execution v1 từ outbox đã commit.
  * Runtime không cần SELECT payload thô. Socket vẫn kiểm session/authority và object policy trước mỗi frame.
  */
+-- Kiểm resource theo tenant và actor lấy từ session đã xác thực tại endpoint socket.
 CREATE FUNCTION public.can_read_batch2b_realtime_v1(w uuid,actor uuid,role text,kind text,resource uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
     SELECT CASE kind

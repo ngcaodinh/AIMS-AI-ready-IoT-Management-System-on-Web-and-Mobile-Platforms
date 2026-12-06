@@ -6,6 +6,10 @@ import textwrap
 
 # Mô tả grain, trách nhiệm và lý do tách bảng để người đọc hiểu luồng nghiệp vụ.
 TABLE_DESCRIPTIONS = {
+    "execution_history_late_evidence": "Chiếu ID và mốc evidence an toàn cùng revision history; purge snapshot không đụng Command ledger.",
+    "event_episode_clears": "Quyết định clear từ nguồn đã xác minh; ACK, read và resolve thủ công không được ghi bảng này.",
+    "event_webhook_targets": "Đích webhook đóng băng lúc commit occurrence; worker chỉ được thu hẹp quyền của snapshot này.",
+    "rule_rate_admissions": "Admission ổn định theo rule và loại trong cửa sổ trượt; DB clock được giữ không lùi theo ledger.",
     "ingress_issuer_bindings": "Mapping issuer đã đối chiếu readback broker cho từng credential và slot; control chỉ được đọc qua routine.",
     "ingress_slots": "Prefix hiện hành và ngân sách journal theo một broker slot có lease.",
     "ingress_journal": "Bản ghi journal bất biến và quyết định consumer theo prefix.",
@@ -598,8 +602,21 @@ COLUMN_OVERRIDES = {
         "resolution_reason": "Lý do chuẩn hóa do người dùng nhập khi ACK UNKNOWN; tách khỏi reason_code và cần quyền đọc đã kiểm.",
     },
     "dashboard_widget_bindings": {"template_version_id": "Pin version cho stream binding; cùng NULL với stream_key khi binding là presence của device.", "stream_key": "Kênh pinned của stream binding; cùng NULL với template_version_id khi slot dùng presence, device_id vẫn bắt buộc."},
-    "rule_executions": {"state": "Trạng thái RUNNING/WAITING hoặc kết quả SUCCEEDED/PARTIAL/FAILED/CANCELLED/NEEDS_ATTENTION/NO_MATCH; RUNNING/WAITING chiếm quota.", "deadline_at": "Deadline admitted_at + 15 phút cho cả execution; WAIT/restart không kéo dài ngân sách toàn chuỗi."},
-    "action_executions": {"state": "Trạng thái từng bước BLOCKED/READY/WAITING/DISPATCHING/AWAITING_RESULT/SUCCEEDED/FAILED/CANCELLED/NEEDS_ATTENTION; UNKNOWN không tự unblock bước sau."},
+    "rule_executions": {
+        "history_revision": "Revision projection từ writer có provenance; NULL không đủ dữ liệu để công bố history v1.",
+        "history_updated_at": "Giờ cập nhật snapshot/timeline cùng commit với revision, không suy ra từ giờ HTTP.",
+        "terminal_action_position": "Vị trí action gây kết quả terminal theo thứ tự ưu tiên FEAT034, bắt đầu từ 0.",
+        "rule_generation_snapshot": "Runtime generation pin khi admission, không cấp quyền cho draft hoặc version đã thay.",
+        "owner_grant_generation_snapshot": "Grant owner lúc admission để tránh dùng job cũ sau remove và cấp lại quyền.",
+        "owner_authorization_version": "Mốc quyền đã re-evaluate, chỉ cập nhật dưới live lease bằng current DB policy.",
+        "state": "Trạng thái RUNNING/WAITING hoặc kết quả SUCCEEDED/PARTIAL/FAILED/CANCELLED/NEEDS_ATTENTION/NO_MATCH; RUNNING/WAITING chiếm quota.", "deadline_at": "Deadline admitted_at + 15 phút cho cả execution; WAIT/restart không kéo dài ngân sách toàn chuỗi."},
+    "action_executions": {
+        "stable_action_id": "SHA-256 identity theo action-runtime v1, dùng chung khi chạy lại hoặc khôi phục.",
+        "wait_due_at": "Thời điểm WAIT đã ghi lúc bắt đầu, tồn tại cả sau khi job kết thúc.",
+        "result_code": "Nhóm kết quả action FEAT034, không thay trạng thái Command hay ActionExecution.",
+        "result_scope": "Phạm vi chặn successor theo FEAT034; tách từ result_code và trạng thái hiển thị.",
+        "command_job_generation": "Generation của ActionJob khi commit Command intent; final claim chỉ nhận backlink và generation giống hệt.",
+        "state": "Trạng thái từng bước BLOCKED/READY/WAITING/DISPATCHING/AWAITING_RESULT/SUCCEEDED/FAILED/CANCELLED/NEEDS_ATTENTION; UNKNOWN không tự unblock bước sau."},
     "action_jobs": {"state": "Trạng thái công việc tương ứng action execution; chỉ một READY/execution, due_at và lease quyết định khi worker được claim."},
     "schedule_occurrences": {"state": "Tiến trình lần lịch PENDING/ADMITTED/SKIPPED/CANCELLED; không tạo occurrence identity mới khi restart đọc lại."},
     "rule_trigger_states": {
@@ -632,7 +649,11 @@ COLUMN_OVERRIDES = {
         "cooldown_trigger_key": "Khóa receipt của episode đã giữ khoảng nghỉ.",
         "cooldown_generation": "Generation của episode đã giữ khoảng nghỉ, có thể cũ hơn active_generation sau restart hoặc publish.",
     },
-    "events": {"status": "Vòng đời Event OPEN/ACKNOWLEDGED/RESOLVED; khác trạng thái read của inbox và outcome của command.",
+    "events": {
+        "recipient_decision": "Quyết định recipient đóng băng lần đầu, NULL chỉ cho Event không có provenance từ writer 037.",
+        "notify_execution_id": "Execution ID của receipt NOTIFY, tách biệt episode key và vẫn giữ khi history hết hạn.",
+        "notify_action_id": "Action ID của receipt NOTIFY; không được dùng thay trigger episode của producer.",
+        "status": "Vòng đời Event OPEN/ACKNOWLEDGED/RESOLVED; khác trạng thái read của inbox và outcome của command.",
         "wire_event_type": "Loại Event từ producer đã xác minh, không suy từ source_kind.",
         "wire_payload_digest": "Digest của intent bất biến từ producer Event đã xác minh.",
         "wire_updated_at": "Mốc transition Event mà writer ghi, không suy từ thời điểm đọc.",
@@ -669,6 +690,40 @@ COLUMN_OVERRIDES = {
     "api_keys": {"expires_at": "Deadline API key theo admission policy 1..90 ngày, một ngày=86400 giây theo contract; backend phải validate input trước issue."},
     "webhook_deliveries": {"kind": "BUSINESS có occurrence nguồn và budget 6+6; TEST không có occurrence/Event giả, chỉ một lần gửi trong 30 giây.", "state": "Tiến trình PENDING/SENDING/RETRY_WAIT hoặc ACCEPTED/FAILED/DEAD_LETTER/CANCELLED; DEAD_LETTER có thể mở đúng một manual batch đủ điều kiện.", "expires_at": "BUSINESS neo occurrence.committed_at +24 giờ; TEST neo admitted_at +30 giây, độc lập history retention 30 ngày."},
     "webhook_delivery_attempts": {"outcome": "Kết quả quan sát của một HTTP send intent, không tự chứng minh receiver chưa xử lý khi response bị mất."},
+    "rule_execution_snapshots": {
+        "trigger_snapshot": "Intake đã xác minh và đóng băng khi quyết định, không đọc latest trigger config.",
+    },
+    "execution_history_late_evidence": {
+        "workspace_id": "Workspace giữ phạm vi của action và evidence khi đọc lịch sử.",
+        "rule_execution_id": "Execution sở hữu action và snapshot lịch sử đang giữ.",
+        "action_position": "Vị trí từ 0 của action có Command nhận bằng chứng đến trễ.",
+        "command_evidence_id": "Định danh từ Command ledger để replay không chiếu trùng bằng chứng.",
+        "received_at": "Thời điểm backend nhận bằng chứng, dùng sắp lịch sử của action.",
+    },
+    "event_episode_clears": {
+        "workspace_id": "Tenant sở hữu episode đã clear.",
+        "episode_key": "Khóa nguồn bất biến dùng lại khi NOTIFY chạy sau clear.",
+        "cleared_at": "Mốc clear ghi lần đầu từ nguồn đã xác minh.",
+    },
+    "event_webhook_targets": {
+        "workspace_id": "Tenant chung của occurrence và đích nhận.",
+        "occurrence_id": "Occurrence đã commit làm nguồn của đích nhận.",
+        "webhook_subscription_id": "Subscription đủ điều kiện tại thời điểm commit.",
+        "subscription_revision": "Revision subscription đã kiểm lúc khóa đích.",
+        "endpoint_revision": "Revision endpoint đã xác minh để worker giữ đúng authority.",
+        "secret_version": "Version ký đã chọn, chỉ giữ tham chiếu ở bảng này.",
+        "owner_grant_generation": "Generation quyền của chủ subscription lúc tạo đích.",
+        "owner_authorization_version": "Revision quyền của chủ subscription khi khóa đích nhận.",
+    },
+    "rule_rate_admissions": {
+        "workspace_id": "Tenant của Rule và ngân sách rate.",
+        "rule_id": "Rule được đếm qua mọi phiên bản trong cùng cửa sổ.",
+        "rule_version_id": "Version bất biến đã tạo admission.",
+        "kind": "Loại EXECUTION hoặc COMMAND chọn cap riêng.",
+        "stable_intent_id": "Identity ổn định của trigger hoặc action để replay không tốn thêm rate.",
+        "episode_generation": "Generation runtime tạo admission và liên kết chẩn đoán.",
+        "admitted_at": "Clock DB sau lock và clamp, dùng cửa sổ trượt 60 giây.",
+    },
 }
 
 # View có cùng projection cột với bảng nguồn; mô tả cột được dùng lại và vẫn recheck quyền ở backend.
@@ -681,8 +736,12 @@ HISTORY_VIEWS = {
 }
 
 
-# View lịch sử push giữ tập cột đã định khi tạo view, không chiếu thêm metadata nội bộ.
+# View lịch sử giữ tập cột đã định khi tạo view, không chiếu thêm metadata nội bộ.
 HISTORY_VIEW_EXCLUSIONS = {
+    "execution_history": {
+        "history_revision", "history_updated_at", "terminal_action_position", "rule_generation_snapshot",
+        "owner_grant_generation_snapshot", "owner_authorization_version",
+    },
     "push_delivery_history": {
         "diagnostic_revision", "diagnostic_updated_at", "diagnostic_reason_code", "active_session_id_snapshot",
     },

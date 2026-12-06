@@ -1,17 +1,16 @@
 # Batch 2B runtime and provider contract
 
-FEAT-TN-031–038 use the existing action-runtime, manual-override, Command final-attempt, and Batch 3 read contracts. Execution and Event mutation routes are limited to the integrated lab composition pending provider verification.
+FEAT-TN-031–038 use the existing action-runtime, manual-override, Command final-attempt, and Batch 3 read contracts. The integrated lab can explicitly enable the Batch 2B HTTP and private realtime routes.
 
 ## Predecessors
 
 | Surface | Pin and dependency |
 | --- | --- |
-| Base | `1c389aa18b1dfd6f92b87f3e47bf04949bca7418` |
-| Batch 1 | `a7d96d5c2402d5552cab1a1f48a43425f04ad5e4` for 0036 and issuer-backed manual admission, final command claim, terminal ledger and MQTT. The migration check used successor `556fa5de4c3ff4838cebb4d993d07b0d46496667`. Automation requires its own current action/lease proof before the shared 0036 final-attempt boundary. |
-| Batch 2A | `de0743cb1c6c76803d3e6146a265a57694aab47c` for 0037–0038 and known source-decision evidence. `f07e8033d8efd982df0a68243e244d789d1e6568` adds inactive publication and dry-run replay. TRUE returns `RequiresAdmission` while the source transaction rolls back. Batch 2B must compose both decisions in one transaction before committing the source lease; a second independent writer is unsafe. |
-| Batch 3 | PR #36 QA pin `c36cca0fc1e1e45b0e2b7bdfd9c9c0fa1fd8fdd4`, including 0043 Event and push diagnostic provenance and 0044 immutable push binding snapshot. Recipient READ and active-device/session guards are shared. QA 536 reproduced 404 on both FEAT035 reads and both FEAT038 Event mutation routes. |
+| Batch 1 | Migration 0036 owns the Command final-attempt boundary and terminal ledger. An automation intent carries its action lease generation and actuator epoch to the final claim. |
+| Batch 2A | Integration baseline `716ea23a63bf9e191941b716c0c3ad7538372ce1`, including the rule editor and dry run. Source admission uses the Batch 2A snapshot and commits the source receipt with its execution decision. |
+| Batch 3 | Migrations 0043–0044 supply Event and push diagnostic provenance and immutable push binding. The Batch 3 inbox read contract provides the recipient-only GET and mark-read routes. |
 
-0053–0055 are the initial Batch 2B migrations. 0054 requires the 0031 transaction-commit wake function and 0043 Event provenance. Its push writer additionally requires 0042–0044. The Batch 2A lane owns 0045–0049.
+Batch 2B owns 0053–0057. Migration 0054 requires the 0031 commit wake and 0043 Event provenance. Push obligations require 0042–0044. Batch 2A reserves 0045–0049, including 0047 for device suspend.
 
 ## NOTIFY source decision
 
@@ -23,11 +22,11 @@ FEAT-TN-031–038 use the existing action-runtime, manual-override, Command fina
 ## Wire compatibility
 
 - [Execution history OpenAPI](openapi/rule-executions.v1.json) and [execution history schema](schemas/rule/execution-history.v1.json) add two authenticated reads. The keyset is signed for a specific actor, workspace, rule, authorization epochs and filter window. Detail contains frozen inputs and a committed timeline. The execution revision also fences updates, including late evidence.
-- [Event mutation OpenAPI at the Batch 3 pin](https://github.com/ngcaodinh/AIMS-AI-ready-IoT-Management-System-on-Web-and-Mobile-Platforms/blob/c36cca0fc1e1e45b0e2b7bdfd9c9c0fa1fd8fdd4/contracts/openapi/event-mutations.v1.json) remains the HTTP response contract. The occurrence envelope ID is distinct from the stable Event or Notification ID. The [realtime schema](schemas/rule/batch2b-realtime.v1.json) and [fixtures](fixtures/rule/batch2b-runtime.v1.json) pin payload and audience cases.
+- `POST /api/v1/rules/{id}/run` accepts JSON `{"versionId":"…"}` or `{}` and an `Idempotency-Key`. Successful admission returns 202 with status `ADMITTED`, `executionId`, `versionId`, `triggerId`, and `correlationId`. A skipped decision returns 202 with status `SKIPPED` and `reasonCode`. Retry the same operation with the same key and body when the commit result is unknown.
+- Event ACK and resolve use the [Event mutation OpenAPI](openapi/event-mutations.v1.json), and inbox reads and mark-read use [workspace reads](openapi/batch3-workspace-reads.v1.json). The occurrence envelope ID is distinct from the stable Event or Notification ID. The [realtime schema](schemas/rule/batch2b-realtime.v1.json) and [fixtures](fixtures/rule/batch2b-runtime.v1.json) define payloads for `EXECUTION`, `EVENT`, and `NOTIFICATION` subscriptions. Clients should refetch the scoped resource after subscription acknowledgement or reconnect.
 
-## Bounded checkout verification
+## Verification commands
 
-- `cargo check --offline --locked --jobs 1 --features integrated-lab --lib` passed. The staged admission and Event producer still report unused code until their source hooks are connected.
-- `cargo test --offline --locked --jobs 1 -p iot-domain --test batch2b_runtime` passed 6 of 6. `python -B -m unittest discover -s contracts/tests -p 'test_*.py'` passed 85 of 85.
-- Owned PostgreSQL 17.11 applied 44 migrations in numeric order, including 0045–0047, replayed all 16 predecessor and candidate migrations without ledger or catalog drift, and prepared 57 adapter SQL statements against that schema. Container removal was verified. This exercised migration and query preparation. Live HTTP authorization, source/lease settlement, concurrent action and Event production, and scoped socket delivery still require provider evidence.
-- The demo scope is Batch 1 PR #37, Batch 2A, and Batch 3 PR #36. The Batch 2B candidate remains local. Its runtime source hooks, automation final claim, and realtime consumer wiring remain open.
+- Run the domain suite with `cargo test --offline --locked -p iot-domain --test batch2b_runtime` from `backend`.
+- Run shared fixtures with `python -B -m unittest discover -s contracts/tests -p 'test_*.py'`.
+- Run the disposable HTTP and PostgreSQL fixture with `python -B ops/database/run_rule_draft_http_fixture.py <http_rule_draft test binary> --batch2b`. The fixture exercises RunNow replay, WAIT restart, Event production, execution history visibility, recipient-only read, and idempotent ACK/resolve state transitions.

@@ -63,11 +63,13 @@ impl PgIdentityStore {
      */
     pub async fn advance_rule_runtime(&self, workspace: Uuid) -> Result<bool, ApplicationError> {
         let cancelled = self.advance_rule_runtime_invalidation(workspace).await?;
+        let overridden = self.advance_rule_manual_override(workspace).await?;
         let commands = self.advance_rule_command_results(workspace).await?;
         let local = self.advance_rule_local_action(workspace).await? != WaitProgress::Idle;
         let automation = self.advance_rule_automation(workspace).await?;
         let evidence = self.advance_rule_late_evidence(workspace).await?;
         Ok(cancelled
+            || overridden
             || commands
             || local
             || evidence
@@ -187,17 +189,18 @@ impl PgUnitOfWork {
         if now > candidate.source_expires_at {
             return Ok(ExecutionAdmission::Stale);
         }
-        let skip = if cooldown_until.is_some_and(|until| until > now)
-            && !(candidate.owns_threshold_reservation && matches_reservation)
-        {
-            Some("SKIPPED_COOLDOWN")
-        } else {
-            match execution_capacity(rule_busy, quota.recorded, active_count) {
-                CapacityDecision::Available => None,
-                CapacityDecision::SkippedBusy => Some("SKIPPED_BUSY"),
-                CapacityDecision::SkippedWorkspaceCap => Some("SKIPPED_WORKSPACE_CAP"),
-                CapacityDecision::Reconciling => return Err(ApplicationError::Unavailable),
+        // Một rule đang WAIT giữ slot của chính nó, nên distinct trigger cần receipt SKIPPED_BUSY.
+        let skip = match execution_capacity(rule_busy, quota.recorded, active_count) {
+            CapacityDecision::SkippedBusy => Some("SKIPPED_BUSY"),
+            CapacityDecision::SkippedWorkspaceCap => Some("SKIPPED_WORKSPACE_CAP"),
+            CapacityDecision::Reconciling => return Err(ApplicationError::Unavailable),
+            CapacityDecision::Available
+                if cooldown_until.is_some_and(|until| until > now)
+                    && !(candidate.owns_threshold_reservation && matches_reservation) =>
+            {
+                Some("SKIPPED_COOLDOWN")
             }
+            CapacityDecision::Available => None,
         };
         let rate = if skip.is_none() {
             let rate = self

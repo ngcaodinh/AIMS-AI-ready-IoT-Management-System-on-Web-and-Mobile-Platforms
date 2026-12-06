@@ -112,6 +112,12 @@ async fn run_batch2b_workspace(pool: PgPool, workspace: Uuid) -> Result<(), Appl
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        store
+            .advance_rule_sources(
+                workspace,
+                iot_platform_backend::adapters::command_action_key::rule_execution_action_keys,
+            )
+            .await?;
         store.advance_rule_runtime(workspace).await?;
     }
 }

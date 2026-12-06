@@ -64,6 +64,52 @@ pub enum RuleSourceDecision {
 
 impl PgIdentityStore {
     /**
+     * Xử lý tối đa năm head riêng biệt của workspace trong một vòng poll.
+     * Param: workspace — scope tenant cấu hình cho worker.
+     * Param: action_keys — tạo stable action ID theo payload v1.
+     * Output: số source đã ACK; phần còn lại giữ receipt và lease để phục hồi.
+     */
+    pub async fn advance_rule_sources(
+        &self,
+        workspace: Uuid,
+        action_keys: RuleActionKeys,
+    ) -> Result<usize, ApplicationError> {
+        // Chỉ candidate head đã tới hạn, giữ thứ tự nguồn per-device trong routine claim.
+        let candidates: Vec<(Uuid, String)> = sqlx::query_as(
+            "WITH heads AS (
+                SELECT DISTINCT ON (s.device_id,s.source_kind) s.device_id,s.source_kind,
+                    q.available_at,q.state,q.lease_until,s.claimable
+                FROM public.rule_source_order_fixture s
+                JOIN public.outbox_consumptions q USING(outbox_event_id)
+                WHERE s.workspace_id=$1 AND q.state<>'COMPLETED'
+                  AND q.consumer_code=CASE s.source_kind WHEN 'THRESHOLD' THEN 'RULE_THRESHOLD_SOURCE_FIXTURE'
+                       WHEN 'CONNECTIVITY' THEN 'RULE_CONNECTIVITY_SOURCE_FIXTURE' END
+                ORDER BY s.device_id,s.source_kind,s.first_at,s.first_id,s.presence_version,s.outbox_event_id
+            ) SELECT device_id,source_kind FROM heads
+            WHERE claimable AND available_at<=clock_timestamp()
+              AND (state IN ('PENDING','RETRY_WAIT') OR (state='PROCESSING' AND lease_until<=clock_timestamp()))
+            ORDER BY available_at,device_id,source_kind LIMIT 5",
+        )
+        .bind(workspace)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        let mut acknowledged = 0;
+        for (device, kind) in candidates {
+            let kind = match kind.as_str() {
+                "THRESHOLD" => RuleSourceKind::Threshold,
+                "CONNECTIVITY" => RuleSourceKind::Connectivity,
+                _ => return Err(ApplicationError::Unavailable),
+            };
+            acknowledged += usize::from(
+                self.advance_rule_source(workspace, device, kind, action_keys)
+                    .await?,
+            );
+        }
+        Ok(acknowledged)
+    }
+
+    /**
      * Xử lý một source head 2B, reuse lease, fanout và threshold disposition đã commit.
      * Param: workspace, device, kind — scope của worker; routine DB kiểm lại quyền claim.
      * Param: action_keys — hàm tạo stable action ID từ immutable definition.

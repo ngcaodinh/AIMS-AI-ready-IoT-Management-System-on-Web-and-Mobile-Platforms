@@ -3,9 +3,166 @@
 use iot_application::error::ApplicationError;
 use uuid::Uuid;
 
-use crate::{PgUnitOfWork, storage_error};
+use crate::{
+    PgIdentityStore, PgUnitOfWork,
+    rule_wait::{ActionLocator, ActionResult},
+    storage_error,
+};
+use iot_application::ports::{IdentityStore, IdentityTransaction};
+use sqlx::Row;
+
+impl PgIdentityStore {
+    /**
+     * Tiêu thụ một epoch manual đã commit và hủy đúng thao tác automation còn pending.
+     * Param: workspace — tenant do composition của worker cấu hình.
+     * Output: true khi cancellation và lease ACK commit chung, false khi receipt đã lỗi thời.
+     */
+    pub(crate) async fn advance_rule_manual_override(
+        &self,
+        workspace: Uuid,
+    ) -> Result<bool, ApplicationError> {
+        let Some((event, lease)) = self
+            .claim_runtime_cancellation(
+                workspace,
+                "ACTUATOR_MANUAL_EPOCH_ADVANCED",
+                "AUTOMATION_MANUAL_OVERRIDE",
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let mut tx = self.begin().await?;
+        let completed = tx.apply_manual_override(workspace, event, lease).await?;
+        if completed {
+            tx.commit().await?;
+        } else {
+            tx.transaction.rollback().await.map_err(storage_error)?;
+        }
+        Ok(completed)
+    }
+}
 
 impl PgUnitOfWork {
+    /// Khóa Workspace/quota → Execution → Device/Actuator → receipt; phạm vi lấy từ Command thắng.
+    async fn apply_manual_override(
+        &mut self,
+        workspace: Uuid,
+        event: Uuid,
+        lease: i64,
+    ) -> Result<bool, ApplicationError> {
+        let target: Option<(Uuid, String)> = sqlx::query_as("SELECT c.device_id,c.stream_key
+            FROM public.outbox_events e JOIN public.commands c ON c.workspace_id=e.workspace_id
+              AND e.event_key='ACTUATOR_MANUAL_EPOCH_ADVANCED:'||c.command_id::text
+            WHERE e.workspace_id=$1 AND e.outbox_event_id=$2 AND c.origin_type IN ('MANUAL','INTEGRATION')")
+            .bind(workspace).bind(event).fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
+        let Some((device, stream)) = target else {
+            return Ok(false);
+        };
+        sqlx::query("SELECT workspace_id FROM public.workspaces WHERE workspace_id=$1 FOR UPDATE")
+            .bind(workspace)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?;
+        let _quota = self.lock_execution_capacity(workspace).await?;
+        // Workspace khóa chung với lifecycle và final gate. Khóa từng execution trước khi đọc cutoff ở actuator.
+        let pending = sqlx::query("SELECT a.action_execution_id,a.action_position,a.state,e.rule_execution_id,
+                e.rule_id,e.owner_user_id_snapshot,e.next_action_position,e.owner_authorization_version
+            FROM public.rule_executions e JOIN public.action_executions a USING(workspace_id,rule_execution_id,rule_version_id)
+            JOIN public.rule_version_actions d USING(workspace_id,rule_version_id,action_position)
+            WHERE e.workspace_id=$1 AND e.state IN ('RUNNING','WAITING') AND e.history_revision IS NOT NULL
+              AND (d.target_device_id,d.target_stream_key)=($2,$3) AND d.action_type='SET_VALUE'
+              AND a.state IN ('BLOCKED','READY') ORDER BY e.rule_execution_id,a.action_position DESC
+            FOR UPDATE OF e,a")
+            .bind(workspace).bind(device).bind(&stream).fetch_all(&mut *self.transaction).await.map_err(storage_error)?;
+        sqlx::query("SELECT device_id FROM public.devices WHERE workspace_id=$1 AND device_id=$2 FOR UPDATE")
+            .bind(workspace).bind(device).fetch_one(&mut *self.transaction).await.map_err(storage_error)?;
+        sqlx::query("SELECT device_id FROM public.actuator_states WHERE (workspace_id,device_id,stream_key)=($1,$2,$3) FOR UPDATE")
+            .bind(workspace).bind(device).bind(&stream).fetch_one(&mut *self.transaction).await.map_err(storage_error)?;
+        let scope = ManualOverrideScope {
+            workspace,
+            device,
+            stream: &stream,
+        };
+        let Some(cutoff) = self
+            .lock_manual_override_receipt(&scope, event, lease)
+            .await?
+        else {
+            return Ok(false);
+        };
+        for row in &pending {
+            let execution = row.try_get("rule_execution_id").map_err(storage_error)?;
+            let position = row.try_get("action_position").map_err(storage_error)?;
+            let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *self.transaction)
+                .await
+                .map_err(storage_error)?;
+            if row.try_get::<&str, _>("state").map_err(storage_error)? == "READY"
+                && row
+                    .try_get::<i32, _>("next_action_position")
+                    .map_err(storage_error)?
+                    == position
+            {
+                let eligible: bool = sqlx::query_scalar("SELECT EXISTS (
+                    SELECT FROM public.execution_actuator_snapshots x JOIN public.action_executions a
+                        USING(workspace_id,rule_execution_id)
+                    WHERE (x.workspace_id,x.rule_execution_id,x.device_id,x.stream_key)=($1,$2,$3,$4)
+                      AND x.manual_epoch_at_start<$5 AND a.action_position=$6 AND a.command_id IS NULL
+                      AND a.state='READY')")
+                    .bind(workspace).bind(execution).bind(device).bind(&stream).bind(cutoff).bind(position)
+                    .fetch_one(&mut *self.transaction).await.map_err(storage_error)?;
+                if !eligible {
+                    continue;
+                }
+                let locator = ActionLocator {
+                    workspace,
+                    execution,
+                    position,
+                    rule: row.try_get("rule_id").map_err(storage_error)?,
+                    owner: row
+                        .try_get("owner_user_id_snapshot")
+                        .map_err(storage_error)?,
+                };
+                self.finish_runtime_action(
+                    locator,
+                    now,
+                    row.try_get("owner_authorization_version")
+                        .map_err(storage_error)?,
+                    "READY",
+                    ActionResult::TargetCancelled("CANCELLED_MANUAL_OVERRIDE"),
+                    None,
+                )
+                .await?;
+            } else if self
+                .stage_manual_override_action(
+                    ManualOverrideScope {
+                        workspace,
+                        device,
+                        stream: &stream,
+                    },
+                    event,
+                    lease,
+                    row.try_get("action_execution_id").map_err(storage_error)?,
+                )
+                .await?
+            {
+                // Một action chưa có job vẫn xuất hiện là TARGET cancellation trong snapshot của lần chạy.
+                sqlx::query("UPDATE public.action_executions SET result_code='CANCELLED_GUARD',result_scope='TARGET'
+                    WHERE (workspace_id,rule_execution_id,action_position)=($1,$2,$3)")
+                    .bind(workspace).bind(execution).bind(position)
+                    .execute(&mut *self.transaction).await.map_err(storage_error)?;
+                sqlx::query("UPDATE public.rule_executions SET history_revision=history_revision+1,
+                    history_updated_at=GREATEST(history_updated_at,$3) WHERE (workspace_id,rule_execution_id)=($1,$2)")
+                    .bind(workspace).bind(execution).bind(now)
+                    .execute(&mut *self.transaction).await.map_err(storage_error)?;
+            } else {
+                continue;
+            }
+            self.stage_execution_wake(workspace, execution, now).await?;
+        }
+        self.stage_complete_manual_override(workspace, device, &stream, event, lease)
+            .await
+    }
+
     /// Param: scope, event, lease — target đã khóa theo User → Workspace → RuleRuntime /
     /// Execution → Device → Actuator, và lease của event đang xử lý.
     /// Param: action — ID của action thuộc execution đã khóa trước actuator.

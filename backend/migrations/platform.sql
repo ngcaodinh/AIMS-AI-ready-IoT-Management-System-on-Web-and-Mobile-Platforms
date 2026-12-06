@@ -7162,7 +7162,7 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 COMMIT;
 
 \set migration_version platform-0053-rule-execution-history
-\set migration_checksum b608d442579fd50579e3cee1ad3d191aa412d036f2370a5000d41cbb9d000d2c
+\set migration_checksum 494788cddd8d8c573982172f411efcff25e7825b585e82c02bfce133361346e2
 
 /* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
  * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
@@ -7247,6 +7247,16 @@ COMMENT ON COLUMN public.action_executions.result_code IS
     'Nhóm kết quả action FEAT034, không thay trạng thái Command hay ActionExecution.';
 COMMENT ON TABLE public.execution_history_late_evidence IS
     'Chiếu ID và mốc evidence an toàn cùng revision history; purge snapshot không đụng Command ledger.';
+COMMENT ON COLUMN public.execution_history_late_evidence.workspace_id IS
+    'Workspace giữ phạm vi của action và evidence khi đọc lịch sử.';
+COMMENT ON COLUMN public.execution_history_late_evidence.rule_execution_id IS
+    'Execution sở hữu action và snapshot lịch sử đang giữ.';
+COMMENT ON COLUMN public.execution_history_late_evidence.action_position IS
+    'Vị trí từ 0 của action có Command nhận bằng chứng đến trễ.';
+COMMENT ON COLUMN public.execution_history_late_evidence.command_evidence_id IS
+    'Định danh từ Command ledger để replay không chiếu trùng bằng chứng.';
+COMMENT ON COLUMN public.execution_history_late_evidence.received_at IS
+    'Thời điểm backend nhận bằng chứng, dùng sắp lịch sử của action.';
 
 INSERT INTO migration_control.applied_migrations(version,checksum)
     VALUES(:'migration_version',:'migration_checksum');
@@ -7264,7 +7274,7 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 COMMIT;
 
 \set migration_version platform-0054-event-commit-targets
-\set migration_checksum 2192484a93cb6718348b9d458134e7b085da155e523e4912c31c52ac544b67b0
+\set migration_checksum dd45f6c0d160a48fa57546910c0011c4fa7a288c3d4b2f03ef0f9beaa14a0500
 
 /* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
  * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
@@ -7331,6 +7341,17 @@ COMMENT ON TABLE public.event_webhook_targets IS
     'Đích webhook đóng băng lúc commit occurrence; worker chỉ được thu hẹp quyền của snapshot này.';
 COMMENT ON TABLE public.event_episode_clears IS
     'Quyết định clear từ nguồn đã xác minh; ACK, read và resolve thủ công không được ghi bảng này.';
+COMMENT ON COLUMN public.event_episode_clears.workspace_id IS 'Tenant sở hữu episode đã clear.';
+COMMENT ON COLUMN public.event_episode_clears.episode_key IS 'Khóa nguồn bất biến dùng lại khi NOTIFY chạy sau clear.';
+COMMENT ON COLUMN public.event_episode_clears.cleared_at IS 'Mốc clear ghi lần đầu từ nguồn đã xác minh.';
+COMMENT ON COLUMN public.event_webhook_targets.workspace_id IS 'Tenant chung của occurrence và đích nhận.';
+COMMENT ON COLUMN public.event_webhook_targets.occurrence_id IS 'Occurrence đã commit làm nguồn của đích nhận.';
+COMMENT ON COLUMN public.event_webhook_targets.webhook_subscription_id IS 'Subscription đủ điều kiện tại thời điểm commit.';
+COMMENT ON COLUMN public.event_webhook_targets.subscription_revision IS 'Revision subscription đã kiểm lúc khóa đích.';
+COMMENT ON COLUMN public.event_webhook_targets.endpoint_revision IS 'Revision endpoint đã xác minh để worker giữ đúng authority.';
+COMMENT ON COLUMN public.event_webhook_targets.secret_version IS 'Version ký đã chọn, chỉ giữ tham chiếu ở bảng này.';
+COMMENT ON COLUMN public.event_webhook_targets.owner_grant_generation IS 'Generation quyền của chủ subscription lúc tạo đích.';
+COMMENT ON COLUMN public.event_webhook_targets.owner_authorization_version IS 'Revision quyền của chủ subscription khi khóa đích nhận.';
 COMMENT ON COLUMN public.events.recipient_decision IS
     'Quyết định recipient đóng băng lần đầu, NULL chỉ cho Event không có provenance từ writer 037.';
 COMMENT ON COLUMN public.events.notify_execution_id IS
@@ -7362,7 +7383,7 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 COMMIT;
 
 \set migration_version platform-0055-rule-runtime-admission
-\set migration_checksum 943cf8b43ac147d772abd90bfbcc6461c2f92d19f6815b1279781af245c97a98
+\set migration_checksum ac37be179fc1b12b2795674a0aba02453edbdde41613e194a8e592bc2e8587de
 
 /* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
  * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
@@ -7421,6 +7442,13 @@ ALTER TABLE public.action_executions
 
 COMMENT ON TABLE public.rule_rate_admissions IS
     'Admission ổn định theo rule và loại trong cửa sổ trượt; DB clock được giữ không lùi theo ledger.';
+COMMENT ON COLUMN public.rule_rate_admissions.workspace_id IS 'Tenant của Rule và ngân sách rate.';
+COMMENT ON COLUMN public.rule_rate_admissions.rule_id IS 'Rule được đếm qua mọi phiên bản trong cùng cửa sổ.';
+COMMENT ON COLUMN public.rule_rate_admissions.rule_version_id IS 'Version bất biến đã tạo admission.';
+COMMENT ON COLUMN public.rule_rate_admissions.kind IS 'Loại EXECUTION hoặc COMMAND chọn cap riêng.';
+COMMENT ON COLUMN public.rule_rate_admissions.stable_intent_id IS 'Identity ổn định của trigger hoặc action để replay không tốn thêm rate.';
+COMMENT ON COLUMN public.rule_rate_admissions.episode_generation IS 'Generation runtime tạo admission và liên kết chẩn đoán.';
+COMMENT ON COLUMN public.rule_rate_admissions.admitted_at IS 'Clock DB sau lock và clamp, dùng cửa sổ trượt 60 giây.';
 COMMENT ON COLUMN public.rule_executions.rule_generation_snapshot IS
     'Runtime generation pin khi admission, không cấp quyền cho draft hoặc version đã thay.';
 COMMENT ON COLUMN public.rule_executions.owner_grant_generation_snapshot IS
@@ -7496,7 +7524,7 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 COMMIT;
 
 \set migration_version platform-0057-batch2b-private-realtime
-\set migration_checksum 68701648bcdbe9249fd59480752edffb547144f10d3e2dee49a26d00eb5873f7
+\set migration_checksum 69abb985b449c51aa661e143c0bd9cb18e1ddf8bc6e474c03f07719cff976533
 
 /* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
  * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
@@ -7523,6 +7551,7 @@ SELECT NOT EXISTS(
 /* Chiếu invalidation Event/Notification/Execution v1 từ outbox đã commit.
  * Runtime không cần SELECT payload thô. Socket vẫn kiểm session/authority và object policy trước mỗi frame.
  */
+-- Kiểm resource theo tenant và actor lấy từ session đã xác thực tại endpoint socket.
 CREATE FUNCTION public.can_read_batch2b_realtime_v1(w uuid,actor uuid,role text,kind text,resource uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
     SELECT CASE kind

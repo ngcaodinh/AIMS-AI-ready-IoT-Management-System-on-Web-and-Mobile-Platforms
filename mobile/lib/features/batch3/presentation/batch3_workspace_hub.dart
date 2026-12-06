@@ -99,6 +99,7 @@ class _Batch3WorkspaceHubState extends State<Batch3WorkspaceHub> {
     }
   }
 
+  /// Dựng các tab và che nội dung workspace khi chu kỳ hiện hành chưa xác nhận quyền.
   @override
   Widget build(BuildContext context) {
     final hasWorkspace =
@@ -218,32 +219,48 @@ class _Batch3WorkspaceHubState extends State<Batch3WorkspaceHub> {
               },
             ),
             Expanded(
-              child: switch (effectiveIndex) {
-                0 => PreferencesAndSettingsScreen(
-                  controller: widget.preferencesController,
-                  workspaceName: widget.workspaceName,
-                ),
-                1 => PushSettingsDiagnosticsScreen(
-                  pushCoordinator: widget.pushCoordinator,
-                  preferencesController: widget.preferencesController,
-                  workspaceName: widget.workspaceName ?? '',
-                ),
-                2 => NotificationsInboxScreen(
-                  inboxController: widget.inboxController!,
-                  deepLinkCoordinator: widget.deepLinkCoordinator,
-                  displayTimezone:
-                      widget.preferencesController.activeDisplayTimezone,
-                ),
-                _ => RuleExecutionHistoryScreen(
-                  controller: widget.ruleParityController!,
-                  displayTimezone:
-                      widget.preferencesController.activeDisplayTimezone,
-                  ambiguousIntents: widget.ambiguousIntents,
-                  onReconcileIntent: widget.onReconcileIntent,
-                  onDismissReconciledIntent: widget.onDismissReconciledIntent,
-                  onOpenRuleEditor: widget.onOpenRuleEditor,
-                ),
-              },
+              child: ListenableBuilder(
+                listenable: Listenable.merge([
+                  widget.syncCoordinator,
+                  widget.preferencesController,
+                ]),
+
+                /// Chỉ gắn tab workspace sau khi kiểm tra quyền và tải snapshot hiện hành.
+                builder: (context, _) {
+                  final phase = widget.syncCoordinator.snapshot.phase;
+                  if (hasWorkspace &&
+                      phase != AppSyncPhase.ready &&
+                      phase != AppSyncPhase.partialSync) {
+                    return const SizedBox.shrink();
+                  }
+                  final displayTimezone =
+                      widget.preferencesController.activeDisplayTimezone;
+                  return switch (effectiveIndex) {
+                    0 => PreferencesAndSettingsScreen(
+                      controller: widget.preferencesController,
+                      workspaceName: widget.workspaceName,
+                    ),
+                    1 => PushSettingsDiagnosticsScreen(
+                      pushCoordinator: widget.pushCoordinator,
+                      preferencesController: widget.preferencesController,
+                      workspaceName: widget.workspaceName ?? '',
+                    ),
+                    2 => NotificationsInboxScreen(
+                      inboxController: widget.inboxController!,
+                      deepLinkCoordinator: widget.deepLinkCoordinator,
+                      displayTimezone: displayTimezone,
+                    ),
+                    _ => RuleExecutionHistoryScreen(
+                      controller: widget.ruleParityController!,
+                      displayTimezone: displayTimezone,
+                      ambiguousIntents: widget.ambiguousIntents,
+                      onReconcileIntent: widget.onReconcileIntent,
+                      onDismissReconciledIntent: widget.onDismissReconciledIntent,
+                      onOpenRuleEditor: widget.onOpenRuleEditor,
+                    ),
+                  };
+                },
+              ),
             ),
           ],
         ),

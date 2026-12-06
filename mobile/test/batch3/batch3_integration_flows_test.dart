@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -426,6 +427,7 @@ void main() {
         addTearDown(pushAdapter.dispose);
 
         final batch3Calls = <String>[];
+        Completer<Batch3HttpResponse>? pendingProfileRecheck;
         await tester.pumpWidget(
           AppAuthApplication(
             coordinator: coordinator,
@@ -457,6 +459,9 @@ void main() {
                     );
                     final path = req.pathSegments.join('/');
                     if (req.method == 'GET' && path == 'me') {
+                      if (pendingProfileRecheck case final pending?) {
+                        return pending.future;
+                      }
                       return Batch3HttpResponse(
                         status: 200,
                         bytes: Uint8List.fromList(
@@ -602,6 +607,18 @@ void main() {
         expect(batch3Calls.contains('GET:notifications/$notifB'), isTrue);
         expect(batch3Calls.contains('GET:events/$eventB'), isTrue);
         expect(batch3Calls.contains('POST:notifications/$notifB/read'), isTrue);
+
+        // Nội dung đã tải phải được che ngay khi kiểm tra lại quyền sau resume.
+        final recheck = Completer<Batch3HttpResponse>();
+        pendingProfileRecheck = recheck;
+        await tester.tap(find.byKey(const ValueKey('batch3-hub-refresh-sync')));
+        await tester.pump();
+        expect(find.textContaining('Cảnh báo nhiệt độ cao khu B'), findsNothing);
+        recheck.completeError(
+          const Batch3ApiException(code: 'PERMISSION_DENIED', status: 403),
+        );
+        await _settle(tester);
+        expect(find.textContaining('Cảnh báo nhiệt độ cao khu B'), findsNothing);
         await tester.pumpWidget(const SizedBox());
         await tester.pump();
       },

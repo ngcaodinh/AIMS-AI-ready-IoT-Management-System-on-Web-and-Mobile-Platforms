@@ -362,7 +362,9 @@ class _Batch3HostScopeState extends State<Batch3HostScope>
     }
   }
 
-  /// Chạy chu kỳ `ResumeSyncCoordinator` chuẩn `FEAT-TN-042` (auth -> membership -> scoped panel reads).
+  /// Kiểm tra phiên và quyền workspace rồi đồng bộ từng mục, chuyển lỗi đọc cho bộ điều phối retry.
+  /// Input
+  /// Param: forceNewEpoch — bắt đầu chu kỳ mới và bỏ kết quả từ chu kỳ trước.
   Future<void> _runSync({bool forceNewEpoch = false}) async {
     final state = widget.sessionState;
     final profile = state.profile;
@@ -416,17 +418,24 @@ class _Batch3HostScopeState extends State<Batch3HostScope>
             widget.capabilities.isReady(
               Batch3CapabilityId.workspacePushPreference,
             ))
-          'workspacePush': (_) =>
-              _preferencesController.loadWorkspacePushPreference(),
+          'workspacePush':
+              /// Chuyển lỗi đọc tùy chọn push cho chu kỳ đồng bộ hiện tại.
+              (_) => _preferencesController.loadWorkspacePushPreference(
+                reportFailure: true,
+              ),
         if (workspace != null &&
             widget.capabilities.isReady(Batch3CapabilityId.notificationsInbox))
-          'inbox': (_) => _inboxController!.loadNotifications(),
+          'inbox':
+              /// Tải hộp thư từ trang đầu và chuyển lỗi đọc cho bộ điều phối.
+              (_) => _inboxController!.loadNotifications(reportFailure: true),
         if (workspace != null &&
             workspace.role == 'ADMIN' &&
             widget.capabilities.isReady(
               Batch3CapabilityId.adminPushDiagnostics,
             ))
-          'pushDiagnostics': (_) => _pushCoordinator.loadAdminDiagnostics(),
+          'pushDiagnostics':
+              /// Chuyển lỗi đọc chẩn đoán Admin cho chu kỳ đồng bộ hiện tại.
+              (_) => _pushCoordinator.loadAdminDiagnostics(reportFailure: true),
       },
     );
   }

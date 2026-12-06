@@ -14,36 +14,50 @@ import 'rule_editor_controller.dart';
 import 'rule_trigger_editor.dart';
 import 'rule_ui_helpers.dart';
 
-/// Màn soạn thảo `RuleDraft` (`FEAT-TN-023-G` + `FEAT-TN-022` CAS), không chứa nút publish/dry-run/RunNow/admin.
+/// Màn soạn thảo `RuleDraft` (`FEAT-TN-023-G` + `FEAT-TN-022` CAS), tùy chọn mở bảng kiểm thử/xuất bản `029`/`030`.
 class RuleEditorScreen extends StatefulWidget {
   /// Khởi tạo màn soạn thảo gắn chặt với `RuleEditorController` theo scope hiện hành.
   /// Input
   /// Param: controller — controller sở hữu draft state và repository.
   /// Param: workspaceName — tên workspace hiển thị ngữ cảnh.
   /// Param: onToggleTheme — chuyển theme sáng/tối tùy chọn.
+  /// Param: onOpenParityPanel — mở màn kiểm thử Dry-run / Publish / Lịch sử thực thi khi host cung cấp.
+  /// Param: isWorkspaceAdmin — true để hiển thị tra cứu thiết bị theo exact `serial` khi controller hỗ trợ.
+  /// Param: realtimeInvalidationMessage — cảnh báo không phá hủy khi WS `RULE` báo có revision mới trên server.
+  /// Param: onRefreshAfterRealtime — tải lại bản nháp mới nhất từ server sau invalidation WS.
   const RuleEditorScreen({
     super.key,
     required this.controller,
     required this.workspaceName,
     this.onToggleTheme,
+    this.onOpenParityPanel,
+    this.isWorkspaceAdmin = false,
+    this.realtimeInvalidationMessage,
+    this.onRefreshAfterRealtime,
   });
 
   final RuleEditorController controller;
   final String workspaceName;
   final VoidCallback? onToggleTheme;
+  final VoidCallback? onOpenParityPanel;
+  final bool isWorkspaceAdmin;
+  final String? realtimeInvalidationMessage;
+  final VoidCallback? onRefreshAfterRealtime;
 
-  /// Tạo state giữ controller nhập UUID thiết bị cục bộ.
+  /// Tạo state giữ controller nhập UUID hoặc serial thiết bị cục bộ.
   @override
   State<RuleEditorScreen> createState() => _RuleEditorScreenState();
 }
 
 class _RuleEditorScreenState extends State<RuleEditorScreen> {
   final TextEditingController _deviceUuidController = TextEditingController();
+  final TextEditingController _serialLookupController = TextEditingController();
 
   /// Giải phóng `TextEditingController` khi màn bị gỡ khỏi cây widget.
   @override
   void dispose() {
     _deviceUuidController.dispose();
+    _serialLookupController.dispose();
     super.dispose();
   }
 
@@ -110,13 +124,17 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          _buildMetadataHeader(context, base, editor, distinctDevices),
+                          _buildMetadataHeader(
+                            context,
+                            base,
+                            editor,
+                            distinctDevices,
+                          ),
                           if (controller.loadingDetail) ...[
                             const SizedBox(height: 14),
                             const NexaInlineBanner(
                               title: 'Đang tải bản nháp Rule',
-                              description:
-                                  'Đang xác minh quyền owner và kiểm tra ETag aggregate từ server.',
+                              description: 'Đang xác minh quyền owner và kiểm tra ETag aggregate từ server.',
                               tone: NexaStatusTone.warning,
                               icon: Icons.sync_rounded,
                             ),
@@ -135,8 +153,7 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
                             const SizedBox(height: 14),
                             const NexaInlineBanner(
                               title: 'Rule đã lưu trữ (ARCHIVED)',
-                              description:
-                                  'Bản nháp ở chế độ chỉ đọc; mọi chỉnh sửa mới sẽ không được lưu đè.',
+                              description: 'Bản nháp ở chế độ chỉ đọc; mọi chỉnh sửa mới sẽ không được lưu đè.',
                               tone: NexaStatusTone.warning,
                               icon: Icons.inventory_2_outlined,
                             ),
@@ -144,11 +161,14 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
                           if (editor.stateConflictMessage != null) ...[
                             const SizedBox(height: 14),
                             NexaInlineBanner(
-                              title: 'Không thể lưu ở trạng thái hiện tại (409)',
+                              title:
+                                  'Không thể lưu ở trạng thái hiện tại (409)',
                               description: editor.stateConflictMessage!,
                               tone: NexaStatusTone.danger,
                               icon: Icons.block_rounded,
-                              actionLabel: base != null ? 'Tải lại từ server' : null,
+                              actionLabel: base != null
+                                  ? 'Tải lại từ server'
+                                  : null,
                               onAction: base != null
                                   ? () => controller.openRuleDraft(base.id)
                                   : null,
@@ -158,20 +178,17 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
                             const SizedBox(height: 14),
                             NexaInlineBanner(
                               title: 'Chưa xác nhận kết quả lưu',
-                              description:
-                                  'Phản hồi lưu gặp 428 / 503 / mất mạng. Không tự gửi lại để tránh ghi đè sai; hãy tải lại từ server để đối chiếu revision trước khi lưu tiếp.',
+                              description: 'Phản hồi lưu gặp 428 / 503 / mất mạng. Không tự gửi lại để tránh ghi đè sai; hãy tải lại từ server để đối chiếu revision trước khi lưu tiếp.',
                               tone: NexaStatusTone.warning,
                               icon: Icons.warning_amber_rounded,
-                              actionLabel:
-                                  base != null
-                                      ? 'Tải lại từ server để đối chiếu'
-                                      : 'Tải lại danh sách',
+                              actionLabel: base != null
+                                  ? 'Tải lại từ server để đối chiếu'
+                                  : 'Tải lại danh sách',
                               onAction: base != null
                                   ? () => controller.openRuleDraft(
-                                        base.id,
-                                        preserveWorking:
-                                            editor.conflict != null,
-                                      )
+                                      base.id,
+                                      preserveWorking: editor.conflict != null,
+                                    )
                                   : () {
                                       controller.backToList();
                                       controller.loadRules();
@@ -185,6 +202,24 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
                               description: controller.detailError!,
                               tone: NexaStatusTone.danger,
                               icon: Icons.error_outline_rounded,
+                            ),
+                          ],
+                          if (widget.realtimeInvalidationMessage != null) ...[
+                            const SizedBox(height: 14),
+                            NexaInlineBanner(
+                              key: const ValueKey(
+                                'rule-ws-invalidation-banner',
+                              ),
+                              title: 'Máy chủ vừa cập nhật Rule (WS config.updated)',
+                              description: widget.realtimeInvalidationMessage!,
+                              tone: NexaStatusTone.warning,
+                              icon: Icons.sync_rounded,
+                              actionLabel: base != null
+                                  ? 'Tải lại từ server'
+                                  : null,
+                              onAction: base != null
+                                  ? widget.onRefreshAfterRealtime
+                                  : null,
                             ),
                           ],
                           if (controller.actionStatus != null) ...[
@@ -449,6 +484,35 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
               ),
             ],
           ),
+          if (widget.isWorkspaceAdmin && controller.canLookupBySerial) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const ValueKey('rule-device-serial-input'),
+                    controller: _serialLookupController,
+                    decoration: const InputDecoration(
+                      labelText: 'Hoặc tra cứu theo Serial (Admin)',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton(
+                  key: const ValueKey('rule-device-serial-load'),
+                  onPressed: () {
+                    final raw = _serialLookupController.text.trim();
+                    if (raw.isEmpty) return;
+                    controller.lookupDeviceBySerial(raw);
+                  },
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  child: const Text('Tìm Serial'),
+                ),
+              ],
+            ),
+          ],
           if (controller.catalogNotice != null) ...[
             const SizedBox(height: 8),
             Text(
@@ -521,13 +585,14 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
         ),
         const SizedBox(height: 12),
         TextFormField(
-          key: ValueKey('policy-cooldown-${controller.editor.base?.id ?? "new"}'),
+          key: ValueKey(
+            'policy-cooldown-${controller.editor.base?.id ?? "new"}',
+          ),
           initialValue: '${policy.cooldownSeconds}',
           readOnly: readOnly,
           keyboardType: TextInputType.number,
           decoration: const InputDecoration(
-            labelText:
-                'Thời gian nghỉ (cooldownSeconds, 10–3600 giây)',
+            labelText: 'Thời gian nghỉ (cooldownSeconds, 10–3600 giây)',
           ),
           onChanged: (raw) {
             final parsed = int.tryParse(raw.trim());
@@ -596,13 +661,11 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
         children: [
           Text(
             'Cần kiểm tra ${errors.length} lỗi hợp lệ:',
-            style: Theme.of(
-              context,
-            ).textTheme.titleSmall?.copyWith(color: scheme.error),
+            style: Theme.of(context).textTheme.titleSmall
+                ?.copyWith(color: scheme.error),
           ),
           const SizedBox(height: 6),
-          for (final err in errors.take(10))
-            Text('• ${err.path}: ${err.code}'),
+          for (final err in errors.take(10)) Text('• ${err.path}: ${err.code}'),
         ],
       ),
     );
@@ -655,6 +718,16 @@ class _RuleEditorScreenState extends State<RuleEditorScreen> {
                 ),
                 icon: const Icon(Icons.refresh_rounded),
                 label: const Text('Tải lại từ server'),
+              ),
+            if (base != null && widget.onOpenParityPanel != null)
+              OutlinedButton.icon(
+                key: const ValueKey('rule-open-parity-panel'),
+                onPressed: saving ? null : widget.onOpenParityPanel,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                ),
+                icon: const Icon(Icons.tune_rounded),
+                label: const Text('Kiểm thử & Vòng đời'),
               ),
           ],
         ),

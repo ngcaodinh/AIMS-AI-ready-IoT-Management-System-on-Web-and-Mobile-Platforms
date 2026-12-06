@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../../auth/data/workspace_transport.dart';
+import '../../rules_parity/data/rule_parity_models.dart';
 import '../data/http_rule_repository.dart';
 import '../data/rule_draft_models.dart';
 import '../data/rule_draft_validator.dart';
@@ -62,12 +63,17 @@ final class RuleEditorController extends ChangeNotifier {
     required this.workspaceId,
     required this.accountId,
     this.onSessionExpired,
+    this.lookupDeviceIdsBySerial,
   }) : _repository = repository;
 
   final RuleRepository _repository;
   final String workspaceId;
   final String accountId;
   final VoidCallback? onSessionExpired;
+  final Future<List<String>> Function(String serial)? lookupDeviceIdsBySerial;
+
+  /// Đúng khi cấu hình cho phép tra cứu thiết bị theo exact `serial` (chỉ ADMIN).
+  bool get canLookupBySerial => lookupDeviceIdsBySerial != null;
 
   int _contextGeneration = 0;
   bool _disposed = false;
@@ -151,11 +157,10 @@ final class RuleEditorController extends ChangeNotifier {
   };
 
   /// Danh sách lỗi validation cục bộ được tính từ `working` và `loadedDeviceSources`.
-  List<WorkspaceFieldError> get clientFieldErrors =>
-      validateRuleDraftCandidate(
-        _editor.working,
-        deviceSources: loadedDeviceSources,
-      );
+  List<WorkspaceFieldError> get clientFieldErrors => validateRuleDraftCandidate(
+    _editor.working,
+    deviceSources: loadedDeviceSources,
+  );
 
   /// Danh sách lỗi tổng hợp (ưu tiên hiển thị lỗi server nếu có cùng lỗi client).
   List<WorkspaceFieldError> get combinedFieldErrors => [
@@ -353,10 +358,7 @@ final class RuleEditorController extends ChangeNotifier {
       }
     } on UnsupportedRuleSchemaException catch (error) {
       if (!_isCurrent(generation)) return;
-      _editor = markUnsupportedRuleSchema(
-        _editor,
-        error.observedSchemaVersion,
-      );
+      _editor = markUnsupportedRuleSchema(_editor, error.observedSchemaVersion);
       _loadingDetail = false;
       _detailError =
           'Rule này dùng schemaVersion ${error.observedSchemaVersion} mới hơn ứng dụng hiện tại; đã khóa chế độ chỉ đọc để tránh làm mất dữ liệu.';
@@ -386,8 +388,7 @@ final class RuleEditorController extends ChangeNotifier {
       notifyListeners();
     } on Exception {
       if (!_isCurrent(generation)) return;
-      const message =
-          'Không đọc được cấu trúc RuleDraft hợp lệ từ máy chủ.';
+      const message = 'Không đọc được cấu trúc RuleDraft hợp lệ từ máy chủ.';
       if (preserveWorking) {
         _editor = markRuleConflictFetchFailed(_editor, message);
       } else {
@@ -490,8 +491,7 @@ final class RuleEditorController extends ChangeNotifier {
       } on Exception {
         if (!_isCurrent(generation)) return;
         _editor = handleRuleSaveFailure(_editor, Exception('UNEXPECTED'));
-        _detailError =
-            'Không xác nhận được phản hồi tạo Rule. Hãy tải lại danh sách để đối soát trước khi thử lại.';
+        _detailError = 'Không xác nhận được phản hồi tạo Rule. Hãy tải lại danh sách để đối soát trước khi thử lại.';
       } finally {
         if (_isCurrent(generation)) {
           _saving = false;
@@ -549,8 +549,7 @@ final class RuleEditorController extends ChangeNotifier {
     } on Exception {
       if (!_isCurrent(generation)) return;
       _editor = handleRuleSaveFailure(_editor, Exception('UNEXPECTED'));
-      _detailError =
-          'Mất kết nối hoặc phản hồi không xác định khi lưu PATCH; vui lòng tải lại từ server để đối chiếu revision trước khi lưu tiếp.';
+      _detailError = 'Mất kết nối hoặc phản hồi không xác định khi lưu PATCH; vui lòng tải lại từ server để đối chiếu revision trước khi lưu tiếp.';
     } finally {
       if (_isCurrent(generation)) {
         _saving = false;
@@ -564,7 +563,11 @@ final class RuleEditorController extends ChangeNotifier {
     RuleDiffField field, {
     required bool useServer,
   }) {
-    _editor = applyConflictFieldResolution(_editor, field, useServer: useServer);
+    _editor = applyConflictFieldResolution(
+      _editor,
+      field,
+      useServer: useServer,
+    );
     notifyListeners();
   }
 
@@ -580,6 +583,86 @@ final class RuleEditorController extends ChangeNotifier {
     _editor = discardWorkingToServerSnapshot(_editor);
     _detailError = null;
     _serverFieldErrors = const [];
+    notifyListeners();
+  }
+
+  /// Nạp thiết bị theo exact `serial` vào catalog khi user có quyền ADMIN (`023/026`).
+  /// Input
+  /// Param: rawSerial — chuỗi serial thiết bị cần tìm trong workspace hiện hành.
+  Future<void> lookupDeviceBySerial(String rawSerial) async {
+    final lookup = lookupDeviceIdsBySerial;
+    final serial = rawSerial.trim();
+    if (lookup == null || serial.isEmpty) return;
+    final generation = _contextGeneration;
+    _catalogNotice = null;
+    notifyListeners();
+    try {
+      final ids = await lookup(serial);
+      if (!_isCurrent(generation)) return;
+      if (ids.isEmpty) {
+        _catalogNotice =
+            'Không tìm thấy thiết bị nào có serial "$serial" trong workspace.';
+        notifyListeners();
+        return;
+      }
+      await loadDeviceSource(ids.first);
+    } on WorkspaceFailure catch (failure) {
+      if (!_isCurrent(generation)) return;
+      if (_handleAuthFailure(failure)) return;
+      _catalogNotice = formatRuleFailureMessage(failure);
+      notifyListeners();
+    } on Exception {
+      if (!_isCurrent(generation)) return;
+      _catalogNotice = 'Không thể tra cứu serial thiết bị.';
+      notifyListeners();
+    }
+  }
+
+  /// Đồng bộ metadata và con trỏ phiên bản từ phản hồi `publish`/`enable`/`disable`/`archive` (`030`).
+  /// Bảo toàn thay đổi nháp chưa lưu (`working`) và không phá trạng thái CAS hiện tại.
+  void syncLifecycleSummary(RuleLifecycleSummaryDto summary) {
+    if (_disposed ||
+        summary.workspaceId.toLowerCase() != workspaceId.toLowerCase() ||
+        summary.ownerId.toLowerCase() != accountId.toLowerCase()) {
+      return;
+    }
+    final nextSummary = RuleSummary(
+      id: summary.id,
+      workspaceId: summary.workspaceId,
+      ownerId: summary.ownerId,
+      name: summary.name,
+      status: summary.status,
+      publishedVersionId: summary.publishedVersionId,
+      activeVersionId: summary.activeVersionId,
+      nextRunAt: summary.nextRunAtUtc,
+      revision: summary.revision,
+      draftRevision: summary.draftRevision,
+      createdAt: summary.createdAtUtc,
+      updatedAt: summary.updatedAtUtc,
+    );
+    _upsertSummary(nextSummary);
+
+    final base = _editor.base;
+    if (base != null && base.id.toLowerCase() == summary.id.toLowerCase()) {
+      final updatedBase = RuleDraft(
+        summary: nextSummary,
+        content: base.content,
+      );
+      _editor = RuleEditorState(
+        base: updatedBase,
+        working: _editor.working,
+        editGeneration: _editor.editGeneration,
+        dirty: _editor.dirty,
+        inFlightSave: _editor.inFlightSave,
+        conflict: null,
+        unsupportedSchemaVersion: _editor.unsupportedSchemaVersion,
+        lastCommitNotice:
+            'Đã đồng bộ trạng thái vòng đời (${summary.status.wireValue} · Rev ${summary.revision}).',
+        uncertainSave: false,
+      );
+      _actionStatus =
+          'Đã cập nhật trạng thái Rule (${summary.status.wireValue} · Aggregate Rev ${summary.revision}).';
+    }
     notifyListeners();
   }
 
@@ -637,36 +720,26 @@ final class RuleEditorController extends ChangeNotifier {
 /// Output: thông báo tiếng Việt rõ hành động phục hồi cho người dùng.
 String formatRuleFailureMessage(WorkspaceFailure failure) {
   return switch ((failure.status, failure.code)) {
-    (428, _) || (_, 'PRECONDITION_REQUIRED') =>
-      'Thiếu header If-Match (428 PRECONDITION_REQUIRED). Hãy tải lại bản nháp mới nhất từ server trước khi lưu.',
-    (400, 'INVALID_IF_MATCH') =>
-      'Header If-Match không hợp lệ (400 INVALID_IF_MATCH). Hãy tải lại bản mới nhất từ server.',
+    (428, _) || (_, 'PRECONDITION_REQUIRED') => 'Thiếu header If-Match (428 PRECONDITION_REQUIRED). Hãy tải lại bản nháp mới nhất từ server trước khi lưu.',
+    (400, 'INVALID_IF_MATCH') => 'Header If-Match không hợp lệ (400 INVALID_IF_MATCH). Hãy tải lại bản mới nhất từ server.',
     (412, 'VERSION_CONFLICT') =>
       'Bản nháp đã bị cập nhật ở phiên khác (412 VERSION_CONFLICT · server revision ${failure.currentRevision ?? "?"}).',
-    (409, 'RULE_STATE_CONFLICT') =>
-      'Rule đang ở trạng thái ARCHIVED (409 RULE_STATE_CONFLICT) và không thể chỉnh sửa.',
+    (409, 'RULE_STATE_CONFLICT') => 'Rule đang ở trạng thái ARCHIVED (409 RULE_STATE_CONFLICT) và không thể chỉnh sửa.',
     (409, 'REVISION_LIMIT_REACHED') =>
       'Rule đã đạt giới hạn revision tối đa (409 REVISION_LIMIT_REACHED).',
-    (404, 'RULE_NOT_FOUND') =>
-      'Không tìm thấy Rule trong quyền sở hữu của bạn tại workspace này (404 RULE_NOT_FOUND).',
-    (_, 'RULE_LIMIT_EXCEEDED') =>
-      'Vượt quá giới hạn số lá điều kiện (≤ 8), độ sâu nhóm (≤ 2) hoặc số thiết bị (≤ 5).',
-    (_, 'ACTION_INVALID') =>
-      'Hành động không hợp lệ (1–5 actions, tối đa 1 NOTIFY, WAIT 5–600s và tổng ≤ 600s).',
-    (_, 'RULE_BINDING_INVALID') =>
-      'Thiết bị hoặc datastream tham chiếu không khả dụng trong quyền hiện tại (RULE_BINDING_INVALID).',
-    (_, 'RULE_POLICY_INVALID') =>
-      'Chính sách Rule không hợp lệ (cooldown 10–3600s, executionDeadlineSeconds = 900).',
+    (404, 'RULE_NOT_FOUND') => 'Không tìm thấy Rule trong quyền sở hữu của bạn tại workspace này (404 RULE_NOT_FOUND).',
+    (_, 'RULE_LIMIT_EXCEEDED') => 'Vượt quá giới hạn số lá điều kiện (≤ 8), độ sâu nhóm (≤ 2) hoặc số thiết bị (≤ 5).',
+    (_, 'ACTION_INVALID') => 'Hành động không hợp lệ (1–5 actions, tối đa 1 NOTIFY, WAIT 5–600s và tổng ≤ 600s).',
+    (_, 'RULE_BINDING_INVALID') => 'Thiết bị hoặc datastream tham chiếu không khả dụng trong quyền hiện tại (RULE_BINDING_INVALID).',
+    (_, 'RULE_POLICY_INVALID') => 'Chính sách Rule không hợp lệ (cooldown 10–3600s, executionDeadlineSeconds = 900).',
     (_, 'SCHEDULE_INVALID') =>
       'Lịch SCHEDULE không hợp lệ hoặc mốc ONCE không nằm trong tương lai.',
-    (_, 'MESSAGE_INVALID') =>
-      'Nội dung NOTIFY chỉ hỗ trợ 1–500 ký tự và placeholder {{rule.name}} hoặc {{execution.id}}.',
+    (_, 'MESSAGE_INVALID') => 'Nội dung NOTIFY chỉ hỗ trợ 1–500 ký tự và placeholder {{rule.name}} hoặc {{execution.id}}.',
     (_, 'AUDIT_UNAVAILABLE' || 'SERVICE_UNAVAILABLE') || (503, _) =>
       'Dịch vụ tạm thời gián đoạn (${failure.code}); bản nháp của bạn vẫn được giữ. Hãy tải lại để đối chiếu trước khi lưu tiếp.',
-    (_, 'NETWORK_UNAVAILABLE') =>
-      'Không có kết nối mạng. Không tự gửi lại lưu; hãy kiểm tra mạng và tải lại để đối chiếu.',
-    (_, 'SCOPE_REQUIRED') || (403, _) =>
-      'Không có quyền thực hiện thao tác này (${failure.code}).',
+    (_, 'NETWORK_UNAVAILABLE') => 'Không có kết nối mạng. Không tự gửi lại lưu; hãy kiểm tra mạng và tải lại để đối chiếu.',
+    (_, 'SCOPE_REQUIRED') ||
+    (403, _) => 'Không có quyền thực hiện thao tác này (${failure.code}).',
     _ => 'Yêu cầu thất bại (${failure.code}).',
   };
 }

@@ -42,6 +42,8 @@ final class Batch3ApiException implements Exception {
     this.retryAfterSeconds,
     this.fieldErrors = const [],
     this.outcomeUnknown = false,
+    this.reason,
+    this.correlationId,
   });
 
   final String code;
@@ -51,6 +53,8 @@ final class Batch3ApiException implements Exception {
   final int? retryAfterSeconds;
   final List<Batch3FieldError> fieldErrors;
   final bool outcomeUnknown;
+  final String? reason;
+  final String? correlationId;
 
   /// Output: true khi phiên hiện tại hết hạn hoặc bị thu hồi (401 SESSION_EXPIRED/REVOKED).
   bool get isSessionInvalid =>
@@ -460,9 +464,14 @@ final class HttpBatch3Client {
       final details = err['details'];
       final fieldErrors = <Batch3FieldError>[];
       int? currentRevision;
+      String? reason;
       if (details is Map<String, Object?>) {
         if (details['currentRevision'] is int) {
           currentRevision = details['currentRevision'] as int;
+        }
+        final rawReason = details['reason'];
+        if (rawReason is String && rawReason.isNotEmpty) {
+          reason = rawReason;
         }
         final rawFields = details['fieldErrors'];
         if (rawFields is List<Object?>) {
@@ -480,6 +489,11 @@ final class HttpBatch3Client {
           }
         }
       }
+      final rawCorrelation = err['correlationId'];
+      final correlationId =
+          rawCorrelation is String && rawCorrelation.isNotEmpty
+          ? rawCorrelation
+          : null;
       return Batch3ApiException(
         code: code,
         message: message,
@@ -488,6 +502,8 @@ final class HttpBatch3Client {
         retryAfterSeconds: retryAfter,
         fieldErrors: List<Batch3FieldError>.unmodifiable(fieldErrors),
         outcomeUnknown: outcomeUnknown,
+        reason: reason,
+        correlationId: correlationId,
       );
     } catch (_) {
       // Nếu proxy trả về 5xx HTML/text không phải JSON, phân loại 503 an toàn thay vì PROTOCOL_ERROR.

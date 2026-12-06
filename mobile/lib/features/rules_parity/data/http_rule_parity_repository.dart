@@ -1,14 +1,15 @@
+import '../../../core/validation/batch_wire.dart';
 import '../../batch3/data/batch3_capability_gates.dart';
 import '../../batch3/data/batch3_http_transport.dart';
 import 'rule_parity_models.dart';
 
-/// Ranh giới repository cho phần mở rộng `FEAT-TN-044` (dry-run 029, lifecycle/RunNow 030, history 035).
-/// Tách khỏi `HttpRuleRepository` của `dcb36b72` để ghép tích hợp không xung đột và tôn trọng cổng gate.
+/// Ranh giới repository cho phần mở rộng `FEAT-TN-044` (dry-run 029, publish/lifecycle/RunNow 030, history 035).
+/// Tách khỏi `HttpRuleRepository` để giữ nguyên baseline RuleDraft/CAS và tôn trọng cổng năng lực runtime.
 abstract interface class RuleParityRepository {
   /// Bảng cổng năng lực backend hiện hành.
   Batch3CapabilityRegistry get capabilities;
 
-  /// Chạy thử mô phỏng (`POST /api/v1/rules/{id}/dry-run`, `FEAT-TN-029`).
+  /// Chạy thử mô phỏng (`POST /api/v1/rules/{id}/dry-run`, `FEAT-TN-029` candidate).
   Future<DryRunResultDto> dryRunRule(
     String workspaceId,
     String ruleId, {
@@ -17,11 +18,29 @@ abstract interface class RuleParityRepository {
     bool Function()? isCurrent,
   });
 
+  /// Xuất bản bản nháp thành phiên bản bất biến (`POST /api/v1/rules/{id}/publish`, `If-Match`, `{ "activate": bool }`).
+  /// Lưu ý: `{ "activate": false }` dùng cổng `rulePublish`; `{ "activate": true }` yêu cầu thêm `ruleLifecycle`.
+  Future<RuleLifecycleSummaryDto> publishRule(
+    String workspaceId,
+    String ruleId, {
+    bool activate = false,
+    required int ifMatchRevision,
+    bool Function()? isCurrent,
+  });
+
   /// Bật hoặc tắt rule (`POST /api/v1/rules/{id}/enable|disable`, `FEAT-TN-030`).
-  Future<void> setRuleEnabled(
+  Future<RuleLifecycleSummaryDto?> setRuleEnabled(
     String workspaceId,
     String ruleId, {
     required bool enable,
+    required int ifMatchRevision,
+    bool Function()? isCurrent,
+  });
+
+  /// Lưu trữ vĩnh viễn rule ở chế độ chỉ đọc (`POST /api/v1/rules/{id}/archive`, `If-Match`).
+  Future<RuleLifecycleSummaryDto?> archiveRule(
+    String workspaceId,
+    String ruleId, {
     required int ifMatchRevision,
     bool Function()? isCurrent,
   });
@@ -66,6 +85,13 @@ final class HttpRuleParityRepository implements RuleParityRepository {
   final Batch3CapabilityRegistry capabilities;
 
   /// Gọi `POST /api/v1/rules/{id}/dry-run` (chặn nếu gate `ruleDryRun` chưa mở).
+  /// Input
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: ruleId — UUID rule đang mô phỏng.
+  /// Param: body — payload chuẩn `dry-run.v1.json` (`draft` XOR `versionId`, `liveSnapshot` XOR `samples`).
+  /// Param: ifMatchRevision — revision CAS bắt buộc khi test `draft`.
+  /// Param: isCurrent — predicate hủy áp dụng nếu context/account đổi.
+  /// Output: `DryRunResultDto` có `simulation == true` và khớp scope `(workspaceId, ruleId)`.
   @override
   Future<DryRunResultDto> dryRunRule(
     String workspaceId,
@@ -75,10 +101,11 @@ final class HttpRuleParityRepository implements RuleParityRepository {
     bool Function()? isCurrent,
   }) async {
     _ensureReady(Batch3CapabilityId.ruleDryRun);
+    final normalizedRuleId = requireWireUuid(ruleId);
     final res = await _transport(
       Batch3HttpRequest(
         method: 'POST',
-        pathSegments: ['rules', ruleId, 'dry-run'],
+        pathSegments: ['rules', normalizedRuleId, 'dry-run'],
         body: body,
         workspaceId: workspaceId,
         ifMatchRevision: ifMatchRevision,
@@ -86,12 +113,76 @@ final class HttpRuleParityRepository implements RuleParityRepository {
       ),
       isCurrent: isCurrent,
     );
-    return DryRunResultDto.fromJson(res.json);
+    final cacheControl = res.headers['cache-control']?.toLowerCase();
+    if (cacheControl != null && !cacheControl.contains('no-store')) {
+      throw const Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message: 'Phản hồi dry-run thiếu Cache-Control: no-store.',
+      );
+    }
+    final DryRunResultDto dto;
+    try {
+      dto = DryRunResultDto.fromJson(res.json);
+    } on FormatException catch (e) {
+      throw Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message: 'Phản hồi dry-run không khớp schema v1 (${e.message}).',
+      );
+    }
+    if (!sameWireId(dto.workspaceId, workspaceId) ||
+        !sameWireId(dto.ruleId, normalizedRuleId)) {
+      throw const Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message:
+            'Kết quả dry-run không khớp ruleId hoặc workspaceId hiện hành.',
+      );
+    }
+    return dto;
+  }
+
+  /// Gọi `POST /api/v1/rules/{id}/publish` với `If-Match` và `{ "activate": activate }`.
+  /// Input
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: ruleId — UUID rule cần xuất bản.
+  /// Param: activate — false để xuất bản bất hoạt (`rulePublish`), true yêu cầu thêm `ruleLifecycle`.
+  /// Param: ifMatchRevision — aggregate revision hiện tại dùng cho header `If-Match`.
+  /// Param: isCurrent — predicate kiểm tra thế hệ ngữ cảnh.
+  /// Output: `RuleLifecycleSummaryDto` đã kiểm định scope và ETag (nếu header có mặt).
+  @override
+  Future<RuleLifecycleSummaryDto> publishRule(
+    String workspaceId,
+    String ruleId, {
+    bool activate = false,
+    required int ifMatchRevision,
+    bool Function()? isCurrent,
+  }) async {
+    _ensureReady(Batch3CapabilityId.rulePublish);
+    if (activate) {
+      _ensureReady(Batch3CapabilityId.ruleLifecycle);
+    }
+    final normalizedRuleId = requireWireUuid(ruleId);
+    final res = await _transport(
+      Batch3HttpRequest(
+        method: 'POST',
+        pathSegments: ['rules', normalizedRuleId, 'publish'],
+        body: {'activate': activate},
+        workspaceId: workspaceId,
+        ifMatchRevision: ifMatchRevision,
+        expectedStatuses: const {200},
+      ),
+      isCurrent: isCurrent,
+    );
+    return _decodeAndVerifyLifecycleSummary(
+      res,
+      workspaceId: workspaceId,
+      ruleId: normalizedRuleId,
+      requirePayload: true,
+    )!;
   }
 
   /// Gọi `POST /api/v1/rules/{id}/enable` hoặc `/disable` với `If-Match`.
   @override
-  Future<void> setRuleEnabled(
+  Future<RuleLifecycleSummaryDto?> setRuleEnabled(
     String workspaceId,
     String ruleId, {
     required bool enable,
@@ -99,10 +190,15 @@ final class HttpRuleParityRepository implements RuleParityRepository {
     bool Function()? isCurrent,
   }) async {
     _ensureReady(Batch3CapabilityId.ruleLifecycle);
-    await _transport(
+    final normalizedRuleId = requireWireUuid(ruleId);
+    final res = await _transport(
       Batch3HttpRequest(
         method: 'POST',
-        pathSegments: ['rules', ruleId, enable ? 'enable' : 'disable'],
+        pathSegments: [
+          'rules',
+          normalizedRuleId,
+          enable ? 'enable' : 'disable',
+        ],
         body: null,
         workspaceId: workspaceId,
         ifMatchRevision: ifMatchRevision,
@@ -110,6 +206,83 @@ final class HttpRuleParityRepository implements RuleParityRepository {
       ),
       isCurrent: isCurrent,
     );
+    return _decodeAndVerifyLifecycleSummary(
+      res,
+      workspaceId: workspaceId,
+      ruleId: normalizedRuleId,
+      requirePayload: false,
+    );
+  }
+
+  /// Gọi `POST /api/v1/rules/{id}/archive` với `If-Match` để chuyển rule sang `ARCHIVED` chỉ đọc.
+  @override
+  Future<RuleLifecycleSummaryDto?> archiveRule(
+    String workspaceId,
+    String ruleId, {
+    required int ifMatchRevision,
+    bool Function()? isCurrent,
+  }) async {
+    _ensureReady(Batch3CapabilityId.ruleLifecycle);
+    final normalizedRuleId = requireWireUuid(ruleId);
+    final res = await _transport(
+      Batch3HttpRequest(
+        method: 'POST',
+        pathSegments: ['rules', normalizedRuleId, 'archive'],
+        body: null,
+        workspaceId: workspaceId,
+        ifMatchRevision: ifMatchRevision,
+        expectedStatuses: const {200},
+      ),
+      isCurrent: isCurrent,
+    );
+    return _decodeAndVerifyLifecycleSummary(
+      res,
+      workspaceId: workspaceId,
+      ruleId: normalizedRuleId,
+      requirePayload: false,
+    );
+  }
+
+  RuleLifecycleSummaryDto? _decodeAndVerifyLifecycleSummary(
+    Batch3HttpResponse res, {
+    required String workspaceId,
+    required String ruleId,
+    required bool requirePayload,
+  }) {
+    final json = res.json;
+    if (json == null) {
+      if (requirePayload) {
+        throw const Batch3ApiException(
+          code: 'PROTOCOL_ERROR',
+          message: 'Máy chủ thiếu payload tóm tắt Rule sau khi xuất bản.',
+        );
+      }
+      return null;
+    }
+    final RuleLifecycleSummaryDto dto;
+    try {
+      dto = RuleLifecycleSummaryDto.fromJson(json);
+    } on FormatException catch (e) {
+      throw Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message: 'Tóm tắt Rule vòng đời không khớp hợp đồng (${e.message}).',
+      );
+    }
+    if (!sameWireId(dto.workspaceId, workspaceId) ||
+        !sameWireId(dto.id, ruleId)) {
+      throw const Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message: 'Tóm tắt Rule trả về không khớp ruleId hoặc workspaceId.',
+      );
+    }
+    final rawEtag = res.headers['etag'];
+    if (rawEtag != null && rawEtag.trim() != '"${dto.revision}"') {
+      throw const Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message: 'Header ETag trả về không khớp revision của Rule.',
+      );
+    }
+    return dto;
   }
 
   /// Gọi `POST /api/v1/rules/{id}/run` với `versionId` đã xác nhận và `Idempotency-Key`.

@@ -373,18 +373,38 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
         .blockMessage;
   }
 
-  Future<void> _promptAndSendCommand(DeviceCapabilityCommand cap) async {
+  /// Chạy preflight scoped no-store `/devices/{id}/presence` cho cả gửi mới và gửi lại cùng Idempotency-Key.
+  Future<String?> _verifyDeviceCommandPreflight(
+    String deviceId,
+    String actuatorKey,
+  ) async {
     final detail = widget.state.detail;
-    if (detail == null) return;
+    if (!mounted ||
+        detail == null ||
+        detail.id.toLowerCase() != deviceId.toLowerCase()) {
+      return 'Ngữ cảnh thiết bị đã thay đổi.';
+    }
+    final transportReady = _isTransportReady(
+      widget.state,
+      widget.workspaceOperational,
+    );
     final stream = detail.templateSnapshot.streams
-        .where((s) => s.key == cap.stream)
+        .where((s) => s.key == actuatorKey)
         .firstOrNull;
-    final Object? value = await _showCommandInputDialog(cap, stream);
-    if (value == null || !mounted) return;
+    final writable =
+        stream != null && stream.direction != TemplateStreamDirection.read;
+    if (!transportReady || !writable) {
+      const msg =
+          'Điều kiện realtime, workspace hoặc quyền ghi của actuator chưa sẵn sàng.';
+      _rejectRelockAndResync(msg);
+      return msg;
+    }
 
+    final initialGate = _gate.withWsReady(transportReady);
+    _gate = initialGate;
     final fetchAuthGen = widget.state.contextGeneration;
     final fetchWorkspace = widget.workspaceId;
-    final fetchRecovery = _gate.recoveryGeneration;
+    final fetchRecovery = initialGate.recoveryGeneration;
     DevicePresenceSnapshot preflight;
     try {
       preflight = await fetchDevicePresenceSnapshot(
@@ -394,14 +414,19 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
         clock: _monotonicClock,
       );
     } on Exception {
-      if (!mounted) return;
-      _rejectRelockAndResync(
-        'Không xác minh được `/devices/{id}/presence` v2 trước khi gửi lệnh — đã khóa lại.',
-      );
-      return;
+      if (!mounted) return 'Ngữ cảnh thiết bị đã thay đổi.';
+      const msg =
+          'Không xác minh được `/devices/{id}/presence` v2 trước khi gửi lệnh — đã khóa lại.';
+      _rejectRelockAndResync(msg);
+      return msg;
     }
-    if (!mounted) return;
-    final applied = _gate.applySnapshot(
+    if (!mounted) return 'Ngữ cảnh thiết bị đã thay đổi.';
+    final nowTransportReady = _isTransportReady(
+      widget.state,
+      widget.workspaceOperational,
+    );
+    final currentGate = _gate.withWsReady(nowTransportReady);
+    final applied = currentGate.applySnapshot(
       preflight,
       fetchAuthGeneration: fetchAuthGen,
       fetchWorkspaceId: fetchWorkspace,
@@ -409,8 +434,6 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
       fetchRecoveryGeneration: fetchRecovery,
     );
     _gate = applied.state;
-    final writable =
-        stream != null && stream.direction != TemplateStreamDirection.read;
     final eligibility = _gate.evaluateControlReadiness(
       currentElapsed: _monotonicClock.elapsed,
       isWritableCapability: writable,
@@ -418,14 +441,34 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
       maintenanceOverride: detail.maintenance,
       lifecycleOverride: detail.lifecycle,
     );
-    if (applied.outcome != PresenceSnapshotOutcome.applied ||
+    if (!nowTransportReady ||
+        !_gate.wsReady ||
+        applied.outcome != PresenceSnapshotOutcome.applied ||
         eligibility != PresenceClockEligibility.ready) {
-      _rejectRelockAndResync(
-        eligibility.blockMessage ??
-            'Điều kiện presence v2 trước lệnh không đạt — đang đồng bộ lại.',
-      );
-      return;
+      final msg =
+          eligibility.blockMessage ??
+          'Điều kiện presence v2 trước lệnh không đạt — đang đồng bộ lại.';
+      _rejectRelockAndResync(msg);
+      return msg;
     }
+    return null;
+  }
+
+  Future<void> _promptAndSendCommand(DeviceCapabilityCommand cap) async {
+    final detail = widget.state.detail;
+    if (detail == null) return;
+    final stream = detail.templateSnapshot.streams
+        .where((s) => s.key == cap.stream)
+        .firstOrNull;
+    final Object? value = await _showCommandInputDialog(cap, stream);
+    if (value == null || !mounted) return;
+    final fetchWorkspace = widget.workspaceId;
+
+    final blockReason = await _verifyDeviceCommandPreflight(
+      detail.id,
+      cap.stream,
+    );
+    if (blockReason != null || !mounted) return;
 
     final scope = (
       accountId: widget.accountId,
@@ -678,6 +721,11 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
             widget.workspaceRole == 'ADMIN' ||
             detail.ownerId.toLowerCase() == widget.accountId.toLowerCase(),
         pendingRequestedValue: _sessionRequestedValues[cmdScope],
+        retryBlockedReason: _currentPresenceBlockReason(),
+        verifyRetryPreflight: () => _verifyDeviceCommandPreflight(
+          cmdScope.deviceId,
+          cmdScope.actuatorKey,
+        ),
         onBack: () {
           setState(() => _openCommandScope = null);
           _scheduleResync();

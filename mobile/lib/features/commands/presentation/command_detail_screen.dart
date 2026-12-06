@@ -252,6 +252,16 @@ class _CommandDetailScreenState extends State<CommandDetailScreen> {
             icon: Icons.sync_problem_rounded,
           ),
           const SizedBox(height: 12),
+          if (state.errorMessage != null) ...[
+            NexaInlineBanner(
+              key: const ValueKey('command-retry-preflight-blocked'),
+              title: 'Đã chặn gửi lại cùng Idempotency-Key',
+              description: state.errorMessage!,
+              tone: NexaStatusTone.danger,
+              icon: Icons.gpp_bad_outlined,
+            ),
+            const SizedBox(height: 12),
+          ],
           Text(
             'Yêu cầu điều khiển cho "${descriptor.actuatorKey}" đã gửi nhưng mất phản hồi HTTP 202.',
             style: Theme.of(context).textTheme.titleSmall,

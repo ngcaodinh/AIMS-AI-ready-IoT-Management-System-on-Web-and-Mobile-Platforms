@@ -153,27 +153,15 @@ class MainActivity : FlutterActivity() {
         }.start()
     }
 
-    /** Tạo bản sao trong `cacheDir/nexa-csv-share` và mở OS share sheet với URI cấp quyền tạm. */
+    /** Tạo bản sao trong thư mục con duy nhất thuộc `cacheDir/nexa-csv-share` và mở OS share sheet với URI bất biến. */
     private fun shareCsv(call: MethodCall, result: MethodChannel.Result) {
         val (file, filename) = verifyPrivateCsvFile(call, result) ?: return
-        val shareDir = File(cacheDir, "nexa-csv-share")
         val shareFile = try {
-            if (!shareDir.exists() && !shareDir.mkdirs()) {
-                throw IOException("CSV_SHARE_DIR_FAILED")
-            }
-            // Dọn bản chia sẻ cũ quá 10 phút để cache không phình nhưng không cắt intent vừa mở.
-            val staleBeforeMs = System.currentTimeMillis() - 10 * 60 * 1000L
-            shareDir.listFiles()?.forEach { oldFile ->
-                if (oldFile.isFile && oldFile.lastModified() < staleBeforeMs) {
-                    runCatching { oldFile.delete() }
-                }
-            }
-            val target = File(shareDir, filename).canonicalFile
-            if (target.parentFile != shareDir.canonicalFile) {
-                throw IOException("INVALID_CSV_FILE")
-            }
-            file.copyTo(target, overwrite = true)
-            target
+            CsvShareStager.stageShareCopy(
+                cacheDir = cacheDir,
+                sourceFile = file,
+                filename = filename,
+            )
         } catch (_: Exception) {
             result.error("CSV_SHARE_FAILED", null, null)
             return
@@ -182,6 +170,7 @@ class MainActivity : FlutterActivity() {
         val shareUri = try {
             FileProvider.getUriForFile(this, "$packageName.fileprovider", shareFile)
         } catch (_: IllegalArgumentException) {
+            runCatching { shareFile.parentFile?.deleteRecursively() }
             result.error("CSV_SHARE_FAILED", null, null)
             return
         }
@@ -200,7 +189,7 @@ class MainActivity : FlutterActivity() {
             startActivity(chooserIntent)
             result.success(true)
         } catch (_: RuntimeException) {
-            runCatching { shareFile.delete() }
+            runCatching { shareFile.parentFile?.deleteRecursively() }
             result.error("CSV_SHARE_UNAVAILABLE", null, null)
         }
     }

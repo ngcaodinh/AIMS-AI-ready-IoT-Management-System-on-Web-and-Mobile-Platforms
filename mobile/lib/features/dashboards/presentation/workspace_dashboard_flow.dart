@@ -899,9 +899,11 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
     int generation,
   ) async {
     final devKey = base.deviceId.toLowerCase();
-    var gate = _gateFor(devKey).withWsReady(_wsSubscribed);
+    // Ghi nhận wsReady trước await vào gate hiện hành để nếu WS ngắt giữa chừng sẽ bump recoveryGeneration.
+    final initialGate = _gateFor(devKey).withWsReady(_wsSubscribed);
+    _presenceGates[devKey] = initialGate;
     final fetchAuthGen = _authGeneration;
-    final fetchRecoveryGen = gate.recoveryGeneration;
+    final fetchRecoveryGen = initialGate.recoveryGeneration;
     try {
       final presenceSnap = await fetchDevicePresenceSnapshot(
         widget.transport,
@@ -910,22 +912,26 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
         clock: _monotonicClock,
       );
       if (!_current(generation)) return null;
-      final applied = gate.applySnapshot(
+      // Áp dụng kết quả vào gate hiện tại và kiểm tra lại trạng thái subscription sau await.
+      var currentGate = _gateFor(devKey).withWsReady(_wsSubscribed);
+      final applied = currentGate.applySnapshot(
         presenceSnap,
         fetchAuthGeneration: fetchAuthGen,
         fetchWorkspaceId: widget.workspaceId,
         fetchDeviceId: devKey,
         fetchRecoveryGeneration: fetchRecoveryGen,
       );
-      gate = applied.state;
+      currentGate = applied.state;
       if (applied.outcome == PresenceSnapshotOutcome.foreignRejected) {
-        gate = gate.clearReadiness();
+        currentGate = currentGate.clearReadiness(nextWsReady: _wsSubscribed);
       }
+      _presenceGates[devKey] = currentGate;
     } on Exception {
       if (!_current(generation)) return null;
-      gate = gate.clearReadiness();
+      _presenceGates[devKey] = _gateFor(devKey)
+          .withWsReady(_wsSubscribed)
+          .clearReadiness(nextWsReady: _wsSubscribed);
     }
-    _presenceGates[devKey] = gate;
 
     var latestByStream = base.latestByStream;
     if (boundStreams.isNotEmpty) {
@@ -941,9 +947,11 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
         latestByStream = {...latestByStream, ...loaded};
       }
     }
+    final finalGate = _gateFor(devKey).withWsReady(_wsSubscribed);
+    _presenceGates[devKey] = finalGate;
     return _projectGateOntoRuntime(
       base.copyWith(latestByStream: latestByStream),
-      gate,
+      finalGate,
     );
   }
 
@@ -1336,6 +1344,99 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
     }
   }
 
+  /// Thực thi preflight scoped no-store `/devices/{id}/presence` cho cả gửi mới và gửi lại cùng key.
+  /// Input
+  /// Param: deviceId — UUID thiết bị mục tiêu.
+  /// Param: actuatorKey — khóa actuator cần kiểm tra quyền ghi.
+  /// Param: generation — thế hệ hiển thị dashboard khi bắt đầu thao tác.
+  /// Output: `null` nếu toàn bộ điều kiện sẵn sàng; chuỗi thông báo chặn nếu fail-closed.
+  Future<String?> _runScopedCommandPreflight(
+    String deviceId,
+    String actuatorKey,
+    int generation,
+  ) async {
+    if (!_current(generation)) {
+      return 'Ngữ cảnh phiên hoặc dashboard đã thay đổi.';
+    }
+    final currentDetail = _detail;
+    final currentItem = _selected;
+    final device = currentDetail?.deviceFor(deviceId);
+    if (currentDetail == null || currentItem == null || device == null) {
+      return 'Không còn thông tin thiết bị trong phiên hiện tại.';
+    }
+    final devKey = device.deviceId.toLowerCase();
+    final isWritable = device.isStreamWritable(actuatorKey);
+    if (!_wsSubscribed || !device.authorized || !isWritable) {
+      const msg =
+          'Điều kiện realtime, quyền truy cập hoặc quyền ghi của actuator chưa sẵn sàng.';
+      _rejectRelockAndResync(currentItem, devKey, generation, msg);
+      return msg;
+    }
+
+    final initialGate = _gateFor(devKey).withWsReady(_wsSubscribed);
+    _presenceGates[devKey] = initialGate;
+    final fetchAuthGen = _authGeneration;
+    final fetchRecoveryGen = initialGate.recoveryGeneration;
+    DevicePresenceSnapshot preflightSnap;
+    try {
+      preflightSnap = await fetchDevicePresenceSnapshot(
+        widget.transport,
+        widget.workspaceId,
+        device.deviceId,
+        clock: _monotonicClock,
+      );
+    } on Exception {
+      if (!_current(generation)) {
+        return 'Ngữ cảnh phiên hoặc dashboard đã thay đổi.';
+      }
+      const msg =
+          'Không xác minh được snapshot presence v2 trước khi gửi lệnh — đã khóa lại.';
+      _rejectRelockAndResync(currentItem, devKey, generation, msg);
+      return msg;
+    }
+    if (!_current(generation)) {
+      return 'Ngữ cảnh phiên hoặc dashboard đã thay đổi.';
+    }
+
+    // Kiểm tra lại gate và WS subscription hiện tại sau khi await; không phục hồi trạng thái đã ngắt.
+    final currentGate = _gateFor(devKey).withWsReady(_wsSubscribed);
+    final applied = currentGate.applySnapshot(
+      preflightSnap,
+      fetchAuthGeneration: fetchAuthGen,
+      fetchWorkspaceId: widget.workspaceId,
+      fetchDeviceId: devKey,
+      fetchRecoveryGeneration: fetchRecoveryGen,
+    );
+    _presenceGates[devKey] = applied.state;
+    final latestDevice = _detail?.deviceFor(deviceId) ?? device;
+    final latestWritable = latestDevice.isStreamWritable(actuatorKey);
+    if (!_wsSubscribed ||
+        !applied.state.wsReady ||
+        applied.outcome != PresenceSnapshotOutcome.applied) {
+      const msg =
+          'Snapshot presence hoặc kết nối realtime đã thay đổi trong lúc xác minh — đang đồng bộ lại.';
+      _rejectRelockAndResync(currentItem, devKey, generation, msg);
+      return msg;
+    }
+
+    final eligibility = applied.state.evaluateControlReadiness(
+      currentElapsed: _monotonicClock.elapsed,
+      hasWriteAccess: latestDevice.authorized,
+      isWritableCapability: latestWritable,
+      credentialStatus: _toDetailCredential(latestDevice.credentialStatus),
+      maintenanceOverride: _toDetailMaintenance(latestDevice.maintenance),
+      lifecycleOverride: _toDetailLifecycle(latestDevice.lifecycle),
+    );
+    if (eligibility != PresenceClockEligibility.ready) {
+      final msg =
+          eligibility.blockMessage ??
+          'Thiết bị không còn đủ điều kiện điều khiển.';
+      _rejectRelockAndResync(currentItem, devKey, generation, msg);
+      return msg;
+    }
+    return null;
+  }
+
   /// Thực thi preflight no-store `/devices/{id}/presence` mới ngay trước POST tường minh; fail-closed và resync khi trượt guard.
   Future<void> _dispatchWidgetCommand(
     DashboardWidget tile,
@@ -1354,75 +1455,13 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
       return;
     }
     final devKey = device.deviceId.toLowerCase();
-    final isWritable = device.isStreamWritable(scope.actuatorKey);
-    if (!_wsSubscribed || !device.authorized || !isWritable) {
-      _rejectRelockAndResync(
-        currentItem,
-        devKey,
-        generation,
-        'Điều kiện realtime, quyền truy cập hoặc quyền ghi của actuator chưa sẵn sàng.',
-      );
-      return;
-    }
-
+    final blockReason = await _runScopedCommandPreflight(
+      device.deviceId,
+      scope.actuatorKey,
+      generation,
+    );
+    if (blockReason != null || !_current(generation)) return;
     final gate = _gateFor(devKey);
-    final fetchAuthGen = _authGeneration;
-    final fetchRecoveryGen = gate.recoveryGeneration;
-    DevicePresenceSnapshot preflightSnap;
-    try {
-      preflightSnap = await fetchDevicePresenceSnapshot(
-        widget.transport,
-        widget.workspaceId,
-        device.deviceId,
-        clock: _monotonicClock,
-      );
-    } on Exception {
-      if (!_current(generation)) return;
-      _rejectRelockAndResync(
-        currentItem,
-        devKey,
-        generation,
-        'Không xác minh được snapshot presence v2 trước khi gửi lệnh — đã khóa lại.',
-      );
-      return;
-    }
-    if (!_current(generation)) return;
-
-    final applied = gate.applySnapshot(
-      preflightSnap,
-      fetchAuthGeneration: fetchAuthGen,
-      fetchWorkspaceId: widget.workspaceId,
-      fetchDeviceId: devKey,
-      fetchRecoveryGeneration: fetchRecoveryGen,
-    );
-    _presenceGates[devKey] = applied.state;
-    if (applied.outcome != PresenceSnapshotOutcome.applied) {
-      _rejectRelockAndResync(
-        currentItem,
-        devKey,
-        generation,
-        'Snapshot presence trước lệnh không hợp lệ hoặc đã lỗi thời — đang đồng bộ lại.',
-      );
-      return;
-    }
-
-    final eligibility = applied.state.evaluateControlReadiness(
-      currentElapsed: _monotonicClock.elapsed,
-      hasWriteAccess: device.authorized,
-      isWritableCapability: isWritable,
-      credentialStatus: _toDetailCredential(device.credentialStatus),
-      maintenanceOverride: _toDetailMaintenance(device.maintenance),
-    );
-    if (eligibility != PresenceClockEligibility.ready) {
-      _rejectRelockAndResync(
-        currentItem,
-        devKey,
-        generation,
-        eligibility.blockMessage ??
-            'Thiết bị không còn đủ điều kiện điều khiển.',
-      );
-      return;
-    }
 
     _sessionRequestedValues[scope] = value;
     try {
@@ -1443,7 +1482,10 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
           activeCommand: command,
           pendingDescriptor: descriptor,
         ),
-        deviceUpdate: _projectGateOntoRuntime(device, applied.state),
+        deviceUpdate: _projectGateOntoRuntime(
+          _detail?.deviceFor(device.deviceId) ?? device,
+          gate,
+        ),
       );
       _rescheduleFreshWindowTimer();
     } on CommandRepositoryException catch (error) {
@@ -1585,6 +1627,10 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
     final detail = _detail;
     final Widget screen;
     if (command != null) {
+      final currentDevice = detail?.deviceFor(command.device.deviceId);
+      final retryLockReason = !_wsSubscribed
+          ? 'Mất đồng bộ realtime — chỉ được tra cứu chỉ đọc.'
+          : currentDevice?.presenceControlBlockReason;
       screen = TrackedCommandDetail(
         scope: command.scope,
         deviceName: command.device.deviceName,
@@ -1596,6 +1642,12 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
                 widget.accountId.toLowerCase(),
         externalRefreshNonce: _commandRefreshNonce,
         pendingRequestedValue: _sessionRequestedValues[command.scope],
+        retryBlockedReason: retryLockReason,
+        verifyRetryPreflight: () => _runScopedCommandPreflight(
+          command.scope.deviceId,
+          command.scope.actuatorKey,
+          _generation,
+        ),
         onCommandIdKnown: (cmdId) {
           final normalized = cmdId.toLowerCase();
           if (_trackedCommandIds.add(normalized)) {

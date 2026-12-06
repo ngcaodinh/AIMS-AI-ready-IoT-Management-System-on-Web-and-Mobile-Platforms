@@ -646,7 +646,7 @@ test('016–019 mock regression: lost 202 recovery via GET lookup/manual retry, 
 test('020 + 067 mock regression: USER role opens 6-widget dashboard, checks GAUGE out-of-range, mobileOrder preview, CAS 412 conflict, workspace isolation and responsive layout',
   async ({ page }) => {
     let dashboardRecord = makeSixWidgetDashboard(WS_B_ID, 1, 'Bảng Giám Sát USER');
-    let patchCount = 0;
+    const patchRevisions = [];
 
     await setupAuthRoutes(page, async (route, req, url) => {
       const p = url.pathname;
@@ -690,8 +690,10 @@ test('020 + 067 mock regression: USER role opens 6-widget dashboard, checks GAUG
         return true;
       }
       if (p === `/api/v1/dashboards/${DASHBOARD_ID}` && req.method() === 'PATCH') {
-        patchCount += 1;
-        if (patchCount === 1) {
+        patchRevisions.push(await req.headerValue('if-match'));
+        if (patchRevisions.length === 1) {
+          // Giả lập tab khác đã ghi revision 2 để GET sau 412 trả đúng bản cần đối chiếu.
+          dashboardRecord = { ...dashboardRecord, name: 'Bảng Giám Sát Từ Tab Khác', revision: 2 };
           await route.fulfill({
             status: 412,
             body: JSON.stringify({
@@ -776,9 +778,15 @@ test('020 + 067 mock regression: USER role opens 6-widget dashboard, checks GAUG
     await expect(page.getByText(/Xung đột phiên bản \(412 VERSION_CONFLICT\)/)).toBeVisible();
     await expect(page.getByLabel('Tên Dashboard (nháp)')).toHaveValue('Bảng Giám Sát Mới');
 
-    // Lần 2 lưu thành công revision 2.
-    await page.getByRole('button', { name: /Lưu Dashboard/ }).click();
-    await expect(page.getByText('Đã lưu dashboard "Bảng Giám Sát Mới" (revision 2).')).toBeVisible();
+    // Chỉ cho phép lưu lại sau khi người dùng đối chiếu và áp dụng bản nháp lên revision 2.
+    const saveDashboard = page.getByRole('button', { name: /Lưu Dashboard/ });
+    const conflictPanel = page.getByRole('alert', { name: 'Đối chiếu xung đột phiên bản' });
+    await expect(saveDashboard).toBeDisabled();
+    await expect(conflictPanel.getByText('Bảng Giám Sát Từ Tab Khác', { exact: true })).toBeVisible();
+    await conflictPanel.getByRole('button', { name: 'Áp dụng bản nháp lên revision 2' }).click();
+    await saveDashboard.click();
+    await expect(page.getByText('Đã lưu dashboard "Bảng Giám Sát Mới" (revision 3).')).toBeVisible();
+    expect(patchRevisions).toEqual(['"1"', '"2"']);
 
     // Kiểm tra responsive không tràn ngang ở 320, 768, 1024, 1440px.
     for (const width of [320, 768, 1024, 1440]) {

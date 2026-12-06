@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
 import { getDeviceDetailApi, recoverDeviceBySerialApi } from '../devices/deviceApi.ts';
+import { formatUtcLabel } from '../preferences/timezoneFormatter.ts';
 import { isContractUuid, WorkspaceApiError, type ApiFieldError } from '../workspace/workspaceApi.ts';
 import {
   createWorkspaceRealtimeController,
@@ -41,10 +42,12 @@ import {
   commitRuleSaveSuccess,
   createInitialRuleEditorState,
   discardWorkingToServerSnapshot,
+  dismissRuleServerAhead,
   handleRuleSaveFailure,
   isRuleEditorReadOnly,
   markRuleConflictFetchFailed,
   markUnsupportedRuleSchema,
+  openRuleConflictFromServerAhead,
   purgeRuleEditorState,
   reapplyWorkingOntoServerSnapshot,
   type RuleEditorState,
@@ -66,6 +69,7 @@ interface RuleWorkbenchProps {
   workspaceId: string;
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
+  displayTimezone?: string;
   onSessionExpired?: () => void;
 }
 
@@ -117,6 +121,7 @@ export function RuleWorkbench({
   workspaceId,
   workspaceRole,
   session,
+  displayTimezone = 'UTC',
   onSessionExpired,
 }: RuleWorkbenchProps) {
   const [items, setItems] = useState<RuleSummaryDto[]>([]);
@@ -157,6 +162,9 @@ export function RuleWorkbench({
   const capabilityAbortRef = useRef<AbortController | null>(null);
   const deviceCatalogRef = useRef<Record<string, DeviceCatalogEntry>>({});
   deviceCatalogRef.current = deviceCatalog;
+  const baseRevisionRef = useRef<number>(0);
+  baseRevisionRef.current = editor.base?.revision ?? 0;
+  const seenWsEventIdsRef = useRef<Set<string>>(new Set());
 
   const activeContextId = session.contextId;
   const activeCsrfToken = session.csrfToken;
@@ -287,6 +295,7 @@ export function RuleWorkbench({
     setWsSyncEnabled(false);
     setWsRuleStatus('disconnected');
     setWsRuleNotice(null);
+    seenWsEventIdsRef.current.clear();
     setEditor(purgeRuleEditorState());
     setDeviceCatalog({});
     setCatalogNotice(null);
@@ -330,15 +339,26 @@ export function RuleWorkbench({
           onSessionExpired?.();
         }
       },
+      onSubscriptionError: (frame) => {
+        if (contextGenRef.current !== expectedGen) return;
+        setWsRuleNotice(`Đăng ký WS RULE bị từ chối (${frame.code}${frame.requestId ? `, req ${frame.requestId}` : ''}).`);
+      },
       onEvent: (event) => {
         if (contextGenRef.current !== expectedGen || event.kind !== 'rule') return;
         if (event.event.workspaceId !== workspaceId.toLowerCase()) return;
         if (event.event.resourceId !== activeSavedRuleId.toLowerCase()) return;
+        if (seenWsEventIdsRef.current.has(event.event.eventId)) return;
+        seenWsEventIdsRef.current.add(event.event.eventId);
+
         if (event.event.data.changeKind === 'DELETED') {
+          if (event.event.revision < baseRevisionRef.current) return;
           setEditor(purgeRuleEditorState());
           setSelectedRuleId(null);
           setItems((prev) => prev.filter((item) => item.id !== activeSavedRuleId));
           setWsRuleNotice(`Rule vừa bị xóa qua WS config.updated DELETED (rev ${event.event.revision}).`);
+          return;
+        }
+        if (event.event.revision <= baseRevisionRef.current) {
           return;
         }
         setWsRuleNotice(
@@ -379,16 +399,23 @@ export function RuleWorkbench({
     const controller = new AbortController();
     capabilityAbortRef.current = controller;
     const ctx = { workspaceId, session };
-    const [publish, enable, disable, archive, run, dryRun] = await Promise.all([
-      probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'publish', controller.signal),
-      probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'enable', controller.signal),
-      probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'disable', controller.signal),
-      probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'archive', controller.signal),
-      probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'run', controller.signal),
-      probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'dry-run', controller.signal),
-    ]);
-    if (controller.signal.aborted || contextGenRef.current !== expectedGen) return;
-    setCapabilities({ publish, enable, disable, archive, run, dryRun });
+    try {
+      const [publish, enable, disable, archive, run, dryRun] = await Promise.all([
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'publish', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'enable', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'disable', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'archive', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'run', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'dry-run', controller.signal),
+      ]);
+      if (controller.signal.aborted || contextGenRef.current !== expectedGen) return;
+      setCapabilities({ publish, enable, disable, archive, run, dryRun });
+    } catch (error) {
+      if (controller.signal.aborted || contextGenRef.current !== expectedGen) return;
+      if (!handleAuthBoundary(error)) {
+        setDetailError('Không thể kiểm tra cổng API 029/030 ngay lúc này.');
+      }
+    }
   }
 
   /**
@@ -1114,10 +1141,28 @@ export function RuleWorkbench({
                     <dd><code>{editor.base.activeVersionId ?? 'null (chưa kích hoạt)'}</code></dd>
                   </div>
                   <div>
-                    <dt>nextRunAt (lịch đang chạy)</dt>
-                    <dd><code>{editor.base.nextRunAt ?? 'null'}</code></dd>
+                    <dt>nextRunAt ({displayTimezone})</dt>
+                    <dd>
+                      {editor.base.nextRunAt ? (
+                        <>
+                          <span>{formatUtcLabel(editor.base.nextRunAt, displayTimezone)}</span>{' '}
+                          <code>({editor.base.nextRunAt})</code>
+                        </>
+                      ) : (
+                        <code>null</code>
+                      )}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Cập nhật lần cuối ({displayTimezone})</dt>
+                    <dd>{formatUtcLabel(editor.base.updatedAt, displayTimezone)}</dd>
                   </div>
                 </dl>
+                {editor.working.trigger.type === 'SCHEDULE' ? (
+                  <p className="op-hint-line">
+                    Múi giờ hiển thị hồ sơ hiện tại: <code>{displayTimezone}</code> (chỉ đổi cách hiển thị trên giao diện; không tự thay đổi <code>trigger.timezone</code> = <code>{editor.working.trigger.timezone}</code> của lịch Rule).
+                  </p>
+                ) : null}
                 {editor.base.status === 'ENABLED' ? (
                   <p className="op-hint-line">
                     Rule đang <strong>ENABLED</strong>: việc lưu bản nháp chỉ tăng <code>revision</code>/<code>draftRevision</code>, giữ nguyên <code>activeVersionId</code>, <code>publishedVersionId</code> và <code>nextRunAt</code>.
@@ -1406,6 +1451,37 @@ export function RuleWorkbench({
               </div>
             ) : null}
 
+            {editor.serverAhead && !editor.conflict && editor.base ? (
+              <div className="rule-inline-warn" role="status">
+                <span>
+                  Server vừa cập nhật Rule lên revision <code>{editor.serverAhead.revision}</code> (draftRevision{' '}
+                  <code>{editor.serverAhead.draftRevision}</code>). Bản nháp cục bộ của bạn vẫn được giữ nguyên.
+                </span>
+                <div className="rule-inline-actions">
+                  <button
+                    type="button"
+                    className="dev-btn dev-btn-primary"
+                    onClick={
+                      /** Mở panel đối chiếu bản nháp cục bộ với snapshot mới từ WS/server. */
+                      () => setEditor((prev) => openRuleConflictFromServerAhead(prev))
+                    }
+                  >
+                    So sánh &amp; hợp nhất
+                  </button>
+                  <button
+                    type="button"
+                    className="dev-btn dev-btn-ghost"
+                    onClick={
+                      /** Đóng tạm thông báo nhưng giữ nguyên bản nháp đang sửa. */
+                      () => setEditor((prev) => dismissRuleServerAhead(prev))
+                    }
+                  >
+                    Giữ nháp &amp; ẩn
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
             {editor.conflict ? (
               <RuleConflictPanel
                 conflict={editor.conflict}
@@ -1545,17 +1621,20 @@ export function RuleWorkbench({
                     max={MAX_RULE_COOLDOWN_SECONDS}
                     step={1}
                     aria-label="Cooldown policy"
-                    value={Number.isFinite(editor.working.policy.cooldownSeconds) ? editor.working.policy.cooldownSeconds : 60}
+                    value={Number.isFinite(editor.working.policy.cooldownSeconds) ? editor.working.policy.cooldownSeconds : ''}
                     disabled={readOnly}
                     onChange={
-                      /** Cập nhật thời gian nghỉ giữa các lần kích hoạt (10–3600s). */
-                      (e) => updateWorking((curr) => ({
-                        ...curr,
-                        policy: {
-                          ...curr.policy,
-                          cooldownSeconds: Number.parseInt(e.target.value || '0', 10),
-                        },
-                      }))
+                      /** Cập nhật thời gian nghỉ giữa các lần kích hoạt (10–3600s); cho phép xóa trống để gõ lại. */
+                      (e) => {
+                        const raw = e.target.value;
+                        updateWorking((curr) => ({
+                          ...curr,
+                          policy: {
+                            ...curr.policy,
+                            cooldownSeconds: raw === '' ? Number.NaN : Number.parseInt(raw, 10),
+                          },
+                        }));
+                      }
                     }
                   />
                 </label>
@@ -1639,6 +1718,7 @@ export function RuleWorkbench({
                 workingDraft={editor.working}
                 deviceCatalog={deviceCatalog}
                 loadedDeviceIds={loadedDeviceIds}
+                displayTimezone={displayTimezone}
                 dryRunSupported={capabilities.dryRun}
                 onAuthError={handleAuthBoundary}
               />

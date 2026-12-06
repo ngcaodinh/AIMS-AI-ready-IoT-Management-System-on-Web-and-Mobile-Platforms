@@ -20,6 +20,21 @@ import {
   listDashboardsApi,
   patchDashboardApi,
 } from '../src/features/dashboards/dashboardApi.ts';
+import {
+  advanceDashboardBaseToServer,
+  applyLoadedDashboard,
+  applyServerFieldToDashboardDraft,
+  beginDashboardSave,
+  completeDashboardSaveSuccess,
+  createInitialDashboardEditorState,
+  diffDashboardWidgetsById,
+  discardDashboardDraftToServer,
+  dismissDashboardConflictComparison,
+  failDashboardSaveConflict,
+  failDashboardSaveUncertain,
+  openDashboardConflictFromServerAhead,
+  updateDashboardWorkingContent,
+} from '../src/features/dashboards/dashboardDraftState.ts';
 import { parseRealtimeInvalidationFrame } from '../src/features/workspace/realtimeClient.ts';
 import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
@@ -253,5 +268,110 @@ test('020 CRUD APIs enforce If-Match on PATCH/DELETE and reject cross-workspace 
     assert.equal(acceptedEvent?.kind, 'dashboard');
     assert.equal(acceptedEvent?.event.revision, 3);
     assert.equal(acceptedEvent?.event.data.changeKind, 'UPDATED');
+  },
+);
+
+test('Dashboard CAS FEAT-TN-022: conflict diff by widget.id, conflict_refetch preserve, in-flight edits, WS clean/dirty, and 428 uncertain recovery',
+  /** Xác nhận đầy đủ state machine CAS cho Dashboard (022): giữ nháp khi 412/WS dirty, diff widget theo UUID và chống ghi đè mù. */
+  () => {
+    const W1 = '44444444-4444-4444-8444-444444444401';
+    const W2 = '44444444-4444-4444-8444-444444444402';
+    const W3 = '44444444-4444-4444-8444-444444444403';
+    const W4 = '44444444-4444-4444-8444-444444444404';
+    const baseDto = {
+      id: '55555555-5555-4555-8555-555555555501',
+      workspaceId: WORKSPACE_ID,
+      ownerId: '66666666-6666-4666-8666-666666666601',
+      revision: 3,
+      createdAt: '2026-12-03T10:00:00Z',
+      updatedAt: '2026-12-03T10:00:00Z',
+      name: 'Phòng Máy Chính',
+      schemaVersion: 1,
+      widgets: [
+        { id: W1, type: 'VALUE', binding: { deviceId: DEVICE_ID, stream: 'temp' }, layout: { x: 0, y: 0, w: 4, h: 2 }, mobileOrder: 1 },
+        { id: W2, type: 'SWITCH', binding: { deviceId: DEVICE_ID, stream: 'fan' }, layout: { x: 4, y: 0, w: 4, h: 2 }, mobileOrder: 2 },
+      ],
+    };
+
+    // 1. Clean WS config.updated tự động đồng bộ `base` và `working`.
+    let state = applyLoadedDashboard(createInitialDashboardEditorState(), baseDto, { mode: 'replace' });
+    const rev4CleanDto = { ...baseDto, revision: 4, name: 'Phòng Máy (WS rev 4)' };
+    state = applyLoadedDashboard(state, rev4CleanDto, { mode: 'ws_refresh' });
+    assert.equal(state.base.revision, 4);
+    assert.equal(state.working.name, 'Phòng Máy (WS rev 4)');
+    assert.equal(state.dirty, false);
+
+    // 2. Dirty WS config.updated giữ nguyên working và gắn `serverAhead`.
+    state = updateDashboardWorkingContent(state, (curr) => ({
+      ...curr,
+      name: 'Phòng Máy Nháp Local',
+      widgets: [
+        curr.widgets[0],
+        { ...curr.widgets[1], layout: { x: 4, y: 0, w: 6, h: 2 } },
+        { id: W3, type: 'STATUS', binding: { deviceId: DEVICE_ID }, layout: { x: 0, y: 2, w: 4, h: 2 }, mobileOrder: 3, config: { source: 'PRESENCE' } },
+      ],
+    }));
+    const rev5RemoteDto = {
+      ...rev4CleanDto,
+      revision: 5,
+      name: 'Phòng Máy Tab B',
+      widgets: [
+        rev4CleanDto.widgets[1],
+        rev4CleanDto.widgets[0],
+        { id: W4, type: 'GAUGE', binding: { deviceId: DEVICE_ID, stream: 'temp' }, layout: { x: 0, y: 4, w: 4, h: 2 }, mobileOrder: 4 },
+      ],
+    };
+    state = applyLoadedDashboard(state, rev5RemoteDto, { mode: 'ws_refresh' });
+    assert.equal(state.working.name, 'Phòng Máy Nháp Local');
+    assert.equal(state.serverAhead?.revision, 5);
+    assert.equal(state.base.revision, 4);
+
+    // 3. Mở đối chiếu từ `serverAhead` và kiểm tra diff widget theo `widget.id` (REORDERED, MODIFIED, LOCAL_ONLY, SERVER_ONLY).
+    state = openDashboardConflictFromServerAhead(state);
+    assert.ok(state.conflict);
+    const diffs = diffDashboardWidgetsById(state.working.widgets, state.conflict.serverSnapshot.widgets);
+    assert.deepEqual(
+      diffs.map((d) => [d.widgetId, d.status]),
+      [
+        [W1, 'REORDERED'],
+        [W2, 'MODIFIED'],
+        [W3, 'LOCAL_ONLY'],
+        [W4, 'SERVER_ONLY'],
+      ],
+    );
+
+    // 4. Chép riêng Tên từ Server và đóng so sánh vẫn giữ widget nháp + dirty.
+    state = applyServerFieldToDashboardDraft(state, 'name');
+    assert.equal(state.working.name, 'Phòng Máy Tab B');
+    state = dismissDashboardConflictComparison(state);
+    assert.equal(state.conflict, null);
+    assert.equal(state.dirty, true);
+
+    // 5. Gặp 412 VERSION_CONFLICT -> `conflict_refetch` cập nhật snapshot mà không xóa nháp, rồi chuyển đích If-Match (không auto-save).
+    state = failDashboardSaveConflict(state, 6);
+    assert.equal(state.conflict.loadingServer, true);
+    state = applyLoadedDashboard(state, { ...rev5RemoteDto, revision: 6 }, { mode: 'conflict_refetch' });
+    assert.equal(state.conflict.loadingServer, false);
+    assert.equal(state.conflict.serverSnapshot.revision, 6);
+    state = advanceDashboardBaseToServer(state);
+    assert.equal(state.base.revision, 6);
+    assert.equal(state.conflict, null);
+
+    // 6. Lưu PATCH đang bay (`sentGeneration`) và gõ tiếp -> 200 nâng `base` rev 7 nhưng giữ phần gõ thêm.
+    const sentGen = state.editGeneration;
+    state = beginDashboardSave(state);
+    state = updateDashboardWorkingContent(state, (curr) => ({ ...curr, name: 'Tên gõ khi PATCH đang bay' }));
+    state = completeDashboardSaveSuccess(state, { ...rev5RemoteDto, revision: 7, name: 'Phòng Máy Tab B' }, sentGen);
+    assert.equal(state.base.revision, 7);
+    assert.equal(state.working.name, 'Tên gõ khi PATCH đang bay');
+    assert.equal(state.dirty, true);
+
+    // 7. Mất phản hồi / 428 / 503 bật `uncertainSave` mà không xóa nháp, và discard hoàn nguyên về Server rev 7.
+    state = failDashboardSaveUncertain(state);
+    assert.equal(state.uncertainSave, true);
+    state = discardDashboardDraftToServer(state);
+    assert.equal(state.dirty, false);
+    assert.equal(state.uncertainSave, false);
+    assert.equal(state.working.name, 'Phòng Máy Tab B');
   },
 );

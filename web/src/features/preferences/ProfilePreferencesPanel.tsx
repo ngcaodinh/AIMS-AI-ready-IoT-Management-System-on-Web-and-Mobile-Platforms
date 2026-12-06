@@ -155,9 +155,18 @@ function mapAuditError(error: unknown): { code: string; message: string; blocked
       };
     }
     if (error.code === 'QUERY_TOO_LARGE' || error.code === 'VALIDATION_ERROR') {
+      const firstPath = error.fieldErrors[0]?.path ?? '';
+      let message = 'Khoảng thời gian lọc không hợp lệ (cần UTC hợp lệ, from < to và tối đa 30 ngày).';
+      if (firstPath === '/actorId' || firstPath === '/resourceId' || firstPath === '/correlationId') {
+        message = `Định dạng UUID ở trường ${firstPath.slice(1)} chưa hợp lệ.`;
+      } else if (firstPath === '/limit') {
+        message = 'Số bản ghi mỗi trang (limit) phải nằm trong khoảng 1–100.';
+      } else if (firstPath === '/action' || firstPath === '/resourceType') {
+        message = `Giá trị lọc ${firstPath.slice(1)} chưa hợp lệ theo chuẩn AuditLog.`;
+      }
       return {
         code: error.code,
-        message: 'Khoảng thời gian lọc không hợp lệ (cần UTC hợp lệ, from < to và tối đa 30 ngày).',
+        message,
         blocked: false,
       };
     }
@@ -250,12 +259,27 @@ export function ProfilePreferencesPanel({
   }, [contextKey, preferences.displayTimezone]);
 
   const auditScopeKey = `${session.contextId}:${workspaceId ?? ''}:${workspaceRole ?? ''}`;
+  const lastAuditScopeKeyRef = useRef(auditScopeKey);
   const auditGenerationRef = useRef(0);
 
   /** Tự động tải trang đầu nhật ký kiểm toán khi Quản trị viên mở WB-12 trong một workspace hợp lệ. */
   useEffect(() => {
     auditGenerationRef.current += 1;
     const activeGen = auditGenerationRef.current;
+
+    const scopeChanged = lastAuditScopeKeyRef.current !== auditScopeKey;
+    if (scopeChanged) {
+      lastAuditScopeKeyRef.current = auditScopeKey;
+      // Xóa bộ lọc audit cũ khi đổi workspace, vai trò hoặc context phiên để chống rò rỉ filter chéo tenant.
+      setAuditActorId('');
+      setAuditAction('');
+      setAuditResourceType('');
+      setAuditResourceId('');
+      setAuditCorrelationId('');
+      setAuditFrom('');
+      setAuditTo('');
+      setAuditLimit(AUDIT_DEFAULT_LIMIT);
+    }
 
     if (!workspaceId || workspaceRole !== 'ADMIN') {
       setAuditState({ kind: 'idle' });
@@ -272,16 +296,18 @@ export function ProfilePreferencesPanel({
         const page = await listAuditLogsApi({
           workspaceId,
           session,
-          filters: {
-            ...(auditFrom.trim() ? { from: auditFrom.trim() } : {}),
-            ...(auditTo.trim() ? { to: auditTo.trim() } : {}),
-            ...(auditActorId.trim() ? { actorId: auditActorId.trim() } : {}),
-            ...(auditAction.trim() ? { action: auditAction.trim() } : {}),
-            ...(auditResourceType.trim() ? { resourceType: auditResourceType.trim() } : {}),
-            ...(auditResourceId.trim() ? { resourceId: auditResourceId.trim() } : {}),
-            ...(auditCorrelationId.trim() ? { correlationId: auditCorrelationId.trim() } : {}),
-            limit: auditLimit,
-          },
+          filters: scopeChanged
+            ? { limit: AUDIT_DEFAULT_LIMIT }
+            : {
+                ...(auditFrom.trim() ? { from: auditFrom.trim() } : {}),
+                ...(auditTo.trim() ? { to: auditTo.trim() } : {}),
+                ...(auditActorId.trim() ? { actorId: auditActorId.trim() } : {}),
+                ...(auditAction.trim() ? { action: auditAction.trim() } : {}),
+                ...(auditResourceType.trim() ? { resourceType: auditResourceType.trim() } : {}),
+                ...(auditResourceId.trim() ? { resourceId: auditResourceId.trim() } : {}),
+                ...(auditCorrelationId.trim() ? { correlationId: auditCorrelationId.trim() } : {}),
+                limit: auditLimit,
+              },
           signal: controller.signal,
         });
         if (controller.signal.aborted || activeGen !== auditGenerationRef.current) return;

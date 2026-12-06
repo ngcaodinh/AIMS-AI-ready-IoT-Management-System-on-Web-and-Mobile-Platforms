@@ -87,6 +87,7 @@ export function DeviceDetailPanel({
   onBack,
 }: DeviceDetailPanelProps) {
   const generationRef = useRef(0);
+  const detailGenerationRef = useRef(0);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [lifecycleReason, setLifecycleReason] = useState('');
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
@@ -112,18 +113,26 @@ export function DeviceDetailPanel({
     [workspaceId, session],
   );
 
-  /** Tải `GET /api/v1/devices/{id}` và xóa ngay dữ liệu cũ khi đổi workspace hoặc đổi deviceId. */
+  /** Xóa trạng thái vòng đời khi phạm vi thiết bị hoặc quyền thay đổi để giữ biên nhận qua lần tải lại cùng thiết bị. */
   useEffect(() => {
-    generationRef.current += 1;
-    const activeGeneration = generationRef.current;
-    const controller = new AbortController();
-
+    setLifecycleBusy(false);
+    setLifecycleReason('');
     setLifecycleOperation(null);
     setResumeChildOp(null);
     setResumeClaimedBundle(null);
     setLifecycleNotice(null);
     setConfirmArchiveOpen(false);
     setLifecycleCapabilities({ suspend: false, resume: false, archive: false });
+    /** Vô hiệu hóa tác vụ đang chờ khi đổi phạm vi hoặc khi panel bị gỡ. */
+    return () => {
+      generationRef.current += 1;
+    };
+  }, [ctx, deviceId, workspaceRole]);
+
+  /** Tải ảnh chụp thiết bị qua GET và bỏ phản hồi của lần tải cũ khi có yêu cầu mới. */
+  useEffect(() => {
+    const activeGeneration = ++detailGenerationRef.current;
+    const controller = new AbortController();
     setState(beginDeviceDetailLoad(createDeviceDetailClientState(workspaceId, deviceId, activeGeneration)));
 
     /** Thực thi GET detail theo hợp đồng `device-detail.v1.json` và áp rào generation. */
@@ -200,6 +209,17 @@ export function DeviceDetailPanel({
           message: 'Cổng vòng đời FEAT-TN-039 vẫn đang đóng trên backend (chưa có Allow: POST).',
         });
       }
+    } catch (error) {
+      if (generationRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
+      ) {
+        onAuthError(error.code);
+        return;
+      }
+      setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
     } finally {
       if (generationRef.current === expectedGen) {
         setLifecycleBusy(false);
@@ -277,6 +297,14 @@ export function DeviceDetailPanel({
       setReloadNonce((prev) => prev + 1);
     } catch (error) {
       if (generationRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
+      ) {
+        onAuthError(error.code);
+        return;
+      }
       setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
     } finally {
       if (generationRef.current === expectedGen) {
@@ -305,6 +333,14 @@ export function DeviceDetailPanel({
       setReloadNonce((prev) => prev + 1);
     } catch (error) {
       if (generationRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
+      ) {
+        onAuthError(error.code);
+        return;
+      }
       setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
     } finally {
       if (generationRef.current === expectedGen) {
@@ -331,6 +367,14 @@ export function DeviceDetailPanel({
       }
     } catch (error) {
       if (generationRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
+      ) {
+        onAuthError(error.code);
+        return;
+      }
       setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
     } finally {
       if (generationRef.current === expectedGen) {
@@ -605,7 +649,7 @@ export function DeviceDetailPanel({
                 <div className="dd-sections">
                   <div className="dd-lookup-field">
                     <label htmlFor={`${headingId}-lifecycle-reason`}>
-                      Lý do thao tác (1–500 ký tự, gửi kèm If-Match rev {detail.revision})
+                      Lý do thao tác ({Array.from(lifecycleReason.trim()).length}/500 ký tự · gửi kèm If-Match rev {detail.revision})
                     </label>
                     <input
                       id={`${headingId}-lifecycle-reason`}
@@ -703,14 +747,26 @@ export function DeviceDetailPanel({
                           Kiểm tra tiến trình operation
                         </button>
                         {lifecycleOperation.type === 'RESUME' && lifecycleOperation.status === 'PENDING' ? (
-                          <button
-                            type="button"
-                            className="dd-btn"
-                            disabled={lifecycleBusy}
-                            onClick={() => void handleIssueResumeCredential()}
-                          >
-                            Cấp credential C2 mới
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="dd-btn"
+                              disabled={lifecycleBusy}
+                              onClick={() => void handleIssueResumeCredential()}
+                            >
+                              Cấp credential C2 mới
+                            </button>
+                            {lifecycleOperation.credentialOperationId ? (
+                              <button
+                                type="button"
+                                className="dd-btn dd-btn-secondary"
+                                disabled={lifecycleBusy}
+                                onClick={() => void handlePollLifecycleOperation(lifecycleOperation.credentialOperationId!)}
+                              >
+                                Kiểm tra child credential
+                              </button>
+                            ) : null}
+                          </>
                         ) : null}
                       </div>
                     </div>

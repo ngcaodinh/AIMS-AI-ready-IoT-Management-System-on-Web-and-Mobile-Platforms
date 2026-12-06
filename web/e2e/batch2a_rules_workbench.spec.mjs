@@ -78,7 +78,7 @@ async function setupRuleRoutes(page, options = {}) {
         if (Array.isArray(frame.resources) && frame.resources.some((r) => r.resourceType === 'RULE')) {
           wsAttempted += 1;
         }
-        if (options.enableWsProtocol && frame.action === 'subscribe' && typeof frame.requestId === 'string') {
+        if (options.enableWsProtocol && frame.type === 'subscribe' && typeof frame.requestId === 'string') {
           ws.send(JSON.stringify({
             type: 'subscribe.ack',
             requestId: frame.requestId,
@@ -629,8 +629,10 @@ test('029/030 + opt-in WS RULE: Publish activate=false, BLOCKED_DEPENDENCY gate,
         });
         return true;
       }
-      if (p.startsWith(`/api/v1/rules/${RULE_ID}/`) && m === 'GET') {
-        // Báo 405 Allow: POST cho tất cả sub-route 029/030 khi bấm Kiểm tra cổng 029/030.
+      if (m === 'GET' && ['publish', 'dry-run', 'enable', 'disable', 'archive', 'run'].some(
+        /** Chỉ giả lập thăm dò route mutation để GET bản nháp vẫn đọc được revision mới. */
+        (action) => p === `/api/v1/rules/${RULE_ID}/${action}`,
+      )) {
         await route.fulfill({
           status: 405,
           headers: { Allow: 'POST' },
@@ -731,6 +733,23 @@ test('029/030 + opt-in WS RULE: Publish activate=false, BLOCKED_DEPENDENCY gate,
     data: { resourceType: 'RULE', changeKind: 'UPDATED' },
   }));
   await expect(page.getByText(/Nhận WS config\.updated UPDATED/)).toBeVisible();
+  await expect(page.getByLabel('Tên Rule')).toHaveValue('Rule Updated Via WS');
+
+  // Khi editor đang dirty mà có WS config.updated mới hơn -> giữ nguyên nháp và hiện banner So sánh & hợp nhất.
+  await page.getByLabel('Tên Rule').fill('Rule Local Dirty Edit');
+  harness.simulateRemoteEdit({ name: 'Rule Remote Conflict WS' });
+  ws.send(JSON.stringify({
+    eventId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee11',
+    type: 'config.updated',
+    workspaceId: WS_A_ID,
+    resourceId: RULE_ID,
+    revision: 4,
+    occurredAt: '2026-12-06T12:02:00Z',
+    data: { resourceType: 'RULE', changeKind: 'UPDATED' },
+  }));
+  await expect(page.getByText(/Server vừa cập nhật Rule lên revision/)).toBeVisible();
+  await expect(page.getByLabel('Tên Rule')).toHaveValue('Rule Local Dirty Edit');
+  await page.getByRole('button', { name: 'Giữ nháp & ẩn' }).click();
 
   // Bấm Kiểm tra cổng 029/030 -> mở khóa Dry-Run mô phỏng SIMULATION.
   await page.getByRole('button', { name: 'Kiểm tra cổng 029/030' }).click();

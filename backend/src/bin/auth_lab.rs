@@ -832,7 +832,7 @@ mod lab_router_tests {
         let state = HttpState::new(pool, [17; 32], "http://localhost:5173")
             .await
             .expect("synthetic router state");
-        let app = attach_measurements(auth_lab_router(state, false), None);
+        let app = attach_measurements(auth_lab_router(state, false, false), None);
 
         for path in [
             "/api/v1/templates?limit=1",

@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
+import { formatUtcLabel } from '../preferences/timezoneFormatter.ts';
 import { dryRunRuleApi } from './ruleApi.ts';
 import {
+  buildRuleDryRunPayload,
   MAX_DRY_RUN_SAMPLES,
   type DryRunSampleInput,
   type DryRunSampleQuality,
   type PinnedRuleDeviceSource,
+  type RuleConditionTraceNodeDto,
   type RuleDraftContentDto,
   type RuleDryRunRequestInput,
   type RuleDryRunResultDto,
@@ -24,6 +27,7 @@ interface RuleDryRunPanelProps {
   workingDraft: RuleDraftContentDto;
   deviceCatalog: Readonly<Record<string, DeviceCatalogEntry>>;
   loadedDeviceIds: readonly string[];
+  displayTimezone?: string;
   dryRunSupported: boolean;
   onAuthError: (error: unknown) => boolean;
 }
@@ -63,6 +67,25 @@ function createStarterDryRunSample(
 }
 
 /**
+ * Định dạng tham chiếu đầu vào của một nút trong `conditionTrace.nodes` theo discriminated union `kind`.
+ * Input
+ * Param: node — nút trace AST từ phản hồi `dry-run`.
+ * Output: chuỗi mô tả ngắn gọn hoặc chuỗi rỗng nếu là nút nhóm AND/OR.
+ */
+function formatConditionNodeInputRef(node: RuleConditionTraceNodeDto): string {
+  if (node.kind === 'VALUE') {
+    return ` · STREAM:${node.inputRef.deviceId.slice(0, 8)}/${node.inputRef.stream}`;
+  }
+  if (node.kind === 'DEVICE_STATE') {
+    return ` · DEVICE:${node.inputRef.deviceId.slice(0, 8)}`;
+  }
+  if (node.kind === 'TIME_WINDOW') {
+    return ` · TIMEZONE:${node.inputRef.timezone}`;
+  }
+  return '';
+}
+
+/**
  * Bảng chạy thử không tác dụng phụ (`FEAT-TN-029`, hợp đồng ứng viên `POST /api/v1/rules/{id}/dry-run`):
  * chỉ mở điều khiển khi runtime backend xác nhận hỗ trợ endpoint, gắn nhãn `SIMULATION` bắt buộc,
  * hiển thị cây đánh giá AST `TRUE/FALSE/UNKNOWN`, timeline `WOULD_*` và xóa sạch khi đổi rule/workspace.
@@ -80,6 +103,7 @@ export function RuleDryRunPanel({
   workingDraft,
   deviceCatalog,
   loadedDeviceIds,
+  displayTimezone = 'UTC',
   dryRunSupported,
   onAuthError,
 }: RuleDryRunPanelProps) {
@@ -94,11 +118,19 @@ export function RuleDryRunPanel({
   const [runError, setRunError] = useState<string | null>(null);
   const [result, setResult] = useState<RuleDryRunResultDto | null>(null);
 
-  // Xóa kết quả trace nhạy cảm và reset lựa chọn phiên bản ngay khi chuyển workspace, phiên hoặc Rule.
+  const loadedDeviceIdsRef = useRef<readonly string[]>(loadedDeviceIds);
+  loadedDeviceIdsRef.current = loadedDeviceIds;
+  const deviceCatalogRef = useRef<Readonly<Record<string, DeviceCatalogEntry>>>(deviceCatalog);
+  deviceCatalogRef.current = deviceCatalog;
+
+  // Xóa kết quả trace nhạy cảm, đồng hồ giả lập và mẫu đầu vào khi chuyển workspace, phiên hoặc Rule.
   useEffect(() => {
     setResult(null);
     setRunError(null);
     setSourceMode('DRAFT');
+    setInputMode('SAMPLES');
+    setSimulatedClock('');
+    setSamples([createStarterDryRunSample(loadedDeviceIdsRef.current, deviceCatalogRef.current)]);
   }, [workspaceId, session.contextId, ruleId]);
 
   /** Tạo map PinnedRuleDeviceSource từ catalog hiện tại để kiểm binding trước khi gửi dry-run. */
@@ -150,6 +182,14 @@ export function RuleDryRunPanel({
         : { samples }),
       ...(simulatedClock.trim() ? { simulatedClock: simulatedClock.trim() } : {}),
     };
+
+    try {
+      buildRuleDryRunPayload(requestBody, buildDeviceSourceMap());
+    } catch (validationError) {
+      setResult(null);
+      setRunError(formatRuleApiError(validationError));
+      return;
+    }
 
     setRunning(true);
     setRunError(null);
@@ -264,6 +304,36 @@ export function RuleDryRunPanel({
                     </button>
                   </div>
                   <div className="op-filter-grid">
+                    {loadedDeviceIds.length > 0 ? (
+                      <label className="op-field">
+                        <span>Chọn thiết bị trong workspace</span>
+                        <select
+                          aria-label={`Chọn thiết bị mẫu #${idx + 1}`}
+                          value={loadedDeviceIds.includes(sample.deviceId) ? sample.deviceId : ''}
+                          disabled={running}
+                          onChange={(e) => {
+                            const nextDevId = e.target.value;
+                            const nextStreams = getReadableRuleStreams(
+                              nextDevId ? deviceCatalog[nextDevId.toLowerCase()]?.source : undefined,
+                            );
+                            handleUpdateSample(idx, {
+                              deviceId: nextDevId,
+                              ...(nextStreams[0] ? { stream: nextStreams[0].key } : {}),
+                            });
+                          }}
+                        >
+                          <option value="">— Tự nhập UUID bên cạnh —</option>
+                          {loadedDeviceIds.map((devId) => {
+                            const src = deviceCatalog[devId.toLowerCase()]?.source;
+                            return (
+                              <option key={devId} value={devId}>
+                                {src ? `${src.device.name} (${devId.slice(0, 8)})` : devId}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </label>
+                    ) : null}
                     <label className="op-field">
                       <span>Device UUID</span>
                       <input
@@ -275,12 +345,27 @@ export function RuleDryRunPanel({
                     </label>
                     <label className="op-field">
                       <span>Stream</span>
-                      <input
-                        type="text"
-                        value={sample.stream}
-                        disabled={running}
-                        onChange={(e) => handleUpdateSample(idx, { stream: e.target.value.trim() })}
-                      />
+                      {getReadableRuleStreams(deviceCatalog[sample.deviceId.toLowerCase()]?.source).length > 0 ? (
+                        <select
+                          aria-label={`Stream mẫu #${idx + 1}`}
+                          value={sample.stream}
+                          disabled={running}
+                          onChange={(e) => handleUpdateSample(idx, { stream: e.target.value })}
+                        >
+                          {getReadableRuleStreams(deviceCatalog[sample.deviceId.toLowerCase()]?.source).map((st) => (
+                            <option key={st.key} value={st.key}>
+                              {st.key} ({st.type})
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          value={sample.stream}
+                          disabled={running}
+                          onChange={(e) => handleUpdateSample(idx, { stream: e.target.value.trim() })}
+                        />
+                      )}
                     </label>
                     <label className="op-field">
                       <span>receivedAt (UTC Z, không giảm)</span>
@@ -364,10 +449,28 @@ export function RuleDryRunPanel({
                 <strong>{result.conditionTrace.rootTruth}</strong> · InputHash:{' '}
                 <code>{result.input.inputHash.slice(0, 16)}…</code> ({result.input.mode}, {result.input.sampleCount} mẫu)
               </p>
+              <p className="op-hint-line">
+                Đánh giá lúc ({displayTimezone}): <span>{formatUtcLabel(result.evaluatedAt, displayTimezone)}</span>{' '}
+                <code>({result.evaluatedAt})</code>
+                {result.input.snapshotAt ? (
+                  <>
+                    {' '}
+                    · snapshotAt: <span>{formatUtcLabel(result.input.snapshotAt, displayTimezone)}</span>{' '}
+                    <code>({result.input.snapshotAt})</code>
+                  </>
+                ) : null}
+              </p>
+              {result.input.pointRefs.length > 0 ? (
+                <p className="op-hint-line">
+                  Nguồn LIVE ({result.input.pointRefs.length} pointRefs):{' '}
+                  {result.input.pointRefs.map((ref) => `${ref.deviceId.slice(0, 8)}:${ref.stream}[${ref.pointIndex}]@${ref.envelopeId.slice(0, 8)}`).join(', ')}
+                </p>
+              ) : null}
               <ul>
                 {result.conditionTrace.nodes.map((node) => (
                   <li key={node.path}>
                     <code>{node.path}</code> ({node.kind}) → <strong>{node.truth}</strong> [{node.reasonCode}]
+                    {formatConditionNodeInputRef(node)}
                   </li>
                 ))}
               </ul>
@@ -375,9 +478,10 @@ export function RuleDryRunPanel({
                 <ul>
                   {result.actionTimeline.map((step) => (
                     <li key={`dry-step-${step.index}`}>
-                      Bước #{step.index + 1} <code>{step.type}</code> @ {step.plannedAt} →{' '}
+                      Bước #{step.index + 1} <code>{step.type}</code> @{' '}
+                      <span>{formatUtcLabel(step.plannedAt, displayTimezone)}</span> <code>({step.plannedAt})</code> →{' '}
                       <strong>{step.predictedOutcome}</strong> [{step.reasonCode}]
-                      {step.waitUntil ? ` (waitUntil: ${step.waitUntil})` : ''}
+                      {step.waitUntil ? ` (waitUntil: ${formatUtcLabel(step.waitUntil, displayTimezone)} / ${step.waitUntil})` : ''}
                     </li>
                   ))}
                 </ul>

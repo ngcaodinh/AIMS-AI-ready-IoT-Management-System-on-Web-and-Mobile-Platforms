@@ -41,6 +41,25 @@ import {
   patchDashboardApi,
 } from './dashboardApi.ts';
 import {
+  advanceDashboardBaseToServer,
+  applyLoadedDashboard,
+  applyServerFieldToDashboardDraft,
+  beginDashboardSave,
+  completeDashboardSaveSuccess,
+  createInitialDashboardEditorState,
+  discardDashboardDraftToServer,
+  dismissDashboardConflictComparison,
+  failDashboardSaveConflict,
+  failDashboardSaveConflictFetch,
+  failDashboardSaveUncertain,
+  openDashboardConflictFromServerAhead,
+  purgeDashboardEditorState,
+  updateDashboardWorkingContent,
+  type DashboardEditorState,
+  type DashboardLoadMode,
+} from './dashboardDraftState.ts';
+import { DashboardConflictPanel } from './DashboardConflictPanel.tsx';
+import {
   DashboardWidgetCard,
   type BoundDeviceRuntimeState,
 } from './DashboardWidgetCard.tsx';
@@ -141,20 +160,21 @@ export function DashboardWorkbench({
   const [creatingDashboard, setCreatingDashboard] = useState<boolean>(false);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [savedDashboard, setSavedDashboard] = useState<DashboardDto | null>(null);
+  const [editor, setEditor] = useState<DashboardEditorState>(createInitialDashboardEditorState);
   const [unsupportedSchemaVersion, setUnsupportedSchemaVersion] = useState<unknown>(null);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
   const [previewMode, setPreviewMode] = useState<'desktop' | 'mobile'>('desktop');
   const [builderOpen, setBuilderOpen] = useState<boolean>(false);
-  const [draftName, setDraftName] = useState<string>('');
-  const [draftWidgets, setDraftWidgets] = useState<DashboardWidgetDto[]>([]);
-  const [draftDirty, setDraftDirty] = useState<boolean>(false);
   const [savingPatch, setSavingPatch] = useState<boolean>(false);
-  const [conflictActive, setConflictActive] = useState<boolean>(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState<boolean>(false);
   const [deletingDashboard, setDeletingDashboard] = useState<boolean>(false);
+
+  const savedDashboard = editor.base;
+  const draftName = editor.working.name;
+  const draftWidgets = editor.working.widgets;
+  const draftDirty = editor.dirty;
 
   // Kho thiết bị cục bộ trong scope workspace hiện hành (nạp bằng UUID hoặc Serial).
   const [deviceUuidInput, setDeviceUuidInput] = useState<string>('');
@@ -183,10 +203,11 @@ export function DashboardWorkbench({
   const contextGenRef = useRef<number>(0);
   const realtimeControllerRef = useRef<WorkspaceRealtimeController | null>(null);
   const coalescedSyncRef = useRef<CoalescedPostAckSyncRunner | null>(null);
+  const editorRef = useRef<DashboardEditorState>(editor);
+  editorRef.current = editor;
   const savedDashboardRef = useRef<DashboardDto | null>(null);
   savedDashboardRef.current = savedDashboard;
-  const draftDirtyRef = useRef<boolean>(false);
-  draftDirtyRef.current = draftDirty;
+  const seenWsEventIdsRef = useRef<Set<string>>(new Set());
   const devicesRuntimeRef = useRef<Record<string, BoundDeviceRuntimeState>>({});
   devicesRuntimeRef.current = devicesRuntime;
   const trackedCommandIdsRef = useRef<string[]>([]);
@@ -202,20 +223,17 @@ export function DashboardWorkbench({
     setNextCursor(null);
     setListError(null);
     setSelectedId(null);
-    setSavedDashboard(null);
+    setEditor(purgeDashboardEditorState());
     setUnsupportedSchemaVersion(null);
     setDetailError(null);
     setBuilderOpen(false);
-    setDraftName('');
-    setDraftWidgets([]);
-    setDraftDirty(false);
-    setConflictActive(false);
     setConfirmDeleteOpen(false);
     setDevicesRuntime({});
     setTrackedCommandIds([]);
     setWsStatus('disconnected');
     setRealtimeSyncReady(false);
     setRealtimeNotice(null);
+    seenWsEventIdsRef.current.clear();
     presenceRevisionRef.current = {};
     deviceRevisionRef.current = {};
     commandRevisionRef.current = {};
@@ -373,22 +391,28 @@ export function DashboardWorkbench({
   }
 
   /** Nạp chi tiết dashboard được chọn và tự động nạp trước các thiết bị được widget tham chiếu. */
-  async function loadDashboardDetail(dashboardId: string, preserveDraft: boolean): Promise<void> {
+  async function loadDashboardDetail(
+    dashboardId: string,
+    mode: DashboardLoadMode = 'replace',
+  ): Promise<void> {
     const expectedGen = contextGenRef.current;
-    setLoadingDetail(true);
+    if (mode === 'replace') {
+      setLoadingDetail(true);
+    }
     setDetailError(null);
     setUnsupportedSchemaVersion(null);
     try {
       const dto = await getDashboardApi({ workspaceId, session }, dashboardId);
       if (contextGenRef.current !== expectedGen) return;
 
-      setSavedDashboard(dto);
-      if (!preserveDraft) {
-        setDraftName(dto.name);
-        setDraftWidgets(dto.widgets);
-        setDraftDirty(false);
-        setConflictActive(false);
-      }
+      setEditor((prev) => applyLoadedDashboard(prev, dto, { mode }));
+      setItems((prev) =>
+        prev.map((item) =>
+          item.id === dto.id
+            ? { ...item, name: dto.name, revision: dto.revision, updatedAt: dto.updatedAt }
+            : item,
+        ),
+      );
 
       const uniqueDeviceIds = Array.from(new Set(dto.widgets.map((w) => w.binding.deviceId)));
       for (const devId of uniqueDeviceIds) {
@@ -406,13 +430,17 @@ export function DashboardWorkbench({
         onSessionExpired?.();
         return;
       }
+      if (mode === 'conflict_refetch') {
+        setEditor((prev) => failDashboardSaveConflictFetch(prev, formatDashboardError(error)));
+        return;
+      }
       if (error instanceof UnsupportedDashboardSchemaError) {
-        setSavedDashboard(null);
+        setEditor(purgeDashboardEditorState());
         setUnsupportedSchemaVersion(error.observedSchemaVersion);
       }
       setDetailError(formatDashboardError(error));
     } finally {
-      if (contextGenRef.current === expectedGen) {
+      if (contextGenRef.current === expectedGen && mode === 'replace') {
         setLoadingDetail(false);
       }
     }
@@ -421,10 +449,10 @@ export function DashboardWorkbench({
   // Nạp chi tiết khi đổi `selectedId`.
   useEffect(() => {
     if (!selectedId) {
-      setSavedDashboard(null);
+      setEditor(purgeDashboardEditorState());
       return;
     }
-    void loadDashboardDetail(selectedId, false);
+    void loadDashboardDetail(selectedId, 'replace');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, workspaceId]);
 
@@ -490,7 +518,7 @@ export function DashboardWorkbench({
   async function runDashboardPostAckSync(dashboardId: string, expectedGen: number): Promise<void> {
     const latestDashboard = await getDashboardApi({ workspaceId, session }, dashboardId);
     if (contextGenRef.current !== expectedGen) return;
-    setSavedDashboard(latestDashboard);
+    setEditor((prev) => applyLoadedDashboard(prev, latestDashboard, { mode: 'ws_refresh' }));
     setItems((prev) =>
       prev.map((item) =>
         item.id === latestDashboard.id
@@ -503,11 +531,6 @@ export function DashboardWorkbench({
           : item,
       ),
     );
-    if (!draftDirtyRef.current) {
-      setDraftName(latestDashboard.name);
-      setDraftWidgets(latestDashboard.widgets);
-      setConflictActive(false);
-    }
 
     const uniqueDeviceIds = Array.from(new Set(latestDashboard.widgets.map((w) => w.binding.deviceId)));
     await Promise.all(uniqueDeviceIds.map((devId) => loadBoundDevice(devId, expectedGen)));
@@ -677,29 +700,31 @@ export function DashboardWorkbench({
         syncRunner.dispose();
         setRealtimeSyncReady(false);
         // Mã 1008: xóa cache cục bộ trong RAM và đối soát lại quyền truy cập dashboard qua HTTP.
-        setSavedDashboard(null);
+        setEditor(purgeDashboardEditorState());
         setDevicesRuntime({});
         setTrackedCommandIds([]);
         setRealtimeNotice(`Kết nối WS đóng theo chính sách/xác thực (${String(code)}: ${reason}).`);
-        void loadDashboardDetail(activeDashboardId, false);
+        void loadDashboardDetail(activeDashboardId, 'replace');
       },
       onEvent: (event) => {
         if (contextGenRef.current !== expectedGen) return;
         syncRunner.notifyInvalidation();
 
         if (event.kind === 'dashboard' && event.event.resourceId === activeDashboardId) {
-          const activeRev = savedDashboardRef.current?.revision ?? 0;
-          if (event.event.revision < activeRev) {
+          if (seenWsEventIdsRef.current.has(event.event.eventId)) {
             return;
           }
+          seenWsEventIdsRef.current.add(event.event.eventId);
+
+          const activeRev = savedDashboardRef.current?.revision ?? 0;
           if (event.event.data.changeKind === 'DELETED') {
+            if (event.event.revision < activeRev) {
+              return;
+            }
             // Khi server báo DELETED kèm revision dương, gỡ ngay dashboard đang mở và danh sách owner.
             syncRunner.dispose();
             setRealtimeSyncReady(false);
-            setSavedDashboard(null);
-            setDraftDirty(false);
-            setDraftWidgets([]);
-            setConflictActive(false);
+            setEditor(purgeDashboardEditorState());
             setSelectedId(null);
             setItems((prev) => prev.filter((item) => item.id !== activeDashboardId));
             setActionStatus(
@@ -707,13 +732,10 @@ export function DashboardWorkbench({
             );
             return;
           }
-          if (event.event.revision > activeRev) {
-            const preserveDraft = draftDirtyRef.current;
-            void loadDashboardDetail(activeDashboardId, preserveDraft);
-            if (preserveDraft) {
-              setConflictActive(true);
-            }
+          if (event.event.revision <= activeRev) {
+            return;
           }
+          void loadDashboardDetail(activeDashboardId, 'ws_refresh');
           return;
         }
 
@@ -914,10 +936,7 @@ export function DashboardWorkbench({
         ...prev.filter((item) => item.id !== created.id),
       ]);
       setSelectedId(created.id);
-      setSavedDashboard(created);
-      setDraftName(created.name);
-      setDraftWidgets(created.widgets);
-      setDraftDirty(false);
+      setEditor((prev) => applyLoadedDashboard(prev, created, { mode: 'replace' }));
       setActionStatus(`Đã tạo dashboard "${created.name}" (revision ${created.revision}).`);
     } catch (error) {
       if (contextGenRef.current !== expectedGen) return;
@@ -1094,8 +1113,12 @@ export function DashboardWorkbench({
       }
     }
 
-    setDraftWidgets((prev) => [...prev, nextWidget]);
-    setDraftDirty(true);
+    setEditor((prev) =>
+      updateDashboardWorkingContent(prev, (working) => ({
+        ...working,
+        widgets: [...working.widgets, nextWidget],
+      })),
+    );
     setActionStatus(`Đã thêm widget ${nextWidget.type} vào bản nháp (bấm Lưu Dashboard để gửi PATCH).`);
   }
 
@@ -1107,71 +1130,79 @@ export function DashboardWorkbench({
   ): void {
     const parsed = Number.parseInt(rawValue, 10);
     if (!Number.isFinite(parsed)) return;
-    setDraftWidgets((prev) =>
-      prev.map((widget) => {
-        if (widget.id !== widgetId) return widget;
-        if (field === 'mobileOrder') {
-          return { ...widget, mobileOrder: Math.max(1, parsed) };
-        }
-        return {
-          ...widget,
-          layout: {
-            ...widget.layout,
-            [field]: parsed,
-          },
-        };
-      }),
+    setEditor((prev) =>
+      updateDashboardWorkingContent(prev, (working) => ({
+        ...working,
+        widgets: working.widgets.map((widget) => {
+          if (widget.id !== widgetId) return widget;
+          if (field === 'mobileOrder') {
+            return { ...widget, mobileOrder: Math.max(1, parsed) };
+          }
+          return {
+            ...widget,
+            layout: {
+              ...widget.layout,
+              [field]: parsed,
+            },
+          };
+        }),
+      })),
     );
-    setDraftDirty(true);
   }
 
   /** Đổi chỗ `mobileOrder` bằng nút bàn phím ↑ / ↓ cho thao tác không cần kéo thả. */
   function handleStepMobileOrder(widgetId: string, delta: -1 | 1): void {
-    setDraftWidgets((prev) => {
-      const sorted = sortWidgetsByMobileOrder(prev);
-      const index = sorted.findIndex((item) => item.id === widgetId);
-      const swapIndex = index + delta;
-      if (index < 0 || swapIndex < 0 || swapIndex >= sorted.length) {
-        return prev;
-      }
-      const currentOrder = sorted[index].mobileOrder;
-      const neighborOrder = sorted[swapIndex].mobileOrder;
-      const currentId = sorted[index].id;
-      const neighborId = sorted[swapIndex].id;
-      return prev.map((item) => {
-        if (item.id === currentId) {
-          return { ...item, mobileOrder: neighborOrder === currentOrder ? Math.max(1, currentOrder + delta) : neighborOrder };
+    setEditor((prev) =>
+      updateDashboardWorkingContent(prev, (working) => {
+        const sorted = sortWidgetsByMobileOrder(working.widgets);
+        const index = sorted.findIndex((item) => item.id === widgetId);
+        const swapIndex = index + delta;
+        if (index < 0 || swapIndex < 0 || swapIndex >= sorted.length) {
+          return working;
         }
-        if (item.id === neighborId) {
-          return { ...item, mobileOrder: currentOrder };
-        }
-        return item;
-      });
-    });
-    setDraftDirty(true);
+        const currentOrder = sorted[index].mobileOrder;
+        const neighborOrder = sorted[swapIndex].mobileOrder;
+        const currentId = sorted[index].id;
+        const neighborId = sorted[swapIndex].id;
+        return {
+          ...working,
+          widgets: working.widgets.map((item) => {
+            if (item.id === currentId) {
+              return { ...item, mobileOrder: neighborOrder === currentOrder ? Math.max(1, currentOrder + delta) : neighborOrder };
+            }
+            if (item.id === neighborId) {
+              return { ...item, mobileOrder: currentOrder };
+            }
+            return item;
+          }),
+        };
+      }),
+    );
   }
 
-  /** Gửi `PATCH /api/v1/dashboards/{id}` kèm `If-Match` revision; giữ nguyên bản nháp nếu gặp 412. */
+  /** Gửi `PATCH /api/v1/dashboards/{id}` kèm `If-Match` revision; giữ nguyên bản nháp và refetch đối chiếu khi gặp 412. */
   async function handleSaveDashboardPatch(): Promise<void> {
-    if (!savedDashboard) return;
+    const snapshot = editorRef.current;
+    if (!snapshot.base || savingPatch || snapshot.conflict || snapshot.serverAhead || snapshot.uncertainSave) return;
+    const targetDashboardId = snapshot.base.id;
+    const sentRevision = snapshot.base.revision;
+    const sentGeneration = snapshot.editGeneration;
     const expectedGen = contextGenRef.current;
+
+    setEditor((prev) => beginDashboardSave(prev));
     setSavingPatch(true);
     setDetailError(null);
     setActionStatus(null);
     try {
       const updated = await patchDashboardApi(
         { workspaceId, session },
-        savedDashboard.id,
-        savedDashboard.revision,
-        { name: draftName, widgets: draftWidgets },
+        targetDashboardId,
+        sentRevision,
+        { name: snapshot.working.name, widgets: snapshot.working.widgets },
         loadedDeviceSources,
       );
       if (contextGenRef.current !== expectedGen) return;
-      setSavedDashboard(updated);
-      setDraftName(updated.name);
-      setDraftWidgets(updated.widgets);
-      setDraftDirty(false);
-      setConflictActive(false);
+      setEditor((prev) => completeDashboardSaveSuccess(prev, updated, sentGeneration));
       setItems((prev) =>
         prev.map((item) =>
           item.id === updated.id
@@ -1179,11 +1210,27 @@ export function DashboardWorkbench({
             : item,
         ),
       );
-      setActionStatus(`Đã lưu dashboard "${updated.name}" (revision ${updated.revision}).`);
     } catch (error) {
       if (contextGenRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && SESSION_INVALID_CODES.has(error.code)
+      ) {
+        onSessionExpired?.();
+        return;
+      }
       if (error instanceof WorkspaceApiError && error.status === 412 && error.code === 'VERSION_CONFLICT') {
-        setConflictActive(true);
+        setEditor((prev) => failDashboardSaveConflict(prev, error.currentRevision ?? null));
+        void loadDashboardDetail(targetDashboardId, 'conflict_refetch');
+        setDetailError(formatDashboardError(error));
+        return;
+      }
+      if (
+        error instanceof WorkspaceApiError
+        && (error.status === 428 || error.status >= 500 || error.code === 'NETWORK_ERROR' || error.code === 'TIMEOUT')
+      ) {
+        setEditor((prev) => failDashboardSaveUncertain(prev));
       }
       setDetailError(formatDashboardError(error));
     } finally {
@@ -1204,13 +1251,20 @@ export function DashboardWorkbench({
       await deleteDashboardApi({ workspaceId, session }, targetId, savedDashboard.revision);
       if (contextGenRef.current !== expectedGen) return;
       setConfirmDeleteOpen(false);
-      setSavedDashboard(null);
-      setDraftDirty(false);
+      setEditor(purgeDashboardEditorState());
       setItems((prev) => prev.filter((item) => item.id !== targetId));
       setSelectedId(null);
       setActionStatus(`Đã xóa dashboard ${targetId}.`);
     } catch (error) {
       if (contextGenRef.current === expectedGen) {
+        if (
+          error instanceof WorkspaceApiError
+          && [401, 409].includes(error.status)
+          && SESSION_INVALID_CODES.has(error.code)
+        ) {
+          onSessionExpired?.();
+          return;
+        }
         setConfirmDeleteOpen(false);
         setDetailError(formatDashboardError(error));
       }
@@ -1439,21 +1493,70 @@ export function DashboardWorkbench({
             </div>
           )}
 
-          {conflictActive && savedDashboard && (
+          {editor.lastCommitNotice && (
+            <div className="dev-notice dev-notice-ok" role="status">
+              {editor.lastCommitNotice}
+            </div>
+          )}
+
+          {editor.uncertainSave && savedDashboard && (
             <div className="dev-notice dev-notice-warning" role="alert">
-              <strong>Xung đột phiên bản (412 VERSION_CONFLICT):</strong> Server đang ở revision mới hơn. Bản nháp chưa lưu vẫn giữ nguyên.
+              <strong>Kết quả lưu chưa xác nhận:</strong> Yêu cầu lưu không nhận được phản hồi 200 chắc chắn hoặc thiếu precondition. Không tự động gửi lại <code>PATCH</code> để tránh ghi đè mù; bản nháp cục bộ vẫn được giữ nguyên.
               <div className="dev-actions-row">
                 <button
                   type="button"
                   className="dev-btn"
                   onClick={() => {
-                    void loadDashboardDetail(savedDashboard.id, false);
+                    setEditor((prev) => failDashboardSaveConflict(prev, null));
+                    void loadDashboardDetail(savedDashboard.id, 'conflict_refetch');
                   }}
                 >
-                  Tải bản mới nhất từ server (bỏ nháp)
+                  Tải lại bản Server để đối soát (GET)
                 </button>
               </div>
             </div>
+          )}
+
+          {editor.serverAhead && !editor.conflict && savedDashboard && (
+            <div className="dev-notice dev-notice-warning" role="status">
+              <strong>Phát hiện cập nhật mới từ Server (rev {editor.serverAhead.revision}):</strong> Dashboard đã thay đổi ở phiên hoặc tab khác. Bản nháp cục bộ của bạn vẫn được giữ nguyên.
+              <div className="dev-actions-row">
+                <button
+                  type="button"
+                  className="dev-btn dev-btn-primary"
+                  onClick={() => {
+                    setEditor((prev) => openDashboardConflictFromServerAhead(prev));
+                    if (!editor.serverAhead?.snapshot) {
+                      void loadDashboardDetail(savedDashboard.id, 'conflict_refetch');
+                    }
+                  }}
+                >
+                  So sánh &amp; hợp nhất
+                </button>
+              </div>
+            </div>
+          )}
+
+          {editor.conflict && savedDashboard && (
+            <DashboardConflictPanel
+              conflict={editor.conflict}
+              localWorking={editor.working}
+              onRetryFetchServer={() => {
+                void loadDashboardDetail(savedDashboard.id, 'conflict_refetch');
+              }}
+              onCopyServerField={(field) => {
+                setEditor((prev) => applyServerFieldToDashboardDraft(prev, field));
+              }}
+              onApplyDraftOntoServerRevision={() => {
+                setEditor((prev) => advanceDashboardBaseToServer(prev));
+              }}
+              onDismissComparison={() => {
+                setEditor((prev) => dismissDashboardConflictComparison(prev));
+              }}
+              onDiscardDraftToServer={() => {
+                setEditor((prev) => discardDashboardDraftToServer(prev));
+              }}
+            />
           )}
 
           {savedDashboard && unsupportedSchemaVersion === null && (
@@ -1509,8 +1612,10 @@ export function DashboardWorkbench({
                         type="text"
                         value={draftName}
                         onChange={(e) => {
-                          setDraftName(e.target.value);
-                          setDraftDirty(true);
+                          const value = e.target.value;
+                          setEditor((prev) =>
+                            updateDashboardWorkingContent(prev, (working) => ({ ...working, name: value })),
+                          );
                         }}
                       />
                     </label>
@@ -1673,7 +1778,10 @@ export function DashboardWorkbench({
                     <button
                       type="button"
                       className="dev-btn dev-btn-primary"
-                      disabled={savingPatch || !draftDirty || draftValidationErrors.length > 0}
+                      disabled={
+                        savingPatch || !draftDirty || draftValidationErrors.length > 0
+                        || editor.conflict !== null || editor.serverAhead !== null || editor.uncertainSave
+                      }
                       onClick={() => {
                         void handleSaveDashboardPatch();
                       }}
@@ -1727,8 +1835,12 @@ export function DashboardWorkbench({
                                 type="button"
                                 className="dev-btn dev-btn-danger"
                                 onClick={() => {
-                                  setDraftWidgets((prev) => prev.filter((item) => item.id !== widget.id));
-                                  setDraftDirty(true);
+                                  setEditor((prev) =>
+                                    updateDashboardWorkingContent(prev, (working) => ({
+                                      ...working,
+                                      widgets: working.widgets.filter((item) => item.id !== widget.id),
+                                    })),
+                                  );
                                 }}
                               >
                                 Gỡ khỏi nháp

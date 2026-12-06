@@ -49,12 +49,15 @@ import {
   computeRuleConflictDiff,
   createInitialRuleEditorState,
   discardWorkingToServerSnapshot,
+  dismissRuleServerAhead,
   handleRuleSaveFailure,
   isRuleEditorReadOnly,
   markUnsupportedRuleSchema,
+  openRuleConflictFromServerAhead,
   purgeRuleEditorState,
   reapplyWorkingOntoServerSnapshot,
 } from '../src/features/rules/ruleDraftState.ts';
+import { probeDeviceLifecycleCapabilitiesApi } from '../src/features/devices/deviceApi.ts';
 import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -685,5 +688,70 @@ test('030 publishRuleApi (activate=false), lifecycle/runNow, capability probes (
       reasonCode: 'COOLDOWN_ACTIVE',
     });
     assert.equal(parsedRunNow.reasonCode, 'COOLDOWN_ACTIVE');
+  },
+);
+
+test('RuleDraft WS clean/dirty refresh + auth-boundary propagation on capability probes',
+  /** Kiểm tra WS config.updated làm mới Rule sạch, giữ nháp kèm serverAhead khi dirty, và probe 401/409 không nuốt lỗi phiên. */
+  async () => {
+    const baseDto = {
+      id: RULE_ID,
+      workspaceId: WS_ID,
+      ownerId: OWNER_ID,
+      status: 'DRAFT',
+      revision: 2,
+      draftRevision: 2,
+      publishedVersionId: null,
+      activeVersionId: null,
+      nextRunAt: null,
+      createdAt: '2026-12-06T08:00:00Z',
+      updatedAt: '2026-12-06T08:00:00Z',
+      ...createDefaultRuleDraftContent('Rule Clean Sync'),
+    };
+
+    // Clean editor + preserveWorking=true -> tự đồng bộ working & base sang rev 3; bỏ qua rev cũ hơn.
+    let editor = applyLoadedRuleDraft(createInitialRuleEditorState(), baseDto);
+    editor = applyLoadedRuleDraft(editor, { ...baseDto, revision: 1, name: 'Stale rev 1' }, { preserveWorking: true });
+    assert.equal(editor.base.revision, 2);
+    editor = applyLoadedRuleDraft(editor, { ...baseDto, revision: 3, draftRevision: 3, name: 'Synced WS Rev 3' }, { preserveWorking: true });
+    assert.equal(editor.base.revision, 3);
+    assert.equal(editor.working.name, 'Synced WS Rev 3');
+    assert.equal(editor.dirty, false);
+
+    // Dirty editor + WS UPDATED rev 4 -> giữ nguyên working và bật `serverAhead`, có thể mở compare hoặc ẩn banner.
+    editor = applyWorkingRuleEdit(editor, (curr) => ({ ...curr, name: 'Local Dirty Name' }));
+    editor = applyLoadedRuleDraft(editor, { ...baseDto, revision: 4, draftRevision: 4, name: 'Server WS Rev 4' }, { preserveWorking: true });
+    assert.equal(editor.working.name, 'Local Dirty Name');
+    assert.equal(editor.dirty, true);
+    assert.equal(editor.serverAhead?.revision, 4);
+
+    editor = openRuleConflictFromServerAhead(editor);
+    assert.equal(editor.conflict?.serverSnapshot?.name, 'Server WS Rev 4');
+    editor = cancelRuleConflictComparison(editor);
+    editor = dismissRuleServerAhead(editor);
+    assert.equal(editor.serverAhead, null);
+    assert.equal(editor.working.name, 'Local Dirty Name');
+
+    // Capability probes propagate 401/409 Auth boundary instead of silently returning false.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      const target = String(url);
+      if (target.includes('/rules/')) {
+        return new Response(JSON.stringify({ error: { code: 'SESSION_EXPIRED' } }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ error: { code: 'AUTH_CONTEXT_MISMATCH' } }), { status: 409 });
+    };
+    try {
+      await assert.rejects(
+        () => probeRuleMutationCapabilityApi(CTX, RULE_ID, 'publish'),
+        (err) => err instanceof WorkspaceApiError && err.status === 401 && err.code === 'SESSION_EXPIRED',
+      );
+      await assert.rejects(
+        () => probeDeviceLifecycleCapabilitiesApi(CTX, DEV_1),
+        (err) => err instanceof WorkspaceApiError && err.status === 409 && err.code === 'AUTH_CONTEXT_MISMATCH',
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   },
 );

@@ -1,5 +1,8 @@
 /* Cấp đúng cột lifecycle cho role disposable; không mở quyền ở launcher dùng chung. */
-GRANT SELECT(workspace_id), UPDATE(revision) ON public.workspace_runtime_quotas TO iot_runtime;
+-- Trigger quota cập nhật counter dưới workspace fence khi execution kết thúc.
+GRANT SELECT(workspace_id,active_execution_count,revision), INSERT(workspace_id,active_execution_count),
+      UPDATE(active_execution_count,revision) ON public.workspace_runtime_quotas TO iot_runtime;
+GRANT UPDATE(authorization_version) ON public.workspaces TO iot_runtime;
 GRANT UPDATE(active_rule_version_id) ON public.rules TO iot_runtime;
 GRANT SELECT(workspace_id,rule_id,active_generation,runtime_revision,current_rule_version_id),
       UPDATE(active_generation,runtime_revision,current_rule_version_id,error_disabled_reason)

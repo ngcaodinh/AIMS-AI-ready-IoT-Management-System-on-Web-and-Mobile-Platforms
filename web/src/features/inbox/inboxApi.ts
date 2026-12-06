@@ -77,12 +77,13 @@ function rethrowListBlockedCheck(error: unknown): never {
 }
 
 /**
- * Chuẩn hóa 404 thân rỗng (Axum route chưa mount -> `PROTOCOL_ERROR`) hoặc 405 trên mutation Event (`038`) thành `ENDPOINT_UNAVAILABLE`,
+ * Chuẩn hóa 404 thân rỗng (Axum route chưa mount -> `PROTOCOL_ERROR`) hoặc 405 trên detail/mutation thành `ENDPOINT_UNAVAILABLE`,
  * nhưng giữ nguyên 404 nghiệp vụ có JSON body chuẩn (`RESOURCE_NOT_FOUND`, `EVENT_NOT_FOUND`).
  * Input
  * Param: error — ngoại lệ từ `workspaceRequest`.
+ * Errors: ném `ENDPOINT_UNAVAILABLE` nếu route chưa mount, hoặc giữ nguyên lỗi gốc.
  */
-function rethrowEventMutationBlockedCheck(error: unknown): never {
+function rethrowUnmountedRouteCheck(error: unknown): never {
   if (error instanceof WorkspaceApiError) {
     if (error.status === 405 || (error.status === 404 && error.code === 'PROTOCOL_ERROR')) {
       throw new WorkspaceApiError('ENDPOINT_UNAVAILABLE', error.status, [], error.correlationId);
@@ -134,13 +135,17 @@ export async function getNotificationDetailApi(
     throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
   }
   const canonicalId = request.notificationId.toLowerCase();
-  const { body } = await workspaceRequest(`/notifications/${encodeURIComponent(canonicalId)}`, {
-    method: 'GET',
-    workspaceId: request.workspaceId,
-    session: request.session,
-    signal: request.signal,
-  });
-  return parseNotificationDto(body, request.workspaceId, request.currentUserId);
+  try {
+    const { body } = await workspaceRequest(`/notifications/${encodeURIComponent(canonicalId)}`, {
+      method: 'GET',
+      workspaceId: request.workspaceId,
+      session: request.session,
+      signal: request.signal,
+    });
+    return parseNotificationDto(body, request.workspaceId, request.currentUserId);
+  } catch (error) {
+    rethrowUnmountedRouteCheck(error);
+  }
 }
 
 /**
@@ -209,13 +214,17 @@ export async function getEventDetailApi(request: EventDetailRequest): Promise<Ev
     throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
   }
   const canonicalId = request.eventId.toLowerCase();
-  const { body } = await workspaceRequest(`/events/${encodeURIComponent(canonicalId)}`, {
-    method: 'GET',
-    workspaceId: request.workspaceId,
-    session: request.session,
-    signal: request.signal,
-  });
-  return parseEventDto(body, request.workspaceId);
+  try {
+    const { body } = await workspaceRequest(`/events/${encodeURIComponent(canonicalId)}`, {
+      method: 'GET',
+      workspaceId: request.workspaceId,
+      session: request.session,
+      signal: request.signal,
+    });
+    return parseEventDto(body, request.workspaceId);
+  } catch (error) {
+    rethrowUnmountedRouteCheck(error);
+  }
 }
 
 /**
@@ -237,7 +246,7 @@ export async function ackEventApi(request: EventAckRequest): Promise<EventMutati
     });
     return parseEventMutationDto(body, request.eventId);
   } catch (error) {
-    rethrowEventMutationBlockedCheck(error);
+    rethrowUnmountedRouteCheck(error);
   }
 }
 
@@ -262,6 +271,6 @@ export async function resolveEventApi(request: EventResolveRequest): Promise<Eve
     });
     return parseEventMutationDto(body, request.eventId);
   } catch (error) {
-    rethrowEventMutationBlockedCheck(error);
+    rethrowUnmountedRouteCheck(error);
   }
 }

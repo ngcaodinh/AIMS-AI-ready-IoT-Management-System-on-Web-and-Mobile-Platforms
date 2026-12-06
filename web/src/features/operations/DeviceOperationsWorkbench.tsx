@@ -72,12 +72,16 @@ export function DeviceOperationsWorkbench({
   const [timeZone, setTimeZone] = useState<string>(normalizedInitialTimezone);
 
   // Đồng bộ lại múi giờ hiển thị khi hồ sơ WB-12 thay đổi từ tab Hồ sơ cá nhân (`FEAT-TN-041`).
-  useEffect(() => {
-    const nextNormalized = normalizeProfileTimezone(displayTimezone);
-    if (nextNormalized) {
-      setTimeZone(nextNormalized);
-    }
-  }, [displayTimezone]);
+  useEffect(
+    /** Cập nhật `timeZone` hiển thị của workbench Vận hành khi `displayTimezone` hồ sơ đổi sang giá trị IANA hợp lệ. */
+    () => {
+      const nextNormalized = normalizeProfileTimezone(displayTimezone);
+      if (nextNormalized) {
+        setTimeZone(nextNormalized);
+      }
+    },
+    [displayTimezone],
+  );
 
   const contextGenRef = useRef<number>(0);
   const realtimeControllerRef = useRef<WorkspaceRealtimeController | null>(null);

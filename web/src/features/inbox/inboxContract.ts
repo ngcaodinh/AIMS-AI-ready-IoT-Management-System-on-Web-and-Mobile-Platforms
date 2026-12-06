@@ -110,9 +110,14 @@ export interface EventMutationDto {
   idempotent: boolean;
 }
 
-/** Mô tả năng lực Inbox/Event bị chặn khi backend FEAT-TN-037/038 chưa mở route trên nhánh hiện hành. */
+/** Mô tả năng lực Inbox/Event bị chặn khi backend FEAT-TN-037/038 hoặc 035 chưa mở route trên nhánh hiện hành. */
 export interface BlockedInboxCapability {
-  capability: 'NOTIFICATIONS_INBOX' | 'WORKSPACE_EVENTS' | 'EVENT_ACK_MUTATION' | 'EVENT_RESOLVE_MUTATION';
+  capability:
+    | 'NOTIFICATIONS_INBOX'
+    | 'WORKSPACE_EVENTS'
+    | 'EVENT_ACK_MUTATION'
+    | 'EVENT_RESOLVE_MUTATION'
+    | 'EXECUTION_TARGET_READ';
   status: 'BLOCKED_DEPENDENCY';
   endpoint: string;
   dependencyRef: string;
@@ -120,7 +125,7 @@ export interface BlockedInboxCapability {
 }
 
 export const WB11_BLOCKED_CAPABILITIES: Record<
-  'notifications' | 'events' | 'eventAck' | 'eventResolve',
+  'notifications' | 'events' | 'eventAck' | 'eventResolve' | 'executionTarget',
   BlockedInboxCapability
 > = {
   notifications: {
@@ -150,6 +155,13 @@ export const WB11_BLOCKED_CAPABILITIES: Record<
     endpoint: 'POST /api/v1/events/{id}/resolve',
     dependencyRef: 'FEAT-TN-038 event resolve mutation endpoint',
     reason: 'Backend chưa mở POST /api/v1/events/{id}/resolve; đóng sự kiện thủ công đang chờ provider 038.',
+  },
+  executionTarget: {
+    capability: 'EXECUTION_TARGET_READ',
+    status: 'BLOCKED_DEPENDENCY',
+    endpoint: 'GET /api/v1/executions/{id}',
+    dependencyRef: 'FEAT-TN-035/047 rule execution detail endpoint',
+    reason: 'Backend chưa tích hợp route GET /api/v1/executions/{id} trên nhánh hiện tại; chưa thể mở chi tiết phiên chạy rule đích từ thông báo.',
   },
 };
 

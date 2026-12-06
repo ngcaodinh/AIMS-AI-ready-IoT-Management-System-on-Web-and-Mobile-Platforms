@@ -9,6 +9,7 @@ import {
   buildPatchProfilePreferencesPayload,
   WB12_BLOCKED_CAPABILITIES,
   type AuditLogDto,
+  type AuditLogQueryFilters,
 } from './preferencesContract';
 import { formatUtcInstant, formatUtcLabel } from './timezoneFormatter';
 import './preferences.css';
@@ -33,7 +34,7 @@ type AuditFetchState =
   | { kind: 'loading' }
   | { kind: 'blocked'; message: string }
   | { kind: 'error'; code: string; message: string }
-  | { kind: 'ready'; items: AuditLogDto[]; nextCursor: string | null };
+  | { kind: 'ready'; items: AuditLogDto[]; nextCursor: string | null; frozenFilters: AuditLogQueryFilters };
 
 // Hai instant mẫu cách nhau 1 giờ đúng vào ranh giới lặp giờ DST mùa thu ở America/New_York để kiểm chứng offset phân biệt (RC-PREF-008).
 const SAMPLE_OBSERVED_UTC = '2026-11-01T05:30:00Z';
@@ -199,6 +200,9 @@ export function ProfilePreferencesPanel({
   const [auditFrom, setAuditFrom] = useState('');
   const [auditTo, setAuditTo] = useState('');
   const [auditLimit, setAuditLimit] = useState(AUDIT_DEFAULT_LIMIT);
+  const [appliedAuditFilters, setAppliedAuditFilters] = useState<AuditLogQueryFilters>({
+    limit: AUDIT_DEFAULT_LIMIT,
+  });
   const [auditState, setAuditState] = useState<AuditFetchState>({ kind: 'idle' });
   const [auditReloadNonce, setAuditReloadNonce] = useState(0);
   const [isLoadingMoreAudit, setIsLoadingMoreAudit] = useState(false);
@@ -239,11 +243,49 @@ export function ProfilePreferencesPanel({
 
   const auditScopeKey = `${session.contextId}:${workspaceId ?? ''}:${workspaceRole ?? ''}`;
   const auditGenerationRef = useRef(0);
+  const lastAuditScopeKeyRef = useRef('');
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
 
-  /** Tự động tải trang đầu nhật ký kiểm toán khi Quản trị viên mở WB-12 trong một workspace hợp lệ. */
+  /**
+   * Kiểm tra lỗi auth/CSRF 401/409 để chuyển ngay về AuthCoordinator khóa phiên khi token hết hạn hoặc lệch context.
+   * Input
+   * Param: error — ngoại lệ từ API kiểm toán.
+   * Output: true nếu là lỗi ranh giới phiên cần thoát panel.
+   */
+  function isAuditAuthBoundaryError(error: unknown): error is WorkspaceApiError {
+    return error instanceof WorkspaceApiError
+      && [401, 409].includes(error.status)
+      && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code);
+  }
+
+  /** Tự động tải trang đầu nhật ký kiểm toán khi Quản trị viên mở WB-12 trong một workspace hợp lệ, đồng thời reset bộ lọc khi đổi scope. */
   useEffect(() => {
     auditGenerationRef.current += 1;
     const activeGen = auditGenerationRef.current;
+
+    if (lastAuditScopeKeyRef.current !== auditScopeKey) {
+      lastAuditScopeKeyRef.current = auditScopeKey;
+      setAuditFrom('');
+      setAuditTo('');
+      setAuditAction('');
+      setAuditResourceType('');
+      setAuditCorrelationId('');
+      setAuditLimit(AUDIT_DEFAULT_LIMIT);
+      setIsLoadingMoreAudit(false);
+      // Nếu bộ lọc cũ chưa về mặc định, reset trước khi gọi API để không mang filter workspace A sang B.
+      if (
+        appliedAuditFilters.from
+        || appliedAuditFilters.to
+        || appliedAuditFilters.action
+        || appliedAuditFilters.resourceType
+        || appliedAuditFilters.correlationId
+        || appliedAuditFilters.limit !== AUDIT_DEFAULT_LIMIT
+      ) {
+        setAppliedAuditFilters({ limit: AUDIT_DEFAULT_LIMIT });
+        return;
+      }
+    }
 
     if (!workspaceId || workspaceRole !== 'ADMIN') {
       setAuditState({ kind: 'idle' });
@@ -251,6 +293,7 @@ export function ProfilePreferencesPanel({
     }
 
     const controller = new AbortController();
+    const frozenFilters: AuditLogQueryFilters = { ...appliedAuditFilters };
     setAuditState({ kind: 'loading' });
 
     /** Tải trang đầu của `GET /api/v1/audit-logs` đúng scope workspace và kiểm soát lỗi auth/blocked. */
@@ -260,27 +303,16 @@ export function ProfilePreferencesPanel({
         const page = await listAuditLogsApi({
           workspaceId,
           session,
-          filters: {
-            ...(auditFrom.trim() ? { from: auditFrom.trim() } : {}),
-            ...(auditTo.trim() ? { to: auditTo.trim() } : {}),
-            ...(auditAction.trim() ? { action: auditAction.trim() } : {}),
-            ...(auditResourceType.trim() ? { resourceType: auditResourceType.trim() } : {}),
-            ...(auditCorrelationId.trim() ? { correlationId: auditCorrelationId.trim() } : {}),
-            limit: auditLimit,
-          },
+          filters: frozenFilters,
           signal: controller.signal,
         });
         if (controller.signal.aborted || activeGen !== auditGenerationRef.current) return;
-        setAuditState({ kind: 'ready', items: page.items, nextCursor: page.nextCursor });
+        setAuditState({ kind: 'ready', items: page.items, nextCursor: page.nextCursor, frozenFilters });
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
         if (activeGen !== auditGenerationRef.current) return;
-        if (
-          error instanceof WorkspaceApiError
-          && [401, 409].includes(error.status)
-          && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
-        ) {
-          onAuthError(error.code);
+        if (isAuditAuthBoundaryError(error)) {
+          onAuthErrorRef.current(error.code);
           return;
         }
         const mapped = mapAuditError(error);
@@ -296,7 +328,7 @@ export function ProfilePreferencesPanel({
     return () => {
       controller.abort();
     };
-  }, [auditScopeKey, auditReloadNonce, session, workspaceId, workspaceRole, onAuthError]);
+  }, [auditScopeKey, auditReloadNonce, appliedAuditFilters, session, workspaceId, workspaceRole]);
 
   const sampleObserved = useMemo(
     /** Tính nhãn hiển thị cho instant UTC mẫu 1 theo `displayTimezone` đang lưu trên server. */
@@ -472,7 +504,7 @@ export function ProfilePreferencesPanel({
   }
 
   /**
-   * Tải trang tiếp theo của nhật ký kiểm toán bằng `nextCursor` đã ký từ server.
+   * Tải trang tiếp theo của nhật ký kiểm toán bằng `nextCursor` đã ký từ server và bộ lọc đã đóng băng từ trang đầu.
    * Side effects: nối thêm item vào `auditState` nếu vẫn giữ nguyên scope/generation hiện tại.
    */
   async function handleLoadMoreAudit(): Promise<void> {
@@ -480,20 +512,15 @@ export function ProfilePreferencesPanel({
       return;
     }
     const activeGen = auditGenerationRef.current;
-    const cursor = auditState.nextCursor;
+    const { nextCursor, frozenFilters } = auditState;
     setIsLoadingMoreAudit(true);
     try {
       const page = await listAuditLogsApi({
         workspaceId,
         session,
         filters: {
-          ...(auditFrom.trim() ? { from: auditFrom.trim() } : {}),
-          ...(auditTo.trim() ? { to: auditTo.trim() } : {}),
-          ...(auditAction.trim() ? { action: auditAction.trim() } : {}),
-          ...(auditResourceType.trim() ? { resourceType: auditResourceType.trim() } : {}),
-          ...(auditCorrelationId.trim() ? { correlationId: auditCorrelationId.trim() } : {}),
-          cursor,
-          limit: auditLimit,
+          ...frozenFilters,
+          cursor: nextCursor,
         },
       });
       if (activeGen !== auditGenerationRef.current) return;
@@ -504,10 +531,14 @@ export function ProfilePreferencesPanel({
           (row) => [row.id, row] as const,
         ));
         for (const item of page.items) merged.set(item.id, item);
-        return { kind: 'ready', items: [...merged.values()], nextCursor: page.nextCursor };
+        return { kind: 'ready', items: [...merged.values()], nextCursor: page.nextCursor, frozenFilters: prev.frozenFilters };
       });
     } catch (error) {
       if (activeGen !== auditGenerationRef.current) return;
+      if (isAuditAuthBoundaryError(error)) {
+        onAuthError(error.code);
+        return;
+      }
       const mapped = mapAuditError(error);
       setAuditState({ kind: 'error', code: mapped.code, message: mapped.message });
     } finally {
@@ -517,9 +548,33 @@ export function ProfilePreferencesPanel({
     }
   }
 
-  /** Áp dụng bộ lọc mới cho nhật ký kiểm toán (đặt lại về trang đầu). */
+  /**
+   * Áp dụng bộ lọc mới cho nhật ký kiểm toán và đặt lại về trang đầu.
+   * Input
+   * Param: event — sự kiện submit từ biểu mẫu lọc kiểm toán.
+   */
   function handleApplyAuditFilters(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
+    setAppliedAuditFilters({
+      ...(auditFrom.trim() ? { from: auditFrom.trim() } : {}),
+      ...(auditTo.trim() ? { to: auditTo.trim() } : {}),
+      ...(auditAction.trim() ? { action: auditAction.trim() } : {}),
+      ...(auditResourceType.trim() ? { resourceType: auditResourceType.trim() } : {}),
+      ...(auditCorrelationId.trim() ? { correlationId: auditCorrelationId.trim() } : {}),
+      limit: Math.max(1, Math.min(AUDIT_MAX_LIMIT, auditLimit || AUDIT_DEFAULT_LIMIT)),
+    });
+    setAuditReloadNonce((prev) => prev + 1);
+  }
+
+  /** Xóa toàn bộ bộ lọc kiểm toán và tải lại trang mặc định của workspace hiện tại. */
+  function handleClearAuditFilters(): void {
+    setAuditFrom('');
+    setAuditTo('');
+    setAuditAction('');
+    setAuditResourceType('');
+    setAuditCorrelationId('');
+    setAuditLimit(AUDIT_DEFAULT_LIMIT);
+    setAppliedAuditFilters({ limit: AUDIT_DEFAULT_LIMIT });
     setAuditReloadNonce((prev) => prev + 1);
   }
 
@@ -725,7 +780,10 @@ export function ProfilePreferencesPanel({
                     type="text"
                     value={auditFrom}
                     placeholder="2026-12-01T00:00:00Z"
-                    onChange={(e) => setAuditFrom(e.target.value)}
+                    onChange={
+                      /** Cập nhật mốc bắt đầu UTC trong nháp lọc kiểm toán. */
+                      (e) => setAuditFrom(e.target.value)
+                    }
                   />
                 </div>
                 <div className="pref-field">
@@ -736,7 +794,10 @@ export function ProfilePreferencesPanel({
                     type="text"
                     value={auditTo}
                     placeholder="2026-12-04T00:00:00Z"
-                    onChange={(e) => setAuditTo(e.target.value)}
+                    onChange={
+                      /** Cập nhật mốc kết thúc UTC trong nháp lọc kiểm toán. */
+                      (e) => setAuditTo(e.target.value)
+                    }
                   />
                 </div>
                 <div className="pref-field">
@@ -747,7 +808,10 @@ export function ProfilePreferencesPanel({
                     type="text"
                     value={auditAction}
                     placeholder="DEVICE_UPDATED"
-                    onChange={(e) => setAuditAction(e.target.value)}
+                    onChange={
+                      /** Cập nhật bộ lọc mã hành động kiểm toán. */
+                      (e) => setAuditAction(e.target.value)
+                    }
                   />
                 </div>
                 <div className="pref-field">
@@ -758,7 +822,10 @@ export function ProfilePreferencesPanel({
                     type="text"
                     value={auditResourceType}
                     placeholder="DEVICE"
-                    onChange={(e) => setAuditResourceType(e.target.value)}
+                    onChange={
+                      /** Cập nhật bộ lọc loại tài nguyên kiểm toán. */
+                      (e) => setAuditResourceType(e.target.value)
+                    }
                   />
                 </div>
                 <div className="pref-field">
@@ -769,7 +836,10 @@ export function ProfilePreferencesPanel({
                     type="text"
                     value={auditCorrelationId}
                     placeholder="corr_..."
-                    onChange={(e) => setAuditCorrelationId(e.target.value)}
+                    onChange={
+                      /** Cập nhật bộ lọc correlationId cần truy vết. */
+                      (e) => setAuditCorrelationId(e.target.value)
+                    }
                   />
                 </div>
                 <div className="pref-field">
@@ -781,12 +851,23 @@ export function ProfilePreferencesPanel({
                     min={1}
                     max={AUDIT_MAX_LIMIT}
                     value={auditLimit}
-                    onChange={(e) => setAuditLimit(Math.max(1, Math.min(AUDIT_MAX_LIMIT, Number(e.target.value) || AUDIT_DEFAULT_LIMIT)))}
+                    onChange={
+                      /** Giới hạn số dòng mỗi trang nhật ký trong khoảng 1–100. */
+                      (e) => setAuditLimit(Math.max(1, Math.min(AUDIT_MAX_LIMIT, Number(e.target.value) || AUDIT_DEFAULT_LIMIT)))
+                    }
                   />
                 </div>
                 <div className="pref-filter-submit">
                   <button type="submit" className="pref-btn pref-btn-secondary" disabled={auditState.kind === 'loading' || offline}>
                     Lọc nhật ký
+                  </button>
+                  <button
+                    type="button"
+                    className="pref-btn pref-btn-ghost"
+                    disabled={auditState.kind === 'loading' || offline}
+                    onClick={handleClearAuditFilters}
+                  >
+                    Xóa bộ lọc
                   </button>
                 </div>
               </form>

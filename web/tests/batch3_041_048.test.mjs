@@ -6,6 +6,7 @@ import {
   formatUtcInstant,
   normalizeProfileTimezone,
 } from '../src/features/preferences/timezoneFormatter.ts';
+import { formatUtcTimestampInTimezone } from '../src/features/telemetry/telemetryContract.ts';
 import {
   buildPatchProfilePreferencesPayload,
   parseAuditLogsPageDto,
@@ -752,5 +753,79 @@ test('047/038 Web parity: getNotificationDetailApi, getEventDetailApi, paginatio
     );
     assert.equal(WB11_BLOCKED_CAPABILITIES.eventAck.status, 'BLOCKED_DEPENDENCY');
     assert.equal(WB11_BLOCKED_CAPABILITIES.eventResolve.status, 'BLOCKED_DEPENDENCY');
+    assert.equal(WB11_BLOCKED_CAPABILITIES.executionTarget.status, 'BLOCKED_DEPENDENCY');
+  },
+);
+
+test('041/047 telemetry formatter DST parity, unmounted detail routes, and DEVICE/EXECUTION notification targets',
+  /** Kiểm chứng formatUtcTimestampInTimezone giữ DST offset/fallback UTC, route detail chưa mount map ENDPOINT_UNAVAILABLE và parse target DEVICE/EXECUTION. */
+  async () => {
+    const dstBefore = formatUtcTimestampInTimezone('2026-11-01T05:30:00Z', 'America/New_York');
+    const dstAfter = formatUtcTimestampInTimezone('2026-11-01T06:30:00Z', 'America/New_York');
+    assert.notEqual(dstBefore, dstAfter);
+    assert.match(dstBefore, /GMT-4|EDT/);
+    assert.match(dstAfter, /GMT-5|EST/);
+    assert.match(formatUtcTimestampInTimezone('2026-12-03T09:00:00Z', 'Mars/Olympus'), /UTC tạm thời/);
+
+    const deviceTargetNotif = parseNotificationDto({
+      schemaVersion: 1,
+      notificationId: NOTIFICATION_ID,
+      kind: 'EVENT',
+      eventId: EVENT_ID,
+      workspaceId: WORKSPACE_A,
+      recipientId: USER_ID,
+      text: 'Thiết bị mất kết nối',
+      target: { type: 'DEVICE', id: '00000000-0000-4000-8000-000000000088' },
+      createdAt: '2026-12-06T09:00:00Z',
+      readAt: null,
+      revision: 1,
+      updatedAt: '2026-12-06T09:00:00Z',
+    }, WORKSPACE_A, USER_ID);
+    assert.equal(deviceTargetNotif.target.type, 'DEVICE');
+
+    // Notification schema pushTestStatus cho phép bỏ qua reasonCode (không bắt buộc null).
+    const testNoReason = parseNotificationDto({
+      schemaVersion: 1,
+      notificationId: NOTIFICATION_ID,
+      kind: 'PUSH_TEST',
+      eventId: null,
+      workspaceId: WORKSPACE_A,
+      recipientId: USER_ID,
+      text: 'Kiểm thử push',
+      target: { type: 'NOTIFICATION', id: NOTIFICATION_ID },
+      createdAt: '2026-12-06T09:00:00Z',
+      readAt: null,
+      revision: 1,
+      updatedAt: '2026-12-06T09:00:00Z',
+      pushTestStatus: {
+        status: 'PENDING',
+        attemptCount: 0,
+        updatedAt: '2026-12-06T09:00:00Z',
+      },
+    }, WORKSPACE_A, USER_ID);
+    assert.equal(testNoReason.pushTestStatus?.reasonCode, null);
+
+    mockFetchQueue([
+      new Response('', { status: 404 }),
+      new Response('', { status: 405 }),
+    ]);
+
+    await assert.rejects(
+      () => getNotificationDetailApi({
+        workspaceId: WORKSPACE_A,
+        session: SESSION_A,
+        notificationId: NOTIFICATION_ID,
+        currentUserId: USER_ID,
+      }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'ENDPOINT_UNAVAILABLE',
+    );
+    await assert.rejects(
+      () => getEventDetailApi({
+        workspaceId: WORKSPACE_A,
+        session: SESSION_A,
+        eventId: EVENT_ID,
+      }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'ENDPOINT_UNAVAILABLE',
+    );
   },
 );

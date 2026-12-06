@@ -944,8 +944,14 @@ test('041/047/048 Web lane parity: displayTimezone syncs to Operations, Inbox cu
   await page.getByRole('button', { name: 'Mở thông báo theo UUID' }).click();
   await expect(page.getByText(/404: Thông báo không tồn tại/)).toBeVisible();
 
-  await page.getByRole('button', { name: 'Đánh dấu đã đọc' }).first().click();
+  // Mở lại thông báo PUSH_TEST và bấm Đánh dấu đã đọc từ chính thẻ chi tiết -> thẻ chi tiết cập nhật readAt và ẩn nút Đánh dấu đã đọc.
+  await page.getByRole('button', { name: 'Xem chi tiết' }).first().click();
+  const detailRegion = page.getByRole('region', { name: 'Chi tiết thông báo (FEAT-TN-047)' });
+  await expect(detailRegion.getByRole('button', { name: 'Đánh dấu đã đọc' })).toBeVisible();
+  await detailRegion.getByRole('button', { name: 'Đánh dấu đã đọc' }).click();
   await expect(page.getByText(/Đã cập nhật mốc readAt/)).toBeVisible();
+  await expect(detailRegion).not.toContainText('null (chưa đọc)');
+  await expect(detailRegion.getByRole('button', { name: 'Đánh dấu đã đọc' })).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Tải thêm sự kiện' }).click();
   await expect(page.getByText('CRITICAL')).toBeVisible();
@@ -953,5 +959,205 @@ test('041/047/048 Web lane parity: displayTimezone syncs to Operations, Inbox cu
   await page.getByRole('button', { name: 'Xác nhận (ACK)' }).first().click();
   await expect(page.getByText(/BLOCKED_DEPENDENCY/).first()).toBeVisible();
 
+  // Kiểm tra responsive trên viewport 320px không bị tràn ngang ở WB-11.
+  await page.setViewportSize({ width: 320, height: 740 });
+  const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(overflowPx).toBeLessThanOrEqual(1);
+
   expect(consoleErrors).toEqual([]);
+});
+
+test('041/047/048 extended parity: Dashboard select keeps Asia/Ho_Chi_Minh, WB-12 Audit clear filter, WB-15 frozen cursor filter, and 401 lock on mark-read', async ({ page }) => {
+  const NOTIF_DEV_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11';
+  const DEVICE_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee11';
+  const EVENT_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb11';
+  const TEMPLATE_VER_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const deliveryQueries = [];
+  let invalidatedByServer = false;
+
+  await installBatch3MockApi(page, {
+    mountBatch3: true,
+    onCustomRoute: async ({ route, path, method, req, invalidateSession }) => {
+      const url = new URL(req.url());
+      if (path === '/api/v1/dashboards' && method === 'GET') {
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify({ items: [], nextCursor: null }) });
+        return true;
+      }
+      if (path === '/api/v1/rules' && method === 'GET') {
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify({ items: [], nextCursor: null }) });
+        return true;
+      }
+      if (path === '/api/v1/push-deliveries' && method === 'GET') {
+        const statusParam = url.searchParams.get('status') ?? '';
+        const cursor = url.searchParams.get('cursor');
+        deliveryQueries.push({ status: statusParam, cursor });
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify(
+            cursor === 'diag-p2'
+              ? { items: [], nextCursor: null }
+              : {
+                items: [
+                  {
+                    deliveryId: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc9',
+                    workspaceId: WS_A_ID,
+                    createdAt: '2026-12-06T10:00:00Z',
+                    status: 'ACCEPTED',
+                    reasonCode: null,
+                    attemptCount: 1,
+                    nextAttemptAt: null,
+                    expiresAt: '2026-12-06T11:00:00Z',
+                    updatedAt: '2026-12-06T10:00:02Z',
+                    revision: 2,
+                    attempts: [],
+                  },
+                ],
+                nextCursor: 'diag-p2',
+              },
+          ),
+        });
+        return true;
+      }
+      if (path === '/api/v1/notifications' && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({
+            items: [
+              {
+                schemaVersion: 1,
+                notificationId: NOTIF_DEV_ID,
+                kind: 'EVENT',
+                eventId: EVENT_ID,
+                workspaceId: WS_A_ID,
+                recipientId: USER_ID,
+                text: 'Cảnh báo thiết bị đích',
+                target: { type: 'DEVICE', id: DEVICE_ID },
+                createdAt: '2026-12-06T09:50:00Z',
+                readAt: null,
+                revision: 1,
+                updatedAt: '2026-12-06T09:50:00Z',
+              },
+            ],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      if (path === `/api/v1/notifications/${NOTIF_DEV_ID}` && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({
+            schemaVersion: 1,
+            notificationId: NOTIF_DEV_ID,
+            kind: 'EVENT',
+            eventId: EVENT_ID,
+            workspaceId: WS_A_ID,
+            recipientId: USER_ID,
+            text: 'Cảnh báo thiết bị đích',
+            target: { type: 'DEVICE', id: DEVICE_ID },
+            createdAt: '2026-12-06T09:50:00Z',
+            readAt: null,
+            revision: 1,
+            updatedAt: '2026-12-06T09:50:00Z',
+          }),
+        });
+        return true;
+      }
+      if (path === `/api/v1/devices/${DEVICE_ID}` && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({
+            id: DEVICE_ID,
+            workspaceId: WS_A_ID,
+            ownerId: USER_ID,
+            templateVersionId: TEMPLATE_VER_ID,
+            serial: 'SN-TARGET-01',
+            name: 'Cảm biến đích A1',
+            model: 'NX-TH-1',
+            room: null,
+            tags: [],
+            lifecycle: 'ACTIVE',
+            connectivity: 'ONLINE',
+            lastSeen: '2026-12-06T09:55:00Z',
+            firmwareVersion: '1.0.0',
+            firmwareDigest: null,
+            hardwareRevision: null,
+            credentialStatus: 'ACTIVE',
+            maintenance: 'NONE',
+            capabilities: [],
+            revision: 1,
+            createdAt: '2026-12-01T00:00:00Z',
+            updatedAt: '2026-12-06T09:55:00Z',
+            snapshotAt: '2026-12-06T09:55:00Z',
+            templateSnapshot: {
+              id: TEMPLATE_VER_ID,
+              schemaVersion: 1,
+              model: 'NX-TH-1',
+              streams: [{ key: 'temp', type: 'NUMBER', channelKind: 'TELEMETRY', direction: 'READ', unit: '°C' }],
+              commands: [],
+            },
+          }),
+        });
+        return true;
+      }
+      if (path === `/api/v1/notifications/${NOTIF_DEV_ID}/read` && method === 'POST') {
+        invalidatedByServer = true;
+        invalidateSession();
+        await route.fulfill({
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            error: {
+              code: 'SESSION_REVOKED',
+              message: 'Revoked',
+              details: {},
+              correlationId: '55555555-5555-4555-8555-555555555599',
+            },
+          }),
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Alpha' }).click();
+
+  const adminNav = page.getByRole('navigation', { name: 'Chức năng quản trị workspace' });
+
+  // Dashboard select phản ánh chính xác Asia/Ho_Chi_Minh từ /me thay vì rơi về option đầu tiên.
+  await adminNav.getByRole('button', { name: 'Dashboards (WB-08)' }).click();
+  await expect(page.getByLabel('Múi giờ')).toHaveValue('Asia/Ho_Chi_Minh');
+
+  // WB-12 Audit có nút Xóa bộ lọc.
+  await adminNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
+  await expect(page.getByRole('button', { name: 'Xóa bộ lọc' })).toBeVisible();
+
+  // WB-15: đổi select status chưa bấm Áp dụng bộ lọc rồi bấm Tải thêm delivery -> vẫn gửi status rỗng đã đóng băng từ trang 1.
+  await adminNav.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' }).click();
+  await expect(page.getByRole('button', { name: 'Tải thêm delivery' })).toBeVisible();
+  await page.getByLabel('Trạng thái (status)').selectOption('FAILED');
+  await page.getByRole('button', { name: 'Tải thêm delivery' }).click();
+  await expect.poll(() => deliveryQueries.find((q) => q.cursor === 'diag-p2')).toEqual({
+    status: '',
+    cursor: 'diag-p2',
+  });
+
+  // WB-11: target DEVICE mở chi tiết GET /devices/{id}, sau đó 401 ở POST /read khóa phiên ngay.
+  await adminNav.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' }).click();
+  await page.getByRole('button', { name: 'Xem chi tiết' }).first().click();
+  await page.getByRole('button', { name: 'Xem thiết bị đích (GET /devices/id)' }).click();
+  await expect(page.getByText('Cảm biến đích A1')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Đánh dấu đã đọc' }).first().click();
+  await expect.poll(() => invalidatedByServer).toBe(true);
+  await expect(page.getByRole('heading', { name: 'Xác nhận trạng thái phiên' })).toBeVisible();
 });

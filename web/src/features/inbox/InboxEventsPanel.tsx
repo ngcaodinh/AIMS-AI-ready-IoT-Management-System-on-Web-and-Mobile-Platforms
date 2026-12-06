@@ -1,6 +1,9 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { SessionMetadata } from '../auth/api';
+import { getDeviceDetailApi } from '../devices/deviceApi';
+import type { DeviceDetailDto } from '../devices/deviceContract';
 import { formatUtcLabel } from '../preferences/timezoneFormatter';
+import { formatSafeDiagnosticCode } from '../push/pushContract';
 import { isContractUuid, WorkspaceApiError } from '../workspace/workspaceApi';
 import {
   ackEventApi,
@@ -91,25 +94,66 @@ export function InboxEventsPanel({
   const [lookupNotificationId, setLookupNotificationId] = useState<string>('');
   const [selectedNotification, setSelectedNotification] = useState<NotificationDto | null>(null);
   const [selectedEventDetail, setSelectedEventDetail] = useState<EventDto | null>(null);
+  const [selectedDeviceDetail, setSelectedDeviceDetail] = useState<DeviceDetailDto | null>(null);
+  const [detailBlockedReason, setDetailBlockedReason] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [eventMutationBlocked, setEventMutationBlocked] = useState<string | null>(null);
 
   const headingId = useId();
   const generationRef = useRef(0);
+  const lastScopeKeyRef = useRef('');
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
   const scopeKey = `${session.contextId}:${workspaceId}:${currentUserId}`;
 
+  /**
+   * Chuẩn hóa thông báo lỗi query/pagination 422/400 của Inbox và Events sang tiếng Việt rõ ràng.
+   * Input
+   * Param: error — ngoại lệ từ API danh sách hoặc load-more.
+   * Param: subject — nhãn đối tượng (`hộp thư thông báo` hoặc `danh sách sự kiện`).
+   * Output: chuỗi lỗi an toàn để hiển thị trên UI.
+   */
+  function formatInboxQueryError(error: unknown, subject: string): string {
+    if (error instanceof WorkspaceApiError) {
+      if (error.code === 'VALIDATION_ERROR' || error.code === 'QUERY_TOO_LARGE') {
+        return `Bộ lọc ${subject} không hợp lệ (mốc thời gian cần chuẩn UTC RFC3339 Z, from < to và số dòng 1–${INBOX_MAX_LIMIT}).`;
+      }
+      if (error.code === 'CURSOR_INVALID') {
+        return `Con trỏ phân trang ${subject} đã hết hạn hoặc không khớp bộ lọc. Hãy tải lại từ trang đầu.`;
+      }
+      return `Không thể tải ${subject} (${error.code}).`;
+    }
+    return `Không thể tải ${subject} (NETWORK_ERROR).`;
+  }
+
   /** Kiểm tra lỗi auth/CSRF 401/403/409 để đẩy về guard đăng nhập chung. */
-  function isAuthBoundaryError(error: unknown): boolean {
+  function isAuthBoundaryError(error: unknown): error is WorkspaceApiError {
     return error instanceof WorkspaceApiError
       && [401, 409].includes(error.status)
       && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'PASSWORD_CHANGE_REQUIRED', 'CSRF_INVALID', 'AUTH_CONTEXT_MISMATCH'].includes(error.code);
   }
 
-  /** Tải song song hộp thư cá nhân và danh sách sự kiện của workspace hiện hành, hủy sạch khi đổi scope/account. */
+  /** Tải song song hộp thư cá nhân và danh sách sự kiện của workspace hiện hành, hủy và xóa nháp/filter cũ khi đổi scope/account. */
   useEffect(() => {
     generationRef.current += 1;
     const activeGen = generationRef.current;
+
+    if (lastScopeKeyRef.current !== scopeKey) {
+      lastScopeKeyRef.current = scopeKey;
+      setFilterFrom('');
+      setFilterTo('');
+      setFilterLimit(INBOX_DEFAULT_LIMIT);
+      setLookupNotificationId('');
+      setResolveReasons({});
+      setLoadingMoreNotif(false);
+      setLoadingMoreEvents(false);
+      if (appliedFilters.from || appliedFilters.to || appliedFilters.limit !== INBOX_DEFAULT_LIMIT) {
+        setAppliedFilters({ limit: INBOX_DEFAULT_LIMIT });
+        return;
+      }
+    }
+
     const controller = new AbortController();
 
     setNotifState({ kind: 'loading' });
@@ -118,6 +162,8 @@ export function InboxEventsPanel({
     setBusyId('');
     setSelectedNotification(null);
     setSelectedEventDetail(null);
+    setSelectedDeviceDetail(null);
+    setDetailBlockedReason(null);
     setDetailError(null);
     setEventMutationBlocked(null);
 
@@ -136,7 +182,7 @@ export function InboxEventsPanel({
 
       for (const res of [notifRes, eventRes]) {
         if (res.status === 'rejected' && isAuthBoundaryError(res.reason)) {
-          onAuthError((res.reason as WorkspaceApiError).code);
+          onAuthErrorRef.current(res.reason.code);
           return;
         }
       }
@@ -155,8 +201,7 @@ export function InboxEventsPanel({
         if (err instanceof WorkspaceApiError && err.code === 'ENDPOINT_UNAVAILABLE') {
           setNotifState({ kind: 'blocked', message: WB11_BLOCKED_CAPABILITIES.notifications.reason });
         } else {
-          const code = err instanceof WorkspaceApiError ? err.code : 'NETWORK_ERROR';
-          setNotifState({ kind: 'error', message: `Không thể tải hộp thư thông báo (${code}).` });
+          setNotifState({ kind: 'error', message: formatInboxQueryError(err, 'hộp thư thông báo') });
         }
       }
 
@@ -174,8 +219,7 @@ export function InboxEventsPanel({
         if (err instanceof WorkspaceApiError && err.code === 'ENDPOINT_UNAVAILABLE') {
           setEventState({ kind: 'blocked', message: WB11_BLOCKED_CAPABILITIES.events.reason });
         } else {
-          const code = err instanceof WorkspaceApiError ? err.code : 'NETWORK_ERROR';
-          setEventState({ kind: 'error', message: `Không thể tải danh sách sự kiện (${code}).` });
+          setEventState({ kind: 'error', message: formatInboxQueryError(err, 'danh sách sự kiện') });
         }
       }
     }
@@ -184,9 +228,13 @@ export function InboxEventsPanel({
     return () => {
       controller.abort();
     };
-  }, [scopeKey, reloadNonce, appliedFilters, workspaceId, currentUserId, session, onAuthError]);
+  }, [scopeKey, reloadNonce, appliedFilters, workspaceId, currentUserId, session]);
 
-  /** Áp dụng bộ lọc `from` / `to` / `limit` cho danh sách thông báo và sự kiện, reset con trỏ phân trang. */
+  /**
+   * Áp dụng bộ lọc `from` / `to` / `limit` cho danh sách thông báo và sự kiện, reset con trỏ phân trang.
+   * Input
+   * Param: event — sự kiện submit biểu mẫu lọc thời gian UTC và số dòng mỗi trang.
+   */
   function handleApplyFilters(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     setAppliedFilters({
@@ -194,6 +242,7 @@ export function InboxEventsPanel({
       to: filterTo.trim() || undefined,
       limit: Math.max(1, Math.min(INBOX_MAX_LIMIT, filterLimit || INBOX_DEFAULT_LIMIT)),
     });
+    setReloadNonce((prev) => prev + 1);
   }
 
   /** Xóa bộ lọc thời gian và quay về trang mặc định 20 bản ghi. */
@@ -202,9 +251,13 @@ export function InboxEventsPanel({
     setFilterTo('');
     setFilterLimit(INBOX_DEFAULT_LIMIT);
     setAppliedFilters({ limit: INBOX_DEFAULT_LIMIT });
+    setReloadNonce((prev) => prev + 1);
   }
 
-  /** Tải trang tiếp theo của hộp thư cá nhân bằng `nextCursor` đã đóng băng bộ lọc (`batch3-workspace-reads`). */
+  /**
+   * Tải trang tiếp theo của hộp thư cá nhân bằng `nextCursor` đã đóng băng bộ lọc (`batch3-workspace-reads`).
+   * Side effects: ghép thêm thông báo khử trùng theo `notificationId` vào `notifState`.
+   */
   async function handleLoadMoreNotifications(): Promise<void> {
     if (notifState.kind !== 'ready' || !notifState.nextCursor || loadingMoreNotif || offline) return;
     const activeGen = generationRef.current;
@@ -232,17 +285,19 @@ export function InboxEventsPanel({
     } catch (error) {
       if (activeGen !== generationRef.current) return;
       if (isAuthBoundaryError(error)) {
-        onAuthError((error as WorkspaceApiError).code);
+        onAuthError(error.code);
         return;
       }
-      const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
-      setActionNotice({ kind: 'error', message: `Không thể tải thêm thông báo (${code}).` });
+      setActionNotice({ kind: 'error', message: formatInboxQueryError(error, 'thêm thông báo') });
     } finally {
       if (activeGen === generationRef.current) setLoadingMoreNotif(false);
     }
   }
 
-  /** Tải trang tiếp theo của danh sách sự kiện bằng `nextCursor` đã đóng băng bộ lọc. */
+  /**
+   * Tải trang tiếp theo của danh sách sự kiện bằng `nextCursor` đã đóng băng bộ lọc.
+   * Side effects: ghép thêm sự kiện khử trùng theo `eventId` vào `eventState`.
+   */
   async function handleLoadMoreEvents(): Promise<void> {
     if (eventState.kind !== 'ready' || !eventState.nextCursor || loadingMoreEvents || offline) return;
     const activeGen = generationRef.current;
@@ -269,11 +324,10 @@ export function InboxEventsPanel({
     } catch (error) {
       if (activeGen !== generationRef.current) return;
       if (isAuthBoundaryError(error)) {
-        onAuthError((error as WorkspaceApiError).code);
+        onAuthError(error.code);
         return;
       }
-      const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
-      setActionNotice({ kind: 'error', message: `Không thể tải thêm sự kiện (${code}).` });
+      setActionNotice({ kind: 'error', message: formatInboxQueryError(error, 'thêm sự kiện') });
     } finally {
       if (activeGen === generationRef.current) setLoadingMoreEvents(false);
     }
@@ -295,7 +349,9 @@ export function InboxEventsPanel({
     const activeGen = generationRef.current;
     setLoadingDetail(true);
     setDetailError(null);
+    setDetailBlockedReason(null);
     setSelectedEventDetail(null);
+    setSelectedDeviceDetail(null);
     try {
       const detail = await getNotificationDetailApi({
         workspaceId,
@@ -315,11 +371,13 @@ export function InboxEventsPanel({
     } catch (error) {
       if (activeGen !== generationRef.current) return;
       if (isAuthBoundaryError(error)) {
-        onAuthError((error as WorkspaceApiError).code);
+        onAuthError(error.code);
         return;
       }
       setSelectedNotification(null);
-      if (error instanceof WorkspaceApiError && error.status === 404) {
+      if (error instanceof WorkspaceApiError && error.code === 'ENDPOINT_UNAVAILABLE') {
+        setDetailBlockedReason('Backend chưa mở GET /api/v1/notifications/{id} trên nhánh hiện tại.');
+      } else if (error instanceof WorkspaceApiError && error.status === 404) {
         setDetailError('404: Thông báo không tồn tại, không thuộc tài khoản bạn hoặc quyền xem target đã bị thu hồi.');
       } else {
         const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
@@ -340,6 +398,8 @@ export function InboxEventsPanel({
     const activeGen = generationRef.current;
     setLoadingDetail(true);
     setDetailError(null);
+    setDetailBlockedReason(null);
+    setSelectedDeviceDetail(null);
     try {
       const ev = await getEventDetailApi({ workspaceId, session, eventId });
       if (activeGen !== generationRef.current) return;
@@ -347,11 +407,13 @@ export function InboxEventsPanel({
     } catch (error) {
       if (activeGen !== generationRef.current) return;
       if (isAuthBoundaryError(error)) {
-        onAuthError((error as WorkspaceApiError).code);
+        onAuthError(error.code);
         return;
       }
       setSelectedEventDetail(null);
-      if (error instanceof WorkspaceApiError && error.status === 404) {
+      if (error instanceof WorkspaceApiError && error.code === 'ENDPOINT_UNAVAILABLE') {
+        setDetailBlockedReason('Backend chưa mở GET /api/v1/events/{id} trên nhánh hiện tại.');
+      } else if (error instanceof WorkspaceApiError && error.status === 404) {
         setDetailError('404: Không thể mở Event đích (sự kiện bị ẩn hoặc đã mất quyền thiết bị/rule).');
       } else {
         const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
@@ -363,9 +425,44 @@ export function InboxEventsPanel({
   }
 
   /**
+   * Đọc chi tiết Device đích qua `GET /api/v1/devices/{id}` khi Notification có `target.type === 'DEVICE'` (`FEAT-TN-047`).
+   * Input
+   * Param: deviceId — UUID thiết bị đích gắn trong notification.
+   */
+  async function handleOpenDeviceTargetDetail(deviceId: string): Promise<void> {
+    if (loadingDetail || offline) return;
+    const activeGen = generationRef.current;
+    setLoadingDetail(true);
+    setDetailError(null);
+    setDetailBlockedReason(null);
+    setSelectedEventDetail(null);
+    try {
+      const detail = await getDeviceDetailApi({ workspaceId, session }, deviceId);
+      if (activeGen !== generationRef.current) return;
+      setSelectedDeviceDetail(detail);
+    } catch (error) {
+      if (activeGen !== generationRef.current) return;
+      if (isAuthBoundaryError(error)) {
+        onAuthError(error.code);
+        return;
+      }
+      setSelectedDeviceDetail(null);
+      if (error instanceof WorkspaceApiError && error.status === 404) {
+        setDetailError('404: Không thể mở thiết bị đích (thiết bị bị ẩn, lưu trữ hoặc đã mất quyền truy cập).');
+      } else {
+        const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
+        setDetailError(`Không thể tải chi tiết thiết bị đích (${code}).`);
+      }
+    } finally {
+      if (activeGen === generationRef.current) setLoadingDetail(false);
+    }
+  }
+
+  /**
    * Đánh dấu đã đọc một thông báo cá nhân (`POST /notifications/{id}/read`), giữ nguyên `Event.state`.
    * Input
    * Param: notificationId — UUID thông báo của chính chủ.
+   * Side effects: cập nhật `readAt` trong cả danh sách lẫn thẻ chi tiết `selectedNotification` đang mở.
    */
   async function handleMarkRead(notificationId: string): Promise<void> {
     if (busyId || offline) return;
@@ -387,12 +484,17 @@ export function InboxEventsPanel({
           items: prev.items.map((item) => (item.notificationId === updated.notificationId ? updated : item)),
         };
       });
+      setSelectedNotification((prev) => (prev && prev.notificationId === updated.notificationId ? updated : prev));
       setActionNotice({
         kind: 'success',
         message: 'Đã cập nhật mốc readAt trên máy chủ (không làm thay đổi trạng thái ACK của Event).',
       });
     } catch (error) {
       if (activeGen !== generationRef.current) return;
+      if (isAuthBoundaryError(error)) {
+        onAuthError(error.code);
+        return;
+      }
       const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
       setActionNotice({ kind: 'error', message: `Không thể đánh dấu đã đọc (${code}).` });
     } finally {
@@ -429,6 +531,16 @@ export function InboxEventsPanel({
             : ev)),
         };
       });
+      setSelectedEventDetail((prev) => (prev && prev.eventId === updated.eventId
+        ? {
+          ...prev,
+          state: updated.state,
+          acknowledgedAt: updated.acknowledgedAt,
+          acknowledgedBy: updated.acknowledgedBy,
+          revision: updated.revision,
+          updatedAt: updated.updatedAt,
+        }
+        : prev));
       setActionNotice({
         kind: 'success',
         message: updated.idempotent
@@ -438,7 +550,7 @@ export function InboxEventsPanel({
     } catch (error) {
       if (activeGen !== generationRef.current) return;
       if (isAuthBoundaryError(error)) {
-        onAuthError((error as WorkspaceApiError).code);
+        onAuthError(error.code);
         return;
       }
       if (error instanceof WorkspaceApiError && error.code === 'ENDPOINT_UNAVAILABLE') {
@@ -490,6 +602,19 @@ export function InboxEventsPanel({
             : ev)),
         };
       });
+      setSelectedEventDetail((prev) => (prev && prev.eventId === updated.eventId
+        ? {
+          ...prev,
+          state: updated.state,
+          acknowledgedAt: updated.acknowledgedAt,
+          acknowledgedBy: updated.acknowledgedBy,
+          resolvedAt: updated.resolvedAt,
+          resolvedBy: updated.resolvedBy,
+          resolutionReason: updated.resolutionReason,
+          revision: updated.revision,
+          updatedAt: updated.updatedAt,
+        }
+        : prev));
       setActionNotice({
         kind: 'success',
         message: updated.idempotent
@@ -554,7 +679,10 @@ export function InboxEventsPanel({
               className="inbox-input inbox-mono"
               value={filterFrom}
               placeholder="2026-12-01T00:00:00Z"
-              onChange={(e) => setFilterFrom(e.target.value)}
+              onChange={
+                /** Cập nhật mốc bắt đầu UTC trong bộ lọc hộp thư & sự kiện. */
+                (e) => setFilterFrom(e.target.value)
+              }
             />
           </div>
           <div className="inbox-field">
@@ -565,7 +693,10 @@ export function InboxEventsPanel({
               className="inbox-input inbox-mono"
               value={filterTo}
               placeholder="2026-12-07T00:00:00Z"
-              onChange={(e) => setFilterTo(e.target.value)}
+              onChange={
+                /** Cập nhật mốc kết thúc UTC trong bộ lọc hộp thư & sự kiện. */
+                (e) => setFilterTo(e.target.value)
+              }
             />
           </div>
           <div className="inbox-field">
@@ -577,7 +708,10 @@ export function InboxEventsPanel({
               min={1}
               max={INBOX_MAX_LIMIT}
               value={filterLimit}
-              onChange={(e) => setFilterLimit(Math.max(1, Math.min(INBOX_MAX_LIMIT, Number(e.target.value) || INBOX_DEFAULT_LIMIT)))}
+              onChange={
+                /** Giới hạn số dòng mỗi trang trong phạm vi 1–100 theo OpenAPI batch3. */
+                (e) => setFilterLimit(Math.max(1, Math.min(INBOX_MAX_LIMIT, Number(e.target.value) || INBOX_DEFAULT_LIMIT)))
+              }
             />
           </div>
           <div className="inbox-actions">
@@ -597,13 +731,19 @@ export function InboxEventsPanel({
             aria-label="UUID thông báo cần mở (FEAT-TN-047)"
             placeholder="Dán UUID thông báo để đối chiếu GET /api/v1/notifications/{id}"
             value={lookupNotificationId}
-            onChange={(e) => setLookupNotificationId(e.target.value)}
+            onChange={
+              /** Lưu UUID thông báo người dùng muốn tra cứu chi tiết từ server. */
+              (e) => setLookupNotificationId(e.target.value)
+            }
           />
           <button
             type="button"
             className="inbox-btn inbox-btn-secondary"
             disabled={loadingDetail || offline}
-            onClick={() => void handleOpenNotificationDetail(lookupNotificationId)}
+            onClick={
+              /** Gọi GET /notifications/{id} cho UUID đang nhập để kiểm tra quyền nhận và target. */
+              () => void handleOpenNotificationDetail(lookupNotificationId)
+            }
           >
             {loadingDetail ? 'Đang kiểm tra…' : 'Mở thông báo theo UUID'}
           </button>
@@ -615,11 +755,30 @@ export function InboxEventsPanel({
           </div>
         ) : null}
 
+        {detailBlockedReason ? (
+          <div className="inbox-notice inbox-notice-blocked" role="status">
+            <span className="inbox-badge inbox-badge-blocked">BLOCKED_DEPENDENCY</span>{' '}
+            <span>{detailBlockedReason}</span>
+          </div>
+        ) : null}
+
         {selectedNotification ? (
           <div className="inbox-detail-card" role="region" aria-label="Chi tiết thông báo (FEAT-TN-047)">
             <div className="inbox-head">
               <strong>Chi tiết thông báo ({selectedNotification.kind})</strong>
-              <button type="button" className="inbox-btn inbox-btn-ghost" onClick={() => { setSelectedNotification(null); setSelectedEventDetail(null); }}>
+              <button
+                type="button"
+                className="inbox-btn inbox-btn-ghost"
+                onClick={
+                  /** Đóng khung chi tiết thông báo và xóa trạng thái đích đang mở. */
+                  () => {
+                    setSelectedNotification(null);
+                    setSelectedEventDetail(null);
+                    setSelectedDeviceDetail(null);
+                    setDetailBlockedReason(null);
+                  }
+                }
+              >
                 Đóng chi tiết
               </button>
             </div>
@@ -633,7 +792,9 @@ export function InboxEventsPanel({
                   <dt>Trạng thái PUSH_TEST</dt>
                   <dd>
                     {selectedNotification.pushTestStatus.status} ({selectedNotification.pushTestStatus.attemptCount}/4)
-                    {selectedNotification.pushTestStatus.reasonCode ? ` · ${selectedNotification.pushTestStatus.reasonCode}` : ''}
+                    {selectedNotification.pushTestStatus.reasonCode
+                      ? ` · ${formatSafeDiagnosticCode(selectedNotification.pushTestStatus.reasonCode)}`
+                      : ''}
                   </dd>
                 </div>
               ) : null}
@@ -644,9 +805,38 @@ export function InboxEventsPanel({
                   type="button"
                   className="inbox-btn inbox-btn-secondary"
                   disabled={loadingDetail || offline}
-                  onClick={() => void handleOpenEventDetail(selectedNotification.target.id)}
+                  onClick={
+                    /** Mở Event đích bằng GET /events/{id} theo quyền nguồn 038/047. */
+                    () => void handleOpenEventDetail(selectedNotification.target.id)
+                  }
                 >
                   Xem Event gốc (GET /events/id)
+                </button>
+              ) : null}
+              {selectedNotification.target.type === 'DEVICE' ? (
+                <button
+                  type="button"
+                  className="inbox-btn inbox-btn-secondary"
+                  disabled={loadingDetail || offline}
+                  onClick={
+                    /** Mở thiết bị đích bằng GET /devices/{id} theo quyền 010/047. */
+                    () => void handleOpenDeviceTargetDetail(selectedNotification.target.id)
+                  }
+                >
+                  Xem thiết bị đích (GET /devices/id)
+                </button>
+              ) : null}
+              {selectedNotification.target.type === 'EXECUTION' ? (
+                <button
+                  type="button"
+                  className="inbox-btn inbox-btn-secondary"
+                  disabled={loadingDetail || offline}
+                  onClick={
+                    /** Thông báo trung thực endpoint GET /executions/{id} đang chờ tích hợp Batch 2A. */
+                    () => setDetailBlockedReason(WB11_BLOCKED_CAPABILITIES.executionTarget.reason)
+                  }
+                >
+                  Xem Execution đích (035)
                 </button>
               ) : null}
               {!selectedNotification.readAt ? (
@@ -654,7 +844,10 @@ export function InboxEventsPanel({
                   type="button"
                   className="inbox-btn inbox-btn-primary"
                   disabled={busyId === selectedNotification.notificationId || offline}
-                  onClick={() => void handleMarkRead(selectedNotification.notificationId)}
+                  onClick={
+                    /** Ghi nhận readAt cá nhân qua POST /notifications/{id}/read từ khung chi tiết. */
+                    () => void handleMarkRead(selectedNotification.notificationId)
+                  }
                 >
                   Đánh dấu đã đọc
                 </button>
@@ -666,6 +859,13 @@ export function InboxEventsPanel({
                 <span>{selectedEventDetail.severity}</span> · <strong>{selectedEventDetail.state}</strong> (rev {selectedEventDetail.revision}) ·{' '}
                 <span>{formatUtcLabel(selectedEventDetail.createdAt, displayTimezone)}</span>
                 {selectedEventDetail.resolutionReason ? ` · Lý do đóng: ${selectedEventDetail.resolutionReason}` : ''}
+              </div>
+            ) : null}
+            {selectedDeviceDetail ? (
+              <div className="inbox-notice inbox-notice-info" role="status">
+                <strong>Thiết bị đích:</strong> <span>{selectedDeviceDetail.name}</span> (<span className="inbox-mono">{selectedDeviceDetail.serial}</span>) ·{' '}
+                <span>{selectedDeviceDetail.lifecycle}</span> · <span>{selectedDeviceDetail.connectivity}</span> ·{' '}
+                <span>Lần cuối: {formatUtcLabel(selectedDeviceDetail.lastSeen, displayTimezone, 'Chưa ghi nhận')}</span>
               </div>
             ) : null}
           </div>
@@ -751,7 +951,10 @@ export function InboxEventsPanel({
                 type="button"
                 className="inbox-btn inbox-btn-secondary"
                 disabled={loadingMoreNotif || offline}
-                onClick={() => void handleLoadMoreNotifications()}
+                onClick={
+                  /** Tải trang tiếp theo của hộp thư thông báo với bộ lọc đã đóng băng. */
+                  () => void handleLoadMoreNotifications()
+                }
               >
                 {loadingMoreNotif ? 'Đang tải thêm…' : 'Tải thêm thông báo'}
               </button>
@@ -850,7 +1053,10 @@ export function InboxEventsPanel({
                 type="button"
                 className="inbox-btn inbox-btn-secondary"
                 disabled={loadingMoreEvents || offline}
-                onClick={() => void handleLoadMoreEvents()}
+                onClick={
+                  /** Tải trang tiếp theo của danh sách sự kiện với bộ lọc đã đóng băng. */
+                  () => void handleLoadMoreEvents()
+                }
               >
                 {loadingMoreEvents ? 'Đang tải thêm…' : 'Tải thêm sự kiện'}
               </button>

@@ -1,3 +1,4 @@
+import { formatUtcLabel } from '../preferences/timezoneFormatter.ts';
 import {
   assertAllowedKeys,
   isContractUuid,
@@ -643,31 +644,14 @@ export function computePresetUtcRange(preset: '1h' | '24h' | '7d', nowMs = Date.
 
 /**
  * Định dạng mốc UTC sang nhãn hiển thị theo múi giờ người dùng chọn mà không làm thay đổi chuỗi UTC gốc.
+ * Ủy quyền qua `formatUtcLabel` để chuẩn hóa alias canonical, phân biệt lặp giờ DST bằng offset và hỗ trợ fallback `UTC tạm thời`.
  * Input
  * Param: utcIso — timestamp UTC gốc từ API.
- * Param: timeZone — định danh múi giờ IANA (ví dụ `'UTC'`, `'Asia/Bangkok'`, `'America/New_York'`).
- * Output: chuỗi ngày giờ dễ đọc kèm hậu tố múi giờ; quay về `utcIso` nếu múi giờ không hợp lệ.
+ * Param: timeZone — định danh múi giờ IANA (ví dụ `'UTC'`, `'Asia/Ho_Chi_Minh'`, `'Asia/Bangkok'`, `'America/New_York'`).
+ * Output: chuỗi ngày giờ dễ đọc kèm hậu tố múi giờ/offset; giữ nguyên `utcIso` nếu chuỗi gốc không hợp lệ.
  */
 export function formatUtcTimestampInTimezone(utcIso: string, timeZone: string): string {
-  const timestamp = Date.parse(utcIso);
-  if (!Number.isFinite(timestamp)) {
-    return utcIso;
-  }
-  try {
-    const formatter = new Intl.DateTimeFormat('en-GB', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    });
-    return `${formatter.format(new Date(timestamp))} (${timeZone})`;
-  } catch {
-    return utcIso;
-  }
+  return formatUtcLabel(utcIso, timeZone, utcIso);
 }
 
 /**

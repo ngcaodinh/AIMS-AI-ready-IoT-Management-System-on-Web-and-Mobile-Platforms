@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
 import { getDeviceDetailApi, recoverDeviceBySerialApi } from '../devices/deviceApi.ts';
 import { isContractUuid, WorkspaceApiError, type ApiFieldError } from '../workspace/workspaceApi.ts';
+import { formatUtcLabel } from '../preferences/timezoneFormatter.ts';
 import {
   collectDistinctDeviceIds,
   MAX_RULE_COOLDOWN_SECONDS,
@@ -55,6 +56,7 @@ interface RuleWorkbenchProps {
   workspaceId: string;
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
+  displayTimezone?: string;
   onSessionExpired?: () => void;
 }
 
@@ -77,6 +79,7 @@ export function RuleWorkbench({
   workspaceId,
   workspaceRole,
   session,
+  displayTimezone = 'UTC',
   onSessionExpired,
 }: RuleWorkbenchProps) {
   const [items, setItems] = useState<RuleSummaryDto[]>([]);
@@ -812,9 +815,26 @@ export function RuleWorkbench({
                     <dd><code>{editor.base.activeVersionId ?? 'null (chưa kích hoạt)'}</code></dd>
                   </div>
                   <div>
-                    <dt>nextRunAt (lịch đang chạy)</dt>
-                    <dd><code>{editor.base.nextRunAt ?? 'null'}</code></dd>
+                    <dt>nextRunAt (lịch đang chạy · {displayTimezone})</dt>
+                    <dd>
+                      {editor.base.nextRunAt ? (
+                        <>
+                          <div>{formatUtcLabel(editor.base.nextRunAt, displayTimezone)}</div>
+                          <code>{editor.base.nextRunAt}</code>
+                        </>
+                      ) : (
+                        <code>null</code>
+                      )}
+                    </dd>
                   </div>
+                  {editor.base.trigger.type === 'SCHEDULE' ? (
+                    <div>
+                      <dt>Múi giờ lịch cố định (RuleVersion)</dt>
+                      <dd>
+                        <code>{editor.base.trigger.timezone}</code>
+                      </dd>
+                    </div>
+                  ) : null}
                 </dl>
                 {editor.base.status === 'ENABLED' ? (
                   <p className="op-hint-line">

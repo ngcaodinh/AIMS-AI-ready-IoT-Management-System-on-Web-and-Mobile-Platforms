@@ -1189,6 +1189,22 @@ test('020 UI regression: CAS 412 conflict snapshot comparison + reapply, edit ex
             lifecycle: 'ACTIVE',
             connectivity: 'ONLINE',
             lastSeen: new Date(Date.now() - 2000).toISOString(),
+            presenceVersion: 1,
+            snapshotTime: new Date().toISOString(),
+            clockStatus: 'SYNCED',
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/presence` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            workspaceId: WS_B_ID,
+            deviceId: DEVICE_A_ID,
+            lifecycle: 'ACTIVE',
+            connectivity: 'ONLINE',
+            lastSeen: new Date(Date.now() - 2000).toISOString(),
             presenceVersion: 2,
             snapshotTime: new Date().toISOString(),
             clockStatus: 'SYNCED',
@@ -1239,5 +1255,175 @@ test('020 UI regression: CAS 412 conflict snapshot comparison + reapply, edit ex
     await page.getByRole('button', { name: /Lưu Dashboard \(If-Match rev 2\)/ }).click();
 
     await expect(page.getByText('Đã lưu dashboard "Dashboard Nháp Reapply" (revision 3).')).toBeVisible();
+  },
+);
+
+test('B1-WEB-RAW UI regression: create/edit RAW chart and persisted RAW edit omit aggregate while >604800 windowSeconds is rejected',
+  async ({ page }) => {
+    const persistedRawWidgetId = '11111111-1111-4111-8111-111111111191';
+    let dashboardRecord = {
+      id: DASHBOARD_ID,
+      workspaceId: WS_B_ID,
+      ownerId: USER_ID,
+      revision: 1,
+      createdAt: '2026-12-03T10:00:00Z',
+      updatedAt: '2026-12-03T10:00:00Z',
+      name: 'Dashboard RAW Chart',
+      schemaVersion: 1,
+      widgets: [
+        {
+          id: persistedRawWidgetId,
+          type: 'CHART',
+          binding: { deviceId: DEVICE_A_ID, stream: 'temp' },
+          layout: { x: 0, y: 0, w: 12, h: 3 },
+          mobileOrder: 0,
+          config: { windowSeconds: 3600, resolution: 'RAW' },
+        },
+      ],
+    };
+    const capturedPatches = [];
+
+    await setupAuthRoutes(page, async (route, req, url) => {
+      const p = url.pathname;
+      if (p === '/api/v1/dashboards' && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            items: [{
+              id: dashboardRecord.id,
+              workspaceId: dashboardRecord.workspaceId,
+              ownerId: dashboardRecord.ownerId,
+              name: dashboardRecord.name,
+              schemaVersion: 1,
+              revision: dashboardRecord.revision,
+              createdAt: dashboardRecord.createdAt,
+              updatedAt: dashboardRecord.updatedAt,
+            }],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/dashboards/${DASHBOARD_ID}` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: `"${dashboardRecord.revision}"` },
+          body: JSON.stringify(dashboardRecord),
+        });
+        return true;
+      }
+      if (p === `/api/v1/dashboards/${DASHBOARD_ID}` && req.method() === 'PATCH') {
+        const body = req.postDataJSON();
+        capturedPatches.push(body);
+        dashboardRecord = {
+          ...dashboardRecord,
+          name: body.name ?? dashboardRecord.name,
+          widgets: body.widgets ?? dashboardRecord.widgets,
+          revision: dashboardRecord.revision + 1,
+        };
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: `"${dashboardRecord.revision}"` },
+          body: JSON.stringify(dashboardRecord),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}` && req.method() === 'GET') {
+        await route.fulfill({ status: 200, body: JSON.stringify(makeDeviceDetail(WS_B_ID)) });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/presence` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            workspaceId: WS_B_ID,
+            deviceId: DEVICE_A_ID,
+            lifecycle: 'ACTIVE',
+            connectivity: 'ONLINE',
+            lastSeen: new Date(Date.now() - 2000).toISOString(),
+            presenceVersion: 1,
+            snapshotTime: new Date().toISOString(),
+            clockStatus: 'SYNCED',
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/telemetry` && req.method() === 'GET') {
+        const resParam = url.searchParams.get('resolution') ?? 'RAW';
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            deviceId: DEVICE_A_ID,
+            stream: 'temp',
+            unit: '°C',
+            resolution: resParam,
+            aggregate: resParam === 'RAW' ? null : (url.searchParams.get('aggregate') ?? 'avg'),
+            requestedRange: { from: '2026-12-03T00:00:00Z', to: '2026-12-03T01:00:00Z' },
+            coverageRange: null,
+            retentionTruncated: false,
+            snapshotAt: '2026-12-03T01:00:00Z',
+            totalItems: 0,
+            items: [],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      return false;
+    });
+
+    await loginAndSelectWorkspace(page, 'Workspace B');
+    await page.getByRole('button', { name: 'Dashboards (WB-08)' }).click();
+    await page.getByRole('button', { name: 'Mở Builder' }).click();
+
+    // 1. Mở widget CHART RAW đã lưu: Hàm tổng hợp bị khóa, >604800 bị từ chối và sửa hợp lệ vẫn bỏ aggregate.
+    await page.getByRole('button', { name: 'Sửa cấu hình' }).first().click();
+    await expect(page.getByLabel('Độ phân giải')).toHaveValue('RAW');
+    await expect(page.getByLabel('Hàm tổng hợp')).toBeDisabled();
+
+    const windowInput = page.getByLabel('Cửa sổ CHART (giây)');
+    await expect(windowInput).toHaveAttribute('max', '604800');
+    await windowInput.fill('604801');
+    await page.getByRole('button', { name: /Cập nhật widget đang sửa/ }).click();
+    await expect(page.getByText(/1–604800 giây/)).toBeVisible();
+
+    await windowInput.fill('1800');
+    await page.getByRole('button', { name: /Cập nhật widget đang sửa/ }).click();
+    await page.getByRole('button', { name: /Lưu Dashboard/ }).click();
+    await expect(page.getByText(/Đã lưu dashboard .* \(revision 2\)/)).toBeVisible();
+
+    expect(capturedPatches).toHaveLength(1);
+    const editedRawWidget = capturedPatches[0].widgets.find((w) => w.id === persistedRawWidgetId);
+    expect(editedRawWidget.config).toEqual({ windowSeconds: 1800, resolution: 'RAW' });
+    expect(Object.prototype.hasOwnProperty.call(editedRawWidget.config, 'aggregate')).toBe(false);
+
+    // 2. Tạo mới một widget CHART RAW ở đúng biên 604800 giây -> không gửi aggregate.
+    await page.getByLabel('Loại widget').selectOption('CHART');
+    await page.getByLabel('Cửa sổ CHART (giây)').fill('604800');
+    await page.getByLabel('Độ phân giải').selectOption('RAW');
+    await expect(page.getByLabel('Hàm tổng hợp')).toBeDisabled();
+    await page.getByRole('button', { name: /\+ Thêm widget vào nháp/ }).click();
+    await page.getByRole('button', { name: /Lưu Dashboard/ }).click();
+    await expect(page.getByText(/Đã lưu dashboard .* \(revision 3\)/)).toBeVisible();
+
+    expect(capturedPatches).toHaveLength(2);
+    expect(capturedPatches[1].widgets).toHaveLength(2);
+    const createdRawWidget = capturedPatches[1].widgets.find((w) => w.id !== persistedRawWidgetId);
+    expect(createdRawWidget.config).toEqual({ windowSeconds: 604800, resolution: 'RAW' });
+    expect(Object.prototype.hasOwnProperty.call(createdRawWidget.config, 'aggregate')).toBe(false);
+
+    // 3. Chuyển widget sang HOUR + max vẫn giữ nguyên hành vi aggregate cho non-RAW.
+    await page.getByRole('button', { name: 'Sửa cấu hình' }).last().click();
+    await page.getByLabel('Độ phân giải').selectOption('HOUR');
+    await expect(page.getByLabel('Hàm tổng hợp')).toBeEnabled();
+    await page.getByLabel('Hàm tổng hợp').selectOption('max');
+    await page.getByLabel('Cửa sổ CHART (giây)').fill('7200');
+    await page.getByRole('button', { name: /Cập nhật widget đang sửa/ }).click();
+    await page.getByRole('button', { name: /Lưu Dashboard/ }).click();
+    await expect(page.getByText(/Đã lưu dashboard .* \(revision 4\)/)).toBeVisible();
+
+    expect(capturedPatches).toHaveLength(3);
+    const editedHourWidget = capturedPatches[2].widgets.find((w) => w.id === createdRawWidget.id);
+    expect(editedHourWidget.config).toEqual({ windowSeconds: 7200, resolution: 'HOUR', aggregate: 'max' });
   },
 );

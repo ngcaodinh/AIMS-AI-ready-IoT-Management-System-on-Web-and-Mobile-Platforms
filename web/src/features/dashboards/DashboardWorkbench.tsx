@@ -42,9 +42,12 @@ import {
   resolveDisplayTimezoneOptions,
 } from '../preferences/timezoneFormatter.ts';
 import {
+  buildChartWidgetConfig,
   DASHBOARD_GRID_COLUMNS,
   DEFAULT_CHART_WINDOW_SECONDS,
+  MAX_CHART_WINDOW_SECONDS,
   MAX_DASHBOARD_WIDGETS,
+  MIN_CHART_WINDOW_SECONDS,
   sortWidgetsByMobileOrder,
   UnsupportedDashboardSchemaError,
   validateDashboardWidgetsAggregate,
@@ -1337,22 +1340,31 @@ export function DashboardWorkbench({
           config: { value: typedVal },
         };
       } else {
-        const parsedWindow = Number.parseInt(newChartWindowSeconds, 10);
-        const windowSeconds =
-          Number.isFinite(parsedWindow) && parsedWindow >= 60 && parsedWindow <= 2_592_000
-            ? parsedWindow
-            : DEFAULT_CHART_WINDOW_SECONDS;
+        const trimmedWindow = newChartWindowSeconds.trim();
+        if (!/^\d+$/.test(trimmedWindow)) {
+          setActionStatus(
+            `Cửa sổ CHART (giây) phải là số nguyên từ ${MIN_CHART_WINDOW_SECONDS} đến ${MAX_CHART_WINDOW_SECONDS}.`,
+          );
+          return;
+        }
+        const parsedWindow = Number(trimmedWindow);
+        if (
+          !Number.isSafeInteger(parsedWindow)
+          || parsedWindow < MIN_CHART_WINDOW_SECONDS
+          || parsedWindow > MAX_CHART_WINDOW_SECONDS
+        ) {
+          setActionStatus(
+            `Cửa sổ CHART (giây) phải nằm trong khoảng ${MIN_CHART_WINDOW_SECONDS}–${MAX_CHART_WINDOW_SECONDS} giây.`,
+          );
+          return;
+        }
         nextWidget = {
           id,
           type: 'CHART',
           binding: { deviceId: selectedCatalogDevice.id, stream: stream.key },
           layout,
           mobileOrder,
-          config: {
-            windowSeconds,
-            resolution: newChartResolution,
-            aggregate: newChartAggregate,
-          },
+          config: buildChartWidgetConfig(parsedWindow, newChartResolution, newChartAggregate),
         };
       }
     }
@@ -2141,8 +2153,8 @@ export function DashboardWorkbench({
                           <span>Cửa sổ CHART (giây)</span>
                           <input
                             type="number"
-                            min={60}
-                            max={2592000}
+                            min={MIN_CHART_WINDOW_SECONDS}
+                            max={MAX_CHART_WINDOW_SECONDS}
                             value={newChartWindowSeconds}
                             onChange={(e) => setNewChartWindowSeconds(e.target.value)}
                           />
@@ -2162,6 +2174,7 @@ export function DashboardWorkbench({
                           <span>Hàm tổng hợp</span>
                           <select
                             value={newChartAggregate}
+                            disabled={newChartResolution === 'RAW'}
                             onChange={(e) => setNewChartAggregate(e.target.value as TelemetryAggregate)}
                           >
                             <option value="avg">avg</option>

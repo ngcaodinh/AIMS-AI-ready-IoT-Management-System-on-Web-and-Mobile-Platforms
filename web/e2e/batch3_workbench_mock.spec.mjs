@@ -671,3 +671,287 @@ test('DEMO40-03 scope fencing ignores stale aborted/401 probes from workspace A 
   await expect(page.getByRole('button', { name: 'Dashboards (WB-08)' })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Workspace Beta' })).toBeVisible();
 });
+
+test('041/047/048 Web lane parity: displayTimezone syncs to Operations, Inbox cursor pagination + GET /notifications/{id} + GET /events/{id}, and gated 038 ACK', async ({ page }) => {
+  const NOTIF_PUSH_TEST_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01';
+  const NOTIF_EVENT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02';
+  const FOREIGN_NOTIF_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa99';
+  const EVENT_ID_1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01';
+  const EVENT_ID_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02';
+  const DELIVERY_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1';
+
+  let pushTestReadAt = null;
+  let pushPrefRevision = 0;
+  let pushPrefEnabled = false;
+  let pushPrefSeverity = 'INFO';
+  const notificationUrls = [];
+  const consoleErrors = [];
+
+  const notifPushTest = () => ({
+    schemaVersion: 1,
+    notificationId: NOTIF_PUSH_TEST_ID,
+    kind: 'PUSH_TEST',
+    eventId: null,
+    workspaceId: WS_A_ID,
+    recipientId: USER_ID,
+    text: 'Thông báo kiểm thử Push Android',
+    target: { type: 'NOTIFICATION', id: NOTIF_PUSH_TEST_ID },
+    createdAt: '2026-12-06T10:00:00Z',
+    readAt: pushTestReadAt,
+    revision: pushTestReadAt ? 2 : 1,
+    updatedAt: pushTestReadAt ?? '2026-12-06T10:00:00Z',
+    pushTestStatus: {
+      status: 'ACCEPTED',
+      reasonCode: null,
+      attemptCount: 1,
+      updatedAt: '2026-12-06T10:00:02Z',
+    },
+  });
+  const notifEvent = {
+    schemaVersion: 1,
+    notificationId: NOTIF_EVENT_ID,
+    kind: 'EVENT',
+    eventId: EVENT_ID_1,
+    workspaceId: WS_A_ID,
+    recipientId: USER_ID,
+    text: 'Cảnh báo nhiệt độ vượt ngưỡng',
+    target: { type: 'EVENT', id: EVENT_ID_1 },
+    createdAt: '2026-12-06T09:50:00Z',
+    readAt: null,
+    revision: 1,
+    updatedAt: '2026-12-06T09:50:00Z',
+  };
+  const event1 = {
+    schemaVersion: 1,
+    eventType: 'THRESHOLD_CROSSED',
+    workspaceId: WS_A_ID,
+    eventId: EVENT_ID_1,
+    episodeKey: 'ep-1',
+    payloadHash: 'hash-1',
+    severity: 'WARNING',
+    state: 'OPEN',
+    ruleId: 'dddddddd-dddd-4ddd-8ddd-dddddddddd01',
+    deviceId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01',
+    createdAt: '2026-12-06T09:50:00Z',
+    acknowledgedAt: null,
+    acknowledgedBy: null,
+    resolvedAt: null,
+    resolvedBy: null,
+    resolutionReason: null,
+    revision: 1,
+    updatedAt: '2026-12-06T09:50:00Z',
+  };
+  const event2 = {
+    ...event1,
+    eventId: EVENT_ID_2,
+    episodeKey: 'ep-2',
+    severity: 'CRITICAL',
+    createdAt: '2026-12-06T09:40:00Z',
+  };
+
+  await installBatch3MockApi(page, {
+    mountBatch3: true,
+    onCustomRoute: async ({ route, path, method, req }) => {
+      const parsedUrl = new URL(req.url());
+      if (path === '/api/v1/dashboards' && method === 'GET') {
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify({ items: [], nextCursor: null }) });
+        return true;
+      }
+      if (path === '/api/v1/me/workspace-notification-preferences') {
+        if (method === 'GET') {
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              workspaceId: WS_A_ID,
+              pushEnabled: pushPrefEnabled,
+              minSeverity: pushPrefSeverity,
+              revision: pushPrefRevision,
+              effectiveAt: pushPrefRevision > 1 ? '2026-12-06T10:05:00Z' : null,
+            }),
+          });
+          return true;
+        }
+        if (method === 'PATCH') {
+          const body = req.postDataJSON();
+          pushPrefEnabled = body.pushEnabled ?? pushPrefEnabled;
+          pushPrefSeverity = body.minSeverity ?? pushPrefSeverity;
+          pushPrefRevision += 1;
+          await route.fulfill({
+            status: 200,
+            headers: AUTH_HEADERS,
+            body: JSON.stringify({
+              workspaceId: WS_A_ID,
+              pushEnabled: pushPrefEnabled,
+              minSeverity: pushPrefSeverity,
+              revision: pushPrefRevision,
+              effectiveAt: '2026-12-06T10:05:00Z',
+            }),
+          });
+          return true;
+        }
+      }
+      if (path === '/api/v1/push-deliveries' && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({
+            items: [
+              {
+                deliveryId: DELIVERY_ID,
+                workspaceId: WS_A_ID,
+                createdAt: '2026-12-06T10:00:00Z',
+                status: 'ACCEPTED',
+                reasonCode: null,
+                attemptCount: 1,
+                nextAttemptAt: null,
+                expiresAt: '2026-12-06T11:00:00Z',
+                updatedAt: '2026-12-06T10:00:02Z',
+                revision: 2,
+                attempts: [
+                  {
+                    attemptNo: 1,
+                    startedAt: '2026-12-06T10:00:01Z',
+                    finishedAt: '2026-12-06T10:00:02Z',
+                    httpStatus: 200,
+                    errorCode: null,
+                    latencyMs: 95,
+                    resultKnown: true,
+                  },
+                ],
+              },
+            ],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      if (path === '/api/v1/notifications' && method === 'GET') {
+        notificationUrls.push(req.url());
+        const cursor = parsedUrl.searchParams.get('cursor');
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify(
+            cursor === 'page-2'
+              ? { items: [notifEvent], nextCursor: null }
+              : { items: [notifPushTest()], nextCursor: 'page-2' },
+          ),
+        });
+        return true;
+      }
+      if (path === `/api/v1/notifications/${NOTIF_PUSH_TEST_ID}` && method === 'GET') {
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify(notifPushTest()) });
+        return true;
+      }
+      if (path === `/api/v1/notifications/${NOTIF_EVENT_ID}` && method === 'GET') {
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify(notifEvent) });
+        return true;
+      }
+      if (path === `/api/v1/notifications/${FOREIGN_NOTIF_ID}` && method === 'GET') {
+        await route.fulfill({
+          status: 404,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify({ error: { code: 'RESOURCE_NOT_FOUND', message: 'hidden', details: {}, correlationId: NOTIF_EVENT_ID } }),
+        });
+        return true;
+      }
+      if (path === `/api/v1/notifications/${NOTIF_PUSH_TEST_ID}/read` && method === 'POST') {
+        pushTestReadAt = '2026-12-06T10:10:00Z';
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify(notifPushTest()) });
+        return true;
+      }
+      if (path === '/api/v1/events' && method === 'GET') {
+        const cursor = parsedUrl.searchParams.get('cursor');
+        await route.fulfill({
+          status: 200,
+          headers: AUTH_HEADERS,
+          body: JSON.stringify(
+            cursor === 'ev-2'
+              ? { items: [event2], nextCursor: null }
+              : { items: [event1], nextCursor: 'ev-2' },
+          ),
+        });
+        return true;
+      }
+      if (path === `/api/v1/events/${EVENT_ID_1}` && method === 'GET') {
+        await route.fulfill({ status: 200, headers: AUTH_HEADERS, body: JSON.stringify(event1) });
+        return true;
+      }
+      if (path === `/api/v1/events/${EVENT_ID_1}/ack` && method === 'POST') {
+        await route.fulfill({ status: 404, body: '' });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/login');
+  await page.locator('#email').fill('batch3@nexa.local');
+  await page.locator('#password').fill('TestPassword123!');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Workspace Alpha' }).click();
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      if (!/^Failed to load resource: the server responded with a status of (404|405)\b/.test(text)) {
+        consoleErrors.push(text);
+      }
+    }
+  });
+  page.on('pageerror', (err) => consoleErrors.push(String(err)));
+
+  const adminNav = page.getByRole('navigation', { name: 'Chức năng quản trị workspace' });
+
+  // 1. 041: Cập nhật displayTimezone sang UTC -> kiểm tra tab Vận hành & Lịch sử (014-019) tự đồng bộ UTC.
+  await adminNav.getByRole('button', { name: 'Hồ sơ & Audit (WB-12)' }).click();
+  await page.getByLabel(/Múi giờ hiển thị IANA/).fill('UTC');
+  await page.getByRole('button', { name: 'Lưu múi giờ' }).click();
+  await expect(page.locator('.auth-session-summary')).toContainText('UTC');
+
+  await adminNav.getByRole('button', { name: 'Vận hành & Lịch sử (014–019)' }).click();
+  await expect(page.getByRole('heading', { name: 'Vận hành Thiết bị, Lịch sử & Điều khiển' })).toBeVisible();
+  await expect(page.getByText('Múi giờ: UTC')).toBeVisible();
+
+  // 2. 048: Mở WB-15 cập nhật preference & xem Push Delivery table + nút Xóa bộ lọc.
+  await adminNav.getByRole('button', { name: 'Push & Chẩn đoán (WB-15)' }).click();
+  await expect(page.getByText(DELIVERY_ID)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Xóa bộ lọc' })).toBeVisible();
+  await page.getByRole('checkbox').check();
+  await page.getByRole('button', { name: /Lưu cài đặt push/ }).click();
+  await expect(page.getByText(/Đang BẬT cho workspace này/)).toBeVisible();
+
+  // 3. 047/038: Mở WB-11 -> phân trang cursor, Xem chi tiết GET /notifications/{id}, mở Event gốc GET /events/{id},
+  //    kiểm tra 404 concealment, đánh dấu đã đọc tường minh và ACK unmounted -> BLOCKED_DEPENDENCY.
+  await adminNav.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' }).click();
+  await expect(page.getByText('Thông báo kiểm thử Push Android')).toBeVisible();
+  await page.getByRole('button', { name: 'Tải thêm thông báo' }).click();
+  await expect(page.getByText('Cảnh báo nhiệt độ vượt ngưỡng')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Xem chi tiết' }).first().click();
+  await expect(page.getByRole('region', { name: 'Chi tiết thông báo (FEAT-TN-047)' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Chi tiết thông báo (FEAT-TN-047)' })).toContainText('ACCEPTED (1/4)');
+  // Chưa tự ghi readAt khi chỉ mở xem chi tiết.
+  await expect(page.getByRole('region', { name: 'Chi tiết thông báo (FEAT-TN-047)' })).toContainText('null (chưa đọc)');
+
+  await page.getByRole('button', { name: 'Xem chi tiết' }).nth(1).click();
+  await page.getByRole('button', { name: 'Xem Event gốc (GET /events/id)' }).click();
+  await expect(page.getByRole('region', { name: 'Chi tiết thông báo (FEAT-TN-047)' })).toContainText('Event gốc:');
+  await expect(page.getByRole('region', { name: 'Chi tiết thông báo (FEAT-TN-047)' })).toContainText('THRESHOLD_CROSSED');
+
+  await page.getByLabel('UUID thông báo cần mở (FEAT-TN-047)').fill(FOREIGN_NOTIF_ID);
+  await page.getByRole('button', { name: 'Mở thông báo theo UUID' }).click();
+  await expect(page.getByText(/404: Thông báo không tồn tại/)).toBeVisible();
+
+  await page.getByRole('button', { name: 'Đánh dấu đã đọc' }).first().click();
+  await expect(page.getByText(/Đã cập nhật mốc readAt/)).toBeVisible();
+
+  await page.getByRole('button', { name: 'Tải thêm sự kiện' }).click();
+  await expect(page.getByText('CRITICAL')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Xác nhận (ACK)' }).first().click();
+  await expect(page.getByText(/BLOCKED_DEPENDENCY/).first()).toBeVisible();
+
+  expect(consoleErrors).toEqual([]);
+});

@@ -84,6 +84,14 @@ function mapPreferenceError(error: unknown): {
         lostResponse: false,
       };
     }
+    if (error.code === 'AUDIT_UNAVAILABLE') {
+      return {
+        code: error.code,
+        message: '503 AUDIT_UNAVAILABLE: Dịch vụ kiểm toán tạm gián đoạn; giao dịch cập nhật múi giờ đã được rollback an toàn.',
+        blocked: false,
+        lostResponse: false,
+      };
+    }
     if (error.code === 'SERVICE_UNAVAILABLE' || error.status >= 500 || error.code === 'NETWORK_ERROR') {
       return {
         code: error.code,

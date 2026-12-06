@@ -19,6 +19,16 @@ export type NotificationKind = 'EVENT' | 'PUSH_TEST';
 export type NotificationTargetType = 'EVENT' | 'EXECUTION' | 'DEVICE' | 'NOTIFICATION';
 export type EventLifecycleState = 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED';
 
+export const INBOX_DEFAULT_LIMIT = 20;
+export const INBOX_MAX_LIMIT = 100;
+
+export interface InboxQueryFilters {
+  from?: string;
+  to?: string;
+  cursor?: string;
+  limit?: number;
+}
+
 /** Định danh đích điều hướng bất biến được gắn trên NotificationDTO (ADR-002 DEC-04 & FEAT-TN-047). */
 export interface NotificationTargetDto {
   type: NotificationTargetType;
@@ -100,16 +110,19 @@ export interface EventMutationDto {
   idempotent: boolean;
 }
 
-/** Mô tả năng lực Inbox/Event bị chặn khi backend FEAT-TN-037/038 chưa mở route trên origin/dev. */
+/** Mô tả năng lực Inbox/Event bị chặn khi backend FEAT-TN-037/038 chưa mở route trên nhánh hiện hành. */
 export interface BlockedInboxCapability {
-  capability: 'NOTIFICATIONS_INBOX' | 'WORKSPACE_EVENTS';
+  capability: 'NOTIFICATIONS_INBOX' | 'WORKSPACE_EVENTS' | 'EVENT_ACK_MUTATION' | 'EVENT_RESOLVE_MUTATION';
   status: 'BLOCKED_DEPENDENCY';
   endpoint: string;
   dependencyRef: string;
   reason: string;
 }
 
-export const WB11_BLOCKED_CAPABILITIES: Record<'notifications' | 'events', BlockedInboxCapability> = {
+export const WB11_BLOCKED_CAPABILITIES: Record<
+  'notifications' | 'events' | 'eventAck' | 'eventResolve',
+  BlockedInboxCapability
+> = {
   notifications: {
     capability: 'NOTIFICATIONS_INBOX',
     status: 'BLOCKED_DEPENDENCY',
@@ -124,7 +137,45 @@ export const WB11_BLOCKED_CAPABILITIES: Record<'notifications' | 'events', Block
     dependencyRef: 'FEAT-TN-037/038 backend workspace events & ACK/resolve endpoint',
     reason: 'Backend chưa mở /api/v1/events trên nhánh hiện tại; chưa thể tải danh sách sự kiện hoặc gửi ACK/Resolve.',
   },
+  eventAck: {
+    capability: 'EVENT_ACK_MUTATION',
+    status: 'BLOCKED_DEPENDENCY',
+    endpoint: 'POST /api/v1/events/{id}/ack',
+    dependencyRef: 'FEAT-TN-038 event ACK mutation endpoint',
+    reason: 'Backend chưa mở POST /api/v1/events/{id}/ack; giữ tách bạch Notification.readAt và chỉ đọc danh sách Event hiện có.',
+  },
+  eventResolve: {
+    capability: 'EVENT_RESOLVE_MUTATION',
+    status: 'BLOCKED_DEPENDENCY',
+    endpoint: 'POST /api/v1/events/{id}/resolve',
+    dependencyRef: 'FEAT-TN-038 event resolve mutation endpoint',
+    reason: 'Backend chưa mở POST /api/v1/events/{id}/resolve; đóng sự kiện thủ công đang chờ provider 038.',
+  },
 };
+
+/**
+ * Kiểm tra điều kiện hợp lệ của bộ lọc `GET /api/v1/notifications` và `GET /api/v1/events`
+ * theo OpenAPI `batch3-workspace-reads.v1.json` (`from`/`to` UTC Z, `from < to`, `limit` 1–100).
+ * Input
+ * Param: filters — tham số lọc khoảng thời gian, cursor và kích thước trang.
+ * Errors: ném `WorkspaceApiError('VALIDATION_ERROR' | 'QUERY_TOO_LARGE', 422)` khi đầu vào sai chuẩn.
+ */
+export function validateInboxQueryFilters(filters: InboxQueryFilters): void {
+  if (filters.from !== undefined && !isUtcTimestamp(filters.from)) {
+    throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '/from', code: 'FORMAT' }]);
+  }
+  if (filters.to !== undefined && !isUtcTimestamp(filters.to)) {
+    throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '/to', code: 'FORMAT' }]);
+  }
+  if (filters.from && filters.to && Date.parse(filters.from) >= Date.parse(filters.to)) {
+    throw new WorkspaceApiError('QUERY_TOO_LARGE', 422, [{ path: '/from', code: 'RANGE' }]);
+  }
+  if (filters.limit !== undefined) {
+    if (!Number.isInteger(filters.limit) || filters.limit < 1 || filters.limit > INBOX_MAX_LIMIT) {
+      throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '/limit', code: 'FORMAT' }]);
+    }
+  }
+}
 
 // Giới hạn tối đa 500 Unicode code points cho lý do đóng sự kiện (FEAT-TN-038 mục 8.2).
 export const EVENT_RESOLVE_REASON_MAX_CODE_POINTS = 500;

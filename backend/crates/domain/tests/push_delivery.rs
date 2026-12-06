@@ -30,6 +30,18 @@ fn respects_attempt_budget_retry_after_and_original_ttl() {
     );
     assert_eq!(
         settle_push_attempt(
+            PushObservation::ExpiredBeforeSend,
+            2,
+            start,
+            expires - TimeDelta::milliseconds(999),
+            expires,
+            None,
+            0,
+        ),
+        PushSettlement::Expired
+    );
+    assert_eq!(
+        settle_push_attempt(
             PushObservation::Quota,
             1,
             start,

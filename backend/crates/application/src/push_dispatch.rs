@@ -65,12 +65,12 @@ pub trait PushDispatchVault: Sync {
 }
 
 pub trait PushTransport: Sync {
-    /// Gửi một request giới hạn deadline và không retry ngầm; adapter trả observation theo allowlist.
+    /// Gửi một request giới hạn deadline, dùng expires_at gốc để tính TTL sau khi lấy credential.
     fn send(
         &self,
         token: &SecretString,
         hint: &PushHint,
-        ttl_seconds: u32,
+        expires_at: DateTime<Utc>,
     ) -> impl Future<Output = DispatchObservation> + Send;
 }
 
@@ -88,13 +88,12 @@ pub async fn dispatch_one(
     let Some(intent) = store.reserve_due().await? else {
         return Ok(false);
     };
-    let Some(ttl) = iot_domain::push_delivery::remaining_push_ttl(Utc::now(), intent.expires_at)
-    else {
+    if iot_domain::push_delivery::remaining_push_ttl(Utc::now(), intent.expires_at).is_none() {
         store
             .settle(
                 &intent,
                 DispatchObservation {
-                    result: PushObservation::Unknown,
+                    result: PushObservation::ExpiredBeforeSend,
                     http_status: None,
                     retry_after: None,
                     latency_ms: None,
@@ -102,9 +101,11 @@ pub async fn dispatch_one(
             )
             .await?;
         return Ok(false);
-    };
+    }
     let token = vault.open_dispatch_token(&intent)?;
-    let observation = transport.send(&token, &intent.hint, ttl).await;
+    let observation = transport
+        .send(&token, &intent.hint, intent.expires_at)
+        .await;
     store.settle(&intent, observation).await?;
     Ok(true)
 }

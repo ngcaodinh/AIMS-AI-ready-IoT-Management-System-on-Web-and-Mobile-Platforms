@@ -13,18 +13,19 @@ use uuid::Uuid;
 
 use crate::{PgUnitOfWork, storage_error};
 
+mod lifecycle;
 mod publication;
-mod validation;
+pub(crate) mod validation;
 mod write;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuleDraftDefinition {
-    schema_version: i32,
-    trigger: RuleTrigger,
-    conditions: RuleGroup,
-    actions: Vec<RuleAction>,
-    policy: RulePolicy,
+    pub(crate) schema_version: i32,
+    pub(crate) trigger: RuleTrigger,
+    pub(crate) conditions: RuleGroup,
+    pub(crate) actions: Vec<RuleAction>,
+    pub(crate) policy: RulePolicy,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -115,7 +116,7 @@ pub(crate) enum ConditionLeaf {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-enum RuleAction {
+pub(crate) enum RuleAction {
     SetValue {
         id: Uuid,
         device_id: Uuid,
@@ -134,11 +135,11 @@ enum RuleAction {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RulePolicy {
-    priority: String,
-    cooldown_seconds: u16,
-    on_failure: String,
-    execution_deadline_seconds: u16,
+pub(crate) struct RulePolicy {
+    pub(crate) priority: String,
+    pub(crate) cooldown_seconds: u16,
+    pub(crate) on_failure: String,
+    pub(crate) execution_deadline_seconds: u16,
 }
 
 // Chỉ lấy lịch của version active cùng tenant; draft và version publish chờ kích hoạt không có lịch live.

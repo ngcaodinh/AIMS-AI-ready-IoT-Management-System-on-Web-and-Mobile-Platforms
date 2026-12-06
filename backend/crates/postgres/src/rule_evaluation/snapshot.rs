@@ -87,41 +87,57 @@ struct ClockContext {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StreamEvidence {
-    device_id: Uuid,
-    stream: String,
-    template_version_id: Uuid,
-    marker_sequence: Option<i64>,
+pub(super) struct StreamEvidence {
+    pub(super) device_id: Uuid,
+    pub(super) stream: String,
+    pub(super) template_version_id: Uuid,
+    pub(super) marker_sequence: Option<i64>,
     point_id: Option<Uuid>,
-    quality: Option<String>,
-    time_basis: Option<String>,
-    observed_at: Option<DateTime<Utc>>,
-    received_at: Option<DateTime<Utc>>,
-    eligibility: Option<String>,
-    value: Option<Value>,
+    pub(super) quality: Option<String>,
+    pub(super) time_basis: Option<String>,
+    pub(super) observed_at: Option<DateTime<Utc>>,
+    pub(super) received_at: Option<DateTime<Utc>>,
+    pub(super) eligibility: Option<String>,
+    pub(super) value: Option<Value>,
+    // Provenance riêng cho dry-run v1; không sửa shape evidence runtime đã lưu.
+    #[serde(skip)]
+    pub(super) envelope_id: Option<Uuid>,
+    #[serde(skip)]
+    pub(super) point_index: Option<i32>,
+    #[serde(skip)]
+    pub(super) eligible_sequence: Option<i64>,
+    #[serde(skip)]
+    pub(super) numeric_literal: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DeviceEvidence {
-    device_id: Uuid,
+pub(super) struct DeviceEvidence {
+    pub(super) device_id: Uuid,
     template_version_id: Uuid,
-    lifecycle: String,
-    maintenance: Option<String>,
-    connectivity: Option<String>,
-    last_seen_at: Option<DateTime<Utc>>,
-    presence_version: Option<i64>,
+    pub(super) lifecycle: String,
+    pub(super) maintenance: Option<String>,
+    pub(super) connectivity: Option<String>,
+    pub(super) last_seen_at: Option<DateTime<Utc>>,
+    pub(super) presence_version: Option<i64>,
 }
 
 #[derive(PartialEq, Eq)]
-struct Binding {
-    device: Uuid,
-    stream: Option<String>,
-    kind: &'static str,
+pub(super) struct Binding {
+    pub(super) device: Uuid,
+    pub(super) stream: Option<String>,
+    pub(super) kind: &'static str,
 }
 
-type References = BTreeMap<String, Binding>;
-type StreamTypes = BTreeMap<StreamBinding, String>;
+pub(super) type References = BTreeMap<String, Binding>;
+pub(super) type StreamTypes = BTreeMap<StreamBinding, String>;
+type VersionDefinition = (
+    Json<RuleTrigger>,
+    Json<RuleGroup>,
+    Option<i32>,
+    Option<String>,
+    Option<String>,
+);
 
 /// Ghép snapshot dưới khóa; provenance và giá trị dùng chung một lượt đọc latest.
 pub(super) async fn read_frame(
@@ -130,18 +146,27 @@ pub(super) async fn read_frame(
     fence: &RuleEvaluationFence,
 ) -> Result<RuleEvaluationFrame<Evidence>, ApplicationError> {
     // Chỉ đọc đúng immutable version đã pin; trigger_config bị buộc tag theo cột schema.
-    let (Json(trigger), Json(group)) = sqlx::query_as::<_, (Json<RuleTrigger>, Json<RuleGroup>)>(
-        "SELECT trigger_config||jsonb_build_object('type',trigger_type),condition_ast
+    let (Json(trigger), Json(group), policy, tzdb, artifact) =
+        sqlx::query_as::<_, VersionDefinition>(
+            "SELECT trigger_config||jsonb_build_object('type',trigger_type),condition_ast,
+                calendar_policy_version,tzdb_version,tzdb_artifact_sha256
          FROM rule_versions WHERE workspace_id=$1 AND rule_id=$2 AND rule_version_id=$3",
+        )
+        .bind(intake.workspace_id)
+        .bind(intake.rule_id)
+        .bind(intake.rule_version_id)
+        .fetch_one(&mut *tx.transaction)
+        .await
+        .map_err(storage_error)?;
+    let (references, pins) = checked_refs(
+        tx,
+        intake.workspace_id,
+        intake.rule_version_id,
+        &trigger,
+        &group,
     )
-    .bind(intake.workspace_id)
-    .bind(intake.rule_id)
-    .bind(intake.rule_version_id)
-    .fetch_one(&mut *tx.transaction)
-    .await
-    .map_err(storage_error)?;
-    let (references, pins) = checked_refs(tx, intake, &trigger, &group).await?;
-    let devices = lock_devices(tx, intake.workspace_id, fence, &pins).await?;
+    .await?;
+    let devices = read_devices(tx, intake.workspace_id, fence, &pins, true).await?;
     let stream_types = read_stream_types(tx, intake.workspace_id, &references, &pins).await?;
     let mut wanted = BTreeSet::new();
     let mut zones = BTreeSet::new();
@@ -150,38 +175,24 @@ pub(super) async fn read_frame(
     let (measurements, streams) =
         read_markers(tx, intake.workspace_id, &pins, &wanted, evaluation_at).await?;
     let mut local_times = BTreeMap::new();
-    for zone in zones {
-        // AT TIME ZONE chỉ dùng tên exact từ catalog, cùng instant UTC cho mọi lá.
-        let local = sqlx::query_scalar(
-            "SELECT $1::timestamptz AT TIME ZONE name FROM pg_timezone_names WHERE name=$2",
-        )
-        .bind(evaluation_at)
-        .bind(&zone)
-        .fetch_one(&mut *tx.transaction)
-        .await
-        .map_err(storage_error)?;
-        local_times.insert(zone, local);
+    if !zones.is_empty() || matches!(trigger, RuleTrigger::Schedule { .. }) {
+        // Version lịch sử chưa có pin không được dùng dữ liệu timezone hiện tại để replay.
+        let calendar = match (policy, tzdb.as_deref(), artifact.as_deref()) {
+            (Some(policy), Some(version), Some(sha256)) => {
+                crate::rule_calendar::pinned(policy, version, sha256)
+            }
+            _ => None,
+        }
+        .ok_or(ApplicationError::Unavailable)?;
+        for zone in zones {
+            let local = calendar
+                .zone(&zone)
+                .and_then(|mapped| mapped.to_local(evaluation_at))
+                .ok_or(ApplicationError::Unavailable)?;
+            local_times.insert(zone, local);
+        }
     }
-    let presence = devices
-        .iter()
-        .filter_map(|device| {
-            device.connectivity.as_ref().map(|state| {
-                let connectivity = match state.as_str() {
-                    "ONLINE" => Connectivity::Online,
-                    "OFFLINE" => Connectivity::Offline,
-                    _ => Connectivity::Unknown,
-                };
-                (
-                    device.device_id,
-                    Presence {
-                        connectivity,
-                        last_seen: device.last_seen_at,
-                        trusted: true,
-                    },
-                )
-            })
-        })
-        .collect();
+    let presence = presence_facts(&devices);
     Ok(RuleEvaluationFrame {
         conditions,
         snapshot: ConditionSnapshot {
@@ -203,10 +214,35 @@ pub(super) async fn read_frame(
     })
 }
 
+/// Chiếu dữ liệu presence của cùng snapshot theo quy tắc evaluator dùng chung.
+pub(super) fn presence_facts(devices: &[DeviceEvidence]) -> BTreeMap<Uuid, Presence> {
+    devices
+        .iter()
+        .filter_map(|device| {
+            device.connectivity.as_ref().map(|state| {
+                let connectivity = match state.as_str() {
+                    "ONLINE" => Connectivity::Online,
+                    "OFFLINE" => Connectivity::Offline,
+                    _ => Connectivity::Unknown,
+                };
+                (
+                    device.device_id,
+                    Presence {
+                        connectivity,
+                        last_seen: device.last_seen_at,
+                        trusted: true,
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
 /// So binding path từ AST/action/trigger với reference đã pin; OR TRUE không che binding bị thiếu.
-async fn checked_refs(
+pub(super) async fn checked_refs(
     tx: &mut PgUnitOfWork,
-    intake: &RuleTriggerIntake,
+    workspace: Uuid,
+    version_id: Uuid,
     trigger: &RuleTrigger,
     group: &RuleGroup,
 ) -> Result<(References, BTreeMap<Uuid, Uuid>), ApplicationError> {
@@ -233,7 +269,7 @@ async fn checked_refs(
     let actions=sqlx::query_as::<_,(i32,Uuid,Uuid,String)>(
         "SELECT action_position,target_device_id,target_template_version_id,target_stream_key
          FROM rule_version_actions WHERE workspace_id=$1 AND rule_version_id=$2 AND action_type='SET_VALUE'")
-        .bind(intake.workspace_id).bind(intake.rule_version_id)
+        .bind(workspace).bind(version_id)
         .fetch_all(&mut *tx.transaction).await.map_err(storage_error)?;
     let mut action_pins = BTreeMap::new();
     for (position, device, version, stream) in actions {
@@ -254,8 +290,8 @@ async fn checked_refs(
         "SELECT reference_path,reference_kind,device_id,template_version_id,stream_key
          FROM rule_version_references WHERE workspace_id=$1 AND rule_version_id=$2",
     )
-    .bind(intake.workspace_id)
-    .bind(intake.rule_version_id)
+    .bind(workspace)
+    .bind(version_id)
     .fetch_all(&mut *tx.transaction)
     .await
     .map_err(storage_error)?;
@@ -322,25 +358,36 @@ fn collect_refs(
     Ok(())
 }
 
-/// Khóa Device theo UUID và runtime đi ngay sau, dưới workspace fence chung với ingest.
-async fn lock_devices(
+/// Đọc Device theo UUID; mutation giữ khóa còn dry-run dựa vào read-only snapshot.
+pub(super) async fn read_devices(
     tx: &mut PgUnitOfWork,
     workspace: Uuid,
     fence: &RuleEvaluationFence,
     pins: &BTreeMap<Uuid, Uuid>,
+    lock: bool,
 ) -> Result<Vec<DeviceEvidence>, ApplicationError> {
     let mut devices = Vec::with_capacity(pins.len());
     for (&device, &pin) in pins {
         // Device ARCHIVED/mất quyền bị từ chối trước khi đọc mẫu của bất kỳ Device nào.
-        let lifecycle=sqlx::query_scalar(
-            "SELECT lifecycle_status FROM devices WHERE workspace_id=$1 AND device_id=$2
-             AND template_version_id=$3 AND lifecycle_status<>'ARCHIVED' AND (owner_user_id=$4 OR $5) FOR SHARE")
-            .bind(workspace).bind(device).bind(pin).bind(fence.owner).bind(fence.is_admin)
-            .fetch_optional(&mut *tx.transaction).await.map_err(storage_error)?.ok_or(ApplicationError::Forbidden)?;
-        let runtime = sqlx::query_as::<_, (String, String, Option<DateTime<Utc>>)>(
+        const DEVICE_SQL: &str = "SELECT lifecycle_status FROM devices WHERE workspace_id=$1 AND device_id=$2
+             AND template_version_id=$3 AND lifecycle_status<>'ARCHIVED' AND (owner_user_id=$4 OR $5)";
+        const RUNTIME_SQL: &str =
             "SELECT maintenance,presence_state,last_seen_at FROM device_runtime
-             WHERE workspace_id=$1 AND device_id=$2 FOR SHARE",
-        )
+             WHERE workspace_id=$1 AND device_id=$2";
+        let fence_sql = if lock { " FOR SHARE" } else { "" };
+        let lifecycle = sqlx::query_scalar(&format!("{DEVICE_SQL}{fence_sql}"))
+            .bind(workspace)
+            .bind(device)
+            .bind(pin)
+            .bind(fence.owner)
+            .bind(fence.is_admin)
+            .fetch_optional(&mut *tx.transaction)
+            .await
+            .map_err(storage_error)?
+            .ok_or(ApplicationError::Forbidden)?;
+        let runtime = sqlx::query_as::<_, (String, String, Option<DateTime<Utc>>)>(&format!(
+            "{RUNTIME_SQL}{fence_sql}"
+        ))
         .bind(workspace)
         .bind(device)
         .fetch_optional(&mut *tx.transaction)
@@ -365,7 +412,7 @@ async fn lock_devices(
 }
 
 /// Kiểm hướng capability từ immutable template pin cho mọi binding có stream.
-async fn read_stream_types(
+pub(super) async fn read_stream_types(
     tx: &mut PgUnitOfWork,
     workspace: Uuid,
     refs: &References,
@@ -400,7 +447,7 @@ async fn read_stream_types(
 }
 
 /// Đổi AST typed đã pin sang evaluator thuần, đồng thời dedupe các input keys.
-fn compile_group(
+pub(super) fn compile_group(
     group: RuleGroup,
     types: &StreamTypes,
     wanted: &mut BTreeSet<StreamBinding>,
@@ -495,7 +542,7 @@ fn equality(operator: &str) -> Result<Equality, ApplicationError> {
 }
 
 /// Chọn phép so sánh typed theo cột datatype đã pin, không suy kiểu enum từ JSON number.
-pub(crate) fn compile_predicate(
+pub fn compile_predicate(
     kind: &str,
     operator: &str,
     value: &Value,
@@ -544,7 +591,7 @@ pub(crate) fn parse_value(kind: &str, value: &Value) -> Result<SampleValue, Appl
 }
 
 /// Đọc tất cả latest markers trong một statement; raw purge không làm trộn hai lượt đọc.
-async fn read_markers(
+pub(super) async fn read_markers(
     tx: &mut PgUnitOfWork,
     workspace: Uuid,
     pins: &BTreeMap<Uuid, Uuid>,
@@ -560,6 +607,7 @@ async fn read_markers(
     let rows=sqlx::query(
         "SELECT k.device_id,k.stream,l.template_version_id,l.latest_marker_sequence,l.rule_eligible_marker_sequence,
                 l.latest_received_at,l.eligibility_reason,e.observed_at,e.received_at,e.time_basis,p.quality,p.value_type,
+                p.envelope_id,p.point_index,p.numeric_value::text AS numeric_literal,
                 coalesce(to_jsonb(p.numeric_value),to_jsonb(p.boolean_value),to_jsonb(p.text_value)) AS point_value,
                 encode(substring(sha256(uuid_send(p.envelope_id)||int4send(p.point_index)) from 1 for 16),'hex')::uuid AS point_id
          FROM unnest($2::uuid[],$3::text[]) AS k(device_id,stream)
@@ -603,17 +651,15 @@ async fn read_markers(
             received_at: retained_received_at.or(latest_received_at),
             eligibility: row.try_get("eligibility_reason").map_err(storage_error)?,
             value: value.map(|value| value.0),
+            envelope_id: row.try_get("envelope_id").map_err(storage_error)?,
+            point_index: row.try_get("point_index").map_err(storage_error)?,
+            eligible_sequence: row
+                .try_get("rule_eligible_marker_sequence")
+                .map_err(storage_error)?,
+            numeric_literal: row.try_get("numeric_literal").map_err(storage_error)?,
         };
-        let eligible_marker = row
-            .try_get("rule_eligible_marker_sequence")
-            .map_err(storage_error)?;
         let kind: Option<String> = row.try_get("value_type").map_err(storage_error)?;
-        if let Some(measurement) = measurement(
-            &stream_evidence,
-            kind.as_deref(),
-            eligible_marker,
-            evaluation_at,
-        )? {
+        if let Some(measurement) = measurement(&stream_evidence, kind.as_deref(), evaluation_at)? {
             let binding = StreamBinding { device_id, stream };
             if measurements.insert(binding, measurement).is_some() {
                 return Err(ApplicationError::Unavailable);
@@ -631,7 +677,6 @@ async fn read_markers(
 fn measurement(
     evidence: &StreamEvidence,
     kind: Option<&str>,
-    eligible: Option<i64>,
     evaluation_at: DateTime<Utc>,
 ) -> Result<Option<Measurement>, ApplicationError> {
     if evidence.marker_sequence.is_none() {
@@ -657,15 +702,11 @@ fn measurement(
             {
                 Measurement::NotRuleEligible
             }
-            (Some("GOOD"), Some("DEVICE")) if eligible == evidence.marker_sequence => {
+            (Some("GOOD"), Some("DEVICE"))
+                if evidence.eligible_sequence == evidence.marker_sequence =>
+            {
                 Measurement::Good {
-                    value: parse_value(
-                        kind.ok_or(ApplicationError::Unavailable)?,
-                        evidence
-                            .value
-                            .as_ref()
-                            .ok_or(ApplicationError::Unavailable)?,
-                    )?,
+                    value: marker_value(evidence, kind.ok_or(ApplicationError::Unavailable)?)?,
                     observed_at: evidence.observed_at.ok_or(ApplicationError::Unavailable)?,
                     received_at: evidence.received_at.ok_or(ApplicationError::Unavailable)?,
                 }
@@ -673,4 +714,23 @@ fn measurement(
             _ => return Err(ApplicationError::Unavailable),
         },
     ))
+}
+
+/// Đọc số chính xác từ NUMERIC text trước khi JSON chuyển qua f64.
+fn marker_value(evidence: &StreamEvidence, kind: &str) -> Result<SampleValue, ApplicationError> {
+    if let Some(literal) = evidence.numeric_literal.as_deref() {
+        let decimal = DecimalLiteral::new(literal).ok_or(ApplicationError::Unavailable)?;
+        return match kind {
+            "NUMBER" => Ok(SampleValue::Number(decimal)),
+            "ENUM" => Ok(SampleValue::Enum(EnumValue::Number(decimal))),
+            _ => Err(ApplicationError::Unavailable),
+        };
+    }
+    parse_value(
+        kind,
+        evidence
+            .value
+            .as_ref()
+            .ok_or(ApplicationError::Unavailable)?,
+    )
 }

@@ -1,6 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api';
 import { WorkspaceApiError } from '../workspace/workspaceApi';
+import {
+  archiveDeviceApi,
+  claimUsbCredentialApi,
+  issueDeviceCredentialApi,
+  pollProvisioningOperationApi,
+  probeDeviceLifecycleCapabilitiesApi,
+  resumeDeviceApi,
+  suspendDeviceApi,
+} from './deviceApi';
+import type { CredentialBundleDto, CredentialOperationDto, DeviceLifecycleOperationDto } from './deviceContract';
 import { getDeviceDetailApi } from './deviceDetailApi';
 import { formatUtcLabel } from '../preferences/timezoneFormatter';
 import {
@@ -77,7 +87,20 @@ export function DeviceDetailPanel({
   onBack,
 }: DeviceDetailPanelProps) {
   const generationRef = useRef(0);
+  const detailGenerationRef = useRef(0);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [lifecycleReason, setLifecycleReason] = useState('');
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const [lifecycleCapabilities, setLifecycleCapabilities] = useState<{
+    suspend: boolean;
+    resume: boolean;
+    archive: boolean;
+  }>({ suspend: false, resume: false, archive: false });
+  const [lifecycleOperation, setLifecycleOperation] = useState<DeviceLifecycleOperationDto | null>(null);
+  const [resumeChildOp, setResumeChildOp] = useState<CredentialOperationDto | null>(null);
+  const [resumeClaimedBundle, setResumeClaimedBundle] = useState<CredentialBundleDto | null>(null);
+  const [lifecycleNotice, setLifecycleNotice] = useState<{ kind: 'info' | 'error'; message: string } | null>(null);
+  const [confirmArchiveOpen, setConfirmArchiveOpen] = useState(false);
   const [state, setState] = useState<DeviceDetailClientState>(
     /** Khởi tạo state rỗng trước lượt tải đầu tiên của đúng workspace/device. */
     () => createDeviceDetailClientState(workspaceId, deviceId, 0),
@@ -90,12 +113,26 @@ export function DeviceDetailPanel({
     [workspaceId, session],
   );
 
-  /** Tải `GET /api/v1/devices/{id}` và xóa ngay dữ liệu cũ khi đổi workspace hoặc đổi deviceId. */
+  /** Xóa trạng thái vòng đời khi phạm vi thiết bị hoặc quyền thay đổi để giữ biên nhận qua lần tải lại cùng thiết bị. */
   useEffect(() => {
-    generationRef.current += 1;
-    const activeGeneration = generationRef.current;
-    const controller = new AbortController();
+    setLifecycleBusy(false);
+    setLifecycleReason('');
+    setLifecycleOperation(null);
+    setResumeChildOp(null);
+    setResumeClaimedBundle(null);
+    setLifecycleNotice(null);
+    setConfirmArchiveOpen(false);
+    setLifecycleCapabilities({ suspend: false, resume: false, archive: false });
+    /** Vô hiệu hóa tác vụ đang chờ khi đổi phạm vi hoặc khi panel bị gỡ. */
+    return () => {
+      generationRef.current += 1;
+    };
+  }, [ctx, deviceId, workspaceRole]);
 
+  /** Tải ảnh chụp thiết bị qua GET và bỏ phản hồi của lần tải cũ khi có yêu cầu mới. */
+  useEffect(() => {
+    const activeGeneration = ++detailGenerationRef.current;
+    const controller = new AbortController();
     setState(beginDeviceDetailLoad(createDeviceDetailClientState(workspaceId, deviceId, activeGeneration)));
 
     /** Thực thi GET detail theo hợp đồng `device-detail.v1.json` và áp rào generation. */
@@ -123,7 +160,228 @@ export function DeviceDetailPanel({
     return () => {
       controller.abort();
     };
-  }, [ctx, workspaceId, deviceId, reloadNonce, externalRefreshNonce, onAuthError]);
+  }, [ctx, workspaceId, deviceId, workspaceRole, reloadNonce, externalRefreshNonce, onAuthError]);
+
+  /**
+   * Diễn giải lỗi vòng đời `FEAT-TN-039` (`412`, `428`, `409 DEVICE_BUSY`, `ENDPOINT_NOT_READY`) sang thông báo tiếng Việt an toàn.
+   * Input
+   * Param: error — ngoại lệ từ API suspend/resume/archive/credential.
+   * Output: chuỗi thông báo phù hợp.
+   */
+  function formatLifecycleError(error: unknown): string {
+    if (!(error instanceof WorkspaceApiError)) {
+      return error instanceof Error ? error.message : 'Lỗi không xác định khi thao tác vòng đời thiết bị.';
+    }
+    switch (error.code) {
+      case 'PRECONDITION_REQUIRED':
+        return '428 PRECONDITION_REQUIRED: Thiếu header If-Match revision. Hãy làm mới chi tiết thiết bị trước khi gửi.';
+      case 'VERSION_CONFLICT':
+        return '412 VERSION_CONFLICT: Thiết bị vừa thay đổi revision trên server. Đã làm mới dữ liệu; vui lòng kiểm tra trước khi thao tác.';
+      case 'DEVICE_BUSY':
+        return '409 DEVICE_BUSY: Thiết bị còn lệnh đang xử lý, UNKNOWN chưa đối soát hoặc OTA đang chạy nên chưa thể Archive.';
+      case 'INVALID_TRANSITION':
+      case 'DEVICE_STATE_CONFLICT':
+        return `409 ${error.code}: Trạng thái vòng đời hoặc credential hiện tại không hợp lệ cho thao tác này.`;
+      case 'VALIDATION_ERROR':
+        return '422 VALIDATION_ERROR: Lý do thao tác cần dài 1–500 ký tự hợp lệ.';
+      case 'ENDPOINT_NOT_READY':
+        return 'ENDPOINT_NOT_READY: Route vòng đời 039 đang đóng cổng chờ xác nhận broker proof trên backend.';
+      default:
+        return `${error.code} (HTTP ${error.status || 0})`;
+    }
+  }
+
+  /**
+   * Chủ động kiểm tra cổng FEAT-TN-039 trên backend khi Admin yêu cầu (GET -> 405 Allow: POST).
+   * Side effects: cập nhật `lifecycleCapabilities` nếu server đã mở route.
+   */
+  async function handleProbeLifecycleCapabilities(): Promise<void> {
+    if (!detail || workspaceRole !== 'ADMIN' || lifecycleBusy) return;
+    const expectedGen = generationRef.current;
+    setLifecycleBusy(true);
+    try {
+      const caps = await probeDeviceLifecycleCapabilitiesApi(ctx, detail.id);
+      if (generationRef.current !== expectedGen) return;
+      setLifecycleCapabilities(caps);
+      if (!caps.suspend && !caps.resume && !caps.archive) {
+        setLifecycleNotice({
+          kind: 'info',
+          message: 'Cổng vòng đời FEAT-TN-039 vẫn đang đóng trên backend (chưa có Allow: POST).',
+        });
+      }
+    } catch (error) {
+      if (generationRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
+      ) {
+        onAuthError(error.code);
+        return;
+      }
+      setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
+    } finally {
+      if (generationRef.current === expectedGen) {
+        setLifecycleBusy(false);
+      }
+    }
+  }
+
+  /**
+   * Thực thi Suspend / Resume / Archive thiết bị (chỉ Admin workspace) với header `If-Match` và lý do 1–500 ký tự.
+   * Input
+   * Param: action — `'suspend'`, `'resume'` hoặc `'archive'`.
+   */
+  async function handleLifecycleMutation(action: 'suspend' | 'resume' | 'archive'): Promise<void> {
+    if (!detail || workspaceRole !== 'ADMIN' || lifecycleBusy) return;
+    const expectedGen = generationRef.current;
+    setLifecycleBusy(true);
+    setLifecycleNotice(null);
+    setConfirmArchiveOpen(false);
+    try {
+      if (action === 'archive') {
+        const archived = await archiveDeviceApi(ctx, detail.id, detail.revision, lifecycleReason);
+        if (generationRef.current !== expectedGen) return;
+        setLifecycleOperation(null);
+        setLifecycleNotice({
+          kind: 'info',
+          message: `Đã lưu trữ mềm thiết bị "${archived.name}" (lifecycle=${archived.lifecycle}, rev=${archived.revision}). Lịch sử telemetry & audit vẫn giữ nguyên.`,
+        });
+        setReloadNonce((prev) => prev + 1);
+        return;
+      }
+
+      const op = action === 'suspend'
+        ? await suspendDeviceApi(ctx, detail.id, detail.revision, lifecycleReason)
+        : await resumeDeviceApi(ctx, detail.id, detail.revision, lifecycleReason);
+      if (generationRef.current !== expectedGen) return;
+      setLifecycleOperation(op);
+      setLifecycleNotice({
+        kind: 'info',
+        message: action === 'suspend'
+          ? `Đã tạm ngừng ở tầng ứng dụng (operation ${op.operationId}): lifecycle=${op.lifecycle}, brokerStatus=${op.brokerStatus}.`
+          : `Đã khởi tạo tiến trình khôi phục C2 (operation ${op.operationId}): trạng thái=${op.status}, deadline=${op.deadline ?? '10 phút'}.`,
+      });
+      setReloadNonce((prev) => prev + 1);
+    } catch (error) {
+      if (generationRef.current !== expectedGen) return;
+      if (error instanceof WorkspaceApiError && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)) {
+        onAuthError(error.code);
+        return;
+      }
+      if (error instanceof WorkspaceApiError && error.status === 412 && error.code === 'VERSION_CONFLICT') {
+        setReloadNonce((prev) => prev + 1);
+      }
+      setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
+    } finally {
+      if (generationRef.current === expectedGen) {
+        setLifecycleBusy(false);
+      }
+    }
+  }
+
+  /** Thăm dò tiến trình `DEVICE_LIFECYCLE` hoặc child `CREDENTIAL` qua `GET /api/v1/provisioning-operations/{id}`. */
+  async function handlePollLifecycleOperation(operationId: string): Promise<void> {
+    if (lifecycleBusy) return;
+    const expectedGen = generationRef.current;
+    setLifecycleBusy(true);
+    try {
+      const poll = await pollProvisioningOperationApi(ctx, operationId);
+      if (generationRef.current !== expectedGen) return;
+      if (poll.operation.kind === 'DEVICE_LIFECYCLE') {
+        setLifecycleOperation(poll.operation);
+      } else if (poll.operation.kind === 'CREDENTIAL') {
+        setResumeChildOp(poll.operation);
+      }
+      setReloadNonce((prev) => prev + 1);
+    } catch (error) {
+      if (generationRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
+      ) {
+        onAuthError(error.code);
+        return;
+      }
+      setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
+    } finally {
+      if (generationRef.current === expectedGen) {
+        setLifecycleBusy(false);
+      }
+    }
+  }
+
+  /** Cấp credential C2 mới thuộc parent `RESUME` đang chờ (`POST /devices/{id}/credentials`). */
+  async function handleIssueResumeCredential(): Promise<void> {
+    if (!detail || workspaceRole !== 'ADMIN' || lifecycleBusy) return;
+    const expectedGen = generationRef.current;
+    const key = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `resume-c2-${crypto.randomUUID()}`
+      : `resume-c2-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 12)}`;
+    setLifecycleBusy(true);
+    setLifecycleNotice(null);
+    try {
+      const created = await issueDeviceCredentialApi(ctx, detail.id, key);
+      if (generationRef.current !== expectedGen) return;
+      if (created.kind === 'BUNDLE') {
+        setResumeClaimedBundle(created.credential);
+      } else if (created.operation.kind === 'CREDENTIAL') {
+        setResumeChildOp(created.operation);
+      }
+      setReloadNonce((prev) => prev + 1);
+    } catch (error) {
+      if (generationRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
+      ) {
+        onAuthError(error.code);
+        return;
+      }
+      setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
+    } finally {
+      if (generationRef.current === expectedGen) {
+        setLifecycleBusy(false);
+      }
+    }
+  }
+
+  /** Tiêu thụ một lần gói credential C2 từ escrow (`POST /provisioning-operations/{id}/claim-credential`). */
+  async function handleClaimResumeCredential(operationId: string): Promise<void> {
+    if (lifecycleBusy) return;
+    const expectedGen = generationRef.current;
+    const key = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `claim-c2-${crypto.randomUUID()}`
+      : `claim-c2-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 12)}`;
+    setLifecycleBusy(true);
+    try {
+      const res = await claimUsbCredentialApi(ctx, operationId, key);
+      if (generationRef.current !== expectedGen) return;
+      if (res.kind === 'BUNDLE') {
+        setResumeClaimedBundle(res.credential);
+      } else if (res.operation.kind === 'CREDENTIAL') {
+        setResumeChildOp(res.operation);
+      }
+    } catch (error) {
+      if (generationRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
+      ) {
+        onAuthError(error.code);
+        return;
+      }
+      setLifecycleNotice({ kind: 'error', message: formatLifecycleError(error) });
+    } finally {
+      if (generationRef.current === expectedGen) {
+        setLifecycleBusy(false);
+      }
+    }
+  }
 
   const detail = state.detail;
   const controlEligibility = useMemo(() => {
@@ -195,6 +453,12 @@ export function DeviceDetailPanel({
           {detail.maintenance === 'OTA' ? (
             <div className="dd-notice dd-notice-warn" role="status">
               <strong>Bảo trì OTA đang hoạt động:</strong> Thiết bị đang ở chế độ OTA; thao tác điều khiển được khóa an toàn.
+            </div>
+          ) : null}
+
+          {detail.credentialStatus === 'REVOCATION_PENDING' ? (
+            <div className="dd-notice dd-notice-warn" role="status">
+              <strong>Ứng dụng đã chặn · Đang chờ xác nhận thu hồi trên Broker MQTT:</strong> Thiết bị đã bị chặn nhận telemetry/lệnh/rule ở tầng ứng dụng, nhưng credential cũ chưa xác nhận ngắt hoàn toàn trên broker (chưa phải <code>REVOKED</code>).
             </div>
           ) : null}
 
@@ -348,6 +612,206 @@ export function DeviceDetailPanel({
               </ul>
             )}
           </section>
+
+          {workspaceRole === 'ADMIN' ? (
+            <section className="dd-subcard" aria-label="Quản lý vòng đời thiết bị (FEAT-TN-039)">
+              <div className="dd-subhead">
+                <h3>Vòng đời thiết bị (Suspend · Resume C2 · Archive)</h3>
+                <span className={`dd-badge ${
+                  lifecycleCapabilities.suspend || lifecycleCapabilities.resume || lifecycleCapabilities.archive
+                    ? 'dd-badge-ok'
+                    : 'dd-badge-warn'
+                }`}>
+                  {lifecycleCapabilities.suspend || lifecycleCapabilities.resume || lifecycleCapabilities.archive
+                    ? 'LIFECYCLE READY'
+                    : 'BLOCKED_DEPENDENCY (Broker Proof)'}
+                </span>
+              </div>
+
+              {!lifecycleCapabilities.suspend && !lifecycleCapabilities.resume && !lifecycleCapabilities.archive ? (
+                <div className="dd-notice dd-notice-warn" role="status">
+                  <div>
+                    <strong>Cổng vòng đời FEAT-TN-039 đang đóng:</strong> Các route{' '}
+                    <code>POST /devices/{detail.id}/suspend|resume|archive</code> chưa được kích hoạt vì đang chờ bằng chứng xác nhận broker trên backend.
+                  </div>
+                  <div className="dd-actions">
+                    <button
+                      type="button"
+                      className="dd-btn dd-btn-secondary"
+                      disabled={lifecycleBusy}
+                      onClick={() => void handleProbeLifecycleCapabilities()}
+                    >
+                      Kiểm tra cổng 039
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="dd-sections">
+                  <div className="dd-lookup-field">
+                    <label htmlFor={`${headingId}-lifecycle-reason`}>
+                      Lý do thao tác ({Array.from(lifecycleReason.trim()).length}/500 ký tự · gửi kèm If-Match rev {detail.revision})
+                    </label>
+                    <input
+                      id={`${headingId}-lifecycle-reason`}
+                      className="dd-input"
+                      type="text"
+                      value={lifecycleReason}
+                      disabled={lifecycleBusy || detail.lifecycle === 'ARCHIVED'}
+                      placeholder="Ví dụ: Thiết bị cần thu hồi credential và kiểm tra hiện trường"
+                      onChange={(e) => setLifecycleReason(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="dd-actions">
+                    <button
+                      type="button"
+                      className="dd-btn dd-btn-secondary"
+                      disabled={
+                        !lifecycleCapabilities.suspend
+                        || lifecycleBusy
+                        || (detail.lifecycle !== 'ACTIVE' && detail.lifecycle !== 'REGISTERED' && !(detail.lifecycle === 'SUSPENDED' && detail.credentialStatus === 'REVOCATION_PENDING'))
+                      }
+                      onClick={() => void handleLifecycleMutation('suspend')}
+                    >
+                      Tạm ngừng (Suspend)
+                    </button>
+                    <button
+                      type="button"
+                      className="dd-btn dd-btn-secondary"
+                      disabled={
+                        !lifecycleCapabilities.resume
+                        || lifecycleBusy
+                        || detail.lifecycle !== 'SUSPENDED'
+                        || detail.credentialStatus !== 'REVOKED'
+                      }
+                      onClick={() => void handleLifecycleMutation('resume')}
+                    >
+                      Khôi phục C2 (Resume)
+                    </button>
+                    <button
+                      type="button"
+                      className="dd-btn dd-btn-secondary"
+                      disabled={
+                        !lifecycleCapabilities.archive
+                        || lifecycleBusy
+                        || (detail.lifecycle !== 'REGISTERED' && detail.lifecycle !== 'SUSPENDED')
+                        || detail.credentialStatus === 'REVOCATION_PENDING'
+                        || detail.credentialStatus === 'PROVISIONING'
+                      }
+                      onClick={() => setConfirmArchiveOpen(true)}
+                    >
+                      Lưu trữ (Archive)
+                    </button>
+                  </div>
+
+                  {confirmArchiveOpen ? (
+                    <div className="dd-notice dd-notice-warn" role="alert">
+                      <p>
+                        Xác nhận <strong>Archive</strong> vĩnh viễn thiết bị <strong>{detail.name}</strong> (giữ lịch sử telemetry/audit, không thể khôi phục về ACTIVE)?
+                      </p>
+                      <div className="dd-actions">
+                        <button
+                          type="button"
+                          className="dd-btn"
+                          onClick={() => void handleLifecycleMutation('archive')}
+                        >
+                          Xác nhận Archive
+                        </button>
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn-ghost"
+                          onClick={() => setConfirmArchiveOpen(false)}
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {lifecycleOperation ? (
+                    <div className="dd-notice" role="status">
+                      <div>
+                        <strong>Operation {lifecycleOperation.type}:</strong>{' '}
+                        <span className="dd-mono">{lifecycleOperation.operationId}</span> · Trạng thái:{' '}
+                        <strong>{lifecycleOperation.status}</strong> · Broker:{' '}
+                        <strong>{lifecycleOperation.brokerStatus}</strong>
+                        {lifecycleOperation.deadline ? ` · Hạn: ${formatUtcOrFallback(lifecycleOperation.deadline, lifecycleOperation.deadline, displayTimezone)}` : ''}
+                      </div>
+                      <div className="dd-actions">
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn-secondary"
+                          disabled={lifecycleBusy}
+                          onClick={() => void handlePollLifecycleOperation(lifecycleOperation.operationId)}
+                        >
+                          Kiểm tra tiến trình operation
+                        </button>
+                        {lifecycleOperation.type === 'RESUME' && lifecycleOperation.status === 'PENDING' ? (
+                          <>
+                            <button
+                              type="button"
+                              className="dd-btn"
+                              disabled={lifecycleBusy}
+                              onClick={() => void handleIssueResumeCredential()}
+                            >
+                              Cấp credential C2 mới
+                            </button>
+                            {lifecycleOperation.credentialOperationId ? (
+                              <button
+                                type="button"
+                                className="dd-btn dd-btn-secondary"
+                                disabled={lifecycleBusy}
+                                onClick={() => void handlePollLifecycleOperation(lifecycleOperation.credentialOperationId!)}
+                              >
+                                Kiểm tra child credential
+                              </button>
+                            ) : null}
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {resumeChildOp ? (
+                    <div className="dd-notice" role="status">
+                      <div>
+                        <strong>Credential C2 child:</strong>{' '}
+                        <span className="dd-mono">{resumeChildOp.operationId}</span> ·{' '}
+                        {resumeChildOp.status} / {resumeChildOp.deliveryStatus}
+                      </div>
+                      {resumeChildOp.status === 'READY' && resumeChildOp.deliveryStatus === 'AVAILABLE' && resumeChildOp.secretAvailable ? (
+                        <button
+                          type="button"
+                          className="dd-btn"
+                          disabled={lifecycleBusy}
+                          onClick={() => void handleClaimResumeCredential(resumeChildOp.operationId)}
+                        >
+                          Nhận gói credential C2 một lần (Claim)
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {resumeClaimedBundle ? (
+                    <div className="dd-notice dd-notice-warn" role="status">
+                      Đã nhận credential C2 một lần cho clientId <span className="dd-mono">{resumeClaimedBundle.clientId}</span> (hết hạn{' '}
+                      {formatUtcOrFallback(resumeClaimedBundle.expiresAt, resumeClaimedBundle.expiresAt, displayTimezone)}). Thiết bị chỉ chuyển{' '}
+                      <code>ACTIVE</code> sau khi thực hiện kết nối &amp; xác thực HELLO thành công.
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
+              {lifecycleNotice ? (
+                <div
+                  className={`dd-notice ${lifecycleNotice.kind === 'error' ? 'dd-notice-error' : ''}`}
+                  role={lifecycleNotice.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {lifecycleNotice.message}
+                </div>
+              ) : null}
+            </section>
+          ) : null}
         </div>
       ) : null}
     </section>

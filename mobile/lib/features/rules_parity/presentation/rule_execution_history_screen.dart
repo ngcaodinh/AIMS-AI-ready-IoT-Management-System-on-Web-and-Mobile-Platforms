@@ -1,32 +1,306 @@
 import 'package:flutter/material.dart';
 
 import '../../../ui/nexa_auth_theme.dart';
+import '../../../ui/nexa_status_badge.dart';
 import '../../batch3/data/batch3_capability_gates.dart';
 import '../../preferences/data/timezone_formatter.dart';
+import '../../rules/data/rule_draft_models.dart';
+import '../../rules/data/rule_draft_validator.dart';
+import '../data/rule_parity_models.dart';
 import 'rule_parity_controller.dart';
 
-/// Màn hình kiểm thử mô phỏng (`029`), xác nhận `RunNow` (`030`) và lịch sử thực thi `MB-08` (`FEAT-TN-044`).
-/// Tách khỏi editor `dcb36b72` và hiển thị cổng `BLOCKED_DEPENDENCY` rõ ràng khi backend chưa mount route.
-class RuleExecutionHistoryScreen extends StatelessWidget {
-  /// Khởi tạo màn hình lịch sử thực thi và mô phỏng Rule.
+/// Màn hình kiểm thử mô phỏng (`029`), xuất bản & vòng đời (`030`), xác nhận `RunNow` và lịch sử `MB-08` (`FEAT-TN-044`).
+/// Giữ cổng `BLOCKED_DEPENDENCY` trung thực từng năng lực khi backend chưa mount route tương ứng.
+class RuleExecutionHistoryScreen extends StatefulWidget {
+  /// Khởi tạo màn hình lịch sử thực thi, xuất bản và mô phỏng Rule.
+  /// Input
+  /// Param: controller — `RuleParityController` quản lý dry-run, publish, lifecycle, RunNow và history.
+  /// Param: displayTimezone — múi giờ IANA hiển thị nhãn thời gian không đổi UTC gốc.
+  /// Param: sampleRuleId — UUID rule tùy chọn khi mở từ hub Batch 3.
+  /// Param: ruleDraft — bản nháp Rule đã lưu trên server (nếu mở từ trình soạn Rule).
+  /// Param: workingDraftContent — nội dung nháp hiện hành (bao gồm thay đổi chưa lưu) để dry-run `DRAFT`.
+  /// Param: draftEditGeneration — bộ đếm sửa đổi draft để đánh dấu kết quả dry-run cũ khi sửa tiếp.
+  /// Param: onRuleLifecycleChanged — callback đồng bộ lại `RuleEditorController` sau publish/enable/disable/archive.
   const RuleExecutionHistoryScreen({
     super.key,
     required this.controller,
     required this.displayTimezone,
     this.sampleRuleId,
+    this.ruleDraft,
+    this.workingDraftContent,
+    this.draftEditGeneration = 0,
+    this.onRuleLifecycleChanged,
   });
 
   final RuleParityController controller;
   final String displayTimezone;
   final String? sampleRuleId;
+  final RuleDraft? ruleDraft;
+  final RuleDraftContent? workingDraftContent;
+  final int draftEditGeneration;
+  final ValueChanged<RuleLifecycleSummaryDto>? onRuleLifecycleChanged;
 
+  /// Tạo state giữ bộ điều khiển nhập liệu và cấu hình mô phỏng Dry-run cục bộ.
+  @override
+  State<RuleExecutionHistoryScreen> createState() =>
+      _RuleExecutionHistoryScreenState();
+}
+
+class _RuleExecutionHistoryScreenState
+    extends State<RuleExecutionHistoryScreen> {
+  String _dryRunSourceKind = 'DRAFT';
+  String _dryRunInputMode = 'LIVE_SNAPSHOT';
+  DryRunSampleQuality _sampleQuality = DryRunSampleQuality.good;
+  final TextEditingController _sampleDeviceController = TextEditingController();
+  final TextEditingController _sampleStreamController = TextEditingController(
+    text: 'temperature',
+  );
+  final TextEditingController _sampleValueController = TextEditingController(
+    text: '32',
+  );
+  final TextEditingController _simulatedClockController =
+      TextEditingController();
+  String? _localDryRunError;
+
+  /// Khởi tạo giá trị device mẫu mặc định từ bản nháp hiện hành.
+  @override
+  void initState() {
+    super.initState();
+    _syncDefaultDevice();
+  }
+
+  /// Đồng bộ lại device mẫu mặc định khi chuyển sang Rule khác.
+  @override
+  void didUpdateWidget(RuleExecutionHistoryScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ruleDraft?.id != widget.ruleDraft?.id) {
+      _syncDefaultDevice();
+    }
+  }
+
+  /// Điền UUID thiết bị đầu tiên tìm thấy trong trigger/conditions/actions vào ô mẫu Dry-run nếu đang trống.
+  void _syncDefaultDevice() {
+    if (_sampleDeviceController.text.isNotEmpty) return;
+    final content = widget.workingDraftContent ?? widget.ruleDraft?.content;
+    if (content == null) return;
+    final ids = collectDistinctRuleDeviceIds(
+      trigger: content.trigger,
+      conditions: content.conditions,
+      actions: content.actions,
+    );
+    if (ids.isNotEmpty) {
+      _sampleDeviceController.text = ids.first;
+    }
+  }
+
+  /// Giải phóng các `TextEditingController` cục bộ khi đóng màn hình.
+  @override
+  void dispose() {
+    _sampleDeviceController.dispose();
+    _sampleStreamController.dispose();
+    _sampleValueController.dispose();
+    _simulatedClockController.dispose();
+    super.dispose();
+  }
+
+  /// Lấy UUID Rule hiệu lực ưu tiên từ kết quả vòng đời mới nhất, `ruleDraft`, rồi `sampleRuleId`.
+  String? _resolveRuleId() =>
+      widget.controller.lastLifecycleSummary?.id ??
+      widget.ruleDraft?.id ??
+      widget.sampleRuleId;
+
+  /// Lấy trạng thái vòng đời Rule mới nhất đang đồng bộ.
+  RuleStatus? _resolveStatus() =>
+      widget.controller.lastLifecycleSummary?.status ??
+      widget.ruleDraft?.status;
+
+  /// Lấy aggregate revision mới nhất phục vụ kiểm tra `If-Match`.
+  int? _resolveRevision() =>
+      widget.controller.lastLifecycleSummary?.revision ??
+      widget.ruleDraft?.revision;
+
+  /// Lấy `publishedVersionId` hiện tại của Rule nếu đã xuất bản.
+  String? _resolvePublishedVersionId() =>
+      widget.controller.lastLifecycleSummary?.publishedVersionId ??
+      widget.ruleDraft?.publishedVersionId;
+
+  /// Lấy `activeVersionId` hiện tại của Rule nếu đang kích hoạt.
+  String? _resolveActiveVersionId() =>
+      widget.controller.lastLifecycleSummary?.activeVersionId ??
+      widget.ruleDraft?.activeVersionId;
+
+  /// Lấy mốc `nextRunAt` UTC gần nhất (nếu Rule dùng lịch `SCHEDULE`).
+  String? _resolveNextRunAt() =>
+      widget.controller.lastLifecycleSummary?.nextRunAtUtc ??
+      widget.ruleDraft?.nextRunAt;
+
+  /// Phân tích giá trị mẫu thô người dùng nhập thành `bool`, `num` hữu hạn hoặc `String`.
+  Object? _parseSampleScalar(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed == 'true') return true;
+    if (trimmed == 'false') return false;
+    final parsedNum = num.tryParse(trimmed);
+    if (parsedNum != null && parsedNum.isFinite) return parsedNum;
+    return trimmed;
+  }
+
+  /// Xác thực tham số và phát yêu cầu mô phỏng `POST /api/v1/rules/{id}/dry-run` (zero side effects).
+  Future<void> _submitDryRun() async {
+    final ruleId = _resolveRuleId();
+    if (ruleId == null) {
+      setState(
+        () =>
+            _localDryRunError = 'Cần lưu Rule để có ruleId trước khi mô phỏng.',
+      );
+      return;
+    }
+    final useDraft = _dryRunSourceKind == 'DRAFT';
+    final draftContent =
+        widget.workingDraftContent ?? widget.ruleDraft?.content;
+    final revision = _resolveRevision();
+    final versionId = _resolveActiveVersionId() ?? _resolvePublishedVersionId();
+
+    Map<String, Object?>? draftBody;
+    if (useDraft) {
+      if (draftContent == null || revision == null) {
+        setState(
+          () => _localDryRunError = 'Thiếu nội dung bản nháp hoặc aggregate revision để chạy Dry-run DRAFT.',
+        );
+        return;
+      }
+      draftBody = buildRuleCreatePayload(draftContent);
+    } else if (versionId == null) {
+      setState(
+        () => _localDryRunError =
+            'Rule chưa có phiên bản publishedVersionId để mô phỏng PUBLISHED.',
+      );
+      return;
+    }
+
+    List<DryRunSampleInput>? samples;
+    if (_dryRunInputMode == 'SAMPLES') {
+      final nowUtc = DateTime.now().toUtc().toIso8601String();
+      final basis = _sampleQuality == DryRunSampleQuality.serverTime
+          ? DryRunSampleTimeBasis.server
+          : DryRunSampleTimeBasis.device;
+      final value = _sampleQuality == DryRunSampleQuality.nullQuality
+          ? null
+          : _parseSampleScalar(_sampleValueController.text);
+      samples = [
+        DryRunSampleInput(
+          deviceId: _sampleDeviceController.text.trim(),
+          stream: _sampleStreamController.text.trim(),
+          receivedAtUtc: nowUtc,
+          observedAtUtc: _sampleQuality == DryRunSampleQuality.nullQuality
+              ? null
+              : nowUtc,
+          quality: _sampleQuality,
+          timeBasis: basis,
+          value: value,
+        ),
+      ];
+    }
+
+    final clockText = _simulatedClockController.text.trim();
+    final Map<String, Object?> body;
+    try {
+      body = buildDryRunRequestBody(
+        draftBody: draftBody,
+        versionId: useDraft ? null : versionId,
+        liveSnapshot: _dryRunInputMode == 'LIVE_SNAPSHOT',
+        samples: samples,
+        simulatedClockUtc: clockText.isEmpty ? null : clockText,
+      );
+    } on FormatException catch (e) {
+      setState(
+        () => _localDryRunError = 'Dữ liệu Dry-run chưa hợp lệ (${e.message}).',
+      );
+      return;
+    }
+
+    setState(() => _localDryRunError = null);
+    await widget.controller.executeDryRun(
+      ruleId: ruleId,
+      body: body,
+      draftEditGeneration: widget.draftEditGeneration,
+      ifMatchRevision: useDraft ? revision : null,
+    );
+  }
+
+  /// Hiển thị hộp thoại xác nhận rõ `versionId` trước khi gọi `RunNow` (`FEAT-TN-030`).
+  Future<void> _confirmAndRunNow(String ruleId, String versionId) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Xác nhận chạy ngay (RunNow)'),
+        content: Text(
+          'Thực thi thật phiên bản đang kích hoạt $versionId với Idempotency-Key?\n'
+          'Thao tác này không chạy lại bản nháp chưa publish.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            key: const ValueKey('rule-runnow-confirm-dialog-btn'),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: const Text('Chạy ngay'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await widget.controller.confirmAndRunNow(
+      ruleId: ruleId,
+      confirmedVersionId: versionId,
+    );
+  }
+
+  /// Hiển thị hộp thoại xác nhận lưu trữ vĩnh viễn trước khi gọi `POST /rules/{id}/archive`.
+  Future<void> _confirmAndArchive(String ruleId, int revision) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Xác nhận lưu trữ Rule (ARCHIVE)'),
+        content: const Text(
+          'Sau khi chuyển sang ARCHIVED, Rule trở thành chỉ đọc vĩnh viễn và không thể sửa hay kích hoạt lại. Lịch sử thực thi cũ vẫn được giữ nguyên.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            key: const ValueKey('rule-archive-confirm-dialog-btn'),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: const Text('Lưu trữ'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final updated = await widget.controller.archiveRule(
+      ruleId: ruleId,
+      ifMatchRevision: revision,
+    );
+    if (updated != null) {
+      widget.onRuleLifecycleChanged?.call(updated);
+    }
+  }
+
+  /// Dựng danh sách thẻ Dry-run, Xuất bản/Vòng đời và Lịch sử thực thi theo từng capability gate.
   @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
         final dryRunGate = controller.capabilities.describe(
           Batch3CapabilityId.ruleDryRun,
+        );
+        final publishGate = controller.capabilities.describe(
+          Batch3CapabilityId.rulePublish,
         );
         final lifecycleGate = controller.capabilities.describe(
           Batch3CapabilityId.ruleLifecycle,
@@ -34,17 +308,74 @@ class RuleExecutionHistoryScreen extends StatelessWidget {
         final historyGate = controller.capabilities.describe(
           Batch3CapabilityId.ruleExecutions,
         );
+        final effectiveRuleId = _resolveRuleId();
+        final effectiveStatus = _resolveStatus();
+        final effectiveRevision = _resolveRevision();
+        final publishedVersionId = _resolvePublishedVersionId();
+        final activeVersionId = _resolveActiveVersionId();
+        final nextRunAt = _resolveNextRunAt();
+        final isArchived = effectiveStatus == RuleStatus.archived;
 
         return ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            if (widget.ruleDraft != null ||
+                controller.lastLifecycleSummary != null) ...[
+              _RuleCard(
+                title:
+                    'Trạng thái & Con trỏ Phiên bản (${controller.lastLifecycleSummary?.name ?? widget.ruleDraft?.name ?? ''})',
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        if (effectiveStatus != null)
+                          NexaStatusBadge(
+                            label: effectiveStatus.wireValue,
+                            tone: effectiveStatus == RuleStatus.enabled
+                                ? NexaStatusTone.success
+                                : (effectiveStatus == RuleStatus.errorDisabled
+                                      ? NexaStatusTone.danger
+                                      : NexaStatusTone.info),
+                          ),
+                        if (effectiveRevision != null)
+                          NexaStatusBadge(
+                            label: 'Aggregate Rev $effectiveRevision',
+                            tone: NexaStatusTone.info,
+                          ),
+                        NexaStatusBadge(
+                          label: 'Published: ${publishedVersionId ?? 'null'}',
+                          tone: NexaStatusTone.neutral,
+                        ),
+                        NexaStatusBadge(
+                          label: 'Active: ${activeVersionId ?? 'null'}',
+                          tone: activeVersionId != null
+                              ? NexaStatusTone.success
+                              : NexaStatusTone.neutral,
+                        ),
+                      ],
+                    ),
+                    if (nextRunAt != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'NextRun: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(nextRunAt), widget.displayTimezone).label}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
             _RuleCard(
-              title: 'RuleDraft & Dry-run / RunNow Parity (FEAT-TN-044)',
+              title: 'Kiểm thử Mô phỏng Dry-run (FEAT-TN-029)',
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   const Text(
-                    'Trình soạn 5 bước RuleDraftDTO schemaVersion=1 đã pin theo delta dcb36b72 / 483 @ 8e504ca8 (chỉ replay khi tích hợp).',
+                    'Trình mô phỏng đánh giá điều kiện/timeline (`dry-run.v1.json`, luôn gắn `simulation: true`, không phát lệnh thật).',
                   ),
                   const SizedBox(height: 10),
                   if (!dryRunGate.isReady)
@@ -53,43 +384,304 @@ class RuleExecutionHistoryScreen extends StatelessWidget {
                       text:
                           'BLOCKED_DEPENDENCY (${dryRunGate.endpoint}): ${dryRunGate.reason}',
                     ),
+                  if (dryRunGate.isReady && effectiveRuleId != null) ...[
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ChoiceChip(
+                          label: const Text('Bản nháp + If-Match'),
+                          selected: _dryRunSourceKind == 'DRAFT',
+                          onSelected: controller.dryRunBusy
+                              ? null
+                              : (_) =>
+                                    setState(() => _dryRunSourceKind = 'DRAFT'),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Phiên bản Published'),
+                          selected: _dryRunSourceKind == 'PUBLISHED',
+                          onSelected: controller.dryRunBusy
+                              ? null
+                              : (_) => setState(
+                                  () => _dryRunSourceKind = 'PUBLISHED',
+                                ),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Live snapshot'),
+                          selected: _dryRunInputMode == 'LIVE_SNAPSHOT',
+                          onSelected: controller.dryRunBusy
+                              ? null
+                              : (_) => setState(
+                                  () => _dryRunInputMode = 'LIVE_SNAPSHOT',
+                                ),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Mẫu tổng hợp'),
+                          selected: _dryRunInputMode == 'SAMPLES',
+                          onSelected: controller.dryRunBusy
+                              ? null
+                              : (_) => setState(
+                                  () => _dryRunInputMode = 'SAMPLES',
+                                ),
+                        ),
+                      ],
+                    ),
+                    if (_dryRunInputMode == 'SAMPLES') ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const ValueKey('rule-dryrun-sample-device'),
+                        controller: _sampleDeviceController,
+                        decoration: const InputDecoration(
+                          labelText: 'Device UUID mẫu',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              key: const ValueKey('rule-dryrun-sample-stream'),
+                              controller: _sampleStreamController,
+                              decoration: const InputDecoration(
+                                labelText: 'Stream',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: DropdownButtonFormField<DryRunSampleQuality>(
+                              initialValue: _sampleQuality,
+                              decoration: const InputDecoration(
+                                labelText: 'Quality',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                              items: [
+                                for (final q in DryRunSampleQuality.values)
+                                  DropdownMenuItem(
+                                    value: q,
+                                    child: Text(q.wireValue),
+                                  ),
+                              ],
+                              onChanged: (next) {
+                                if (next != null) {
+                                  setState(() => _sampleQuality = next);
+                                }
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (_sampleQuality !=
+                          DryRunSampleQuality.nullQuality) ...[
+                        const SizedBox(height: 8),
+                        TextField(
+                          key: const ValueKey('rule-dryrun-sample-value'),
+                          controller: _sampleValueController,
+                          decoration: const InputDecoration(
+                            labelText: 'Giá trị mẫu (số / bool / chuỗi)',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                      ],
+                    ],
+                    const SizedBox(height: 8),
+                    TextField(
+                      key: const ValueKey('rule-dryrun-clock-input'),
+                      controller: _simulatedClockController,
+                      decoration: const InputDecoration(
+                        labelText: 'simulatedClock UTC (tùy chọn, ví dụ 2026-01-01T00:00:00Z)',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    FilledButton.icon(
+                      key: const ValueKey('rule-dryrun-run-btn'),
+                      onPressed: controller.dryRunBusy ? null : _submitDryRun,
+                      icon: const Icon(Icons.science_outlined),
+                      label: Text(
+                        controller.dryRunBusy
+                            ? 'Đang chạy SIMULATION...'
+                            : 'Chạy thử Dry-run (SIMULATION)',
+                      ),
+                    ),
+                  ],
+                  if (_localDryRunError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _localDryRunError!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                  if (controller.dryRunMessage != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      controller.dryRunMessage!,
+                      key: const ValueKey('rule-dryrun-status'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                  if (controller.lastDryRun case final dryRun?) ...[
+                    const SizedBox(height: 10),
+                    _DryRunResultCard(
+                      dryRun: dryRun,
+                      staleByEdit: controller.isDryRunStaleByEdit,
+                      displayTimezone: widget.displayTimezone,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            _RuleCard(
+              title: 'Xuất bản & Vòng đời Rule (FEAT-TN-030)',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (!publishGate.isReady)
+                    _RuleGateBox(
+                      key: const ValueKey('rule-publish-blocked'),
+                      text:
+                          'BLOCKED_DEPENDENCY (${publishGate.endpoint}): ${publishGate.reason}',
+                    ),
                   if (!lifecycleGate.isReady)
                     _RuleGateBox(
                       key: const ValueKey('rule-lifecycle-blocked'),
                       text:
                           'BLOCKED_DEPENDENCY (${lifecycleGate.endpoint}): ${lifecycleGate.reason}',
                     ),
-                  if (controller.lastDryRun != null) ...[
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.secondaryContainer,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            controller.isDryRunStaleByEdit
-                                ? 'SIMULATION (đã cũ do draft vừa chỉnh sửa)'
-                                : 'SIMULATION (không tác động thiết bị)',
-                            style: Theme.of(context).textTheme.labelLarge,
+                  if (effectiveRuleId != null && effectiveRevision != null)
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonalIcon(
+                          key: const ValueKey('rule-publish-inactive-btn'),
+                          onPressed:
+                              (!publishGate.isReady ||
+                                  controller.lifecycleBusy ||
+                                  isArchived)
+                              ? null
+                              : () async {
+                                  final updated = await controller.publishRule(
+                                    ruleId: effectiveRuleId,
+                                    ifMatchRevision: effectiveRevision,
+                                    activate: false,
+                                  );
+                                  if (updated != null) {
+                                    widget.onRuleLifecycleChanged?.call(
+                                      updated,
+                                    );
+                                  }
+                                },
+                          icon: const Icon(Icons.publish_outlined),
+                          label: const Text(
+                            'Xuất bản bất hoạt (activate=false)',
                           ),
-                          for (final step
-                              in controller.lastDryRun!.actionTimeline)
-                            Text(
-                              'Bước ${step.stepIndex + 1} · ${step.actionType}: ${step.outcome.wireValue}',
-                            ),
-                        ],
-                      ),
+                        ),
+                        OutlinedButton(
+                          key: const ValueKey('rule-publish-activate-btn'),
+                          onPressed:
+                              (!publishGate.isReady ||
+                                  !lifecycleGate.isReady ||
+                                  controller.lifecycleBusy ||
+                                  isArchived)
+                              ? null
+                              : () async {
+                                  final updated = await controller.publishRule(
+                                    ruleId: effectiveRuleId,
+                                    ifMatchRevision: effectiveRevision,
+                                    activate: true,
+                                  );
+                                  if (updated != null) {
+                                    widget.onRuleLifecycleChanged?.call(
+                                      updated,
+                                    );
+                                  }
+                                },
+                          child: const Text('Publish & Kích hoạt'),
+                        ),
+                        OutlinedButton(
+                          key: const ValueKey('rule-toggle-enable-btn'),
+                          onPressed:
+                              (!lifecycleGate.isReady ||
+                                  controller.lifecycleBusy ||
+                                  isArchived ||
+                                  publishedVersionId == null)
+                              ? null
+                              : () async {
+                                  final nextEnable =
+                                      effectiveStatus != RuleStatus.enabled;
+                                  final updated = await controller
+                                      .setRuleEnabled(
+                                        ruleId: effectiveRuleId,
+                                        enable: nextEnable,
+                                        ifMatchRevision: effectiveRevision,
+                                      );
+                                  if (updated != null) {
+                                    widget.onRuleLifecycleChanged?.call(
+                                      updated,
+                                    );
+                                  }
+                                },
+                          child: Text(
+                            effectiveStatus == RuleStatus.enabled
+                                ? 'Tắt Rule (Disable)'
+                                : 'Bật Rule (Enable)',
+                          ),
+                        ),
+                        OutlinedButton(
+                          key: const ValueKey('rule-archive-btn'),
+                          onPressed:
+                              (!lifecycleGate.isReady ||
+                                  controller.lifecycleBusy ||
+                                  isArchived)
+                              ? null
+                              : () => _confirmAndArchive(
+                                  effectiveRuleId,
+                                  effectiveRevision,
+                                ),
+                          child: const Text('Lưu trữ (Archive)'),
+                        ),
+                        FilledButton.icon(
+                          key: const ValueKey('rule-runnow-btn'),
+                          onPressed:
+                              (!lifecycleGate.isReady ||
+                                  controller.runNowBusy ||
+                                  isArchived ||
+                                  activeVersionId == null)
+                              ? null
+                              : () => _confirmAndRunNow(
+                                  effectiveRuleId,
+                                  activeVersionId,
+                                ),
+                          icon: const Icon(Icons.play_arrow_rounded),
+                          label: const Text('Chạy ngay (RunNow)'),
+                        ),
+                      ],
                     ),
+                  if (controller.lifecycleMessage != null) ...[
                     const SizedBox(height: 8),
+                    Text(
+                      controller.lifecycleMessage!,
+                      key: const ValueKey('rule-lifecycle-status'),
+                    ),
                   ],
-                  if (controller.runNowMessage != null)
+                  if (controller.runNowMessage != null) ...[
+                    const SizedBox(height: 8),
                     Text(
                       controller.runNowMessage!,
                       key: const ValueKey('rule-runnow-status'),
                     ),
+                  ],
                 ],
               ),
             ),
@@ -105,14 +697,35 @@ class RuleExecutionHistoryScreen extends StatelessWidget {
                       text:
                           'BLOCKED_DEPENDENCY (${historyGate.endpoint}): ${historyGate.reason}',
                     ),
-                  if (sampleRuleId != null)
-                    OutlinedButton(
-                      key: const ValueKey('rule-history-load-btn'),
-                      onPressed:
-                          (controller.executionsLoading || !historyGate.isReady)
-                          ? null
-                          : () => controller.loadExecutions(sampleRuleId!),
-                      child: const Text('Tải lịch sử thực thi'),
+                  if (effectiveRuleId != null)
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton(
+                          key: const ValueKey('rule-history-load-btn'),
+                          onPressed:
+                              (controller.executionsLoading ||
+                                  !historyGate.isReady)
+                              ? null
+                              : () =>
+                                    controller.loadExecutions(effectiveRuleId),
+                          child: const Text('Tải lịch sử thực thi'),
+                        ),
+                        if (controller.hasMoreExecutions)
+                          OutlinedButton(
+                            key: const ValueKey('rule-history-more-btn'),
+                            onPressed:
+                                (controller.executionsLoading ||
+                                    !historyGate.isReady)
+                                ? null
+                                : () => controller.loadExecutions(
+                                    effectiveRuleId,
+                                    loadMore: true,
+                                  ),
+                            child: const Text('Tải thêm'),
+                          ),
+                      ],
                     ),
                   if (controller.executionsMessage != null) ...[
                     const SizedBox(height: 8),
@@ -123,16 +736,40 @@ class RuleExecutionHistoryScreen extends StatelessWidget {
                   ],
                   for (final exec in controller.executions)
                     ListTile(
+                      key: ValueKey('rule-execution-item-${exec.id}'),
                       contentPadding: EdgeInsets.zero,
+                      onTap: !historyGate.isReady
+                          ? null
+                          : () => controller.loadExecutionDetail(exec.id),
                       title: Text(
                         '${exec.status.wireValue} · Version ${exec.ruleVersionId}',
                       ),
                       subtitle: Text(
-                        'Trigger: ${exec.triggerType} · Tạo: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.createdAtUtc), displayTimezone).label}\n'
-                        'Deadline: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.deadlineUtc), displayTimezone).label}'
+                        'Trigger: ${exec.triggerType} · Tạo: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.createdAtUtc), widget.displayTimezone).label}\n'
+                        'Deadline: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.deadlineUtc), widget.displayTimezone).label}'
                         '${exec.actionTimeline.any((s) => s.isCancelledByManualOverride) ? '\nCó bước bị hủy do điều khiển thủ công (CANCELLED_MANUAL_OVERRIDE)' : ''}',
                       ),
                     ),
+                  if (controller.selectedExecution case final detail?) ...[
+                    const Divider(),
+                    Text(
+                      'Chi tiết thực thi ${detail.id} (pinned version ${detail.ruleVersionId})',
+                      key: const ValueKey('rule-execution-detail-panel'),
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    if (detail.reason != null) Text('Lý do: ${detail.reason}'),
+                    Text(
+                      'Condition trace: ${detail.conditionTrace.join(' → ')}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    for (final step in detail.actionTimeline)
+                      Text(
+                        'Bước ${step.stepIndex + 1} · ${step.actionType}: ${step.status}'
+                        '${step.dueAtUtc != null ? ' (dueAt: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(step.dueAtUtc!), widget.displayTimezone).label})' : ''}'
+                        '${step.lateEvidence != null ? ' [lateEvidence: ${step.lateEvidence}]' : ''}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                  ],
                 ],
               ),
             ),
@@ -143,12 +780,102 @@ class RuleExecutionHistoryScreen extends StatelessWidget {
   }
 }
 
+/// Thẻ hiển thị kết quả mô phỏng Dry-run (`SIMULATION`, `conditionTrace`, `triggerTrace`, `actionTimeline`).
+class _DryRunResultCard extends StatelessWidget {
+  /// Khởi tạo thẻ hiển thị kết quả Dry-run kèm đánh dấu nếu bản nháp đã bị sửa sau khi chạy thử.
+  const _DryRunResultCard({
+    required this.dryRun,
+    required this.staleByEdit,
+    required this.displayTimezone,
+  });
+
+  final DryRunResultDto dryRun;
+  final bool staleByEdit;
+  final String displayTimezone;
+
+  /// Dựng chi tiết kết quả mô phỏng kèm nhãn múi giờ hiển thị.
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final sourceLabel = switch (dryRun.source) {
+      DryRunDraftSourceDto(:final revision) => 'DRAFT rev $revision',
+      DryRunPublishedSourceDto(:final versionId) => 'PUBLISHED $versionId',
+    };
+    return Container(
+      key: const ValueKey('rule-dryrun-simulation-banner'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            staleByEdit
+                ? 'SIMULATION (đã cũ do draft vừa chỉnh sửa)'
+                : 'SIMULATION (không tạo lệnh/audit/outbox)',
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Nguồn: $sourceLabel · Chế độ: ${dryRun.input.mode} · '
+            'Samples: ${dryRun.input.sampleCount} · PointRefs: ${dryRun.input.pointRefs.length}',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          Text(
+            'InputHash: ${dryRun.input.inputHash}',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Trigger: ${dryRun.triggerTrace.type} → ${dryRun.triggerTrace.outcome.wireValue} (${dryRun.triggerTrace.reasonCode})',
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Conditions (${dryRun.conditionTrace.rootTruth.wireValue}):',
+            style: Theme.of(context).textTheme.labelMedium,
+          ),
+          for (final node in dryRun.conditionTrace.nodes)
+            Text(
+              '  ${node.path} [${node.kind.wireValue}] = ${node.truth.wireValue} (${node.reasonCode})',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          if (dryRun.warnings.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text('Cảnh báo:', style: Theme.of(context).textTheme.labelMedium),
+            for (final w in dryRun.warnings)
+              Text(
+                '  [${w.severity.wireValue}] ${w.code} (${w.messageKey})',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            'Action Timeline:',
+            style: Theme.of(context).textTheme.labelMedium,
+          ),
+          for (final step in dryRun.actionTimeline)
+            Text(
+              'Bước ${step.index + 1} · ${step.type}: ${step.predictedOutcome.wireValue} (${step.reasonCode})'
+              '${step.waitUntilUtc != null ? ' · waitUntil ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(step.waitUntilUtc!), displayTimezone).label}' : ''}',
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Khung thẻ giao diện chuẩn cho từng nhóm thao tác trên màn hình kiểm thử & vòng đời Rule.
 class _RuleCard extends StatelessWidget {
+  /// Khởi tạo thẻ chứa tiêu đề và nội dung con.
   const _RuleCard({required this.title, required this.child});
 
   final String title;
   final Widget child;
 
+  /// Dựng khung thẻ theo token giao diện Nexa.
   @override
   Widget build(BuildContext context) {
     final tokens = NexaAuthTokens.of(context);
@@ -172,11 +899,14 @@ class _RuleCard extends StatelessWidget {
   }
 }
 
+/// Khung thông báo trạng thái `BLOCKED_DEPENDENCY` cho các endpoint chưa mở trên backend.
 class _RuleGateBox extends StatelessWidget {
+  /// Khởi tạo hộp cảnh báo gate cho biết endpoint và lý do chưa sẵn sàng.
   const _RuleGateBox({super.key, required this.text});
 
   final String text;
 
+  /// Dựng hộp thông báo gate không giả lập dữ liệu.
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;

@@ -126,21 +126,55 @@ void main() {
           if (request.pathSegments.last == 'dry-run') {
             return Batch3HttpResponse(
               status: 200,
+              headers: const {'cache-control': 'no-store'},
               bytes: Uint8List.fromList(
                 utf8.encode(
                   jsonEncode({
+                    'schemaVersion': 1,
+                    'traceVersion': 1,
                     'simulation': true,
                     'workspaceId': workspaceId,
-                    'ruleId': ruleId,
-                    'conditionTrace': ['TRUE'],
-                    'actionTimeline': [
+                    'source': {
+                      'kind': 'DRAFT',
+                      'ruleId': ruleId,
+                      'revision': 4,
+                    },
+                    'input': {
+                      'mode': 'LIVE_SNAPSHOT',
+                      'snapshotAt': '2026-12-04T01:00:00Z',
+                      'inputHash': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                      'sampleCount': 1,
+                      'pointRefs': const <Object?>[],
+                    },
+                    'conditionTrace': {
+                      'traceVersion': 1,
+                      'evaluationAt': '2026-12-04T01:00:00Z',
+                      'rootTruth': 'TRUE',
+                      'nodes': const [
+                        {
+                          'path': '/conditions',
+                          'kind': 'AND',
+                          'truth': 'TRUE',
+                          'reasonCode': 'EMPTY_CONDITIONS_TRUE',
+                        },
+                      ],
+                    },
+                    'triggerTrace': const {
+                      'type': 'MANUAL',
+                      'outcome': 'ELIGIBLE',
+                      'reasonCode': 'MANUAL_SIMULATION',
+                    },
+                    'actionTimeline': const [
                       {
-                        'stepIndex': 0,
-                        'actionType': 'SET_VALUE',
-                        'outcome': 'WOULD_ADMIT',
+                        'index': 0,
+                        'type': 'SET_VALUE',
+                        'plannedAt': '2026-12-04T01:00:00Z',
+                        'predictedOutcome': 'WOULD_ADMIT',
+                        'reasonCode': 'TARGET_ELIGIBLE',
                       },
                     ],
-                    'warnings': <Object?>[],
+                    'warnings': const <Object?>[],
+                    'evaluatedAt': '2026-12-04T01:00:00Z',
                   }),
                 ),
               ),

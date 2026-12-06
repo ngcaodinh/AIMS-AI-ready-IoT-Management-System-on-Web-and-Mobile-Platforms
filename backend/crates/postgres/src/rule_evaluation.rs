@@ -18,9 +18,11 @@ use uuid::Uuid;
 
 use crate::{ConditionTraceDocument, PgUnitOfWork, storage_error};
 
+pub(crate) mod dry_run;
 mod snapshot;
+pub use snapshot::compile_predicate;
+pub(crate) use snapshot::parse_value;
 use snapshot::{Evidence, read_frame};
-pub(crate) use snapshot::{compile_predicate, parse_value};
 
 impl RuleEvaluationTransaction for PgUnitOfWork {
     type Evidence = Evidence;
@@ -55,7 +57,17 @@ impl RuleEvaluationTransaction for PgUnitOfWork {
         if !authority.workspace_active || !authority.membership_active || !authority.grant_active {
             return Err(ApplicationError::Forbidden);
         }
-        // Sau lock workspace, khóa đúng Rule/Aggregate để publish/disable và snapshot không đan xen.
+        // Khóa runtime trước aggregate để cùng thứ tự với fence của enable/disable.
+        let runtime: Option<(i64, Option<Uuid>)> = sqlx::query_as(
+            "SELECT active_generation,current_rule_version_id FROM rule_runtime
+             WHERE workspace_id=$1 AND rule_id=$2 FOR SHARE",
+        )
+        .bind(intake.workspace_id)
+        .bind(intake.rule_id)
+        .fetch_optional(&mut *self.transaction)
+        .await
+        .map_err(storage_error)?;
+        // Kiểm lại owner và con trỏ trong Rule đã khóa trước khi dùng runtime vừa đọc.
         let current_rule: Option<(bool, Option<Uuid>)> = sqlx::query_as(
             "SELECT lifecycle_status='ENABLED',active_rule_version_id
              FROM rules WHERE workspace_id=$1 AND rule_id=$2 AND owner_user_id=$3 FOR SHARE",
@@ -69,15 +81,6 @@ impl RuleEvaluationTransaction for PgUnitOfWork {
         let Some((enabled, version)) = current_rule else {
             return Err(ApplicationError::Forbidden);
         };
-        let runtime: Option<(i64, Option<Uuid>)> = sqlx::query_as(
-            "SELECT active_generation,current_rule_version_id FROM rule_runtime
-             WHERE workspace_id=$1 AND rule_id=$2 FOR SHARE",
-        )
-        .bind(intake.workspace_id)
-        .bind(intake.rule_id)
-        .fetch_optional(&mut *self.transaction)
-        .await
-        .map_err(storage_error)?;
         Ok(RuleEvaluationFence {
             owner,
             is_admin: authority.role == WorkspaceRole::Admin,

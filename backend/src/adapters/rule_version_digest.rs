@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 
 use iot_application::{error::ApplicationError, rule_draft::RulePublicationPin};
-use iot_domain::template_value::DecimalLiteral;
+use iot_domain::{rule_schedule::CalendarProfile, template_value::DecimalLiteral};
 use serde_json::{Value, json, value::RawValue};
 
-/// Tính hash v1 từ JSONB text của definition validated, giữ literal thập phân trước mọi chuyển f64.
+/// Tính hash v1 từ definition, binding pins và profile lịch; giữ literal thập phân exact.
 pub fn rule_version_digest(
     definition: &str,
     pins: &[RulePublicationPin],
-    calendar: Option<(u32, &str, &str)>,
+    calendar: Option<CalendarProfile>,
 ) -> Result<[u8; 32], ApplicationError> {
     let raw: &RawValue =
         serde_json::from_str(definition).map_err(|_| ApplicationError::Unavailable)?;
@@ -33,13 +33,16 @@ pub fn rule_version_digest(
         "aims/rule-version-content/v1",
         value,
         pins,
-        calendar
+        calendar.map(CalendarProfile::digest_fields)
     ]))
     .map_err(|_| ApplicationError::Unavailable)
 }
 
 /// Duyệt definition đã validate, giữ thứ tự AST/action và chỉ gắn tag cho numeric operand.
-fn canonical_definition(raw: &RawValue, field: Option<&str>) -> Result<Value, ApplicationError> {
+pub(crate) fn canonical_definition(
+    raw: &RawValue,
+    field: Option<&str>,
+) -> Result<Value, ApplicationError> {
     let source = raw.get();
     match source.as_bytes().first() {
         Some(b'{') => {

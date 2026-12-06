@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
 import { getDeviceDetailApi, recoverDeviceBySerialApi } from '../devices/deviceApi.ts';
+import { formatUtcLabel } from '../preferences/timezoneFormatter.ts';
 import { isContractUuid, WorkspaceApiError, type ApiFieldError } from '../workspace/workspaceApi.ts';
+import {
+  createWorkspaceRealtimeController,
+  type WorkspaceRealtimeController,
+  type WorkspaceRealtimeStatus,
+} from '../workspace/realtimeClient.ts';
 import {
   collectDistinctDeviceIds,
   MAX_RULE_COOLDOWN_SECONDS,
@@ -14,6 +20,7 @@ import {
   type RuleDraftContentDto,
   type RuleOnFailure,
   type RulePriority,
+  type RuleRunNowResponseDto,
   type RuleSummaryDto,
 } from './ruleContract.ts';
 import {
@@ -21,6 +28,10 @@ import {
   getRuleDraftApi,
   listRulesApi,
   patchRuleDraftApi,
+  probeRuleMutationCapabilityApi,
+  publishRuleApi,
+  runRuleNowApi,
+  transitionRuleLifecycleApi,
 } from './ruleApi.ts';
 import {
   applyConflictFieldResolution,
@@ -31,10 +42,12 @@ import {
   commitRuleSaveSuccess,
   createInitialRuleEditorState,
   discardWorkingToServerSnapshot,
+  dismissRuleServerAhead,
   handleRuleSaveFailure,
   isRuleEditorReadOnly,
   markRuleConflictFetchFailed,
   markUnsupportedRuleSchema,
+  openRuleConflictFromServerAhead,
   purgeRuleEditorState,
   reapplyWorkingOntoServerSnapshot,
   type RuleEditorState,
@@ -48,6 +61,7 @@ import {
 import { RuleActionEditor } from './RuleActionEditor.tsx';
 import { RuleConditionEditor } from './RuleConditionEditor.tsx';
 import { RuleConflictPanel } from './RuleConflictPanel.tsx';
+import { RuleDryRunPanel } from './RuleDryRunPanel.tsx';
 import { RuleTriggerEditor } from './RuleTriggerEditor.tsx';
 import './rules.css';
 
@@ -55,6 +69,7 @@ interface RuleWorkbenchProps {
   workspaceId: string;
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
+  displayTimezone?: string;
   onSessionExpired?: () => void;
 }
 
@@ -64,6 +79,35 @@ const SESSION_INVALID_CODES = new Set([
   'AUTH_CONTEXT_MISMATCH',
   'CSRF_INVALID',
 ]);
+
+interface RuleMutationCapabilities {
+  publish: boolean;
+  enable: boolean;
+  disable: boolean;
+  archive: boolean;
+  run: boolean;
+  dryRun: boolean;
+}
+
+const DEFAULT_RULE_CAPABILITIES: RuleMutationCapabilities = {
+  publish: true,
+  enable: false,
+  disable: false,
+  archive: false,
+  run: false,
+  dryRun: false,
+};
+
+/**
+ * Sinh chuỗi `Idempotency-Key` chuẩn ASCII an toàn 16–128 ký tự cho đúng một ý định `RunNow`.
+ * Output: chuỗi key duy nhất giữ qua các lần retry do mất phản hồi của cùng ý định.
+ */
+function createRunNowIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `rule-run-${crypto.randomUUID()}`;
+  }
+  return `rule-run-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 12)}`;
+}
 
 /**
  * Màn hình soạn thảo và quản lý bản nháp Rule (`FEAT-TN-023` 023-B..F + `FEAT-TN-022` CAS)
@@ -77,6 +121,7 @@ export function RuleWorkbench({
   workspaceId,
   workspaceRole,
   session,
+  displayTimezone = 'UTC',
   onSessionExpired,
 }: RuleWorkbenchProps) {
   const [items, setItems] = useState<RuleSummaryDto[]>([]);
@@ -96,12 +141,30 @@ export function RuleWorkbench({
   const [deviceUuidInput, setDeviceUuidInput] = useState<string>('');
   const [serialLookupInput, setSerialLookupInput] = useState<string>('');
   const [catalogNotice, setCatalogNotice] = useState<string | null>(null);
+  const [capabilities, setCapabilities] = useState<RuleMutationCapabilities>(DEFAULT_RULE_CAPABILITIES);
+  const [lifecycleBusy, setLifecycleBusy] = useState<boolean>(false);
+  const [confirmArchiveOpen, setConfirmArchiveOpen] = useState<boolean>(false);
+  const [confirmDisableErrorOpen, setConfirmDisableErrorOpen] = useState<boolean>(false);
+  const [confirmRunNowOpen, setConfirmRunNowOpen] = useState<boolean>(false);
+  const [runNowResult, setRunNowResult] = useState<RuleRunNowResponseDto | null>(null);
+  const [pendingRunNowIntent, setPendingRunNowIntent] = useState<{
+    ruleId: string;
+    versionId: string;
+    idempotencyKey: string;
+  } | null>(null);
+  const [wsSyncEnabled, setWsSyncEnabled] = useState<boolean>(false);
+  const [wsRuleStatus, setWsRuleStatus] = useState<WorkspaceRealtimeStatus>('disconnected');
+  const [wsRuleNotice, setWsRuleNotice] = useState<string | null>(null);
 
   const contextGenRef = useRef<number>(0);
   const listAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const capabilityAbortRef = useRef<AbortController | null>(null);
   const deviceCatalogRef = useRef<Record<string, DeviceCatalogEntry>>({});
   deviceCatalogRef.current = deviceCatalog;
+  const baseRevisionRef = useRef<number>(0);
+  baseRevisionRef.current = editor.base?.revision ?? 0;
+  const seenWsEventIdsRef = useRef<Set<string>>(new Set());
 
   const activeContextId = session.contextId;
   const activeCsrfToken = session.csrfToken;
@@ -213,6 +276,7 @@ export function RuleWorkbench({
     const expectedGen = contextGenRef.current;
     listAbortRef.current?.abort();
     detailAbortRef.current?.abort();
+    capabilityAbortRef.current?.abort();
 
     setItems([]);
     setNextCursor(null);
@@ -221,6 +285,17 @@ export function RuleWorkbench({
     setServerFieldErrors([]);
     setActionStatus(null);
     setSaving(false);
+    setLifecycleBusy(false);
+    setCapabilities(DEFAULT_RULE_CAPABILITIES);
+    setConfirmArchiveOpen(false);
+    setConfirmDisableErrorOpen(false);
+    setConfirmRunNowOpen(false);
+    setRunNowResult(null);
+    setPendingRunNowIntent(null);
+    setWsSyncEnabled(false);
+    setWsRuleStatus('disconnected');
+    setWsRuleNotice(null);
+    seenWsEventIdsRef.current.clear();
     setEditor(purgeRuleEditorState());
     setDeviceCatalog({});
     setCatalogNotice(null);
@@ -232,9 +307,116 @@ export function RuleWorkbench({
       contextGenRef.current += 1;
       listAbortRef.current?.abort();
       detailAbortRef.current?.abort();
+      capabilityAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceId, workspaceRole, activeContextId, activeCsrfToken]);
+
+  const activeSavedRuleId = editor.base?.id ?? null;
+
+  // Chỉ mở WebSocket `RULE` khi người vận hành bật chủ động (tách biệt với luồng HTTP mặc định và không mở cổng 029/030).
+  useEffect(() => {
+    if (!wsSyncEnabled || !activeSavedRuleId || !isContractUuid(workspaceId) || !isContractUuid(activeContextId)) {
+      setWsRuleStatus('disconnected');
+      return;
+    }
+    const expectedGen = contextGenRef.current;
+    let controller: WorkspaceRealtimeController | null = null;
+    controller = createWorkspaceRealtimeController({
+      workspaceId,
+      session,
+      resources: [{ resourceType: 'RULE', resourceId: activeSavedRuleId }],
+      onStatusChange: (status) => {
+        if (contextGenRef.current === expectedGen) {
+          setWsRuleStatus(status);
+        }
+      },
+      onPolicyClose: ({ code, reason }) => {
+        if (contextGenRef.current !== expectedGen) return;
+        setWsRuleStatus('disconnected');
+        setWsRuleNotice(`WebSocket RULE đóng bởi chính sách phiên (${String(code)}: ${reason || 'unauthorized'}).`);
+        if (String(code) === '401' || String(code) === '409') {
+          onSessionExpired?.();
+        }
+      },
+      onSubscriptionError: (frame) => {
+        if (contextGenRef.current !== expectedGen) return;
+        setWsRuleNotice(`Đăng ký WS RULE bị từ chối (${frame.code}${frame.requestId ? `, req ${frame.requestId}` : ''}).`);
+      },
+      onEvent: (event) => {
+        if (contextGenRef.current !== expectedGen || event.kind !== 'rule') return;
+        if (event.event.workspaceId !== workspaceId.toLowerCase()) return;
+        if (event.event.resourceId !== activeSavedRuleId.toLowerCase()) return;
+        if (seenWsEventIdsRef.current.has(event.event.eventId)) return;
+        seenWsEventIdsRef.current.add(event.event.eventId);
+
+        if (event.event.data.changeKind === 'DELETED') {
+          if (event.event.revision < baseRevisionRef.current) return;
+          setEditor(purgeRuleEditorState());
+          setSelectedRuleId(null);
+          setItems((prev) => prev.filter((item) => item.id !== activeSavedRuleId));
+          setWsRuleNotice(`Rule vừa bị xóa qua WS config.updated DELETED (rev ${event.event.revision}).`);
+          return;
+        }
+        if (event.event.revision <= baseRevisionRef.current) {
+          return;
+        }
+        setWsRuleNotice(
+          `Nhận WS config.updated UPDATED (rev ${event.event.revision}); đang refetch GET /rules/${activeSavedRuleId.slice(0, 8)}…`,
+        );
+        void loadRuleDetail(activeSavedRuleId, true);
+        void fetchInitialRuleList(expectedGen);
+      },
+    });
+    return () => {
+      controller?.close();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wsSyncEnabled, activeSavedRuleId, workspaceId, activeContextId, activeCsrfToken]);
+
+  // Đặt lại trạng thái dialog/runNow khi đổi Rule đang mở; không tự bắn GET 404/405 nền khi tải trang.
+  useEffect(() => {
+    capabilityAbortRef.current?.abort();
+    setConfirmArchiveOpen(false);
+    setConfirmDisableErrorOpen(false);
+    setConfirmRunNowOpen(false);
+    setRunNowResult(null);
+    setPendingRunNowIntent(null);
+    setCapabilities(DEFAULT_RULE_CAPABILITIES);
+    return () => {
+      capabilityAbortRef.current?.abort();
+    };
+  }, [workspaceId, activeSavedRuleId]);
+
+  /**
+   * Chủ động thăm dò các endpoint 029/030 qua `GET -> 405 Allow: POST` chỉ khi người vận hành bấm kiểm tra thủ công.
+   * Side effects: cập nhật `capabilities` tương ứng với các route đã được backend mount.
+   */
+  async function handleProbeRuleCapabilities(): Promise<void> {
+    if (!activeSavedRuleId) return;
+    capabilityAbortRef.current?.abort();
+    const expectedGen = contextGenRef.current;
+    const controller = new AbortController();
+    capabilityAbortRef.current = controller;
+    const ctx = { workspaceId, session };
+    try {
+      const [publish, enable, disable, archive, run, dryRun] = await Promise.all([
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'publish', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'enable', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'disable', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'archive', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'run', controller.signal),
+        probeRuleMutationCapabilityApi(ctx, activeSavedRuleId, 'dry-run', controller.signal),
+      ]);
+      if (controller.signal.aborted || contextGenRef.current !== expectedGen) return;
+      setCapabilities({ publish, enable, disable, archive, run, dryRun });
+    } catch (error) {
+      if (controller.signal.aborted || contextGenRef.current !== expectedGen) return;
+      if (!handleAuthBoundary(error)) {
+        setDetailError('Không thể kiểm tra cổng API 029/030 ngay lúc này.');
+      }
+    }
+  }
 
   /**
    * Nạp chi tiết bản nháp Rule từ `GET /api/v1/rules/{id}/draft` và tự động nạp metadata các thiết bị liên kết.
@@ -582,6 +764,153 @@ export function RuleWorkbench({
     setEditor((prev) => applyWorkingRuleEdit(prev, updater));
   }
 
+  /**
+   * Áp dụng metadata `RuleSummaryDto` trả về từ publish/enable/disable/archive vào state mà vẫn bảo vệ working draft khi có xung đột.
+   * Input
+   * Param: summary — metadata Rule vừa commit từ server.
+   */
+  function syncLifecycleSummary(summary: RuleSummaryDto): void {
+    setItems((prev) => prev.map((item) => (item.id === summary.id ? summary : item)));
+    setEditor((prev) => {
+      if (!prev.base || prev.base.id !== summary.id) return prev;
+      return {
+        ...prev,
+        base: {
+          ...prev.base,
+          ...summary,
+        },
+        conflict: null,
+        uncertainSave: false,
+      };
+    });
+  }
+
+  /**
+   * Thực thi `POST /api/v1/rules/{id}/publish` (kèm `If-Match`) hoặc chuyển trạng thái vòng đời `enable`/`disable`/`archive` (FEAT-TN-030).
+   * Nếu gặp 412, tải lại bản mới nhất từ server mà giữ nguyên working draft chưa lưu.
+   * Input
+   * Param: kind — thao tác publish hoặc chuyển trạng thái cần thực hiện.
+   */
+  async function handleRuleLifecycleMutation(
+    kind: 'publish_inactive' | 'publish_activate' | 'enable' | 'disable' | 'archive',
+  ): Promise<void> {
+    if (!editor.base || lifecycleBusy || saving) return;
+    if ((kind === 'publish_inactive' || kind === 'publish_activate') && editor.dirty) {
+      setDetailError('Bản nháp còn thay đổi chưa lưu; hãy bấm "Lưu nháp" trước khi Publish để tránh phát hành bản cũ.');
+      return;
+    }
+
+    const expectedGen = contextGenRef.current;
+    const ruleId = editor.base.id;
+    const revision = editor.base.revision;
+    setLifecycleBusy(true);
+    setDetailError(null);
+    setActionStatus(null);
+    setConfirmArchiveOpen(false);
+    setConfirmDisableErrorOpen(false);
+
+    try {
+      const updated =
+        kind === 'publish_inactive'
+          ? await publishRuleApi({ workspaceId, session }, ruleId, revision, false)
+          : kind === 'publish_activate'
+            ? await publishRuleApi({ workspaceId, session }, ruleId, revision, true)
+            : await transitionRuleLifecycleApi({ workspaceId, session }, ruleId, kind, revision);
+
+      if (contextGenRef.current !== expectedGen) return;
+      syncLifecycleSummary(updated);
+      setActionStatus(
+        kind === 'publish_inactive'
+          ? `Đã publish phiên bản bất biến ${updated.publishedVersionId ?? ''} (activate=false · trạng thái ${updated.status}, revision ${updated.revision}).`
+          : kind === 'publish_activate'
+            ? `Đã publish & kích hoạt phiên bản ${updated.activeVersionId ?? updated.publishedVersionId ?? ''} (revision ${updated.revision}).`
+            : `Đã chuyển trạng thái Rule sang ${updated.status} (revision ${updated.revision}).`,
+      );
+    } catch (error) {
+      if (contextGenRef.current !== expectedGen) return;
+      if (handleAuthBoundary(error)) return;
+      if (error instanceof WorkspaceApiError) {
+        if (error.fieldErrors.length > 0) {
+          setServerFieldErrors(error.fieldErrors);
+        }
+        if (error.status === 412 && error.code === 'VERSION_CONFLICT') {
+          setDetailError(formatRuleApiError(error));
+          void loadRuleDetail(ruleId, true);
+          return;
+        }
+        if (error.code === 'ENDPOINT_NOT_READY' && kind === 'publish_inactive') {
+          setCapabilities((prev) => ({ ...prev, publish: false }));
+        }
+        if (error.status === 503 && kind === 'publish_activate') {
+          setDetailError(
+            '503 SERVICE_UNAVAILABLE: Backend hiện chỉ mở publish không kích hoạt (activate=false); kích hoạt runtime phụ thuộc 028/031–038 chưa bật.',
+          );
+          return;
+        }
+      }
+      setDetailError(formatRuleApiError(error));
+    } finally {
+      if (contextGenRef.current === expectedGen) {
+        setLifecycleBusy(false);
+      }
+    }
+  }
+
+  /**
+   * Thực thi `RunNow` có xác nhận người dùng (`POST /api/v1/rules/{id}/run`) kèm `Idempotency-Key` ổn định qua retry khi mất phản hồi.
+   * Input
+   * Param: retryPending — `true` nếu người dùng chủ động bấm thử lại đúng intent cũ với cùng `Idempotency-Key`.
+   */
+  async function handleConfirmRunNow(retryPending = false): Promise<void> {
+    if (!editor.base || !editor.base.activeVersionId || lifecycleBusy || saving) return;
+    const expectedGen = contextGenRef.current;
+    const ruleId = editor.base.id;
+    const versionId = editor.base.activeVersionId;
+
+    const intent =
+      retryPending && pendingRunNowIntent && pendingRunNowIntent.ruleId === ruleId && pendingRunNowIntent.versionId === versionId
+        ? pendingRunNowIntent
+        : {
+            ruleId,
+            versionId,
+            idempotencyKey: createRunNowIdempotencyKey(),
+          };
+    setPendingRunNowIntent(intent);
+    setConfirmRunNowOpen(false);
+    setLifecycleBusy(true);
+    setDetailError(null);
+    setActionStatus(null);
+
+    try {
+      const res = await runRuleNowApi(
+        { workspaceId, session },
+        ruleId,
+        intent.idempotencyKey,
+        intent.versionId,
+      );
+      if (contextGenRef.current !== expectedGen) return;
+      setRunNowResult(res);
+      setPendingRunNowIntent(null);
+      setActionStatus(
+        res.status === 'ADMITTED'
+          ? `RunNow đã tiếp nhận execution ${res.executionId ?? ''} (version ${res.versionId}, correlation ${res.correlationId}); theo dõi kết quả thực tế từ thiết bị, chưa khẳng định hoàn tất vật lý.`
+          : `RunNow bị bỏ qua (SKIPPED: ${res.reasonCode ?? 'GUARD'}) trên version ${res.versionId}.`,
+      );
+    } catch (error) {
+      if (contextGenRef.current !== expectedGen) return;
+      if (handleAuthBoundary(error)) return;
+      setDetailError(formatRuleApiError(error));
+      if (error instanceof WorkspaceApiError && (error.status === 409 || error.status === 412)) {
+        setPendingRunNowIntent(null);
+        void loadRuleDetail(ruleId, true);
+      }
+    } finally {
+      if (contextGenRef.current === expectedGen) {
+        setLifecycleBusy(false);
+      }
+    }
+  }
+
   const unavailableBindings = distinctDeviceIds.filter(
     /** Lọc các thiết bị liên kết không còn khả dụng hoặc đã ARCHIVED để nhắc sửa binding. */
     (id) => {
@@ -812,10 +1141,28 @@ export function RuleWorkbench({
                     <dd><code>{editor.base.activeVersionId ?? 'null (chưa kích hoạt)'}</code></dd>
                   </div>
                   <div>
-                    <dt>nextRunAt (lịch đang chạy)</dt>
-                    <dd><code>{editor.base.nextRunAt ?? 'null'}</code></dd>
+                    <dt>nextRunAt ({displayTimezone})</dt>
+                    <dd>
+                      {editor.base.nextRunAt ? (
+                        <>
+                          <span>{formatUtcLabel(editor.base.nextRunAt, displayTimezone)}</span>{' '}
+                          <code>({editor.base.nextRunAt})</code>
+                        </>
+                      ) : (
+                        <code>null</code>
+                      )}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Cập nhật lần cuối ({displayTimezone})</dt>
+                    <dd>{formatUtcLabel(editor.base.updatedAt, displayTimezone)}</dd>
                   </div>
                 </dl>
+                {editor.working.trigger.type === 'SCHEDULE' ? (
+                  <p className="op-hint-line">
+                    Múi giờ hiển thị hồ sơ hiện tại: <code>{displayTimezone}</code> (chỉ đổi cách hiển thị trên giao diện; không tự thay đổi <code>trigger.timezone</code> = <code>{editor.working.trigger.timezone}</code> của lịch Rule).
+                  </p>
+                ) : null}
                 {editor.base.status === 'ENABLED' ? (
                   <p className="op-hint-line">
                     Rule đang <strong>ENABLED</strong>: việc lưu bản nháp chỉ tăng <code>revision</code>/<code>draftRevision</code>, giữ nguyên <code>activeVersionId</code>, <code>publishedVersionId</code> và <code>nextRunAt</code>.
@@ -825,6 +1172,222 @@ export function RuleWorkbench({
                   <p className="rule-inline-error" role="status">
                     Rule đã <strong>ARCHIVED</strong>: trình soạn thảo đang ở chế độ chỉ đọc (PATCH hợp lệ với revision hiện tại sẽ trả 409 RULE_STATE_CONFLICT).
                   </p>
+                ) : null}
+
+                <div className="rule-section-head" aria-label="Phát hành phiên bản và vòng đời Rule (FEAT-TN-030)">
+                  <div className="rule-inline-actions">
+                    <button
+                      type="button"
+                      className="dev-btn dev-btn-primary"
+                      disabled={
+                        !capabilities.publish
+                        || editor.base.status === 'ARCHIVED'
+                        || editor.dirty
+                        || editor.unsupportedSchemaVersion !== null
+                        || lifecycleBusy
+                        || saving
+                      }
+                      onClick={() => void handleRuleLifecycleMutation('publish_inactive')}
+                    >
+                      Publish phiên bản (activate=false)
+                    </button>
+                    <button
+                      type="button"
+                      className="dev-btn dev-btn-ghost"
+                      disabled={
+                        !capabilities.publish
+                        || !capabilities.enable
+                        || editor.base.status === 'ARCHIVED'
+                        || editor.base.status === 'ERROR_DISABLED'
+                        || editor.dirty
+                        || editor.unsupportedSchemaVersion !== null
+                        || lifecycleBusy
+                        || saving
+                      }
+                      onClick={() => void handleRuleLifecycleMutation('publish_activate')}
+                    >
+                      Publish &amp; Kích hoạt
+                    </button>
+                    <button
+                      type="button"
+                      className="dev-btn dev-btn-ghost"
+                      disabled={
+                        !capabilities.enable
+                        || editor.base.status !== 'DISABLED'
+                        || !editor.base.publishedVersionId
+                        || lifecycleBusy
+                      }
+                      onClick={() => void handleRuleLifecycleMutation('enable')}
+                    >
+                      Bật (Enable)
+                    </button>
+                    {editor.base.status === 'ERROR_DISABLED' ? (
+                      <button
+                        type="button"
+                        className="dev-btn dev-btn-ghost"
+                        disabled={!capabilities.disable || lifecycleBusy}
+                        onClick={() => setConfirmDisableErrorOpen(true)}
+                      >
+                        Xác nhận review lỗi (Disable)
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="dev-btn dev-btn-ghost"
+                        disabled={!capabilities.disable || editor.base.status !== 'ENABLED' || lifecycleBusy}
+                        onClick={() => void handleRuleLifecycleMutation('disable')}
+                      >
+                        Tắt (Disable)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="dev-btn dev-btn-ghost"
+                      disabled={!capabilities.archive || editor.base.status !== 'DISABLED' || lifecycleBusy}
+                      onClick={() => setConfirmArchiveOpen(true)}
+                    >
+                      Lưu trữ (Archive)
+                    </button>
+                    <button
+                      type="button"
+                      className="dev-btn dev-btn-ghost"
+                      disabled={
+                        !capabilities.run
+                        || editor.base.status !== 'ENABLED'
+                        || !editor.base.activeVersionId
+                        || lifecycleBusy
+                      }
+                      onClick={() => setConfirmRunNowOpen(true)}
+                    >
+                      Chạy ngay (RunNow)
+                    </button>
+                    <button
+                      type="button"
+                      className="dev-btn dev-btn-ghost"
+                      disabled={lifecycleBusy}
+                      onClick={() => void handleProbeRuleCapabilities()}
+                    >
+                      Kiểm tra cổng 029/030
+                    </button>
+                    <button
+                      type="button"
+                      className="dev-btn dev-btn-ghost"
+                      onClick={() => {
+                        setWsRuleNotice(null);
+                        setWsSyncEnabled((prev) => !prev);
+                      }}
+                    >
+                      {wsSyncEnabled ? `Tắt WS RULE (${wsRuleStatus})` : 'Bật đồng bộ WS RULE'}
+                    </button>
+                  </div>
+                  {wsRuleNotice ? (
+                    <span className="op-hint-line" role="status">{wsRuleNotice}</span>
+                  ) : null}
+                  <span className="op-hint-line">
+                    {capabilities.publish
+                      ? editor.dirty
+                        ? 'Lưu bản nháp trước khi Publish (server snapshot bản đã lưu).'
+                        : 'Publish inactive (030-B) sẵn sàng; Enable/Disable/Archive/RunNow mở theo capability runtime 028/031–038.'
+                      : 'Publish & Vòng đời 030 đang giữ capability gate chờ backend mở route.'}
+                  </span>
+                </div>
+
+                {confirmDisableErrorOpen ? (
+                  <div className="rule-confirm-banner" role="alert">
+                    <p>
+                      Rule đang ở <strong>ERROR_DISABLED</strong>. Xác nhận bạn đã kiểm tra nguyên nhân lỗi trước khi chuyển về <code>DISABLED</code> (không tự bật hay reset rate limit)?
+                    </p>
+                    <div className="rule-inline-actions">
+                      <button
+                        type="button"
+                        className="dev-btn dev-btn-primary"
+                        onClick={() => void handleRuleLifecycleMutation('disable')}
+                      >
+                        Xác nhận chuyển DISABLED
+                      </button>
+                      <button
+                        type="button"
+                        className="dev-btn dev-btn-ghost"
+                        onClick={() => setConfirmDisableErrorOpen(false)}
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {confirmArchiveOpen ? (
+                  <div className="rule-confirm-banner" role="alert">
+                    <p>
+                      Lưu trữ (<strong>ARCHIVE</strong>) Rule này với <code>If-Match &quot;{editor.base.revision}&quot;</code>? Lịch sử version và execution vẫn được giữ nguyên.
+                    </p>
+                    <div className="rule-inline-actions">
+                      <button
+                        type="button"
+                        className="dev-btn dev-btn-primary"
+                        onClick={() => void handleRuleLifecycleMutation('archive')}
+                      >
+                        Xác nhận Archive
+                      </button>
+                      <button
+                        type="button"
+                        className="dev-btn dev-btn-ghost"
+                        onClick={() => setConfirmArchiveOpen(false)}
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {confirmRunNowOpen && editor.base.activeVersionId ? (
+                  <div className="rule-confirm-banner" role="alert">
+                    <p>
+                      <strong>Xác nhận hành động thật (RunNow):</strong> Gửi yêu cầu thực thi phiên bản{' '}
+                      <code>{editor.base.activeVersionId}</code> tới thiết bị thật (có thể phát lệnh vật lý hoặc thông báo).
+                    </p>
+                    <div className="rule-inline-actions">
+                      <button
+                        type="button"
+                        className="dev-btn dev-btn-primary"
+                        onClick={() => void handleConfirmRunNow(false)}
+                      >
+                        Xác nhận chạy RunNow
+                      </button>
+                      <button
+                        type="button"
+                        className="dev-btn dev-btn-ghost"
+                        onClick={() => setConfirmRunNowOpen(false)}
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {pendingRunNowIntent && pendingRunNowIntent.ruleId === editor.base.id ? (
+                  <div className="rule-inline-warn" role="alert">
+                    <span>
+                      Ý định RunNow với <code>Idempotency-Key</code> <code>{pendingRunNowIntent.idempotencyKey}</code> chưa nhận được xác nhận cuối.
+                    </span>
+                    <button
+                      type="button"
+                      className="dev-btn dev-btn-ghost"
+                      disabled={lifecycleBusy}
+                      onClick={() => void handleConfirmRunNow(true)}
+                    >
+                      Thử lại giữ nguyên Idempotency-Key
+                    </button>
+                  </div>
+                ) : null}
+
+                {runNowResult ? (
+                  <div className="rule-inline-warn" role="status">
+                    Kết quả RunNow: <strong>{runNowResult.status}</strong> · Version <code>{runNowResult.versionId}</code> · Correlation{' '}
+                    <code>{runNowResult.correlationId}</code>
+                    {runNowResult.executionId ? ` · Execution ${runNowResult.executionId}` : ''}
+                    {runNowResult.reasonCode ? ` · Lý do: ${runNowResult.reasonCode}` : ''}
+                  </div>
                 ) : null}
               </div>
             ) : (
@@ -873,7 +1436,49 @@ export function RuleWorkbench({
                   >
                     Tải lại bản Server để đối soát (GET)
                   </button>
-                ) : null}
+                ) : (
+                  <button
+                    type="button"
+                    className="dev-btn dev-btn-ghost"
+                    onClick={
+                      /** Đối soát bằng GET /api/v1/rules sau khi POST create mất phản hồi trước khi thử gửi lại. */
+                      () => void fetchInitialRuleList(contextGenRef.current)
+                    }
+                  >
+                    Kiểm tra danh sách Rule (GET /rules)
+                  </button>
+                )}
+              </div>
+            ) : null}
+
+            {editor.serverAhead && !editor.conflict && editor.base ? (
+              <div className="rule-inline-warn" role="status">
+                <span>
+                  Server vừa cập nhật Rule lên revision <code>{editor.serverAhead.revision}</code> (draftRevision{' '}
+                  <code>{editor.serverAhead.draftRevision}</code>). Bản nháp cục bộ của bạn vẫn được giữ nguyên.
+                </span>
+                <div className="rule-inline-actions">
+                  <button
+                    type="button"
+                    className="dev-btn dev-btn-primary"
+                    onClick={
+                      /** Mở panel đối chiếu bản nháp cục bộ với snapshot mới từ WS/server. */
+                      () => setEditor((prev) => openRuleConflictFromServerAhead(prev))
+                    }
+                  >
+                    So sánh &amp; hợp nhất
+                  </button>
+                  <button
+                    type="button"
+                    className="dev-btn dev-btn-ghost"
+                    onClick={
+                      /** Đóng tạm thông báo nhưng giữ nguyên bản nháp đang sửa. */
+                      () => setEditor((prev) => dismissRuleServerAhead(prev))
+                    }
+                  >
+                    Giữ nháp &amp; ẩn
+                  </button>
+                </div>
               </div>
             ) : null}
 
@@ -1016,17 +1621,20 @@ export function RuleWorkbench({
                     max={MAX_RULE_COOLDOWN_SECONDS}
                     step={1}
                     aria-label="Cooldown policy"
-                    value={Number.isFinite(editor.working.policy.cooldownSeconds) ? editor.working.policy.cooldownSeconds : 60}
+                    value={Number.isFinite(editor.working.policy.cooldownSeconds) ? editor.working.policy.cooldownSeconds : ''}
                     disabled={readOnly}
                     onChange={
-                      /** Cập nhật thời gian nghỉ giữa các lần kích hoạt (10–3600s). */
-                      (e) => updateWorking((curr) => ({
-                        ...curr,
-                        policy: {
-                          ...curr.policy,
-                          cooldownSeconds: Number.parseInt(e.target.value || '0', 10),
-                        },
-                      }))
+                      /** Cập nhật thời gian nghỉ giữa các lần kích hoạt (10–3600s); cho phép xóa trống để gõ lại. */
+                      (e) => {
+                        const raw = e.target.value;
+                        updateWorking((curr) => ({
+                          ...curr,
+                          policy: {
+                            ...curr.policy,
+                            cooldownSeconds: raw === '' ? Number.NaN : Number.parseInt(raw, 10),
+                          },
+                        }));
+                      }
                     }
                   />
                 </label>
@@ -1098,6 +1706,23 @@ export function RuleWorkbench({
                   : 'Cấu trúc bản nháp hợp lệ schema v1'}
               </span>
             </div>
+
+            {editor.base ? (
+              <RuleDryRunPanel
+                workspaceId={workspaceId}
+                session={session}
+                ruleId={editor.base.id}
+                ruleStatus={editor.base.status}
+                aggregateRevision={editor.base.revision}
+                publishedVersionId={editor.base.publishedVersionId}
+                workingDraft={editor.working}
+                deviceCatalog={deviceCatalog}
+                loadedDeviceIds={loadedDeviceIds}
+                displayTimezone={displayTimezone}
+                dryRunSupported={capabilities.dryRun}
+                onAuthError={handleAuthBoundary}
+              />
+            ) : null}
           </div>
         </div>
       </div>

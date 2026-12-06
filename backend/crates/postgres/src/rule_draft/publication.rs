@@ -10,6 +10,7 @@ use iot_domain::{
     audit_write::{AuditDetail, RulePublicationAudit},
     identity::AuditRecord,
     rule_lifecycle::RuleStatus,
+    rule_schedule::CalendarProfile,
     workspace::WorkspaceAdmission,
 };
 use uuid::Uuid;
@@ -17,12 +18,12 @@ use uuid::Uuid;
 use super::{DEFINITION_SQL, PgUnitOfWork, storage_error};
 
 impl RulePublicationTransaction for PgUnitOfWork {
-    /// Đọc definition allowlist từ cùng Rule đã khóa, giữ literal decimal exact.
+    /// Đọc definition và pin artifact thực cho biểu thức thời gian; giữ literal decimal exact.
     async fn publication_definition(
         &mut self,
         scope: &WorkspaceAdmission,
         rule: Uuid,
-    ) -> Result<String, RuleWriteError> {
+    ) -> Result<(String, Option<CalendarProfile>), RuleWriteError> {
         let (definition, needs_calendar) = sqlx::query_as::<_, (String, bool)>(&format!(
             r#"SELECT (jsonb_build_object('name',r.name) || {DEFINITION_SQL})::text,
                       d.trigger_type='SCHEDULE' OR jsonb_path_exists(d.condition_ast,'$.** ? (@.type == "TIME_WINDOW")')
@@ -35,11 +36,14 @@ impl RulePublicationTransaction for PgUnitOfWork {
         .fetch_one(&mut *self.transaction)
         .await
         .map_err(storage_error)?;
-        // Calendar cần provenance từ resolver đã pin; cấu hình host không phải artifact.
-        if needs_calendar {
-            return Err(ApplicationError::Unavailable.into());
-        }
-        Ok(definition)
+        let calendar = needs_calendar
+            .then(|| {
+                crate::rule_calendar::current()
+                    .map(|(_, profile)| profile)
+                    .ok_or(ApplicationError::Unavailable)
+            })
+            .transpose()?;
+        Ok((definition, calendar))
     }
 
     /// Ghi snapshot, CAS published pointer và audit/outbox trước khi application commit.
@@ -53,19 +57,23 @@ impl RulePublicationTransaction for PgUnitOfWork {
         let written_at = sqlx::query_scalar::<_, DateTime<Utc>>(
             "INSERT INTO rule_versions(workspace_id,rule_id,rule_version_id,version_number,
                 trigger_type,trigger_config,condition_ast,schema_version,cooldown_seconds,priority,on_failure,
-                content_digest,published_at,source_draft_revision,name_snapshot)
+                content_digest,published_at,source_draft_revision,name_snapshot,
+                calendar_policy_version,tzdb_version,tzdb_artifact_sha256)
              SELECT d.workspace_id,d.rule_id,$3,
                 (SELECT COALESCE(max(v.version_number),0)+1 FROM rule_versions v
                  WHERE (v.workspace_id,v.rule_id)=(d.workspace_id,d.rule_id)),
                 d.trigger_type,d.trigger_config || jsonb_build_object('type',d.trigger_type),
                 d.condition_ast,d.schema_version,d.cooldown_seconds,d.priority,d.on_failure,
-                $4,clock_timestamp(),r.draft_revision,r.name
+                $4,clock_timestamp(),r.draft_revision,r.name,$7,$8,$9
              FROM rule_drafts d JOIN rules r USING(workspace_id,rule_id)
              WHERE d.workspace_id=$1 AND d.rule_id=$2 AND r.owner_user_id=$5 AND r.revision=$6
              RETURNING published_at",
         )
         .bind(workspace).bind(draft.id).bind(version).bind(publication.digest.as_slice())
         .bind(publication.scope.user_id).bind(draft.revision)
+        .bind(publication.calendar.map(|pin| pin.policy_version))
+        .bind(publication.calendar.map(|pin| pin.tzdb_version))
+        .bind(publication.calendar.map(|pin| pin.artifact_sha256))
         .fetch_one(&mut *self.transaction).await.map_err(storage_error)?;
 
         // Dùng pin vừa được kiểm dưới khóa Device, không sao chép target template pin từ draft.

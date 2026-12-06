@@ -229,6 +229,7 @@ async fn page(
         member_epoch,
     };
     let route = match kind {
+        WorkspaceProjection::Audit if state.verified_rule_audit => "audit-logs-with-rules",
         WorkspaceProjection::Audit => "audit-logs",
         WorkspaceProjection::Events => "events",
         WorkspaceProjection::Inbox => "notifications",
@@ -287,6 +288,7 @@ async fn page(
         resource_type: filters.resource_type.clone(),
         resource_id: filters.resource_id,
         correlation_id: filters.correlation_id,
+        include_rule_audit: kind == WorkspaceProjection::Audit && state.verified_rule_audit,
     };
     let mut items = state
         .auth
@@ -339,7 +341,11 @@ async fn page(
     if kind == WorkspaceProjection::Audit {
         response.headers_mut().insert(
             "x-audit-coverage",
-            HeaderValue::from_static("verified-batch3-http-v1"),
+            HeaderValue::from_static(if state.verified_rule_audit {
+                "verified-batch3-rule-http-v1"
+            } else {
+                "verified-batch3-http-v1"
+            }),
         );
     }
     no_store(&mut response);

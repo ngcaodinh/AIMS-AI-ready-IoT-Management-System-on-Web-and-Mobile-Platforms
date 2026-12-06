@@ -6809,3 +6809,354 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 \endif
 COMMIT;
+
+\set migration_version platform-0045-rule-inactive-publication
+\set migration_checksum ded2883f3ee9a039709f54124a81aa989c0976c8d364eec8d344a3047ccff4b8
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Niêm phong RuleVersion và chiếu publication v2. ALTER giữ khóa ACCESS EXCLUSIVE ngắn,
+ * giữ tên snapshot NULL cho version cũ và không đổi active pointer hoặc execution.
+ */
+DO $rule_publication_owner$
+DECLARE owner_id oid:=pg_catalog.to_regrole('iot_rule_publication_guard_owner');
+BEGIN
+    IF current_user<>'iot_migrator' OR owner_id IS NULL
+       OR EXISTS (SELECT FROM pg_catalog.pg_roles WHERE oid=owner_id AND
+          (rolcanlogin OR rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
+       OR (SELECT count(*) FROM pg_catalog.pg_auth_members WHERE roleid=owner_id)<>1
+       OR NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE roleid=owner_id AND member='iot_migrator'::regrole
+                      AND set_option AND NOT inherit_option AND NOT admin_option)
+       OR EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=owner_id)
+       OR pg_catalog.has_schema_privilege(owner_id,'public','CREATE')
+       OR NOT pg_catalog.has_function_privilege(owner_id,'pg_catalog.pg_control_system()','EXECUTE')
+    THEN RAISE EXCEPTION 'Rule publication guard owner not provisioned'; END IF;
+END $rule_publication_owner$;
+
+ALTER TABLE public.rule_versions ADD COLUMN name_snapshot text;
+COMMENT ON COLUMN public.rule_versions.name_snapshot IS
+    'Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance.';
+GRANT USAGE ON SCHEMA public TO iot_rule_publication_guard_owner;
+GRANT SELECT (workspace_id,rule_version_id,publication_transaction_id,publication_cluster_id)
+    ON public.rule_versions TO iot_rule_publication_guard_owner;
+
+/* Gán XID/cluster thật cho parent mới và yêu cầu name snapshot của draft đã khóa. */
+CREATE FUNCTION public.stamp_rule_publication_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF NEW.name_snapshot IS NULL OR NEW.name_snapshot<>btrim(NEW.name_snapshot)
+       OR NOT (NEW.name_snapshot IS NFC NORMALIZED)
+       OR char_length(NEW.name_snapshot) NOT BETWEEN 1 AND 100
+    THEN RAISE EXCEPTION 'Rule version name snapshot required' USING ERRCODE='23514',
+        CONSTRAINT='ck_rule_publication_name_snapshot'; END IF;
+    NEW.publication_transaction_id:=pg_catalog.pg_current_xact_id();
+    SELECT system_identifier INTO NEW.publication_cluster_id FROM pg_catalog.pg_control_system();
+    RETURN NEW;
+END $$;
+
+/* Chỉ mở hai Rule child cho đúng parent cùng tenant, XID hiện hành và cluster thật. */
+CREATE FUNCTION public.seal_rule_publication_child_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM public.rule_versions p
+        WHERE (p.workspace_id,p.rule_version_id)=(NEW.workspace_id,NEW.rule_version_id)
+          AND p.publication_transaction_id=pg_catalog.pg_current_xact_id()
+          AND p.publication_cluster_id=(SELECT system_identifier FROM pg_catalog.pg_control_system()))
+    THEN RAISE EXCEPTION 'Published content cannot be extended' USING ERRCODE='23514',
+        CONSTRAINT='ck_published_child_sealed'; END IF;
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION public.stamp_rule_publication_guard(), public.seal_rule_publication_child_guard()
+    FROM PUBLIC,iot_runtime;
+
+-- Trigger immutable hiện hành của rule_versions giữ UPDATE/DELETE; đổi đúng insert provenance.
+DROP TRIGGER tr_publication_origin ON public.rule_versions;
+CREATE TRIGGER tr_publication_origin BEFORE INSERT ON public.rule_versions
+    FOR EACH ROW EXECUTE FUNCTION public.stamp_rule_publication_guard();
+DROP TRIGGER tr_published_child ON public.rule_version_actions;
+CREATE TRIGGER tr_published_child BEFORE INSERT ON public.rule_version_actions
+    FOR EACH ROW EXECUTE FUNCTION public.seal_rule_publication_child_guard();
+DROP TRIGGER tr_published_child ON public.rule_version_references;
+CREATE TRIGGER tr_published_child BEFORE INSERT ON public.rule_version_references
+    FOR EACH ROW EXECUTE FUNCTION public.seal_rule_publication_child_guard();
+
+-- CREATE chỉ tồn tại trong transaction chuyển owner, giống protocol 0026.
+GRANT CREATE ON SCHEMA public TO iot_rule_publication_guard_owner;
+ALTER FUNCTION public.stamp_rule_publication_guard() OWNER TO iot_rule_publication_guard_owner;
+ALTER FUNCTION public.seal_rule_publication_child_guard() OWNER TO iot_rule_publication_guard_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_rule_publication_guard_owner;
+
+/* Chiếu occurrence publication v2 đã validate thành hình dạng refetch owner-only của RULE.
+ * Input: target_workspace/target_event từ pipeline; query không tự cấp quyền subscribe/send.
+ * Output: metadata đích dùng để reauthorize trước khi gửi, không trả payload/correlation.
+ */
+CREATE FUNCTION public.read_rule_publication_outbox_v2(target_workspace uuid,target_event uuid)
+RETURNS TABLE(event_id uuid,rule_id uuid,revision bigint,occurred_at timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+    WITH candidate AS (
+        SELECT e.workspace_id,e.outbox_event_id,e.event_key,e.payload,e.created_at,
+            CASE WHEN e.payload->>'resourceId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->>'resourceId')::uuid END AS rule_id,
+            CASE WHEN e.payload->>'revision' ~ '^[1-9][0-9]{0,15}$'
+                 THEN (e.payload->>'revision')::bigint END AS revision,
+            CASE WHEN e.payload->>'correlationId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->>'correlationId')::uuid END AS correlation,
+            CASE WHEN e.payload->'data'->>'publishedVersionId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->'data'->>'publishedVersionId')::uuid END AS published,
+            CASE WHEN e.payload->'data'->>'activeVersionId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->'data'->>'activeVersionId')::uuid END AS active,
+            e.payload->'data'->>'status' AS status
+        FROM public.outbox_events e
+        WHERE e.workspace_id=target_workspace AND e.outbox_event_id=target_event
+          AND e.event_type='config.updated' AND e.payload_schema_version=2
+    )
+    SELECT outbox_event_id,rule_id,revision,created_at FROM candidate
+    WHERE rule_id<>'00000000-0000-0000-0000-000000000000'
+      AND correlation<>'00000000-0000-0000-0000-000000000000'
+      AND published<>'00000000-0000-0000-0000-000000000000'
+      AND revision BETWEEN 1 AND 9007199254740991
+      AND ((status='ENABLED' AND active<>'00000000-0000-0000-0000-000000000000')
+        OR (status IN ('DISABLED','ERROR_DISABLED') AND active IS NULL))
+      AND event_key='rule:'||rule_id::text||':'||revision::text
+      AND payload=jsonb_build_object('eventId',outbox_event_id,'type','config.updated','workspaceId',workspace_id,
+          'resourceId',rule_id,'revision',revision,'correlationId',correlation,
+          'occurredAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+          'data',jsonb_build_object('resourceType','RULE','changeKind','UPDATED','operation','PUBLISHED',
+              'status',status,'publishedVersionId',published,'activeVersionId',active))
+$$;
+REVOKE ALL ON FUNCTION public.read_rule_publication_outbox_v2(uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.read_rule_publication_outbox_v2(uuid,uuid) TO iot_runtime;
+
+/* Gửi notice chỉ có UUID qua kênh riêng và cùng commit; consumer vẫn phải đọc typed projection. */
+CREATE FUNCTION public.notify_rule_publication_v2() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    PERFORM pg_notify('iot_rule_publication_outbox_v2',NEW.outbox_event_id::text);
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION public.notify_rule_publication_v2() FROM PUBLIC;
+CREATE TRIGGER notify_rule_publication_v2 AFTER INSERT ON public.outbox_events
+FOR EACH ROW WHEN (NEW.workspace_id IS NOT NULL AND NEW.event_type='config.updated'
+    AND NEW.payload_schema_version=2 AND NEW.payload->'data'->>'resourceType'='RULE'
+    AND NEW.payload->'data'->>'operation'='PUBLISHED')
+EXECUTE FUNCTION public.notify_rule_publication_v2();
+
+/* D?ng owner read-only c?a draft feed; runtime ch? g?i projection, kh?ng ??c outbox th?. */
+GRANT CREATE ON SCHEMA public TO iot_rule_projection_owner;
+ALTER FUNCTION public.read_rule_publication_outbox_v2(uuid,uuid) OWNER TO iot_rule_projection_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_rule_projection_owner;
+
+/* Kiểm quyền hiệu lực cả khi quyền cột hay EXECUTE bị cấp gián tiếp qua PUBLIC. */
+DO $rule_publication_acl$
+DECLARE
+    guard oid := 'iot_rule_publication_guard_owner'::regrole;
+    reader oid := 'iot_rule_projection_owner'::regrole;
+    runtime oid := 'iot_runtime'::regrole;
+BEGIN
+    IF pg_catalog.has_schema_privilege(guard,'public','CREATE')
+       OR pg_catalog.has_schema_privilege(reader,'public','CREATE')
+       OR pg_catalog.pg_has_role(runtime,guard,'MEMBER')
+       OR (SELECT array_agg(attname::text ORDER BY attname) FROM pg_catalog.pg_attribute
+           WHERE attrelid='public.rule_versions'::regclass AND attnum>0 AND NOT attisdropped
+             AND pg_catalog.has_column_privilege(guard,attrelid,attnum,'SELECT'))
+          IS DISTINCT FROM ARRAY['publication_cluster_id','publication_transaction_id','rule_version_id','workspace_id']
+       OR pg_catalog.has_any_column_privilege(guard,'public.rule_versions','INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
+       OR pg_catalog.has_table_privilege(guard,'public.rule_versions','DELETE,TRUNCATE,TRIGGER')
+       OR EXISTS (SELECT FROM pg_catalog.pg_proc p
+           WHERE p.oid IN ('public.stamp_rule_publication_guard()'::regprocedure,
+                           'public.seal_rule_publication_child_guard()'::regprocedure)
+             AND (p.proowner<>guard OR NOT p.prosecdef OR
+                  p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp'] OR
+                  pg_catalog.has_function_privilege(runtime,p.oid,'EXECUTE')))
+       OR NOT EXISTS (SELECT FROM pg_catalog.pg_proc p
+           WHERE p.oid='public.read_rule_publication_outbox_v2(uuid,uuid)'::regprocedure
+             AND p.proowner=reader AND p.prosecdef AND p.provolatile='s'
+             AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+             AND pg_catalog.has_function_privilege(runtime,p.oid,'EXECUTE')
+             AND NOT pg_catalog.has_function_privilege(runtime,p.oid,'EXECUTE WITH GRANT OPTION'))
+    THEN RAISE EXCEPTION 'Rule publication privileges do not match the allowlist'; END IF;
+END $rule_publication_acl$;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0046-rule-calendar-profile
+\set migration_checksum 08bac18a405a6b90be17f83141ae1157aa7dc051fc791d8df0a2e2e34c492c5d
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Ghi provenance lịch của RuleVersion mới; ALTER lấy khóa ngắn, không backfill version
+ * lịch sử vì không có bằng chứng về artifact dùng lúc publish.
+ */
+ALTER TABLE public.rule_versions
+    ADD COLUMN calendar_policy_version integer,
+    ADD COLUMN tzdb_version text,
+    ADD COLUMN tzdb_artifact_sha256 text,
+    ADD CONSTRAINT ck_rule_versions_calendar_profile CHECK (
+        num_nonnulls(calendar_policy_version,tzdb_version,tzdb_artifact_sha256)=0
+        OR (num_nonnulls(calendar_policy_version,tzdb_version,tzdb_artifact_sha256)=3
+            AND calendar_policy_version>0
+            AND tzdb_version ~ '^[0-9]{4}[a-z]+$'
+            AND tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'
+            AND (trigger_type='SCHEDULE'
+                OR jsonb_path_exists(condition_ast,'$.** ? (@.type == "TIME_WINDOW")')))
+    );
+
+COMMENT ON COLUMN public.rule_versions.calendar_policy_version IS
+    'Phiên bản chính sách lịch đã pin khi publish; NULL nếu không có thời gian hoặc chưa ghi provenance lịch sử.';
+COMMENT ON COLUMN public.rule_versions.tzdb_version IS
+    'Phiên bản IANA của artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.';
+COMMENT ON COLUMN public.rule_versions.tzdb_artifact_sha256 IS
+    'SHA-256 hex lowercase của byte artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0047-device-suspend-intent
+\set migration_checksum 6a416c4804f657624462f29f4abe8866013fe598db91178b6307284c5ad7e89f
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Thêm fence lifecycle và ý định suspend bền vững cho FEAT039.
+ * ALTER giữ khóa bảng trong transaction ngắn; default hằng số khởi tạo epoch
+ * cho Device hiện có. Operation lịch sử giữ NULL vì thiếu provenance của writer mới.
+ */
+ALTER TABLE public.devices
+    ADD COLUMN lifecycle_epoch bigint NOT NULL DEFAULT 1
+        CONSTRAINT ck_devices_lifecycle_epoch CHECK (lifecycle_epoch > 0);
+
+ALTER TABLE public.device_operations
+    ADD COLUMN intent_lifecycle_epoch bigint CHECK (intent_lifecycle_epoch > 0),
+    ADD COLUMN private_reason text,
+    ADD COLUMN superseded_by_operation uuid,
+    ADD COLUMN revoke_generations bigint[],
+    ADD COLUMN cancellation_pending boolean,
+    -- Suspend có thể thay RESUME ngay dưới fence Device; FK kiểm sau khi insert intent mới.
+    ADD CONSTRAINT fk_device_operations_superseded
+        FOREIGN KEY (workspace_id,superseded_by_operation,device_id)
+        REFERENCES public.device_operations(workspace_id,device_operation_id,device_id)
+        DEFERRABLE INITIALLY DEFERRED,
+    ADD CONSTRAINT ck_device_operations_superseded CHECK (
+        superseded_by_operation IS NULL OR
+        (operation_type='RESUME' AND state='NEEDS_ATTENTION' AND settled_at IS NOT NULL)
+    ),
+    ADD CONSTRAINT ck_device_operations_suspend_intent CHECK (
+        num_nonnulls(intent_lifecycle_epoch,private_reason,revoke_generations,cancellation_pending)=0
+        OR (operation_type='SUSPEND'
+            AND num_nonnulls(intent_lifecycle_epoch,private_reason,revoke_generations,cancellation_pending)=4
+            AND char_length(private_reason) BETWEEN 1 AND 500
+            AND array_position(revoke_generations,NULL) IS NULL
+            AND 0 < ALL(revoke_generations))
+    );
+
+COMMENT ON COLUMN public.devices.lifecycle_epoch IS
+    'Generation của lifecycle application; độc lập với generation credential và fence của phiên broker.';
+COMMENT ON COLUMN public.device_operations.intent_lifecycle_epoch IS
+    'Epoch Device tại admission suspend; worker kiểm lại trước khi nhận hoặc settle việc.';
+COMMENT ON COLUMN public.device_operations.private_reason IS
+    'Lý do Admin đã chuẩn hóa dùng cho custody vận hành; không chiếu qua API hoặc tài khoản inspection.';
+COMMENT ON COLUMN public.device_operations.superseded_by_operation IS
+    'Operation suspend cùng Device nhận nghĩa vụ cleanup khi thay RESUME đang chờ.';
+COMMENT ON COLUMN public.device_operations.revoke_generations IS
+    'Các generation cần đối soát thu hồi; mảng rỗng không tự xác nhận tình trạng broker.';
+COMMENT ON COLUMN public.device_operations.cancellation_pending IS
+    'Ý định dọn việc chưa dispatch đã commit; giữ true tới khi worker đối soát xong.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;

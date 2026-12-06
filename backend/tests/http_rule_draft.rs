@@ -24,7 +24,9 @@ use iot_platform_backend::{
         rule_lifecycle::RuleRuntimeChange,
     },
     http::{
-        HttpState, audit_cursor, integrated_lab_router, integrated_lab_rule_publication_router,
+        DryRunBudget, HttpState, audit_cursor, integrated_lab_router,
+        integrated_lab_rule_dry_run_router, integrated_lab_rule_lifecycle_router,
+        integrated_lab_rule_publication_router,
     },
     postgres::PgIdentityStore,
 };
@@ -665,6 +667,10 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "RESOURCE_NOT_FOUND");
+    let preview_router = integrated_lab_rule_dry_run_router(
+        state.clone(),
+        DryRunBudget::new(std::time::Duration::from_secs(5), 1).unwrap(),
+    );
     let router = integrated_lab_rule_publication_router(state);
     let publish = |token, workspace, revision| {
         call(
@@ -756,6 +762,7 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
     for vector in vectors.as_array().unwrap() {
         let canonical: Value = serde_json::from_str(vector["canonical"].as_str().unwrap()).unwrap();
         let mut draft = canonical[1].clone();
+        let manual = draft["trigger"]["type"] == "MANUAL";
         if draft["trigger"]["type"] == "THRESHOLD" {
             draft["trigger"]["clearValue"] = json!(30);
             draft["trigger"]["value"] = json!(32);
@@ -766,7 +773,7 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
             101,
             "/api/v1/rules",
             Method::POST,
-            Some(draft),
+            Some(draft.clone()),
             None,
         )
         .await;
@@ -787,6 +794,36 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
         assert_eq!(saved["draftRevision"], 1);
         assert_eq!(saved["status"], "DISABLED");
         assert!(saved["activeVersionId"].is_null() && saved["nextRunAt"].is_null());
+        stage(&mut input, "RULE_PREVIEW_BEFORE");
+        if manual {
+            verify_dry_run(
+                &preview_router,
+                &fixture,
+                new_rule,
+                &saved["publishedVersionId"],
+                draft,
+            )
+            .await;
+        } else {
+            let path = format!("/api/v1/rules/{new_rule}/dry-run");
+            let (status, headers, preview) = call(
+                &preview_router,
+                &fixture.owner,
+                101,
+                &path,
+                Method::POST,
+                Some(json!({"versionId":saved["publishedVersionId"],"liveSnapshot":true})),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{preview:?}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(preview["triggerTrace"]["type"], "THRESHOLD");
+            assert_eq!(preview["triggerTrace"]["outcome"], "UNKNOWN");
+            assert_eq!(preview["input"]["pointRefs"], json!([]));
+            assert_eq!(preview["actionTimeline"], json!([]));
+        }
+        stage(&mut input, "RULE_PREVIEW_AFTER");
     }
 
     stage(&mut input, "RULE_PUBLISH_DENY_AUDIT");
@@ -806,6 +843,207 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
             .is_success()
     );
     println!("RULE_PUBLISH_PASS");
+}
+
+/// Kiểm preview từ cùng Rule provider và role test, gồm quyền, CAS và timeline WAIT thuần.
+async fn verify_dry_run(
+    router: &Router,
+    fixture: &FixtureInput,
+    rule: &str,
+    version: &Value,
+    mut draft: Value,
+) {
+    let path = format!("/api/v1/rules/{rule}/dry-run");
+    let published =
+        json!({"versionId":version,"liveSnapshot":true,"simulatedClock":"2026-01-01T00:00:00Z"});
+    for token in [&fixture.admin, &fixture.owner] {
+        let workspace = if token == &fixture.admin { 101 } else { 102 };
+        let (status, headers, response) = call(
+            router,
+            token,
+            workspace,
+            &path,
+            Method::POST,
+            Some(published.clone()),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+            "{response:?}"
+        );
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    }
+    let (status, headers, result) = call(
+        router,
+        &fixture.owner,
+        101,
+        &path,
+        Method::POST,
+        Some(published),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(result["simulation"], true);
+    assert_eq!(result["triggerTrace"]["outcome"], "ELIGIBLE");
+    assert_eq!(
+        result["actionTimeline"][0]["predictedOutcome"],
+        "WOULD_ADMIT"
+    );
+    assert_eq!(result["input"]["pointRefs"], json!([]));
+    draft["actions"][0] =
+        json!({"type":"WAIT","id":"00000000-0000-4000-8000-000000000001","seconds":5});
+    let submitted = json!({"draft":draft,"samples":[],"simulatedClock":"2026-01-01T00:00:00Z"});
+    let (status, _, projected) = call(
+        router,
+        &fixture.owner,
+        101,
+        &path,
+        Method::POST,
+        Some(submitted.clone()),
+        Some("\"2\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{projected:?}");
+    assert_eq!(
+        projected["actionTimeline"][0]["predictedOutcome"],
+        "WOULD_WAIT"
+    );
+    assert_eq!(
+        projected["actionTimeline"][0]["waitUntil"],
+        "2026-01-01T00:00:05Z"
+    );
+    let (status, _, required) = call(
+        router,
+        &fixture.owner,
+        101,
+        &path,
+        Method::POST,
+        Some(submitted.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(required["error"]["code"], "PRECONDITION_REQUIRED");
+    let (status, _, stale) = call(
+        router,
+        &fixture.owner,
+        101,
+        &path,
+        Method::POST,
+        Some(submitted),
+        Some("\"1\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(stale["error"]["details"]["currentRevision"], 2);
+    let (status, headers, huge) = call(
+        router,
+        &fixture.owner,
+        101,
+        &path,
+        Method::POST,
+        Some(json!({"versionId":version,"samples":vec![json!({});1001]})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(huge["error"]["code"], "SIMULATION_INPUT_INVALID");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+}
+
+/// Kiểm archive yêu cầu disable trước, dùng owner CAS và trả đúng hai con trỏ version.
+#[tokio::test]
+#[ignore = "requires the owned rule lifecycle PostgreSQL fixture"]
+async fn rule_lifecycle_cas_cancels_wait_without_removing_history() {
+    let (fixture, pool) = fixture_connection(&mut std::io::stdin().lock()).await;
+    let state = HttpState::new(pool, [31; 32], "https://rule-fixture.invalid")
+        .await
+        .expect("lifecycle fixture state");
+    let router = integrated_lab_rule_lifecycle_router(state);
+    let disable = format!("/api/v1/rules/{}/disable", id(701));
+    let archive = format!("/api/v1/rules/{}/archive", id(701));
+
+    let (status, _, _) = call(
+        &router,
+        &fixture.admin,
+        101,
+        &disable,
+        Method::POST,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &disable,
+        Method::POST,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let (status, _, body) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &disable,
+        Method::POST,
+        None,
+        Some("\"8\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(body["error"]["details"]["currentRevision"], 9);
+    let (status, _, body) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &archive,
+        Method::POST,
+        Some(json!({})),
+        Some("\"9\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "RULE_STATE_CONFLICT");
+
+    let (status, headers, body) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &disable,
+        Method::POST,
+        None,
+        Some("\"9\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(headers[header::ETAG], "\"10\"");
+    assert_eq!(body["status"], "DISABLED");
+    assert_eq!(body["publishedVersionId"], json!(id(802)));
+    assert!(body["activeVersionId"].is_null() && body["nextRunAt"].is_null());
+
+    let (status, headers, body) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &archive,
+        Method::POST,
+        Some(json!({})),
+        Some("\"10\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(headers[header::ETAG], "\"11\"");
+    assert_eq!(body["status"], "ARCHIVED");
+    assert_eq!(body["publishedVersionId"], json!(id(802)));
+    assert_eq!(body["draftRevision"], 4);
 }
 
 /// Kiểm POST, CAS/no-op, audit và outbox không thể commit riêng, cùng quyền hiện hành.

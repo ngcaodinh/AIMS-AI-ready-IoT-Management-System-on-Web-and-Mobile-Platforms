@@ -637,3 +637,62 @@ test('041 profile write probe requires an exact PATCH token in 405 Allow and pro
     }
   },
 );
+
+test('040 Rule audit extension supports X-Audit-Coverage verified-batch3-rule-http-v1 and actorId/resourceId/RULE filters',
+  /** Kiểm chứng hợp đồng commit 679ddc59: header X-Audit-Coverage, lọc actorId/resourceId và RULE_PUBLISHED provenance. */
+  async () => {
+    const ruleId = '00000000-0000-4000-8000-000000000941';
+    const actorId = USER_ID;
+    const ruleAuditItem = {
+      schemaVersion: 1,
+      id: AUDIT_ID,
+      workspaceId: WORKSPACE_A,
+      actorType: 'USER',
+      actorId,
+      initiatedBy: actorId,
+      ruleOwnerId: actorId,
+      action: 'RULE_PUBLISHED',
+      resourceType: 'RULE',
+      resourceId: ruleId,
+      phase: 'MUTATION',
+      result: 'COMMITTED',
+      reasonCode: null,
+      revisionBefore: 1,
+      revisionAfter: 2,
+      changes: [{ field: 'publishedVersionId', before: null, after: EVENT_ID }],
+      links: [],
+      occurredAt: '2026-12-06T08:00:00Z',
+      createdAt: '2026-12-06T08:00:00Z',
+      correlationId: '00000000-0000-4000-8000-000000000991',
+      entryPoint: 'POST /api/v1/rules/{id}/publish',
+    };
+
+    const calls = mockFetchQueue([
+      new Response(JSON.stringify({ items: [ruleAuditItem], nextCursor: null }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Audit-Coverage': 'verified-batch3-rule-http-v1',
+        },
+      }),
+    ]);
+
+    const page = await listAuditLogsApi({
+      workspaceId: WORKSPACE_A,
+      session: SESSION_A,
+      filters: {
+        actorId,
+        action: 'RULE_PUBLISHED',
+        resourceType: 'RULE',
+        resourceId: ruleId,
+        correlationId: '00000000-0000-4000-8000-000000000991',
+      },
+    });
+    assert.equal(page.coverage, 'verified-batch3-rule-http-v1');
+    assert.equal(page.items[0].action, 'RULE_PUBLISHED');
+    assert.equal(page.items[0].resourceType, 'RULE');
+    assert.match(calls[0].url, /actorId=/);
+    assert.match(calls[0].url, /resourceId=/);
+    assert.match(calls[0].url, /action=RULE_PUBLISHED/);
+  },
+);

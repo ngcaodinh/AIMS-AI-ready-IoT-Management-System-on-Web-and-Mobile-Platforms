@@ -693,6 +693,43 @@ function parseEnrollmentCleanupOperation(raw: Record<string, unknown>): Enrollme
 }
 
 /**
+ * Kiểm tra và chuẩn hóa lý do thao tác vòng đời thiết bị (`FEAT-TN-039`: NFC + trim biên, 1–500 code points).
+ * Input
+ * Param: rawReason — lý do Quản trị viên nhập trên UI.
+ * Output: payload `{ reason }` hợp lệ cho `/suspend`, `/resume`, `/archive`.
+ * Errors: ném `WorkspaceApiError('VALIDATION_ERROR', 422)` tại `/reason` khi rỗng hoặc vượt 500 ký tự.
+ */
+export function buildDeviceLifecycleReasonPayload(rawReason: string): { reason: string } {
+  const normalized = rawReason.normalize('NFC').trim();
+  const len = countCodePoints(normalized);
+  if (len < 1 || len > 500) {
+    throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '/reason', code: len === 0 ? 'REQUIRED' : 'RANGE' }]);
+  }
+  return { reason: normalized };
+}
+
+/**
+ * Parse phản hồi 202 của `POST /devices/{id}/suspend` hoặc `/resume` (hỗ trợ DTO phẳng hoặc bọc `{ kind: 'STATUS', operation }`).
+ * Input
+ * Param: raw — JSON response từ endpoint lifecycle.
+ * Output: `DeviceLifecycleOperationDto` đã xác thực và không chứa trường bí mật.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu sai cấu trúc hoặc không phải `DEVICE_LIFECYCLE`.
+ */
+export function parseDeviceLifecycleOperationResponse(raw: unknown): DeviceLifecycleOperationDto {
+  if (!isJsonRecord(raw)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  if (raw.kind === 'STATUS' && isJsonRecord(raw.operation)) {
+    const parsedOp = parseProvisioningOperation(raw.operation);
+    if (parsedOp.kind !== 'DEVICE_LIFECYCLE') {
+      throw new WorkspaceApiError('PROTOCOL_ERROR');
+    }
+    return parsedOp;
+  }
+  return parseDeviceLifecycleOperation(raw);
+}
+
+/**
  * Điều phối parse `ProvisioningOperation` bắt buộc theo discriminator `kind` tường minh;
  * thất bại đóng (fail closed) với mọi `kind` lạ hoặc thiếu.
  * Input

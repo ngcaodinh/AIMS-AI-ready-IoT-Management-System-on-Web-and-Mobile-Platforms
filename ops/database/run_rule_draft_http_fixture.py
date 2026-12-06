@@ -60,12 +60,17 @@ def fixture_id(number):
 def provision(write, password, tokens, run_id, evaluation=False, threshold_schema=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False):
     """Áp bundle có 0035, reuse IAM role tạm và cấp đúng ACL Rule của fixture đã chọn."""
     lab.bootstrap_database(DATABASE)
-    if threshold_schema:
-        # Giữ baseline cũ có dữ liệu cho phép thử nâng cấp 0037; các mode khác dùng bundle chuẩn.
-        paths = tuple(path for path in verifier.sources() if path.name[:4] not in ("0037", "0038"))
-        verifier.sql(verifier.bundle_sql(migration_sources=paths))
-    else:
+    if connectivity:
         verifier.sql((lab.MIGRATION_ROOT / "platform.sql").read_text(encoding="utf-8"))
+    else:
+        # Seed các version lịch sử trước 0045; mode publication áp forward sau seed.
+        excluded = {"0045"}
+        if publication or rule_realtime:
+            excluded.update(("0046", "0047"))
+        if threshold_schema:
+            excluded.update(("0037", "0038"))
+        paths = tuple(path for path in verifier.sources() if path.name[:4] not in excluded)
+        verifier.sql(verifier.bundle_sql(migration_sources=paths))
     applied = verifier.sql("""
         SELECT EXISTS(SELECT 1 FROM migration_control.applied_migrations
             WHERE version='platform-0035-rule-publication-metadata');
@@ -102,8 +107,6 @@ def provision(write, password, tokens, run_id, evaluation=False, threshold_schem
         files.append("rule_draft_write_acl.sql")
     if rule_realtime or publication:
         files.append("rule_realtime_projection_fixture.sql")
-    if publication:
-        files.append("rule_publication_projection_fixture.sql")
     if evaluation:
         files.append("rule_evaluation_acl.sql")
     for file in files:
@@ -255,6 +258,12 @@ def run_test(binary, input_data, write, archive=False, rule_realtime=False, publ
                     check_sql(f"""SELECT EXISTS(SELECT FROM public.user_preferences
                         WHERE user_id='{fixture_id(3)}' AND display_timezone='Asia/Ho_Chi_Minh');""",
                         "RULE_PROFILE_TIMEZONE_CHANGED")
+                elif publication and line == "RULE_PREVIEW_BEFORE":
+                    preview_before = publication_snapshot()
+                elif publication and line == "RULE_PREVIEW_AFTER":
+                    if preview_before != publication_snapshot():
+                        raise RuntimeError("RULE_PREVIEW_CHANGED_PERSISTED_STATE")
+                    print("PASS:029_owned_rule_preview_no_effects", flush=True)
                 elif publication and line == "RULE_PUBLISH_DENY_AUDIT":
                     check_sql(source("rule_publication_write_effects.sql"), "RULE_PUBLICATION_EFFECTS")
                     committed = observe()
@@ -345,7 +354,7 @@ def publication_snapshot():
     return snapshot(), versions
 
 
-def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False, source_decision=False):
+def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False, source_decision=False, rule_lifecycle=False):
     """Mở loopback ngẫu nhiên cho đúng transient role và đóng bridge sau khi pool đã đóng."""
     bridge = launcher.bridge
     with bridge.InspectionServer(("127.0.0.1", 0), bridge.InspectionHandler) as server:
@@ -364,6 +373,9 @@ def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=F
                 verify_device_suspend(binary, input_data)
             elif source_decision:
                 verify_rule_source_decision(binary, input_data)
+            elif rule_lifecycle:
+                input_data.update(owner=tokens[0], admin=tokens[1], foreign=tokens[2])
+                verify_rule_lifecycle(binary, input_data)
             elif publication and rule_realtime:
                 input_data.update(owner=tokens[0], admin=tokens[1], foreign=tokens[2], publication_socket=True)
                 run_test(binary, input_data, False, rule_realtime=True)
@@ -679,6 +691,19 @@ def verify_device_suspend(binary, input_data):
     print("PASS:039_revoke_claim_expiry_reacquire_and_consumer_receipt_fencing", flush=True)
 
 
+def verify_rule_lifecycle(binary, input_data):
+    """Chạy lifecycle qua HTTP thật và đối chiếu đúng một audit/occurrence mỗi CAS."""
+    setup = source("rule_lifecycle_fixture.sql").replace("TO iot_runtime", f"TO {launcher.ROLE}")
+    verifier.sql(setup)
+    result = subprocess.run([str(binary), "--ignored", "--exact",
+                             "rule_lifecycle_cas_cancels_wait_without_removing_history", "--nocapture"],
+                            input=json.dumps(input_data) + "\n", encoding="utf-8", capture_output=True, timeout=35)
+    if result.returncode or "1 passed" not in result.stdout:
+        raise RuntimeError(result.stdout + result.stderr)
+    check_sql(source("rule_lifecycle_effects.sql"), "RULE_LIFECYCLE_EFFECTS")
+    print("PASS:030_rule_disable_archive_owner_cas_generation_wait_audit", flush=True)
+
+
 def provision_publication_guard():
     """Cài guard sau seed để kiểm dữ liệu lịch sử, ghi inventory ACL builtin trước rollout."""
     inventory = verifier.sql(f"""SELECT jsonb_build_object(
@@ -690,10 +715,35 @@ def provision_publication_guard():
       'templateGuardEffective',pg_catalog.has_function_privilege('iot_template_guard_owner',p.oid,'EXECUTE'))
       FROM pg_catalog.pg_proc p WHERE p.oid='pg_catalog.pg_control_system()'::regprocedure;""").stdout.strip()
     print("RULE_PUBLICATION_BUILTIN_ACL "+inventory,flush=True)
-    verifier.sql(source("rule_publication_guard_bootstrap.sql"),role=lab.ADMIN)
-    verifier.sql(source("rule_publication_guard_candidate.sql"))
+    verifier.run_migration(verifier.MIGRATIONS / verifier.RULE_PUBLICATION_MIGRATION_NAME)
+    verifier.run_migration(verifier.MIGRATIONS / "0046_rule_calendar_profile.sql")
+    verifier.run_migration(verifier.MIGRATIONS / verifier.DEVICE_SUSPEND_MIGRATION_NAME)
+    verifier.sql(f"SET ROLE iot_rule_projection_owner; GRANT EXECUTE ON FUNCTION "
+                 f"public.read_rule_publication_outbox_v2(uuid,uuid) TO {launcher.ROLE};", role=lab.ADMIN)
     acl=source("rule_publication_write_fixture.sql").replace("TO iot_runtime", f"TO {launcher.ROLE}")
     verifier.sql(acl)
+    # Chỉ fixture preview có quyền đọc nội dung immutable; launcher shared vẫn giữ ACL publication.
+    verifier.sql(f"""
+        GRANT SELECT (trigger_config,condition_ast,schema_version,cooldown_seconds,priority,on_failure,
+            calendar_policy_version,tzdb_version,tzdb_artifact_sha256)
+            ON public.rule_versions TO {launcher.ROLE};
+        GRANT SELECT (action_definition_id,action_type,target_device_id,target_stream_key,
+            target_template_version_id,target_value,notification_config)
+            ON public.rule_version_actions TO {launcher.ROLE};
+        GRANT SELECT (reference_kind,device_id,stream_key)
+            ON public.rule_version_references TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,maintenance,presence_state,last_seen_at)
+            ON public.device_runtime TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,transition_sequence)
+            ON public.connectivity_transitions TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,stream_key,template_version_id,latest_marker_sequence,
+            rule_eligible_marker_sequence,latest_received_at,eligibility_reason)
+            ON public.device_latest_values TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,envelope_id,ingestion_sequence,observed_at,received_at,time_basis)
+            ON public.telemetry_envelopes TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,envelope_id,stream_key,point_index,quality,value_type,
+            numeric_value,boolean_value,text_value)
+            ON public.telemetry_points TO {launcher.ROLE};""")
     check_publication_guard_acl(2)
 
 
@@ -820,13 +870,12 @@ def verify_publication_cross_cluster_restore():
     with owned_rule_cluster():
         lab.bootstrap_database(DATABASE)
         verifier.sql(f"CREATE ROLE {launcher.ROLE} NOLOGIN NOSUPERUSER NOBYPASSRLS;", role=lab.ADMIN)
-        verifier.sql(source("rule_publication_guard_bootstrap.sql"), role=lab.ADMIN)
         # Reuse cách restore public catalog của verifier; không ghi generated bundle.
         result = verifier.sql(lab.prepare_restore_dump(dump), check=False)
         if result.returncode:
             raise RuntimeError("RULE_PUBLICATION_RESTORE_IMPORT")
         verifier.sql("GRANT USAGE ON SCHEMA public TO PUBLIC;\n" + verifier.TEMPLATE_GUARD_OWNER_HANDOFF
-                     + verifier.RULE_PROJECTION_OWNER_HANDOFF)
+                     + verifier.RULE_PROJECTION_OWNER_HANDOFF + verifier.RULE_PUBLICATION_OWNER_HANDOFF)
         # Bỏ grant riêng của fixture trong transaction rollback để kiểm đúng allowlist canonical.
         check_sql(f"""BEGIN;
             SET LOCAL ROLE iot_rule_projection_owner;
@@ -834,7 +883,6 @@ def verify_publication_cross_cluster_restore():
             RESET ROLE;
             {source("rule_realtime_projection_acl.sql")}
             ROLLBACK;""", "RULE_PROJECTION_RESTORED_ACL")
-        verifier.sql(source("rule_publication_guard_restore.sql"))
         if verifier.sql(cluster, role=lab.ADMIN).stdout.strip() == original_cluster:
             raise RuntimeError("RULE_PUBLICATION_RESTORE_NOT_INDEPENDENT")
         if verifier.sql(markers).stdout.strip() != original_markers:
@@ -867,6 +915,7 @@ def main():
     mode.add_argument("--rule-realtime", action="store_true")
     mode.add_argument("--rule-realtime-v2", action="store_true")
     mode.add_argument("--publication", action="store_true")
+    mode.add_argument("--rule-lifecycle", action="store_true")
     args = parser.parse_args()
     if args.binary is None and not args.threshold_schema:
         parser.error("binary is required outside --threshold-schema")
@@ -879,12 +928,12 @@ def main():
         lab.DOCKER_CLI_CONFIG = Path(docker_config)
         with owned_rule_cluster():
             rule_socket = args.rule_realtime or args.rule_realtime_v2
-            publication = args.publication or args.rule_realtime_v2
+            publication = args.publication or args.rule_realtime_v2 or args.rule_lifecycle
             provision(args.write, password, tokens, run_id, args.evaluation or args.source_decision, args.threshold_schema, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend)
             if args.source_decision:
                 provision_source_decision()
             if not args.threshold_schema:
-                use_bridge(binary, password, tokens, args.write, args.evaluation, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend, args.source_decision)
+                use_bridge(binary, password, tokens, args.write, args.evaluation, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend, args.source_decision, args.rule_lifecycle)
             if args.publication:
                 verify_publication_cross_cluster_restore()
 

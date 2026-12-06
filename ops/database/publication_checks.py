@@ -40,8 +40,8 @@ def verify(sql):
         INSERT INTO public.api_key_scopes VALUES('{workspace_id}','{key_id}','devices:read');
         INSERT INTO public.rules(workspace_id,rule_id,owner_user_id,name,lifecycle_status)
         VALUES('{workspace_id}','{rule_id}','{user_id}','Probe','DISABLED');
-        INSERT INTO public.rule_versions(workspace_id,rule_version_id,rule_id,version_number,trigger_type,trigger_config,condition_ast,cooldown_seconds,priority,on_failure,content_digest)
-        VALUES('{workspace_id}','{rule_version_id}','{rule_id}',1,'MANUAL','{{}}','{{"op":"AND","children":[]}}',60,'NORMAL','STOP',decode(repeat('56',32),'hex'));
+        INSERT INTO public.rule_versions(workspace_id,rule_version_id,rule_id,version_number,trigger_type,trigger_config,condition_ast,cooldown_seconds,priority,on_failure,content_digest,name_snapshot)
+        VALUES('{workspace_id}','{rule_version_id}','{rule_id}',1,'MANUAL','{{}}','{{"op":"AND","children":[]}}',60,'NORMAL','STOP',decode(repeat('56',32),'hex'),'Synthetic Rule');
         INSERT INTO public.rule_version_actions(workspace_id,rule_version_id,action_position,action_type,wait_seconds)
         VALUES('{workspace_id}','{rule_version_id}',0,'WAIT',5);
         INSERT INTO public.firmware_packages(workspace_id,firmware_package_id,artifact_digest,raw_manifest,signature,artifact_reference,artifact_size_bytes,signing_key_fingerprint,signing_key_identifier,manifest_schema_version,board_model,hardware_revision,firmware_version,build_identifier,validation_state,created_at)

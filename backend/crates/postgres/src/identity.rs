@@ -76,7 +76,7 @@ fn account_snapshot(row: &PgRow) -> Result<AccountSnapshot, ApplicationError> {
 }
 
 /** Decode trạng thái account với đúng literal schema; trạng thái lạ trả unavailable. */
-fn parse_account_status(status: &str) -> Result<AccountStatus, ApplicationError> {
+pub(crate) fn parse_account_status(status: &str) -> Result<AccountStatus, ApplicationError> {
     match status {
         "ACTIVE" => Ok(AccountStatus::Active),
         "DISABLED" => Ok(AccountStatus::Disabled),
@@ -85,7 +85,7 @@ fn parse_account_status(status: &str) -> Result<AccountStatus, ApplicationError>
 }
 
 /** Decode session đã khóa bằng enum transport lưu trong PostgreSQL. */
-fn session_snapshot(session: &PgRow) -> Result<SessionSnapshot, ApplicationError> {
+pub(crate) fn session_snapshot(session: &PgRow) -> Result<SessionSnapshot, ApplicationError> {
     Ok(SessionSnapshot {
         session_id: session.try_get("session_id").map_err(storage_error)?,
         user_id: session.try_get("user_id").map_err(storage_error)?,
@@ -354,6 +354,9 @@ impl IdentityTransaction for PgUnitOfWork {
             iot_domain::audit_write::AuditDetail::RuleDraftSaved(saved) => Some(saved.occurred_at),
             iot_domain::audit_write::AuditDetail::RulePublished(published) => {
                 Some(published.occurred_at)
+            }
+            iot_domain::audit_write::AuditDetail::RuleLifecycleChanged(change) => {
+                Some(change.occurred_at)
             }
             iot_domain::audit_write::AuditDetail::DeviceSuspendAdmitted { occurred_at, .. } => {
                 Some(*occurred_at)

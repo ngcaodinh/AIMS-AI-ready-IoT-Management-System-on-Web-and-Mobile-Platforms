@@ -808,6 +808,7 @@ dependencies = [
  "iot-application",
  "iot-domain",
  "serde",
+ "sha2",
  "sqlx",
  "tokio",
  "uuid",

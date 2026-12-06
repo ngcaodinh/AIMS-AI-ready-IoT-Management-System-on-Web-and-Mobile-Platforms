@@ -55,6 +55,7 @@ struct MeasurementControl {
  *
  * # Input
  * Param: state — state auth và các dịch vụ lab đã được dựng từ pool/origin của launcher.
+ * Param: rule_publication — launcher đã kiểm quyền ghi version và projection 0045.
  *
  * # Output
  * Router auth hiện hành; chỉ feature integrated-lab ghép thêm template, device và poll metadata.
@@ -62,13 +63,18 @@ struct MeasurementControl {
  * # Side effects
  * Router ở cả hai chế độ dùng reconciler bounded hiện hành thông qua auth_router.
  */
-fn auth_lab_router(state: HttpState) -> Router {
+fn auth_lab_router(state: HttpState, rule_publication: bool) -> Router {
     #[cfg(feature = "integrated-lab")]
     {
+        let state = state.with_verified_rule_audit();
+        if rule_publication {
+            return iot_platform_backend::http::integrated_lab_rule_publication_router(state);
+        }
         integrated_lab_router(state)
     }
     #[cfg(not(feature = "integrated-lab"))]
     {
+        let _ = rule_publication;
         auth_router(state)
     }
 }
@@ -310,10 +316,7 @@ async fn verify_integrated_denial_acl(
  * # Errors
  * `Unavailable` nếu identity/runtime ACL không khớp; READY sẽ không phát.
  */
-async fn attest_integrated_pool(
-    pool: &PgPool,
-    denial_smoke: bool,
-) -> Result<(), ApplicationError> {
+async fn attest_integrated_pool(pool: &PgPool, denial_smoke: bool) -> Result<(), ApplicationError> {
     if !denial_smoke {
         // Giữ nguyên attestation pool query hiện hành cho các mode integrated khác.
         let row = sqlx::query(
@@ -544,6 +547,12 @@ struct Config {
     // Chỉ startup loopback được launcher opt-in mới chạy các probe ACL an toàn.
     #[serde(default)]
     denial_smoke: bool,
+    // Chỉ bật Rule feed khi launcher đã kiểm ACL routine và cột owner.
+    #[serde(default)]
+    rule_realtime: bool,
+    // Chỉ mở publish inactive sau khi launcher đã kiểm grant cột và projection v2 của 0045.
+    #[serde(default)]
+    rule_publication: bool,
 }
 
 /** Seed đúng UUID mới của launcher; Input: pool probe, config không secret log. Errors: SQL/crypto đã lọc. */
@@ -706,11 +715,23 @@ async fn run() -> Result<(), ApplicationError> {
     attest_integrated_pool(&pool, config.denial_smoke).await?;
     #[cfg(feature = "integrated-lab")]
     let state = integrated_lab_state(state)?;
+    #[cfg(feature = "integrated-lab")]
+    let state = if config.rule_publication {
+        state.with_rule_publication_projection().await?
+    } else if config.rule_realtime {
+        state.with_rule_realtime_projection().await?
+    } else {
+        state
+    };
+    #[cfg(not(feature = "integrated-lab"))]
+    if config.rule_realtime || config.rule_publication {
+        return Err(ApplicationError::InvalidInput);
+    }
     if !config.skip_fixture_seed {
         seed_workspaces(&pool, &config).await?;
     }
     println!("AUTH_LAB_READY");
-    let router = attach_measurements(auth_lab_router(state), control);
+    let router = attach_measurements(auth_lab_router(state, config.rule_publication), control);
     if let Some(input) = pool_input {
         return pool_budget::serve(listener, router, pool, input).await;
     }
@@ -755,7 +776,7 @@ mod lab_router_tests {
         let state = HttpState::new(pool, [17; 32], "http://localhost:5173")
             .await
             .expect("synthetic router state");
-        let app = attach_measurements(auth_lab_router(state), None);
+        let app = attach_measurements(auth_lab_router(state, false), None);
 
         for path in [
             "/api/v1/templates?limit=1",

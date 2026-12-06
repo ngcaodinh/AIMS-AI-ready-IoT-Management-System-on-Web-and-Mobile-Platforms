@@ -209,7 +209,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một lifecycle intent.
 Khóa tối thiểu theo constraints: (workspace_id, device_operation_id).
-Thuộc tính: workspace_id, device_operation_id, device_id, operation_type, state, requested_revision, actor_user_id, intent_at, settled_at, broker_revoke_receipt, disconnect_receipt.
+Thuộc tính: workspace_id, device_operation_id, device_id, operation_type, state, requested_revision, actor_user_id, intent_at, settled_at, broker_revoke_receipt, disconnect_receipt, intent_lifecycle_epoch, private_reason, superseded_by_operation, revoke_generations, cancellation_pending.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -225,7 +225,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một device đăng ký.
 Khóa tối thiểu theo constraints: (device_id); (serial_number).
-Thuộc tính: device_id, workspace_id, serial_number, template_version_id, owner_user_id, name, description, model, hardware_revision, firmware_version, firmware_digest, lifecycle_status, revision, authorization_version, created_at, updated_at, room, tags.
+Thuộc tính: device_id, workspace_id, serial_number, template_version_id, owner_user_id, name, description, model, hardware_revision, firmware_version, firmware_digest, lifecycle_status, revision, authorization_version, created_at, updated_at, room, tags, lifecycle_epoch.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -561,7 +561,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một published definition.
 Khóa tối thiểu theo constraints: (workspace_id, rule_version_id); (workspace_id, rule_id, version_number).
-Thuộc tính: workspace_id, rule_version_id, rule_id, version_number, trigger_type, trigger_config, condition_ast, schema_version, cooldown_seconds, priority, on_failure, published_at, content_digest, publication_transaction_id, publication_cluster_id, source_draft_revision.
+Thuộc tính: workspace_id, rule_version_id, rule_id, version_number, trigger_type, trigger_config, condition_ast, schema_version, cooldown_seconds, priority, on_failure, published_at, content_digest, publication_transaction_id, publication_cluster_id, source_draft_revision, name_snapshot, calendar_policy_version, tzdb_version, tzdb_artifact_sha256.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

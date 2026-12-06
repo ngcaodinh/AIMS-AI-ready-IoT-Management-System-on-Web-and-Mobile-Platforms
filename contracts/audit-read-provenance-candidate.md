@@ -2,6 +2,8 @@
 
 This compatibility review covers `audit_events` through the canonical `0035` bundle at integrated checkpoint `8d3a60c9`. FEAT040 §§8.2–8.4 define the target DTO and current-Admin route semantics. `GET /api/v1/audit-logs` awaits an accepted legacy policy and a verified projection.
 
+The Batch 2A provider extends the existing verified projection to new Rule draft and inactive publication writers. These writes carry the explicit projection marker and route template. The coverage header identifies that projection and excludes older unmarked records. See [provider capabilities](batch-2a-provider.md) for the current HTTP contract.
+
 The typed writer is `AuditDetail` in `backend/crates/domain/src/audit_write.rs`. `backend/crates/postgres/src/identity.rs` inserts the supplied correlation UUID, resource pair, actor user and session, action, outcome, reason and emitted metadata. Migration `0014` supplies server ingestion `created_at`. The common JSON writer tags every event as `MUTATION` and derives `COMMITTED` or `DENIED` from a binary storage outcome. It emits `USER` for the supplied user or `ANONYMOUS` when absent. These tags describe the current serializer. Event-specific evidence determines whether they fit the FEAT040 contract. `client_type` describes session transport and cannot establish entry point.
 
 ## Current typed workspace producers

@@ -62,6 +62,9 @@ FEATURE_TABLES = (
     'datastream_definitions', 'datastream_enum_values', 'datastream_capabilities',
     'devices', 'device_runtime', 'actuator_states', 'device_credentials',
     'provisioning_operations',
+    'audit_events',
+    'rules', 'rule_drafts', 'rule_draft_actions', 'rule_draft_references',
+    'rule_versions', 'schedule_occurrences',
 )
 # Chỉ cho qua marker cố định của projection race; không phản chiếu dữ liệu hay exception.
 DEVICE_RACE_PROJECTION_MARKERS = frozenset((
@@ -161,11 +164,53 @@ COLUMN_PRIVILEGES = {
                            'delivery_channel', 'state', 'delivery_status', 'expires_at', 'claimed_at',
                            'error_code', 'retry_count'),
     },
+    'audit_events': {
+        'SELECT': _columns('audit_event_id', 'workspace_id', 'actor_user_id', 'event_type', 'outcome',
+                           'occurred_at', 'created_at', 'resource_type', 'resource_id', 'correlation_id',
+                           'reason_code', 'redacted_diff'),
+        'INSERT': _columns('audit_event_id', 'workspace_id', 'actor_user_id', 'session_id', 'event_type',
+                           'outcome', 'occurred_at', 'resource_type', 'resource_id', 'correlation_id',
+                           'reason_code', 'redacted_diff', 'client_type'),
+    },
+    # Lưu draft theo CAS và đọc lịch hiện hành để dựng Rule summary cho owner.
+    'rules': {
+        'SELECT': _columns('workspace_id', 'rule_id', 'owner_user_id', 'name', 'lifecycle_status',
+                           'published_rule_version_id', 'active_rule_version_id', 'revision',
+                           'draft_revision', 'created_at', 'updated_at'),
+        'INSERT': _columns('workspace_id', 'rule_id', 'owner_user_id', 'name', 'created_at', 'updated_at'),
+        'UPDATE': _columns('name', 'revision', 'draft_revision', 'updated_at'),
+    },
+    'rule_drafts': {
+        'SELECT': _columns('workspace_id', 'rule_id', 'schema_version', 'trigger_type', 'trigger_config',
+                           'condition_ast', 'priority', 'cooldown_seconds', 'on_failure'),
+        'INSERT': _columns('workspace_id', 'rule_id', 'schema_version', 'trigger_type', 'trigger_config',
+                           'condition_ast', 'priority', 'cooldown_seconds', 'on_failure'),
+        'UPDATE': _columns('schema_version', 'trigger_type', 'trigger_config', 'condition_ast',
+                           'priority', 'cooldown_seconds', 'on_failure'),
+    },
+    'rule_draft_actions': {
+        'SELECT': _columns('workspace_id', 'rule_id', 'action_position', 'action_definition_id',
+                           'action_type', 'wait_seconds', 'target_device_id', 'target_stream_key',
+                           'target_value', 'notification_config'),
+        'INSERT': _columns('workspace_id', 'rule_id', 'action_position', 'action_definition_id',
+                           'action_type', 'wait_seconds', 'target_device_id', 'target_template_version_id',
+                           'target_stream_key', 'target_value', 'notification_config'),
+    },
+    'rule_draft_references': {
+        'SELECT': _columns('workspace_id', 'rule_id'),
+        'INSERT': _columns('workspace_id', 'rule_id', 'reference_path', 'device_id',
+                           'template_version_id', 'stream_key', 'reference_kind'),
+    },
+    'rule_versions': {'SELECT': _columns('workspace_id', 'rule_version_id', 'trigger_type')},
+    'schedule_occurrences': {'SELECT': _columns('workspace_id', 'rule_version_id', 'scheduled_at', 'state')},
 }
 DRAFT_DELETE_TABLES = frozenset((
     'template_draft_streams', 'template_draft_enum_values', 'template_draft_capabilities',
+    'rule_draft_actions', 'rule_draft_references',
 ))
 REALTIME_OUTBOX_READER = 'public.read_realtime_outbox_v1(uuid,uuid)'
+RULE_OUTBOX_READER = 'public.read_rule_realtime_outbox_v1(uuid,uuid)'
+RULE_PUBLICATION_READER = 'public.read_rule_publication_outbox_v2(uuid,uuid)'
 BATCH_ONE_ACL_MIGRATION = 'platform-0031-realtime-outbox'
 
 # Cột cho seed workspace hiện hành, CAS Dashboard 0030, projection WS 0031 và lịch sử 014/015.
@@ -205,6 +250,32 @@ BATCH_ONE_COLUMN_PRIVILEGES = {
     },
 }
 
+# Writer 0045/0046 tạo version và pin một lần; chỉ aggregate pointer có UPDATE.
+RULE_PUBLICATION_COLUMN_PRIVILEGES = {
+    'rules': COLUMN_PRIVILEGES['rules'] | {
+        'UPDATE': COLUMN_PRIVILEGES['rules']['UPDATE'] + ('published_rule_version_id', 'lifecycle_status'),
+    },
+    'rule_versions': {
+        'SELECT': COLUMN_PRIVILEGES['rule_versions']['SELECT'] + ('rule_id', 'version_number', 'published_at'),
+        'INSERT': _columns('workspace_id', 'rule_id', 'rule_version_id', 'version_number', 'trigger_type',
+                           'trigger_config', 'condition_ast', 'schema_version', 'cooldown_seconds',
+                           'priority', 'on_failure', 'content_digest', 'published_at',
+                           'source_draft_revision', 'name_snapshot', 'calendar_policy_version',
+                           'tzdb_version', 'tzdb_artifact_sha256'),
+    },
+    'rule_version_actions': {
+        'SELECT': _columns('workspace_id', 'rule_version_id', 'action_position', 'wait_seconds'),
+        'INSERT': _columns('workspace_id', 'rule_version_id', 'action_position', 'action_definition_id',
+                           'action_type', 'wait_seconds', 'target_device_id', 'target_template_version_id',
+                           'target_stream_key', 'target_value', 'notification_config'),
+    },
+    'rule_version_references': {
+        'SELECT': _columns('workspace_id', 'rule_version_id', 'reference_path', 'template_version_id'),
+        'INSERT': _columns('workspace_id', 'rule_version_id', 'reference_path', 'device_id',
+                           'template_version_id', 'stream_key', 'reference_kind'),
+    },
+}
+
 
 def batch_one_acl_available(database):
     """Kiểm ledger và capability 0031 trên DB do runner sở hữu.
@@ -232,20 +303,24 @@ class _LoopbackRedirectBlocker(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def integrated_grants_sql(batch_one=False):
+def integrated_grants_sql(batch_one=False, rule_realtime=False, rule_publication=False):
     """Dựng overlay ACL từ allowlist literal đã duyệt, không nhận identifier bên ngoài.
 
     Param: batch_one — bật ACL projection sau khi kiểm migration 0031.
+    Param: rule_realtime — cấp quyền gọi projection owner-only của migration 0038.
+    Param: rule_publication — cấp cột writer bất biến và projection v2 của 0045.
     Output: script SQL dùng đúng role, bảng và cột cố định của integrated lab.
     Side effects: không tự chạy; caller thực thi script bằng owner của DB disposable.
     """
     # Raw SQL chỉ nội suy hằng số module; không đưa input người dùng hoặc fixture vào quyền.
-    statements = ['BEGIN;']
+    statements = ['BEGIN;', f'REVOKE SELECT, INSERT ON TABLE public.audit_events FROM {ROLE};']
     columns_by_table = COLUMN_PRIVILEGES
     if batch_one:
         # Producer IAM/Device/CAS chỉ INSERT; WebSocket đọc projection, không đọc payload thô.
         statements.append(f'REVOKE SELECT, INSERT ON TABLE public.outbox_events FROM {ROLE};')
         columns_by_table = COLUMN_PRIVILEGES | BATCH_ONE_COLUMN_PRIVILEGES
+    if rule_publication:
+        columns_by_table = columns_by_table | RULE_PUBLICATION_COLUMN_PRIVILEGES
     for table, grants in columns_by_table.items():
         for privilege, columns in grants.items():
             names = ', '.join(columns)
@@ -261,21 +336,31 @@ def integrated_grants_sql(batch_one=False):
     )
     if batch_one:
         statements.append(f'GRANT EXECUTE ON FUNCTION {REALTIME_OUTBOX_READER} TO {ROLE};')
+    if rule_realtime:
+        statements.append(f'GRANT EXECUTE ON FUNCTION {RULE_OUTBOX_READER} TO {ROLE};')
+    if rule_publication:
+        statements.append(f'GRANT EXECUTE ON FUNCTION {RULE_PUBLICATION_READER} TO {ROLE};')
     statements.append('COMMIT;')
     return '\n'.join(statements)
 
 
-def verify_effective_acl(database, batch_one=False):
+def verify_effective_acl(database, batch_one=False, rule_realtime=False, rule_publication=False):
     """Đọc lại từng column/table privilege và mọi boundary của role runtime.
 
     Param: database — DB disposable, lệnh catalog chỉ đọc chạy bằng admin.
     Param: batch_one — kiểm cả quyền đọc projection và history khi đã áp 0031.
+    Param: rule_realtime — kiểm quyền gọi đúng routine Rule qua runtime role.
+    Param: rule_publication — kiểm đúng cột và routine của publisher đã bật.
     Output: evidence không chứa credential, hoặc lỗi cố định nếu ACL vượt allowlist.
     Errors: RuntimeError khi thiếu/thừa quyền, membership hoặc routine EXECUTE.
     """
     # Các identifier catalog chỉ đến từ allowlist module; truy vấn không ghép input bên ngoài.
     columns_by_table = COLUMN_PRIVILEGES | BATCH_ONE_COLUMN_PRIVILEGES if batch_one else COLUMN_PRIVILEGES
-    feature_tables = FEATURE_TABLES + tuple(BATCH_ONE_COLUMN_PRIVILEGES) if batch_one else FEATURE_TABLES
+    if rule_publication:
+        columns_by_table = columns_by_table | RULE_PUBLICATION_COLUMN_PRIVILEGES
+    feature_tables = tuple(columns_by_table) if rule_publication else (
+        FEATURE_TABLES + tuple(BATCH_ONE_COLUMN_PRIVILEGES) if batch_one else FEATURE_TABLES
+    )
     table_names = ', '.join("'" + name + "'" for name in feature_tables)
     rows = database.sql(
         "SELECT c.relname,a.attname,"
@@ -337,7 +422,9 @@ def verify_effective_acl(database, batch_one=False):
         'public.assert_workspace_capable_admin(uuid)',
         'public.consume_websocket_ticket(bytea)',
         'public.assert_stream_value(public.datastream_definitions,jsonb,boolean)',
-    ) + ((REALTIME_OUTBOX_READER,) if batch_one else ())
+    ) + ((REALTIME_OUTBOX_READER,) if batch_one else ()) + ((RULE_OUTBOX_READER,) if rule_realtime else ())
+    if rule_publication:
+        routine_names += (RULE_PUBLICATION_READER,)
     approved_routine_oids = ','.join(f"to_regprocedure('{name}')" for name in routine_names)
     boundary_sql = "SELECT " + ','.join((
         f"has_schema_privilege('{ROLE}','public','USAGE')",
@@ -890,11 +977,12 @@ def _fixture_http_json(opener, request, expected_status, stage):
     return value
 
 
-def verify_fixture_http(backend_url, fixture_password, fixture):
+def verify_fixture_http(backend_url, fixture_password, fixture, rule_draft=False):
     """Kiểm login, đọc immutable version và register pin qua HTTP dưới role PgPool thật.
 
     Param: backend_url — listener loopback trên port đã validate.
     Param: fixture_password, fixture — dữ liệu test chỉ giữ trong bộ nhớ của runner.
+    Param: rule_draft — chỉ kiểm Rule draft và audit khi chạy probe riêng của Batch 2A.
     Output: status/version pin; không trả token, password hoặc response nhạy cảm.
     Errors: RuntimeError nếu login, detail 200 hoặc registration 201 không đạt.
     Side effects: tạo một thiết bị metadata trong DB disposable; container bị xóa khi đóng runner.
@@ -929,6 +1017,8 @@ def verify_fixture_http(backend_url, fixture_password, fixture):
         'Authorization': 'Bearer ' + token,
         'X-Workspace-Id': workspace_id,
     }
+    if rule_draft:
+        return verify_rule_draft_http(opener, backend_url, headers)
     detail_request = urllib.request.Request(
         f'{backend_url}/api/v1/templates/{template_id}/versions/{version_id}',
         headers=headers,
@@ -954,6 +1044,67 @@ def verify_fixture_http(backend_url, fixture_password, fixture):
     if registration.get('templateVersionId') != version_id:
         raise RuntimeError('INTEGRATED_LAB_HTTP_PINNED_REGISTRATION_PIN')
     return {'versionDetailStatus': 200, 'pinnedRegistrationStatus': 201}
+
+
+def verify_rule_draft_http(opener, backend_url, headers):
+    """Kiểm create, CAS và audit Rule qua router chung dưới role runtime của launcher.
+
+    Param: opener — HTTP client giới hạn ở listener loopback.
+    Param: backend_url — URL loopback của backend disposable.
+    Param: headers — scope workspace và bearer của Admin đã đăng nhập.
+    Output: status tổng hợp không có token hoặc dữ liệu draft.
+    Side effects: ghi draft và audit vào database do launcher sở hữu.
+    """
+    collection = backend_url + '/api/v1/rules'
+    write_headers = {**headers, 'Content-Type': 'application/json'}
+    definition = {
+        'name': 'Integrated Rule Draft', 'schemaVersion': 1, 'trigger': {'type': 'MANUAL'},
+        'conditions': {'op': 'AND', 'children': []},
+        'actions': [{'id': str(uuid4()), 'type': 'NOTIFY', 'message': '{{rule.name}} ready'}],
+        'policy': {'priority': 'NORMAL', 'cooldownSeconds': 60, 'onFailure': 'STOP',
+                   'executionDeadlineSeconds': 900},
+    }
+    created = _fixture_http_json(opener, urllib.request.Request(
+        collection, data=json.dumps(definition).encode(), headers=write_headers, method='POST',
+    ), 201, 'INTEGRATED_LAB_HTTP_RULE_CREATE')
+    rule_id = str(UUID(created['id']))
+    if (created['workspaceId'] != headers['X-Workspace-Id'] or created['status'] != 'DRAFT'
+            or created['revision'] != 1 or created['publishedVersionId'] is not None
+            or created['activeVersionId'] is not None):
+        raise RuntimeError('INTEGRATED_LAB_HTTP_RULE_CREATE_BODY')
+    draft_url = f'{collection}/{rule_id}/draft'
+    patch = urllib.request.Request(
+        draft_url, data=b'{"name":"Integrated Rule CAS winner"}',
+        headers={**write_headers, 'If-Match': '"1"'}, method='PATCH',
+    )
+    updated = _fixture_http_json(opener, patch, 200, 'INTEGRATED_LAB_HTTP_RULE_PATCH')
+    stale_status, stale = _denial_http_json(opener, patch, 'INTEGRATED_LAB_HTTP_RULE_STALE')
+    draft = _fixture_http_json(opener, urllib.request.Request(draft_url, headers=headers),
+                               200, 'INTEGRATED_LAB_HTTP_RULE_READBACK')
+    if (stale_status != 412 or stale.get('error', {}).get('code') != 'VERSION_CONFLICT'
+            or updated['revision'] != 2 or draft['revision'] != 2
+            or draft['name'] != 'Integrated Rule CAS winner'):
+        raise RuntimeError('INTEGRATED_LAB_HTTP_RULE_CAS')
+    published = _fixture_http_json(opener, urllib.request.Request(
+        f'{collection}/{rule_id}/publish', data=b'{"activate":false}',
+        headers={**write_headers, 'If-Match': '"2"'}, method='POST',
+    ), 200, 'INTEGRATED_LAB_HTTP_RULE_PUBLISH')
+    if (published['revision'] != 3 or published['draftRevision'] != 2
+            or published['status'] != 'DISABLED' or not published['publishedVersionId']
+            or published['activeVersionId'] is not None):
+        raise RuntimeError('INTEGRATED_LAB_HTTP_RULE_PUBLISH_BODY')
+    audit_query = urlencode({'resourceType': 'RULE', 'resourceId': rule_id})
+    audit = _fixture_http_json(opener, urllib.request.Request(
+        f'{backend_url}/api/v1/audit-logs?{audit_query}', headers=headers,
+    ), 200, 'INTEGRATED_LAB_HTTP_RULE_AUDIT')
+    if [(row['action'], row['entryPoint'], row['revisionAfter']) for row in audit['items']] != [
+        ('RULE_PUBLISHED', 'POST /api/v1/rules/{id}/publish', 3),
+        ('RULE_DRAFT_CHANGED', 'PATCH /api/v1/rules/{id}/draft', 2),
+        ('RULE_DRAFT_CREATED', 'POST /api/v1/rules', 1),
+    ]:
+        raise RuntimeError('INTEGRATED_LAB_HTTP_RULE_AUDIT_BODY')
+    return {'ruleCreateStatus': 201, 'rulePatchStatus': 200, 'ruleStaleStatus': 412,
+            'rulePublishStatus': 200, 'ruleAuditStatus': 200}
 
 
 def _denial_http_json(opener, request, stage):
@@ -2068,7 +2219,7 @@ def run_integrated_browser_smoke(
 
 
 def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
-       denial_smoke=False, write_acceptance_smoke=None):
+        denial_smoke=False, write_acceptance_smoke=None, rule_draft_smoke=False):
     """Khởi chạy router opt-in trên DB disposable và ACL runtime đã readback.
 
     Param: verify — bật probe HTTP detail/register sau khi seed; server vẫn chờ browser QA.
@@ -2077,6 +2228,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     Param: workbench_smoke — chạy một lượt Workbench đầy đủ bằng đúng browser và fixture của run.
     Param: denial_smoke — kiểm tra authorization denial API và ACL runtime bằng fixture tổng hợp.
     Param: write_acceptance_smoke — phase HTTP server-only đã chọn: `template` hoặc `device`.
+    Param: rule_draft_smoke — chạy create, CAS và audit Rule trên launcher rồi dọn fixture.
     Output: 0 sau Ctrl+C và cleanup xác minh; exit backend bất ngờ trả lỗi sau cleanup.
     Errors: lỗi cố định nếu build, ACL, attestation, HTTP probe hoặc cleanup thất bại.
     Diagnostics: template publish chỉ phát nhãn stage cố định sau khi child backend dừng.
@@ -2087,10 +2239,10 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     if write_acceptance_smoke not in (None, 'template', 'device'):
         raise ValueError('Unsupported integrated write acceptance phase')
     acceptance_smoke = write_acceptance_smoke is not None
-    if sum((picker_smoke, workbench_smoke, denial_smoke, acceptance_smoke)) > 1:
+    if sum((picker_smoke, workbench_smoke, denial_smoke, acceptance_smoke, rule_draft_smoke)) > 1:
         raise ValueError('Integrated smoke modes are mutually exclusive')
     browser_smoke = picker_smoke or workbench_smoke
-    bounded_smoke = browser_smoke or denial_smoke or acceptance_smoke
+    bounded_smoke = browser_smoke or denial_smoke or acceptance_smoke or rule_draft_smoke
     if browser_smoke and (not verify or port != 3000):
         raise ValueError('Integrated browser smoke requires verified mode on the Vite proxy port')
     if denial_smoke and (not verify or port != 3000):
@@ -2102,7 +2254,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
         ensure_picker_ports_available(port)
         browser_node_executable = resolve_picker_node()
         fixture_password = 'Aa1' + secrets.token_hex(16)
-    elif denial_smoke or acceptance_smoke:
+    elif denial_smoke or acceptance_smoke or rule_draft_smoke:
         ensure_denial_port_available(port)
         fixture_password = 'Aa1' + secrets.token_hex(16)
     else:
@@ -2155,11 +2307,13 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 print('INTEGRATED_LAB_STAGE_BASE_IAM_READY', flush=True)
                 batch_one = batch_one_acl_available(database)
                 try:
-                    database.sql(integrated_grants_sql(batch_one), role=database.ADMIN, database=DATABASE)
+                    # Ledger đầy đủ đã kiểm. Thiếu routine 0038/0045 làm GRANT rollback cả overlay.
+                    database.sql(integrated_grants_sql(batch_one, rule_realtime=True, rule_publication=True),
+                                 role=database.ADMIN, database=DATABASE)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     raise RuntimeError('INTEGRATED_LAB_FEATURE_ACL_GRANT') from None
                 print('INTEGRATED_LAB_STAGE_FEATURE_ACL_GRANTED', flush=True)
-                acl_evidence = verify_effective_acl(database, batch_one)
+                acl_evidence = verify_effective_acl(database, batch_one, rule_realtime=True, rule_publication=True)
                 if batch_one:
                     acl_evidence.update(verify_batch_one_projection(database, database_password))
                 print('INTEGRATED_LAB_STAGE_ACL_ATTESTED', flush=True)
@@ -2182,6 +2336,8 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     'emails': emails,
                     'fixturePassword': fixture_password,
                     'denialSmoke': denial_smoke,
+                    'ruleRealtime': True,
+                    'rulePublication': True,
                 }
                 print('INTEGRATED_LAB_STAGE_BACKEND_START', flush=True)
                 role_attestation = {}
@@ -2283,6 +2439,12 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     http_evidence = {'phase': write_acceptance_smoke}
                     verification_complete = True
                     acceptance_smoke_complete = True
+                elif rule_draft_smoke:
+                    http_evidence = verify_fixture_http(
+                        f'http://127.0.0.1:{http_port}', fixture_password, fixture_evidence,
+                        rule_draft=True,
+                    )
+                    verification_complete = True
                 elif verify:
                     http_evidence = verify_fixture_http(
                         f'http://127.0.0.1:{http_port}', fixture_password, fixture_evidence
@@ -2334,7 +2496,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 }
                 if workbench_smoke:
                     evidence['workbenchVerification'] = browser_evidence
-                if verify and not acceptance_smoke:
+                if verify and not acceptance_smoke and not rule_draft_smoke:
                     if denial_smoke:
                         print('PASS INTEGRATED_LAB_DISPOSABLE_DATABASE ACL PgPool_ROLE_ATTESTATION '
                               'HTTP_DENIAL_MATRIX', flush=True)
@@ -2365,7 +2527,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                         'denialVerification': http_evidence,
                     }
                 # Không phát receipt PASS/READY trước khi teardown chứng minh hết runtime artifacts.
-                if not acceptance_smoke:
+                if not acceptance_smoke and not rule_draft_smoke:
                     print('INTEGRATED_LAB_READY ' + json.dumps(ready_evidence, separators=(',', ':')), flush=True)
                 if bounded_smoke:
                     backend_exit_code = backend.poll()
@@ -2410,7 +2572,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                         ensure_picker_api_port_closed(port)
                     except RuntimeError:
                         api_port_cleanup_safe = False
-                elif denial_smoke or acceptance_smoke:
+                elif denial_smoke or acceptance_smoke or rule_draft_smoke:
                     try:
                         ensure_denial_port_closed(port)
                     except RuntimeError:
@@ -2438,7 +2600,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     )
             if backend_exit_code is not None:
                 raise RuntimeError('INTEGRATED_LAB_BACKEND_EXITED')
-            if verify and not verification_complete:
+            if (verify or rule_draft_smoke) and not verification_complete:
                 raise RuntimeError('INTEGRATED_LAB_VERIFY_INTERRUPTED')
     if browser_smoke and not browser_smoke_complete:
         raise RuntimeError('INTEGRATED_LAB_BROWSER_SMOKE_INTERRUPTED')
@@ -2470,6 +2632,9 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
             f'PASS INTEGRATED_LAB_WRITE_ACCEPTANCE_{write_acceptance_smoke.upper()} '
             'AND OWNED_CLEANUP_VERIFIED', flush=True,
         )
+    elif rule_draft_smoke:
+        print('PASS INTEGRATED_LAB_RULE_DRAFT ' + json.dumps(http_evidence, separators=(',', ':'))
+              + ' AND OWNED_CLEANUP_VERIFIED', flush=True)
     return 0
 
 
@@ -2485,10 +2650,11 @@ def main(argv=None):
     )
     parser.add_argument('--run', action='store_true', required=True)
     parser.add_argument('--verify', action='store_true')
+    parser.add_argument('--rule-draft-smoke', action='store_true')
     parser.add_argument('--port', type=int, default=3000)
     args = parser.parse_args(argv)
     try:
-        return run(args.verify, args.port)
+        return run(args.verify, args.port, rule_draft_smoke=args.rule_draft_smoke)
     except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         print('INTEGRATED_LAB_FAILED: no shared database reset; check retained ownership journal.',
               file=sys.stderr)

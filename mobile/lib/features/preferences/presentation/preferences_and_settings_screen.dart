@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../../ui/nexa_auth_theme.dart';
+import '../../audit/presentation/admin_audit_section.dart';
+import '../../audit/presentation/audit_log_controller.dart';
 import '../../batch3/data/batch3_capability_gates.dart';
 import '../data/timezone_formatter.dart';
 import 'preferences_controller.dart';
@@ -20,6 +22,7 @@ class PreferencesAndSettingsScreen extends StatefulWidget {
     required this.controller,
     this.workspaceName,
     this.onBack,
+    this.auditController,
     this.sampleObservedAtUtc = '2026-09-22T03:00:00Z',
     this.sampleScheduleDueAtUtc = '2026-09-22T03:00:00Z',
     this.sampleScheduleTimezone = 'Asia/Ho_Chi_Minh',
@@ -28,6 +31,7 @@ class PreferencesAndSettingsScreen extends StatefulWidget {
   final PreferencesController controller;
   final String? workspaceName;
   final VoidCallback? onBack;
+  final AuditLogController? auditController;
   final String sampleObservedAtUtc;
   final String sampleScheduleDueAtUtc;
   final String sampleScheduleTimezone;
@@ -351,6 +355,13 @@ class _PreferencesAndSettingsScreenState
                   ],
                 ),
               ),
+              if (widget.auditController != null && ctrl.isWorkspaceAdmin) ...[
+                const SizedBox(height: 16),
+                AdminAuditSection(
+                  controller: widget.auditController!,
+                  displayTimezone: ctrl.activeDisplayTimezone,
+                ),
+              ],
             ],
           ],
         );

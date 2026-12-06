@@ -13,8 +13,10 @@ enum Batch3CapabilityId {
   workspaceEvents,
   workspaceSettingsPatch,
   ruleDryRun,
+  rulePublish,
   ruleLifecycle,
   ruleExecutions,
+  adminAuditLogs,
 }
 
 /// Mô tả một năng lực bị chặn do backend hoặc hợp đồng chưa mở route trên base sạch.
@@ -50,10 +52,31 @@ final class Batch3CapabilityRegistry {
   /// Input
   /// Param: readyCapabilities — tập các năng lực đã được mở trên server đích (ngoài `getProfile`).
   const Batch3CapabilityRegistry({
-    this.readyCapabilities = const {Batch3CapabilityId.getProfile},
+    this.readyCapabilities = const {
+      Batch3CapabilityId.getProfile,
+      Batch3CapabilityId.adminAuditLogs,
+    },
   });
 
   final Set<Batch3CapabilityId> readyCapabilities;
+
+  /// Tạo bản sao registry cập nhật trạng thái sẵn sàng cho một năng lực sau khi đối soát runtime.
+  /// Input
+  /// Param: capability — mã năng lực cần bật/tắt theo phản hồi thực tế của server.
+  /// Param: ready — true khi endpoint xác nhận khả dụng ở runtime; false để đóng gate.
+  /// Output: `Batch3CapabilityRegistry` bất biến mới.
+  Batch3CapabilityRegistry withCapability(
+    Batch3CapabilityId capability, {
+    required bool ready,
+  }) {
+    final next = Set<Batch3CapabilityId>.of(readyCapabilities);
+    if (ready) {
+      next.add(capability);
+    } else {
+      next.remove(capability);
+    }
+    return Batch3CapabilityRegistry(readyCapabilities: Set.unmodifiable(next));
+  }
 
   // Danh sách mô tả BLOCKED_DEPENDENCY mặc định khớp với Web 497 và Backend 483/503.
   static const Map<Batch3CapabilityId, Batch3BlockedCapability> _descriptors = {
@@ -130,23 +153,39 @@ final class Batch3CapabilityRegistry {
       capability: Batch3CapabilityId.ruleDryRun,
       status: Batch3CapabilityStatus.blockedDependency,
       endpoint: 'POST /api/v1/rules/{id}/dry-run',
-      dependencyRef: 'FEAT-TN-029 dry-run.v1 candidate 7375240f (483)',
-      reason: 'Route dry-run của Rule chưa được mount trên backend (chờ chốt exact wire/hash và lab budget); không giả lập kết quả SIMULATION.',
+      dependencyRef: 'FEAT-TN-029 rule-dry-run.v1.md candidate',
+      reason: 'Route dry-run của Rule đang ở trạng thái candidate và chưa được mount trên backend; không giả lập kết quả SIMULATION.',
+    ),
+    Batch3CapabilityId.rulePublish: Batch3BlockedCapability(
+      capability: Batch3CapabilityId.rulePublish,
+      status: Batch3CapabilityStatus.blockedDependency,
+      endpoint: 'POST /api/v1/rules/{id}/publish',
+      dependencyRef:
+          'FEAT-TN-030 rule-publication-candidate.md (activate=false)',
+      reason: 'Endpoint publish bất hoạt (POST /rules/{id}/publish với If-Match và {activate:false}) chưa được xác nhận sẵn sàng trên runtime hiện tại.',
     ),
     Batch3CapabilityId.ruleLifecycle: Batch3BlockedCapability(
       capability: Batch3CapabilityId.ruleLifecycle,
       status: Batch3CapabilityStatus.blockedDependency,
-      endpoint: 'POST /api/v1/rules/{id}/publish|enable|disable|run',
-      dependencyRef: 'FEAT-TN-030 rule lifecycle & RunNow HTTP endpoints (483)',
-      reason: 'Các route publish/enable/disable/run của Rule chưa được mount trên backend; không phát lệnh RunNow giả.',
+      endpoint: 'POST /api/v1/rules/{id}/publish(activate)|enable|disable|archive|run',
+      dependencyRef: 'FEAT-TN-030 runtime 028/031-038 & broker proof',
+      reason: 'Kích hoạt, bật/tắt/lưu trữ và RunNow phụ thuộc runtime 028/031–038 chưa mở; không giả lập lệnh hoặc trạng thái kích hoạt.',
     ),
     Batch3CapabilityId.ruleExecutions: Batch3BlockedCapability(
       capability: Batch3CapabilityId.ruleExecutions,
       status: Batch3CapabilityStatus.blockedDependency,
       endpoint:
           'GET /api/v1/rules/{id}/executions & GET /api/v1/executions/{id}',
-      dependencyRef: 'FEAT-TN-035/044 rule execution history endpoints (483)',
-      reason: 'Các route lịch sử thực thi Rule (FEAT-TN-035) chưa được mount trên backend; giữ consumer gate.',
+      dependencyRef:
+          'FEAT-TN-035/044 rule execution history endpoints (028/031-038)',
+      reason: 'Các route lịch sử thực thi Rule (FEAT-TN-035) phụ thuộc runtime 028/031–038 và chưa được mount; giữ consumer gate.',
+    ),
+    Batch3CapabilityId.adminAuditLogs: Batch3BlockedCapability(
+      capability: Batch3CapabilityId.adminAuditLogs,
+      status: Batch3CapabilityStatus.ready,
+      endpoint: 'GET /api/v1/audit-logs',
+      dependencyRef: 'FEAT-TN-040 Admin audit projection (workspace_reads)',
+      reason: 'Endpoint GET /api/v1/audit-logs chỉ đọc cho Admin workspace đã sẵn sàng trên server.',
     ),
   };
 

@@ -7,6 +7,7 @@ pub mod device_messages;
 pub mod http;
 #[path = "http/input.rs"]
 mod input;
+pub mod rule_preview;
 pub mod telemetry_ingest;
 pub use iot_application as application;
 pub use iot_domain as domain;

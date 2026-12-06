@@ -3285,6 +3285,41 @@
           "default": null,
           "nullable": "YES",
           "description": "Bằng chứng đã redact về kết nối thiết bị bị ngắt theo cleanup/lifecycle protocol; cần giữ để settlement có căn cứ."
+        },
+        {
+          "name": "intent_lifecycle_epoch",
+          "type": "bigint",
+          "default": null,
+          "nullable": "YES",
+          "description": "Epoch Device tại admission suspend; worker kiểm lại trước khi nhận hoặc settle việc."
+        },
+        {
+          "name": "private_reason",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Lý do Admin đã chuẩn hóa dùng cho custody vận hành; không chiếu qua API hoặc tài khoản inspection."
+        },
+        {
+          "name": "superseded_by_operation",
+          "type": "uuid",
+          "default": null,
+          "nullable": "YES",
+          "description": "Operation suspend cùng Device nhận nghĩa vụ cleanup khi thay RESUME đang chờ."
+        },
+        {
+          "name": "revoke_generations",
+          "type": "ARRAY",
+          "default": null,
+          "nullable": "YES",
+          "description": "Các generation cần đối soát thu hồi; mảng rỗng không tự xác nhận tình trạng broker."
+        },
+        {
+          "name": "cancellation_pending",
+          "type": "boolean",
+          "default": null,
+          "nullable": "YES",
+          "description": "Ý định dọn việc chưa dispatch đã commit; giữ true tới khi worker đối soát xong."
         }
       ],
       "indexes": [
@@ -3310,6 +3345,21 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_device_operations_superseded",
+          "type": "c",
+          "definition": "CHECK (((superseded_by_operation IS NULL) OR ((operation_type = 'RESUME'::text) AND (state = 'NEEDS_ATTENTION'::text) AND (settled_at IS NOT NULL))))"
+        },
+        {
+          "name": "ck_device_operations_suspend_intent",
+          "type": "c",
+          "definition": "CHECK (((num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 0) OR ((operation_type = 'SUSPEND'::text) AND (num_nonnulls(intent_lifecycle_epoch, private_reason, revoke_generations, cancellation_pending) = 4) AND ((char_length(private_reason) >= 1) AND (char_length(private_reason) <= 500)) AND (array_position(revoke_generations, NULL::bigint) IS NULL) AND (0 < ALL (revoke_generations)))))"
+        },
+        {
+          "name": "device_operations_intent_lifecycle_epoch_check",
+          "type": "c",
+          "definition": "CHECK ((intent_lifecycle_epoch > 0))"
+        },
         {
           "name": "device_operations_operation_type_check",
           "type": "c",
@@ -3344,6 +3394,11 @@
           "name": "device_operations_workspace_id_device_operation_id_device_i_key",
           "type": "u",
           "definition": "UNIQUE (workspace_id, device_operation_id, device_id)"
+        },
+        {
+          "name": "fk_device_operations_superseded",
+          "type": "f",
+          "definition": "FOREIGN KEY (workspace_id, superseded_by_operation, device_id) REFERENCES device_operations(workspace_id, device_operation_id, device_id) DEFERRABLE INITIALLY DEFERRED"
         }
       ],
       "description": "Ý định lifecycle thiết bị như suspend/resume/archive/revoke. Giữ trạng thái đối soát cùng receipt broker/disconnect để không báo hoàn tất khi side effect chưa được xác nhận.",
@@ -3611,6 +3666,13 @@
           "default": "ARRAY[]::text[]",
           "nullable": "NO",
           "description": "Cloud metadata tags in caller-supplied order; empty array means cleared. PATCH normalizes NFC+trim, rejects normalized duplicates, and limits to10 tags of1..30 Unicode code points."
+        },
+        {
+          "name": "lifecycle_epoch",
+          "type": "bigint",
+          "default": "1",
+          "nullable": "NO",
+          "description": "Generation của lifecycle application; độc lập với generation credential và fence của phiên broker."
         }
       ],
       "indexes": [
@@ -3659,6 +3721,11 @@
           "name": "ck_device_tags_shape",
           "type": "c",
           "definition": "CHECK (((cardinality(tags) <= 10) AND (array_position(tags, NULL::text) IS NULL)))"
+        },
+        {
+          "name": "ck_devices_lifecycle_epoch",
+          "type": "c",
+          "definition": "CHECK ((lifecycle_epoch > 0))"
         },
         {
           "name": "devices_authorization_version_check",
@@ -9648,6 +9715,34 @@
           "default": null,
           "nullable": "YES",
           "description": "Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này."
+        },
+        {
+          "name": "name_snapshot",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance."
+        },
+        {
+          "name": "calendar_policy_version",
+          "type": "integer",
+          "default": null,
+          "nullable": "YES",
+          "description": "Phiên bản chính sách lịch đã pin khi publish; NULL nếu không có thời gian hoặc chưa ghi provenance lịch sử."
+        },
+        {
+          "name": "tzdb_version",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Phiên bản IANA của artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh."
+        },
+        {
+          "name": "tzdb_artifact_sha256",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "SHA-256 hex lowercase của byte artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh."
         }
       ],
       "indexes": [
@@ -9665,6 +9760,11 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_rule_versions_calendar_profile",
+          "type": "c",
+          "definition": "CHECK (((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 0) OR ((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 3) AND (calendar_policy_version > 0) AND (tzdb_version ~ '^[0-9]{4}[a-z]+$'::text) AND (tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'::text) AND ((trigger_type = 'SCHEDULE'::text) OR jsonb_path_exists(condition_ast, '$.**?(@.\"type\" == \"TIME_WINDOW\")'::jsonpath)))))"
+        },
         {
           "name": "ck_rule_versions_source_draft_revision",
           "type": "c",
@@ -13191,8 +13291,8 @@
       ]
     }
   ],
-  "trigger_count": 274,
-  "function_count": 53,
+  "trigger_count": 275,
+  "function_count": 57,
   "internal_tables": [
     {
       "name": "applied_migrations",

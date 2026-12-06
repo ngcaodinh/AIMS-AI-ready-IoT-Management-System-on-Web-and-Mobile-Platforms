@@ -8,12 +8,14 @@ mod commands;
 mod dashboards;
 #[cfg(feature = "integrated-lab")]
 mod devices;
+#[cfg(feature = "integrated-lab")]
+mod dry_run;
 mod invitations;
 mod members;
 mod notifications;
-mod preferences;
 #[cfg(feature = "integrated-lab")]
 mod owner_config;
+mod preferences;
 #[cfg(feature = "integrated-lab")]
 mod provisioning;
 mod push_installations;
@@ -86,6 +88,8 @@ pub struct HttpState {
     #[cfg(feature = "integrated-lab")]
     rules: RuleDraftService,
     #[cfg(feature = "integrated-lab")]
+    dry_run: iot_application::rule_dry_run::DryRunReader<PgIdentityStore>,
+    #[cfg(feature = "integrated-lab")]
     telemetry_history: HistoryService,
     #[cfg(feature = "integrated-lab")]
     templates: TemplateService,
@@ -100,6 +104,7 @@ pub struct HttpState {
     push_vault: Option<Arc<crate::adapters::push_vault::PushVault>>,
     fixture_push_test_admission: bool,
     verified_audit_projection: bool,
+    verified_rule_audit: bool,
     pub(super) signing_key: Arc<[u8; 32]>,
     pub(super) origin: Arc<str>,
 }
@@ -164,6 +169,8 @@ impl HttpState {
             #[cfg(feature = "integrated-lab")]
             rules: RuleDraftService::new(store.clone()),
             #[cfg(feature = "integrated-lab")]
+            dry_run: iot_application::rule_dry_run::DryRunReader::new(store.clone()),
+            #[cfg(feature = "integrated-lab")]
             telemetry_history: HistoryService::new(store.clone(), crypto.clone()),
             #[cfg(feature = "integrated-lab")]
             templates: TemplateService::new(store.clone(), crypto.clone()),
@@ -179,6 +186,7 @@ impl HttpState {
             push_vault: None,
             fixture_push_test_admission: false,
             verified_audit_projection: false,
+            verified_rule_audit: false,
             signing_key: Arc::new(signing_key),
             origin: Arc::from(origin),
         })
@@ -205,13 +213,21 @@ impl HttpState {
         self
     }
 
-    /// Bật projection RULE chỉ tại composition local có routine/quyền; launcher mặc định giữ tắt.
+    /// Mở rộng projection đã kiểm đến các writer Rule có marker mới khi runtime có quyền đọc audit.
+    #[must_use]
+    pub fn with_verified_rule_audit(mut self) -> Self {
+        self.verified_audit_projection = true;
+        self.verified_rule_audit = true;
+        self
+    }
+
+    /// Bật projection RULE tại composition đã kiểm routine và quyền đọc owner.
     #[cfg(feature = "integrated-lab")]
     pub async fn with_rule_realtime_projection(self) -> Result<Self, ApplicationError> {
         self.enable_rule_realtime_projection(false).await
     }
 
-    /// Bật thêm publication v2 cho owned socket fixture, giữ launch mặc định tắt.
+    /// Bật thêm publication v2 tại composition dùng schema và quyền đã xác minh.
     #[cfg(feature = "integrated-lab")]
     pub async fn with_rule_publication_projection(self) -> Result<Self, ApplicationError> {
         self.enable_rule_realtime_projection(true).await
@@ -384,6 +400,12 @@ pub(super) fn no_store(response: &mut Response) {
 
 /** Đọc JSON có cận64KiB; Input: request mạng. Errors:415 MIME,413 size,400 malformed/duplicate. */
 pub(super) async fn read_json(request: Request) -> Result<Map<String, Value>, HttpError> {
+    let bytes = read_json_bytes(request).await?;
+    parse_json_object(&bytes)
+}
+
+/// Đọc body có cận wire, giữ bytes để những use case cần decimal exact có thể đọc lại.
+async fn read_json_bytes(request: Request) -> Result<axum::body::Bytes, HttpError> {
     let content_type = security::single_header(request.headers(), "content-type")?.unwrap_or("");
     if !content_type
         .split(';')
@@ -392,10 +414,14 @@ pub(super) async fn read_json(request: Request) -> Result<Map<String, Value>, Ht
     {
         return Err(HttpError::validation(415, "", "CONTENT_TYPE"));
     }
-    let bytes = to_bytes(request.into_body(), 65_536)
+    to_bytes(request.into_body(), 65_536)
         .await
-        .map_err(|_| HttpError::validation(413, "", "BODY_TOO_LARGE"))?;
-    let input::StrictValue(value) = serde_json::from_slice(&bytes).map_err(|error| {
+        .map_err(|_| HttpError::validation(413, "", "BODY_TOO_LARGE"))
+}
+
+/// Parse object và từ chối duplicate ở mọi depth trước khi rút raw field có nghĩa.
+fn parse_json_object(bytes: &[u8]) -> Result<Map<String, Value>, HttpError> {
+    let input::StrictValue(value) = serde_json::from_slice(bytes).map_err(|error| {
         HttpError::validation(
             400,
             "",
@@ -589,10 +615,29 @@ pub fn integrated_lab_router(state: HttpState) -> Router {
         .merge(provisioning::routes().with_state(state))
 }
 
-/// Dựng router fixture publication bằng cùng IAM và pool đã cấp quyền cho lab.
-/// Param: state — state của disposable lab với publication writer ACL đã kiểm.
-/// Output: router có thêm POST publish inactive, chỉ dùng khi composition chủ động chọn.
+/**
+ * Gắn publication inactive vào router tích hợp sau khi launcher xác minh schema và ACL.
+ * Param: state — IAM và pool dùng chung với các route Rule và projection đã bật.
+ * Output: router có thêm POST publish inactive, giữ authorization của Rule draft.
+ */
 #[cfg(feature = "integrated-lab")]
 pub fn integrated_lab_rule_publication_router(state: HttpState) -> Router {
     integrated_lab_router(state.clone()).merge(rules::publication_routes().with_state(state))
+}
+
+#[cfg(feature = "integrated-lab")]
+pub use dry_run::DryRunBudget;
+
+/// Gắn route mô phỏng vào instance kiểm chứng với budget được truyền rõ và pool ACL đã provision.
+#[cfg(feature = "integrated-lab")]
+pub fn integrated_lab_rule_dry_run_router(state: HttpState, budget: DryRunBudget) -> Router {
+    integrated_lab_rule_publication_router(state.clone())
+        .merge(dry_run::routes(budget).with_state(state))
+}
+
+/// Gắn route disable/archive cho kiểm thử trên pool được cấp ACL riêng.
+#[cfg(feature = "integrated-lab")]
+pub fn integrated_lab_rule_lifecycle_router(state: HttpState) -> Router {
+    integrated_lab_rule_publication_router(state.clone())
+        .merge(rules::lifecycle_routes().with_state(state))
 }

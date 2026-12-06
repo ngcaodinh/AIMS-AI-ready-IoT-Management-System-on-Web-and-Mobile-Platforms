@@ -4,6 +4,21 @@ use std::num::NonZeroU16;
 
 use chrono::{DateTime, Datelike, MappedLocalTime, NaiveDate, TimeDelta, Utc, Weekday};
 
+/// Định danh bất biến của bộ luật lịch và byte artifact đã dùng khi publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarProfile {
+    pub policy_version: i32,
+    pub tzdb_version: &'static str,
+    pub artifact_sha256: &'static str,
+}
+
+impl CalendarProfile {
+    /// Trả ba trường theo thứ tự canonical của FEAT030 để tính content digest.
+    pub fn digest_fields(self) -> (i32, &'static str, &'static str) {
+        (self.policy_version, self.tzdb_version, self.artifact_sha256)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleMode {
     Once(NaiveDate),

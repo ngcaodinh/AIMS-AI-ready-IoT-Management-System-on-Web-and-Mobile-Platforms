@@ -653,9 +653,15 @@ export function formatUtcTimestampInTimezone(utcIso: string, timeZone: string): 
   if (!Number.isFinite(timestamp)) {
     return utcIso;
   }
+  const canonicalZone =
+    timeZone === 'Asia/Saigon'
+      ? 'Asia/Ho_Chi_Minh'
+      : timeZone === 'Etc/UTC' || timeZone === 'Etc/GMT'
+        ? 'UTC'
+        : timeZone;
   try {
     const formatter = new Intl.DateTimeFormat('en-GB', {
-      timeZone,
+      timeZone: canonicalZone,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
@@ -664,7 +670,7 @@ export function formatUtcTimestampInTimezone(utcIso: string, timeZone: string): 
       second: '2-digit',
       hour12: false,
     });
-    return `${formatter.format(new Date(timestamp))} (${timeZone})`;
+    return `${formatter.format(new Date(timestamp))} (${canonicalZone})`;
   } catch {
     return utcIso;
   }

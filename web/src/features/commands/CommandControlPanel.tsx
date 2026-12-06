@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
-import type { DeviceDetailDto } from '../devices/deviceContract.ts';
+import type { DeviceDetailDto, DevicePresenceClientState } from '../devices/deviceContract.ts';
 import type { StreamOutputDto } from '../templates/templateContract.ts';
 import type { TelemetryScalarValue } from '../telemetry/telemetryContract.ts';
 import { formatUtcTimestampInTimezone } from '../telemetry/telemetryContract.ts';
@@ -9,6 +9,7 @@ import {
   buildAcknowledgeUnknownPayload,
   buildCommandRequestPayload,
   computeCanonicalBodyHash,
+  evaluateAuthoritativeCommandReadiness,
   evaluateCommandInvalidation,
   evaluateDeviceControlEligibility,
   formatCommandStatusSummary,
@@ -35,11 +36,15 @@ interface CommandControlPanelProps {
   session: SessionMetadata;
   device: DeviceDetailDto;
   clockStatus: string | null | undefined;
+  presenceState?: DevicePresenceClientState | null;
+  freshnessTick?: number;
   timeZone: string;
   latestValues: ReadonlyMap<string, TelemetryScalarValue | null>;
   incomingCommandEvent?: CommandUpdatedEventDto | null;
   realtimeSyncReady?: boolean;
   externalCommandRefreshNonce?: number;
+  onPreflightCommandReadiness?: () => Promise<{ ok: true } | { ok: false; reason: string }>;
+  onCommandRejectedRelock?: (error: WorkspaceApiError) => void;
   onTrackedCommandIdsChange?: (commandIds: string[]) => void;
   onSessionExpired?: () => void;
 }
@@ -127,9 +132,13 @@ function formatCommandApiError(error: unknown): string {
       return '409 CLOCK_UNSYNCED: Đồng hồ thiết bị chưa đồng bộ.';
     case 'COMMAND_INVALID':
       return '422 COMMAND_INVALID: Tham số SET_VALUE không khớp schema stream đã pin.';
+    case 'SERVICE_UNAVAILABLE':
+      return '503 SERVICE_UNAVAILABLE: Dịch vụ tiếp nhận hoặc đối soát lệnh tạm thời chưa sẵn sàng. Bạn có thể giữ nguyên ý định/Idempotency-Key để thử lại.';
+    case 'NETWORK_ERROR':
+      return 'NETWORK_ERROR: Mất kết nối khi gọi API lệnh — giữ nguyên Idempotency-Key để kiểm tra/thử lại an toàn.';
     case 'RESOURCE_NOT_FOUND':
     case 'ENDPOINT_NOT_READY':
-      return 'Endpoint điều khiển lệnh (016–019) chưa sẵn sàng hoặc thiết bị không tồn tại trong workspace.';
+      return `Endpoint lệnh (${error.status || 404} ${error.code}) chưa được mount trên backend hoặc tài nguyên không tồn tại trong workspace.`;
     default:
       return `${error.code} (HTTP ${error.status || 0})`;
   }
@@ -148,11 +157,15 @@ export function CommandControlPanel({
   session,
   device,
   clockStatus,
+  presenceState,
+  freshnessTick = 0,
   timeZone,
   latestValues,
   incomingCommandEvent,
   realtimeSyncReady = true,
   externalCommandRefreshNonce = 0,
+  onPreflightCommandReadiness,
+  onCommandRejectedRelock,
   onTrackedCommandIdsChange,
   onSessionExpired,
 }: CommandControlPanelProps) {
@@ -177,10 +190,14 @@ export function CommandControlPanel({
   const [ackSubmittingId, setAckSubmittingId] = useState<string | null>(null);
 
   const contextGenRef = useRef<number>(0);
+  const ackKeysRef = useRef<Map<string, { idempotencyKey: string; signature: string }>>(new Map());
+  const hydratedCommandIdsRef = useRef<Set<string>>(new Set());
 
   // Làm mới toàn bộ state cục bộ khi chuyển workspace, account hoặc thiết bị.
   useEffect(() => {
     contextGenRef.current += 1;
+    ackKeysRef.current.clear();
+    hydratedCommandIdsRef.current.clear();
     setSelectedKey(actuators[0]?.key ?? '');
     setDraftValues({});
     setCommandsById({});
@@ -218,9 +235,21 @@ export function CommandControlPanel({
   }, [actuators]);
 
   const eligibility = useMemo(
-    /** Đánh giá toàn bộ 5 điều kiện an toàn gửi lệnh theo FEAT-TN-016 §8.4. */
-    () => evaluateDeviceControlEligibility(device, clockStatus),
-    [device, clockStatus],
+    /** Đánh giá đầy đủ cổng an toàn 589 (hoặc fallback tương thích cho mount độc lập). */
+    () => {
+      void freshnessTick;
+      if (presenceState !== undefined) {
+        return evaluateAuthoritativeCommandReadiness({
+          device,
+          presenceState,
+          realtimeSyncReady,
+          hasControlAccess: true,
+          hasWritableTarget: actuators.length > 0,
+        });
+      }
+      return evaluateDeviceControlEligibility(device, clockStatus);
+    },
+    [device, clockStatus, presenceState, realtimeSyncReady, actuators.length, freshnessTick],
   );
   const controlAllowed = eligibility.eligible && realtimeSyncReady;
 
@@ -239,6 +268,44 @@ export function CommandControlPanel({
   useEffect(() => {
     onTrackedCommandIdsChange?.(trackedCommandIds);
   }, [onTrackedCommandIdsChange, trackedCommandIds]);
+
+  // Tự động đồng bộ chi tiết các commandId đã lưu từ lượt trước khi mở lại thiết bị (mỗi id tối đa 1 lượt tự động).
+  useEffect(() => {
+    const missingIds = pendingDescriptors
+      .map((item) => item.commandId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0)
+      .filter((id) => !commandsById[id] && !hydratedCommandIdsRef.current.has(id));
+    if (missingIds.length === 0) return;
+
+    for (const id of missingIds) {
+      hydratedCommandIdsRef.current.add(id);
+    }
+    const controller = new AbortController();
+    const expectedGen = contextGenRef.current;
+
+    /** Nạp trạng thái mới nhất từ GET /commands/{id} cho các lệnh đã ghim còn lưu trên trình duyệt. */
+    async function hydrateStoredCommands(): Promise<void> {
+      await Promise.all(
+        missingIds.map(async (commandId) => {
+          try {
+            const latest = await getCommandApi({ workspaceId, session }, commandId, controller.signal);
+            if (controller.signal.aborted || contextGenRef.current !== expectedGen) return;
+            setCommandsById((prev) => ({
+              ...prev,
+              [latest.id]: mergeCommandRevision(prev[latest.id] ?? null, latest),
+            }));
+          } catch {
+            // Giữ descriptor pending để người dùng có thể đối soát hoặc làm mới thủ công.
+          }
+        }),
+      );
+    }
+
+    void hydrateStoredCommands();
+    return () => {
+      controller.abort();
+    };
+  }, [pendingDescriptors, commandsById, workspaceId, session]);
 
   // Refetch hậu `subscribe.ack` / reconnect cho các lệnh đang theo dõi để bù mọi chuyển trạng thái trong lúc mất kết nối.
   useEffect(() => {
@@ -406,26 +473,35 @@ export function CommandControlPanel({
       return;
     }
 
-    const submittedAt = new Date().toISOString();
-    if (accountId) {
-      const descriptor: PendingCommandDescriptor = {
-        accountId,
-        workspaceId,
-        deviceId: device.id,
-        actuatorKey: stream.key,
-        idempotencyKey,
-        bodyHash,
-        requestedValue: payload.params.value,
-        submittedAt,
-      };
-      pendingStore.upsert(descriptor);
-      setPendingDescriptors(
-        pendingStore.list(accountId, workspaceId).filter((item) => item.deviceId === device.id),
-      );
-    }
-
     setSubmitting(true);
+    const submittedAt = new Date().toISOString();
     try {
+      if (onPreflightCommandReadiness) {
+        const preflight = await onPreflightCommandReadiness();
+        if (contextGenRef.current !== expectedGen) return;
+        if (!preflight.ok) {
+          setCommandError(preflight.reason);
+          return;
+        }
+      }
+
+      if (accountId) {
+        const descriptor: PendingCommandDescriptor = {
+          accountId,
+          workspaceId,
+          deviceId: device.id,
+          actuatorKey: stream.key,
+          idempotencyKey,
+          bodyHash,
+          requestedValue: payload.params.value,
+          submittedAt,
+        };
+        pendingStore.upsert(descriptor);
+        setPendingDescriptors(
+          pendingStore.list(accountId, workspaceId).filter((item) => item.deviceId === device.id),
+        );
+      }
+
       const accepted = await submitDeviceCommandApi(
         { workspaceId, session },
         device.id,
@@ -470,6 +546,18 @@ export function CommandControlPanel({
         return;
       }
 
+      if (
+        error instanceof WorkspaceApiError
+        && (
+          error.status === 403
+          || error.status === 409
+          || ['CLOCK_UNSYNCED', 'DEVICE_OFFLINE', 'DEVICE_MAINTENANCE', 'DEVICE_BUSY'].includes(error.code)
+        )
+      ) {
+        // Quyết định 589: relock ngay khi server từ chối và resync snapshot mới; tuyệt đối không auto-retry.
+        onCommandRejectedRelock?.(error);
+      }
+
       const ambiguousNetwork =
         error instanceof WorkspaceApiError
         && (error.status === 0 || error.status >= 500 || error.code === 'NETWORK_ERROR');
@@ -495,7 +583,9 @@ export function CommandControlPanel({
    * Đối soát chỉ đọc bằng `GET /devices/{id}/commands/lookup` theo đúng `Idempotency-Key` đã lưu.
    * 404 giữ trạng thái chưa kết luận (không tự gửi lại POST).
    */
-  async function handleLookupDescriptor(descriptor: Pick<PendingCommandDescriptor, 'idempotencyKey'>): Promise<void> {
+  async function handleLookupDescriptor(
+    descriptor: Pick<PendingCommandDescriptor, 'idempotencyKey'> & Partial<Pick<PendingCommandDescriptor, 'bodyHash'>>,
+  ): Promise<void> {
     const expectedGen = contextGenRef.current;
     setReconcilingKey(descriptor.idempotencyKey);
     setCommandError(null);
@@ -520,17 +610,28 @@ export function CommandControlPanel({
         [found.id]: mergeCommandRevision(prev[found.id] ?? null, found),
       }));
       if (accountId) {
+        const canonicalBodyHash =
+          descriptor.bodyHash && /^[0-9a-f]{64}$/.test(descriptor.bodyHash)
+            ? descriptor.bodyHash
+            : await computeCanonicalBodyHash({
+                type: 'SET_VALUE',
+                params: { key: found.actuatorKey, value: found.requestedValue },
+              });
+        if (contextGenRef.current !== expectedGen) return;
         pendingStore.upsert({
           accountId,
           workspaceId,
           deviceId: device.id,
           actuatorKey: found.actuatorKey,
           idempotencyKey: descriptor.idempotencyKey,
-          bodyHash: '',
+          bodyHash: canonicalBodyHash,
           requestedValue: found.requestedValue,
           submittedAt: found.issuedAt,
           commandId: found.id,
         });
+        setPendingDescriptors(
+          pendingStore.list(accountId, workspaceId).filter((item) => item.deviceId === device.id),
+        );
       }
       setUnconfirmedIntent(null);
       setCommandNotice(
@@ -545,6 +646,18 @@ export function CommandControlPanel({
       ) {
         onSessionExpired?.();
         return;
+      }
+
+      if (
+        error instanceof WorkspaceApiError
+        && (
+          error.status === 403
+          || error.status === 409
+          || ['CLOCK_UNSYNCED', 'DEVICE_OFFLINE', 'DEVICE_MAINTENANCE', 'DEVICE_BUSY'].includes(error.code)
+        )
+      ) {
+        // Quyết định 589: relock ngay khi server từ chối và resync snapshot mới; tuyệt đối không auto-retry.
+        onCommandRejectedRelock?.(error);
       }
       setCommandError(formatCommandApiError(error));
     } finally {
@@ -585,6 +698,14 @@ export function CommandControlPanel({
       return;
     }
 
+    const ackSignature = `${command.revision}:${JSON.stringify(payload)}`;
+    const existingAck = ackKeysRef.current.get(command.id);
+    const ackKey =
+      existingAck && existingAck.signature === ackSignature
+        ? existingAck.idempotencyKey
+        : createCommandIdempotencyKey();
+    ackKeysRef.current.set(command.id, { idempotencyKey: ackKey, signature: ackSignature });
+
     setAckSubmittingId(command.id);
     setCommandError(null);
     setCommandNotice(null);
@@ -593,10 +714,11 @@ export function CommandControlPanel({
         { workspaceId, session },
         command.id,
         command.revision,
-        createCommandIdempotencyKey(),
+        ackKey,
         payload,
       );
       if (contextGenRef.current !== expectedGen) return;
+      ackKeysRef.current.delete(command.id);
       setCommandsById((prev) => ({
         ...prev,
         [updated.id]: mergeCommandRevision(prev[updated.id] ?? null, updated),
@@ -613,6 +735,22 @@ export function CommandControlPanel({
       ) {
         onSessionExpired?.();
         return;
+      }
+
+      if (
+        error instanceof WorkspaceApiError
+        && (
+          error.status === 403
+          || error.status === 409
+          || ['CLOCK_UNSYNCED', 'DEVICE_OFFLINE', 'DEVICE_MAINTENANCE', 'DEVICE_BUSY'].includes(error.code)
+        )
+      ) {
+        // Quyết định 589: relock ngay khi server từ chối và resync snapshot mới; tuyệt đối không auto-retry.
+        onCommandRejectedRelock?.(error);
+      }
+      if (error instanceof WorkspaceApiError && error.status === 412 && error.code === 'VERSION_CONFLICT') {
+        ackKeysRef.current.delete(command.id);
+        void handleRefreshCommand(command.id);
       }
       setCommandError(formatCommandApiError(error));
     } finally {
@@ -924,9 +1062,19 @@ export function CommandControlPanel({
 
                 <p className="op-hint-line">{formatCommandStatusSummary(cmd)}</p>
                 <p className="op-hint-line">
-                  Phát hành: {formatUtcTimestampInTimezone(cmd.issuedAt, timeZone)} | Hết hạn:{' '}
-                  {formatUtcTimestampInTimezone(cmd.expiresAt, timeZone)} | Nguồn chứng cứ:{' '}
-                  <code>{cmd.provenance ?? 'chưa có'}</code>
+                  Phát hành: {formatUtcTimestampInTimezone(cmd.issuedAt, timeZone)}
+                  {cmd.acceptedAt ? ` | Thiết bị nhận: ${formatUtcTimestampInTimezone(cmd.acceptedAt, timeZone)}` : ''}
+                  {cmd.completedAt ? ` | Hoàn tất: ${formatUtcTimestampInTimezone(cmd.completedAt, timeZone)}` : ''}
+                  {' | Hết hạn: '}
+                  {formatUtcTimestampInTimezone(cmd.expiresAt, timeZone)}
+                  {cmd.resultReceivedAt ? ` | Kết quả về: ${formatUtcTimestampInTimezone(cmd.resultReceivedAt, timeZone)}` : ''}
+                  {cmd.observedAt ? ` | Quan sát: ${formatUtcTimestampInTimezone(cmd.observedAt, timeZone)}` : ''}
+                </p>
+                <p className="op-hint-line">
+                  Nguồn chứng cứ: <code>{cmd.provenance ?? 'chưa có'}</code> | Mã kết quả:{' '}
+                  <code>{cmd.resultCode ?? 'chưa có'}</code> | Đối soát:{' '}
+                  <code>{cmd.resolutionStatus}</code>
+                  {cmd.resolvedAt ? ` (lúc ${formatUtcTimestampInTimezone(cmd.resolvedAt, timeZone)})` : ''}
                 </p>
 
                 {cmd.reported && (
@@ -960,7 +1108,9 @@ export function CommandControlPanel({
                   </div>
                 )}
 
-                {cmd.outcome === 'UNKNOWN' && cmd.resolutionStatus === 'UNRESOLVED' && (
+                {cmd.outcome === 'UNKNOWN' && cmd.resolutionStatus === 'UNRESOLVED' && (() => {
+                  const ackActuator = actuators.find((item) => item.key === cmd.actuatorKey);
+                  return (
                   <div className="op-ack-box">
                     <h5>Xác nhận đã kiểm tra thực tế (Acknowledge Unknown)</h5>
                     <div className="op-filter-grid">
@@ -977,14 +1127,53 @@ export function CommandControlPanel({
                       </label>
                       <label className="op-field">
                         <span>Giá trị quan sát thủ công (tùy chọn)</span>
-                        <input
-                          type="text"
-                          value={ackObservedValues[cmd.id] ?? ''}
-                          onChange={(e) =>
-                            setAckObservedValues((prev) => ({ ...prev, [cmd.id]: e.target.value }))
-                          }
-                          placeholder="Ví dụ: true hoặc 25"
-                        />
+                        {ackActuator?.type === 'BOOLEAN' ? (
+                          <select
+                            value={ackObservedValues[cmd.id] ?? ''}
+                            onChange={(e) =>
+                              setAckObservedValues((prev) => ({ ...prev, [cmd.id]: e.target.value }))
+                            }
+                          >
+                            <option value="">(Không ghi nhận thêm)</option>
+                            <option value="true">true</option>
+                            <option value="false">false</option>
+                          </select>
+                        ) : ackActuator?.type === 'ENUM' && Array.isArray(ackActuator.enumValues) ? (
+                          <select
+                            value={ackObservedValues[cmd.id] ?? ''}
+                            onChange={(e) =>
+                              setAckObservedValues((prev) => ({ ...prev, [cmd.id]: e.target.value }))
+                            }
+                          >
+                            <option value="">(Không ghi nhận thêm)</option>
+                            {ackActuator.enumValues.map((val) => (
+                              <option key={String(val)} value={String(val)}>
+                                {String(val)}
+                              </option>
+                            ))}
+                          </select>
+                        ) : ackActuator?.type === 'NUMBER' ? (
+                          <input
+                            type="number"
+                            step="any"
+                            min={ackActuator.min ?? undefined}
+                            max={ackActuator.max ?? undefined}
+                            value={ackObservedValues[cmd.id] ?? ''}
+                            onChange={(e) =>
+                              setAckObservedValues((prev) => ({ ...prev, [cmd.id]: e.target.value }))
+                            }
+                            placeholder="Ví dụ: 25"
+                          />
+                        ) : (
+                          <input
+                            type="text"
+                            value={ackObservedValues[cmd.id] ?? ''}
+                            onChange={(e) =>
+                              setAckObservedValues((prev) => ({ ...prev, [cmd.id]: e.target.value }))
+                            }
+                            placeholder="Ví dụ: true hoặc 25"
+                          />
+                        )}
                       </label>
                     </div>
                     <button
@@ -998,7 +1187,8 @@ export function CommandControlPanel({
                       {ackSubmittingId === cmd.id ? 'Đang ghi nhận...' : 'Gửi Acknowledge Unknown'}
                     </button>
                   </div>
-                )}
+                  );
+                })()}
               </article>
             ))}
           </div>

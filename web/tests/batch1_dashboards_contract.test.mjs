@@ -255,3 +255,29 @@ test('020 CRUD APIs enforce If-Match on PATCH/DELETE and reject cross-workspace 
     assert.equal(acceptedEvent?.event.data.changeKind, 'UPDATED');
   },
 );
+
+test('020 dashboard allows mobileOrder=0 across validation and App 1-column sorting',
+  /** Kiểm tra mobileOrder=0 hợp lệ theo hợp đồng JSON Schema và được xếp đầu tiên trước mobileOrder>=1. */
+  () => {
+    const wZero = parseDashboardWidget({
+      id: 'aaaa1111-1111-4111-8111-111111111111',
+      type: 'VALUE',
+      binding: { deviceId: DEVICE_ID, stream: 'temp' },
+      layout: { x: 0, y: 0, w: 6, h: 2 },
+      mobileOrder: 0,
+    });
+    const wOne = parseDashboardWidget({
+      id: 'bbbb2222-2222-4222-8222-222222222222',
+      type: 'STATUS',
+      binding: { deviceId: DEVICE_ID },
+      layout: { x: 6, y: 0, w: 6, h: 2 },
+      mobileOrder: 1,
+      config: { source: 'PRESENCE' },
+    });
+    const sorted = sortWidgetsByMobileOrder([wOne, wZero]);
+    assert.equal(sorted[0].id, wZero.id);
+    assert.equal(sorted[1].id, wOne.id);
+    const errors = validateDashboardWidgetsAggregate([wZero, wOne]);
+    assert.equal(errors.some((e) => e.path.includes('mobileOrder')), false);
+  },
+);

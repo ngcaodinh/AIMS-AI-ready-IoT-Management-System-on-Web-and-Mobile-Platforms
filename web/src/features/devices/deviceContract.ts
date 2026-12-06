@@ -917,6 +917,7 @@ export interface DevicePresenceClientState {
   appliedVersion: number | null;
   highestObservedRevision: number | null;
   snapshotTime: string | null;
+  snapshotReceivedMonotonicMs: number | null;
   hasClockProjection: boolean;
   clockStatus: string | null;
   clockSnapshotInvalidated: boolean;
@@ -958,8 +959,9 @@ export interface PresenceSnapshotDecision {
 
 // Khóa ngày giờ UTC RFC3339 kết thúc đúng bằng `Z` với tối đa 9 chữ số phần thập phân theo `device-presence-event.v1.json`.
 const STRICT_UTC_TIMESTAMP_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z$/;
-// Token số nguyên dương chuẩn RFC 8259 không có số 0 dẫn đầu, dùng để phát hiện revision vượt safe integer trước khi JSON.parse làm tròn.
+// Token số nguyên dương và số nguyên không âm chuẩn RFC 8259 để phát hiện version/revision vượt safe integer trước khi JSON.parse làm tròn.
 const POSITIVE_INT_TOKEN_PATTERN = /^[1-9][0-9]*$/;
+const NON_NEGATIVE_INT_TOKEN_PATTERN = /^(?:0|[1-9][0-9]*)$/;
 const RFC8259_PRESENCE_NUMBER_PATTERN = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 // Giới hạn độ sâu lồng JSON và cửa sổ dedupe `eventId` trên client để tránh tiêu thụ bộ nhớ không giới hạn.
 const MAX_PRESENCE_JSON_DEPTH = 16;
@@ -1123,8 +1125,8 @@ function parsePresenceJsonText(rawText: string): unknown {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
 
-  /** Đọc token số RFC 8259 và giữ nguyên `UnsafeNumericRevisionToken` nếu slot version/revision không phải số nguyên dương an toàn. */
-  function readNumber(isVersionSlot: boolean): number | UnsafeNumericRevisionToken {
+  /** Đọc token số RFC 8259 và giữ `UnsafeNumericRevisionToken` nếu slot `revision`/`presenceVersion` không đạt chuẩn an toàn. */
+  function readNumber(versionKind: 'none' | 'pos' | 'nonneg'): number | UnsafeNumericRevisionToken {
     RFC8259_PRESENCE_NUMBER_PATTERN.lastIndex = pos;
     const match = RFC8259_PRESENCE_NUMBER_PATTERN.exec(rawText);
     if (!match) {
@@ -1145,9 +1147,10 @@ function parsePresenceJsonText(rawText: string): unknown {
       }
     }
     pos = nextPos;
-    if (isVersionSlot) {
+    if (versionKind !== 'none') {
+      const pattern = versionKind === 'nonneg' ? NON_NEGATIVE_INT_TOKEN_PATTERN : POSITIVE_INT_TOKEN_PATTERN;
       // Kiểm tra token gốc trước khi chuyển thành `Number` để chặn `9007199254740993` bị float64 làm tròn thành số chẵn.
-      if (!POSITIVE_INT_TOKEN_PATTERN.test(token) || BigInt(token) > MAX_SAFE_INTEGER_BIGINT) {
+      if (!pattern.test(token) || BigInt(token) > MAX_SAFE_INTEGER_BIGINT) {
         return new UnsafeNumericRevisionToken(token);
       }
       return Number(token);
@@ -1246,7 +1249,13 @@ function parsePresenceJsonText(rawText: string): unknown {
       return null;
     }
     if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
-      return readNumber(depth === 1 && (keyName === 'revision' || keyName === 'presenceVersion'));
+      const versionKind =
+        depth === 1 && keyName === 'revision'
+          ? 'pos'
+          : depth === 1 && keyName === 'presenceVersion'
+            ? 'nonneg'
+            : 'none';
+      return readNumber(versionKind);
     }
     throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
@@ -1364,7 +1373,7 @@ function parseCoreDevicePresenceSnapshot(raw: Record<string, unknown>): DevicePr
     || typeof raw.lifecycle !== 'string' || !DEVICE_LIFECYCLES.has(raw.lifecycle)
     || typeof raw.connectivity !== 'string' || !DEVICE_CONNECTIVITIES.has(raw.connectivity)
     || !(raw.lastSeen === null || isStrictUtcTimestamp(raw.lastSeen))
-    || !isPositiveInt(raw.presenceVersion)
+    || !isNonNegativeInt(raw.presenceVersion)
     || !isStrictUtcTimestamp(raw.snapshotTime)
   ) {
     throw new WorkspaceApiError('PROTOCOL_ERROR');
@@ -1458,6 +1467,41 @@ export function formatDeviceClockStatus(clockStatus: string | null | undefined):
 }
 
 /**
+ * Đọc đồng hồ monotonic hiện tại tính bằng mili-giây (`performance.now()`),
+ * fallback về `Date.now()` nếu môi trường chạy không cung cấp `performance.now`.
+ * Output: số mili-giây monotonic dùng để cộng phần trôi kể từ lúc nhận `snapshotTime`.
+ */
+export function getMonotonicNowMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+/**
+ * Ước lượng mốc thời gian server hiện hành từ `snapshotTime` và đồng hồ monotonic cục bộ,
+ * tránh lệ thuộc sai lệch đồng hồ wall-clock của trình duyệt khi kiểm tra cửa sổ `lastSeen` 0..30s.
+ * Input
+ * Param: state — trạng thái presence đã lưu `snapshotTime` và mốc monotonic lúc nhận.
+ * Param: currentMonotonicMs — mốc monotonic hiện tại (mặc định `getMonotonicNowMs()`).
+ * Output: epoch UTC ước lượng (ms), hoặc `null` nếu chưa có snapshot hợp lệ.
+ */
+export function estimatePresenceServerNowMs(
+  state: Pick<DevicePresenceClientState, 'snapshotTime' | 'snapshotReceivedMonotonicMs'>,
+  currentMonotonicMs = getMonotonicNowMs(),
+): number | null {
+  if (!state.snapshotTime || state.snapshotReceivedMonotonicMs === null) {
+    return null;
+  }
+  const snapshotMs = Date.parse(state.snapshotTime);
+  if (!Number.isFinite(snapshotMs)) {
+    return null;
+  }
+  const elapsedMs = Math.max(0, currentMonotonicMs - state.snapshotReceivedMonotonicMs);
+  return snapshotMs + elapsedMs;
+}
+
+/**
  * Khởi tạo state presence thuần túy ở chế độ fail-closed, khóa theo `(authGeneration, workspaceId, deviceId)`.
  * Input
  * Param: contextKey — bộ định danh thế hệ xác thực, workspace và thiết bị.
@@ -1479,6 +1523,7 @@ export function createDevicePresenceClientState(
     appliedVersion: null,
     highestObservedRevision: null,
     snapshotTime: null,
+    snapshotReceivedMonotonicMs: null,
     hasClockProjection: false,
     clockStatus: null,
     clockSnapshotInvalidated: false,
@@ -1530,6 +1575,29 @@ export function markDevicePresenceReconnect(state: DevicePresenceClientState): D
   return {
     ...state,
     recoveryGeneration: state.recoveryGeneration + 1,
+    requiresSnapshotRefetch: true,
+  };
+}
+
+/**
+ * Xóa ngay quyền sẵn sàng điều khiển khi fetch snapshot gặp lỗi/thiếu hoặc sau khi bị server từ chối (409/403),
+ * giữ fail-closed và yêu cầu đồng bộ lại snapshot mới nhất trước khi mở lại điều khiển.
+ * Input
+ * Param: state — trạng thái presence hiện tại của thiết bị.
+ * Param: bumpRecoveryGeneration — `true` khi cần vô hiệu mọi fetch đang bay trước đó (vd. sau reject/relock).
+ * Output: state mới với `clockStatus: null`, `hasClockProjection: false`, `clockSnapshotInvalidated: true` và `requiresSnapshotRefetch: true`.
+ */
+export function invalidateDevicePresenceSnapshotReadiness(
+  state: DevicePresenceClientState,
+  bumpRecoveryGeneration = false,
+): DevicePresenceClientState {
+  return {
+    ...state,
+    recoveryGeneration: bumpRecoveryGeneration ? state.recoveryGeneration + 1 : state.recoveryGeneration,
+    snapshotReceivedMonotonicMs: null,
+    hasClockProjection: false,
+    clockStatus: null,
+    clockSnapshotInvalidated: true,
     requiresSnapshotRefetch: true,
   };
 }
@@ -1690,6 +1758,7 @@ export function applyDevicePresenceSnapshot(
   state: DevicePresenceClientState,
   fetchContext: DevicePresenceSnapshotFetchContext,
   rawSnapshotOrText: unknown,
+  receivedMonotonicMs = getMonotonicNowMs(),
 ): PresenceSnapshotDecision {
   assertValidPresenceContextKey(fetchContext);
   if (fetchContext.recoveryGeneration !== undefined && !isNonNegativeInt(fetchContext.recoveryGeneration)) {
@@ -1746,6 +1815,7 @@ export function applyDevicePresenceSnapshot(
       appliedVersion: snapshot.presenceVersion,
       highestObservedRevision: maxObservedRevision(state.highestObservedRevision, snapshot.presenceVersion),
       snapshotTime: snapshot.snapshotTime,
+      snapshotReceivedMonotonicMs: receivedMonotonicMs,
       hasClockProjection,
       clockStatus: 'clockStatus' in snapshot ? snapshot.clockStatus : null,
       clockSnapshotInvalidated: false,

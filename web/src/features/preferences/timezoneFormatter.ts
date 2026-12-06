@@ -150,6 +150,30 @@ export function formatUtcInstant(
   };
 }
 
+export const DISPLAY_TIMEZONE_OPTIONS = [
+  'UTC',
+  'Asia/Ho_Chi_Minh',
+  'Asia/Bangkok',
+  'Asia/Tokyo',
+  'Europe/London',
+  'America/New_York',
+] as const;
+
+/**
+ * Tạo danh sách tùy chọn múi giờ cho dropdown vận hành/dashboard sao cho luôn bao gồm
+ * múi giờ IANA hợp lệ từ hồ sơ cá nhân (`activeDisplayTimezone`) mà không trùng lặp.
+ * Input
+ * Param: activeTimezone — múi giờ hiện tại từ hồ sơ hoặc lựa chọn tạm thời trên UI.
+ * Output: mảng định danh IANA đã khử trùng, giữ nguyên các mốc phổ biến.
+ */
+export function resolveDisplayTimezoneOptions(activeTimezone?: string): string[] {
+  const normalized = activeTimezone ? normalizeProfileTimezone(activeTimezone) : null;
+  if (!normalized || (DISPLAY_TIMEZONE_OPTIONS as readonly string[]).includes(normalized)) {
+    return [...DISPLAY_TIMEZONE_OPTIONS];
+  }
+  return [normalized, ...DISPLAY_TIMEZONE_OPTIONS];
+}
+
 /**
  * Trả chuỗi nhãn thời gian gọn dùng trực tiếp trong UI từ một instant UTC và `displayTimezone` hồ sơ.
  * Input

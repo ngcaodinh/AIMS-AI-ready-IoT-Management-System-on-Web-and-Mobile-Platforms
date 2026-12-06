@@ -7,26 +7,53 @@ use uuid::Uuid;
 /// Revision lớn nhất biểu diễn chính xác trong mọi client.
 pub const MAX_DASHBOARD_REVISION: i64 = 9_007_199_254_740_991;
 
-/// Document cấu hình canonical của lát cắt VALUE 020-C1.
+/// Document cấu hình canonical của dashboard v1.
 #[derive(Debug)]
 pub struct DashboardDetail {
     pub summary: DashboardSummary,
-    pub widgets: Vec<ValueWidget>,
+    pub widgets: Vec<DashboardWidget>,
 }
 
-/// Cấu hình VALUE sau khi adapter đã xác nhận kiểu và cấu trúc wire.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValueWidget {
+/// Cấu hình widget sau khi adapter đã xác nhận kiểu và cấu trúc wire.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DashboardWidget {
     pub id: String,
-    pub binding: ValueBinding,
+    pub device_id: Uuid,
+    pub stream: Option<String>,
     pub layout: crate::dashboard_candidate::WidgetLayout,
     pub mobile_order: u32,
+    pub kind: DashboardWidgetKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValueBinding {
-    pub device_id: Uuid,
-    pub stream: String,
+#[derive(Clone, Debug, PartialEq)]
+pub enum DashboardWidgetKind {
+    Value,
+    Gauge(Option<(f64, f64)>),
+    StatusStream,
+    StatusPresence,
+    Switch,
+    Button(crate::template::StreamValue),
+    Chart {
+        window_seconds: Option<u32>,
+        resolution: Option<String>,
+        aggregate: Option<String>,
+    },
+}
+
+impl DashboardWidgetKind {
+    /// Chuyển cấu hình persisted thành loại candidate để dùng chung bài kiểm tra capability.
+    pub fn candidate(&self) -> crate::dashboard_candidate::WidgetKind<'_> {
+        use crate::dashboard_candidate::WidgetKind;
+        match self {
+            Self::Value => WidgetKind::Value,
+            Self::Gauge(bounds) => WidgetKind::Gauge(*bounds),
+            Self::StatusStream => WidgetKind::Status,
+            Self::StatusPresence => WidgetKind::Presence,
+            Self::Switch => WidgetKind::Switch,
+            Self::Button(value) => WidgetKind::Button(value),
+            Self::Chart { .. } => WidgetKind::Chart,
+        }
+    }
 }
 
 /// Tên canonical được ghi vào cột title hiện có.

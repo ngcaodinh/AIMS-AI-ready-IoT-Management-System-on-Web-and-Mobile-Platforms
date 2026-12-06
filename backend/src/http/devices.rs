@@ -41,6 +41,7 @@ pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/devices", get(recover).post(register))
         .route("/api/v1/devices/{id}", get(detail).patch(patch_metadata))
+        .route("/api/v1/devices/{id}/presence", get(presence))
 }
 
 #[derive(Serialize)]
@@ -351,6 +352,35 @@ async fn detail(State(state): State<HttpState>, headers: HeaderMap, request: Req
     };
     // Gắn policy tại route boundary sau serialization để lỗi auth, scope và validation không bị lưu cache.
     private_no_store(response)
+}
+
+/// Đọc snapshot presence v2 với cùng scope như detail; cả lỗi cũng không được cache.
+async fn presence(State(state): State<HttpState>, headers: HeaderMap, request: Request) -> Response {
+    let result: Result<Response, HttpError> = async move {
+        let scope = scope(&state, &headers, false).await?;
+        let raw_id = request.uri().path().rsplit('/').nth(1).unwrap_or_default();
+        let id = exact_uuid(&decode_path_segment(raw_id)?, "/id", 400)?;
+        let snapshot = state
+            .command_admission
+            .presence(&scope.proof, scope.workspace_id, id)
+            .await
+            .map_err(api_error)?;
+        Ok(json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "workspaceId": scope.workspace_id,
+                "deviceId": id,
+                "lifecycle": snapshot.lifecycle,
+                "connectivity": snapshot.connectivity,
+                "lastSeen": snapshot.last_seen,
+                "presenceVersion": snapshot.presence_version,
+                "snapshotTime": snapshot.snapshot_time,
+                "clockStatus": snapshot.clock_status,
+            }),
+        ))
+    }
+    .await;
+    private_no_store(result.unwrap_or_else(IntoResponse::into_response))
 }
 
 /**

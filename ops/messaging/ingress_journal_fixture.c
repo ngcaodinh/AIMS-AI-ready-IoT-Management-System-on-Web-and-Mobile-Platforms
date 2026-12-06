@@ -348,8 +348,12 @@ static int callback(int event, void *data, void *userdata)
     if (!m->topic || strncmp(m->topic, root, sizeof(root) - 1)) return MOSQ_ERR_SUCCESS;
     const char *tail = m->topic + sizeof(root) - 1;
     if (f->closed || !f->client || m->client != f->client || m->qos != 1 || m->retain ||
-        strncmp(tail, f->device, 36) || tail[36] != '/' ||
-        (strcmp(tail + 37, "hello") && strcmp(tail + 37, "heartbeat") && strcmp(tail + 37, "telemetry")))
+        strlen(tail) < 38 || strncmp(tail, f->device, 36) || tail[36] != '/')
+        return MOSQ_ERR_UNKNOWN;
+    const char *leaf = tail + 37;
+    /* Chỉ fixture Command ghi results; vẫn bắt buộc cùng kết nối và commit journal trước PUBACK. */
+    if (strcmp(leaf, "hello") && strcmp(leaf, "heartbeat") && strcmp(leaf, "telemetry") &&
+        (!f->command_publisher || strcmp(leaf, "results")))
         return MOSQ_ERR_UNKNOWN;
     const char *args[] = {f->slot, f->term, f->incarnation, f->body};
     if (!save_attempt(f, m) || !commit_call(&f->producer,

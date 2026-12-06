@@ -9,21 +9,34 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use chrono::SecondsFormat;
+use chrono::{DateTime, SecondsFormat, Utc};
 use iot_application::command_admission::{AdmissionKey, CommandAdmissionError};
-use iot_application::command_read::RequestedValue;
+use iot_application::command_read::{CommandLedgerRead, RequestedValue};
 use iot_domain::template::StreamValue;
+use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 
 use crate::device_messages::{CommandIntentKey, SetValueRequest};
 
 use super::{HttpError, HttpState, telemetry, templates};
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FixtureResultProjection {
+    reported: Option<BTreeMap<String, bool>>,
+    result_code: Option<String>,
+    accepted_at: Option<DateTime<Utc>>,
+    observed_at: Option<DateTime<Utc>>,
+    result_received_at: Option<DateTime<Utc>>,
+}
 
 /// Đăng ký GET lab với cache policy của wire v1, kể cả lỗi.
 pub(super) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/commands/{id}", get(command))
         .route("/api/v1/devices/{id}/commands", post(admission))
+        .route("/api/v1/devices/{id}/commands/lookup", get(lookup))
         .layer(middleware::map_response(private_response))
 }
 
@@ -36,16 +49,7 @@ async fn admission(
     let headers = request.headers();
     let scope = templates::scope(&state, headers, true).await?;
     let device = templates::exact_uuid(&id, "/path/id", 400)?;
-    let mut key_fields = headers.get_all("idempotency-key").iter();
-    let first = key_fields
-        .next()
-        .ok_or_else(|| HttpError::code(400, "IDEMPOTENCY_KEY_REQUIRED"))?;
-    let key = first
-        .to_str()
-        .ok()
-        .and_then(|value| CommandIntentKey::parse(device, value))
-        .filter(|_| key_fields.next().is_none())
-        .ok_or_else(|| HttpError::code(400, "IDEMPOTENCY_KEY_INVALID"))?;
+    let key = intent_key(headers, device)?;
     let mime = super::security::single_header(headers, "content-type")?.unwrap_or("");
     if !mime
         .split(';')
@@ -105,6 +109,37 @@ async fn admission(
     ))
 }
 
+/// Đọc đúng một Idempotency-Key và giữ namespace POST cho cả admission lẫn lookup.
+fn intent_key(headers: &HeaderMap, device: uuid::Uuid) -> Result<CommandIntentKey, HttpError> {
+    let mut fields = headers.get_all("idempotency-key").iter();
+    fields
+        .next()
+        .ok_or_else(|| HttpError::code(400, "IDEMPOTENCY_KEY_REQUIRED"))?
+        .to_str()
+        .ok()
+        .and_then(|value| CommandIntentKey::parse(device, value))
+        .filter(|_| fields.next().is_none())
+        .ok_or_else(|| HttpError::code(400, "IDEMPOTENCY_KEY_INVALID"))
+}
+
+/// Tra cứu ý định đã commit với scope hiện hành mà không thay đổi admission hay TTL.
+async fn lookup(
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, HttpError> {
+    let scope = templates::scope(&state, &headers, false).await?;
+    let device = templates::exact_uuid(&id, "/path/id", 400)?;
+    let key = intent_key(&headers, device)?;
+    let row = state
+        .command_read
+        .lookup(&scope.proof, scope.workspace_id, device, &key.route, &key.digest)
+        .await
+        .map_err(templates::api_error)?
+        .ok_or_else(|| HttpError::code(404, "COMMAND_INTENT_NOT_FOUND"))?;
+    command_response(row)
+}
+
 /// Param: response — kết quả protected, không cache ở browser hoặc proxy.
 async fn private_response(mut response: Response) -> Response {
     response.headers_mut().insert(
@@ -138,22 +173,36 @@ async fn command(
         .get(&proof, workspace, id)
         .await
         .map_err(templates::api_error)?;
+    command_response(row)
+}
+
+/// Serialize current ledger đã authorize cho GET và lookup bằng cùng DTO.
+fn command_response(row: CommandLedgerRead) -> Result<Response, HttpError> {
     let requested = match row.requested {
         RequestedValue::Number(value) => json!(value),
         RequestedValue::Boolean(value) => json!(value),
         RequestedValue::Text(value) => json!(value),
     };
+    // Routine lab chỉ chiếu dữ kiện allowlist; ứng dụng không đọc snapshot receipt thô.
+    let result: FixtureResultProjection = row
+        .fixture_result
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| HttpError::code(503, "SERVICE_UNAVAILABLE"))?
+        .unwrap_or_default();
+    let provenance = result.reported.as_ref().map(|_| "DEVICE_RESULT");
     Ok(templates::json_response(
         StatusCode::OK,
         json!({
             "id":row.id, "workspaceId":row.workspace_id, "deviceId":row.device_id,
             "actuatorKey":row.actuator_key, "type":"SET_VALUE", "source":row.source,
-            "state":row.state, "outcome":row.outcome, "requestedValue":requested, "reported":null,
+            "state":row.state, "outcome":row.outcome, "requestedValue":requested, "reported":result.reported,
             "issuedAt":row.issued_at.to_rfc3339_opts(SecondsFormat::AutoSi,true),
             "expiresAt":row.expires_at.to_rfc3339_opts(SecondsFormat::AutoSi,true), "revision":row.revision,
-            "resultCode":null, "acceptedAt":null,
+            "resultCode":result.result_code, "acceptedAt":result.accepted_at,
             "completedAt":row.completed_at.map(|time| time.to_rfc3339_opts(SecondsFormat::AutoSi,true)),
-            "resultReceivedAt":null, "observedAt":null, "provenance":null,
+            "resultReceivedAt":result.result_received_at, "observedAt":result.observed_at, "provenance":provenance,
             "resolutionStatus":"UNRESOLVED", "resolutionReason":null, "resolvedBy":null, "resolvedAt":null,
             "manualObservation":null, "lateEvidence":[]
         }),

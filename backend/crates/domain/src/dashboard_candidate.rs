@@ -116,14 +116,20 @@ pub fn validate_candidate(widgets: &[WidgetCandidate<'_>]) -> Result<(), WidgetI
             .map(|widget| (widget.id, widget.mobile_order, widget.layout)),
     )?;
     for widget in widgets {
-        if matches!(widget.kind, WidgetKind::Gauge(Some((min, max)))
-            if !min.is_finite() || !max.is_finite() || min >= max)
-        {
-            return Err(WidgetIssue::InvalidGaugeBounds);
-        }
-        if !compatible(widget) {
-            return Err(WidgetIssue::BindingUnavailable);
-        }
+        validate_widget_binding(widget)?;
+    }
+    Ok(())
+}
+
+/// Kiểm loại widget và capability đã resolve mà không tính lại layout của cả dashboard.
+pub fn validate_widget_binding(widget: &WidgetCandidate<'_>) -> Result<(), WidgetIssue> {
+    if matches!(widget.kind, WidgetKind::Gauge(Some((min, max)))
+        if !min.is_finite() || !max.is_finite() || min >= max)
+    {
+        return Err(WidgetIssue::InvalidGaugeBounds);
+    }
+    if !compatible(widget) {
+        return Err(WidgetIssue::BindingUnavailable);
     }
     Ok(())
 }

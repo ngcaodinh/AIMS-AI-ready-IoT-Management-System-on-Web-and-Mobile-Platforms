@@ -183,12 +183,18 @@ BATCH_ONE_COLUMN_PRIVILEGES = {
         'UPDATE': _columns('title', 'revision', 'lifecycle_status', 'updated_at', 'widget_config'),
     },
     'dashboard_widgets': {'SELECT': _columns('workspace_id', 'dashboard_id')},
+    # Truy vấn replay kiểm actor và digest trước khi xét thiết bị có được nhận lệnh mới hay không.
+    'workspace_idempotency_records': {
+        'SELECT': _columns('workspace_id', 'user_id', 'route_key', 'key_digest', 'request_digest',
+                           'admitted_at', 'expires_at', 'state', 'response_status', 'command_id'),
+    },
     'commands': {'SELECT': _columns('workspace_id', 'command_id', 'device_id', 'stream_key',
-                                    'origin_type', 'state', 'outcome', 'numeric_value', 'boolean_value',
+                                    'actor_user_id', 'origin_type', 'state', 'outcome', 'numeric_value', 'boolean_value',
                                     'text_value', 'admitted_at', 'deadline_at', 'terminal_at', 'revision')},
     'command_result_receipts': {'SELECT': _columns('workspace_id', 'command_id')},
     'command_evidence': {'SELECT': _columns('workspace_id', 'command_id')},
     'command_resolutions': {'SELECT': _columns('workspace_id', 'command_id')},
+    'connectivity_transitions': {'SELECT': _columns('workspace_id', 'device_id', 'transition_sequence')},
     'outbox_events': {
         'INSERT': _columns('outbox_event_id', 'workspace_id', 'event_key', 'event_type',
                            'payload_schema_version', 'payload', 'created_at'),
@@ -386,11 +392,12 @@ def verify_effective_acl(database, batch_one=False):
     }
 
 
-def verify_batch_one_projection(database, password):
+def verify_batch_one_projection(database, password, command_projection=None):
     """Đăng nhập role app của đúng lab để kiểm projection và từ chối payload thô.
 
     Param: database — container PostgreSQL disposable đã xác minh.
     Param: password — mật khẩu tạm; chỉ chuyển stdin, không đưa vào argv hoặc receipt.
+    Param: command_projection — tuple workspace, event, command, device khi xác minh result.
     Output: marker boolean sau khi thực thi SELECT được phép và SELECT bị DB từ chối.
     """
     # Python text mode trên Windows gửi CRLF vào Docker stdin; bỏ CR trước SCRAM.
@@ -402,18 +409,30 @@ def verify_batch_one_projection(database, password):
     )
     args = ('exec', '-i', database.CONTAINER, '/bin/sh', '-c', command)
     nil = '00000000-0000-0000-0000-000000000000'
+    projection_sql = ''
+    expected = ['t', 't']
+    if command_projection is not None:
+        # Chỉ nội suy UUID đã parse vào SQL đọc qua login app thực.
+        workspace, event, command_id, device_id = map(_sql_uuid, command_projection)
+        projection_sql = (
+            f"SELECT count(*)=1 FROM public.read_realtime_outbox_v1({workspace},{event}) "
+            f"WHERE event_type='command.updated' AND resource_id={command_id}::text "
+            f"AND data=jsonb_build_object('deviceId',{device_id}::uuid);\n"
+            f"SELECT count(*)=0 FROM public.read_realtime_outbox_v1('{nil}',{event});\n"
+        )
+        expected.extend(['t', 't'])
     projected = database.docker(
         *args,
         input_text=password + '\n'
         f"SELECT session_user='{ROLE}' AND current_user='{ROLE}';\n"
-        f"SELECT count(*)=0 FROM public.read_realtime_outbox_v1('{nil}','{nil}');\n",
+        f"SELECT count(*)=0 FROM public.read_realtime_outbox_v1('{nil}','{nil}');\n" + projection_sql,
         check=False,
     )
     denied = database.docker(
         *args, input_text=password + '\nSELECT payload FROM public.outbox_events WHERE false;\n',
         check=False,
     )
-    if (projected.returncode != 0 or projected.stdout.splitlines() != ['t', 't']
+    if (projected.returncode != 0 or projected.stdout.splitlines() != expected
             or denied.returncode != 3 or not re.search(r'ERROR:\s+42501:', denied.stderr)):
         raise RuntimeError('INTEGRATED_LAB_BATCH_ONE_PROJECTION_ACL')
     return {'realtimeProjectionCallable': True, 'rawOutboxPayloadDenied': True}
@@ -600,11 +619,12 @@ def _remove_owned_container(database, identity, run_id):
 
 
 @contextmanager
-def disposable_database(run_id, custody, cancel_requested=None):
+def disposable_database(run_id, custody, cancel_requested=None, command_fixture=False):
     """Tạo PostgreSQL mới, network-isolated và có nhãn; không kết nối/reset DB dùng chung.
 
     Param: run_id, custody — provenance và trạng thái cleanup thuộc runner.
     Param: cancel_requested — predicate trusted của owner; None giữ behavior cũ, chỉ kiểm tra giữa các phase đã settle.
+    Param: command_fixture — cho broker native dùng loopback trong cùng network namespace.
     Output: database handle chỉ trong vòng đời context manager.
     Errors: dừng nếu startup, ownership hoặc cleanup verification thất bại; giữ journal khi cần.
     Side effects: tạo/xóa đúng container dùng tmpfs và network=none.
@@ -615,9 +635,10 @@ def disposable_database(run_id, custody, cancel_requested=None):
         """Dừng trước phase kế tiếp sau khi STOP/EOF settle, để finally giữ quyền cleanup."""
         if cancel_requested is not None and cancel_requested():
             raise RuntimeError('INTEGRATED_LAB_CANCELLED')
+    listen_address = '127.0.0.1' if command_fixture else ''
     startup = (f'initdb -D {database.DATA_DIRECTORY} -U {database.ADMIN} --auth-local=trust '
                f'--auth-host=reject --locale=C --encoding=UTF8 && exec postgres -D {database.DATA_DIRECTORY} '
-               '-c listen_addresses=\'\' -c unix_socket_directories=/tmp')
+               f"-c listen_addresses='{listen_address}' -c unix_socket_directories=/tmp")
     arguments = [
         'create', '--pull=never', '--name', CONTAINER_PREFIX + str(run_id),
         '--network', 'none', '--user', 'postgres',
@@ -2068,7 +2089,8 @@ def run_integrated_browser_smoke(
 
 
 def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
-       denial_smoke=False, write_acceptance_smoke=None):
+       denial_smoke=False, write_acceptance_smoke=None, command_broker_iid=None,
+       command_binary=None):
     """Khởi chạy router opt-in trên DB disposable và ACL runtime đã readback.
 
     Param: verify — bật probe HTTP detail/register sau khi seed; server vẫn chờ browser QA.
@@ -2077,6 +2099,8 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     Param: workbench_smoke — chạy một lượt Workbench đầy đủ bằng đúng browser và fixture của run.
     Param: denial_smoke — kiểm tra authorization denial API và ACL runtime bằng fixture tổng hợp.
     Param: write_acceptance_smoke — phase HTTP server-only đã chọn: `template` hoặc `device`.
+    Param: command_broker_iid — file ID image native để chạy một lần Command simulator có giới hạn.
+    Param: command_binary — auth-lab đã build từ cùng source cho command smoke dùng cache chung.
     Output: 0 sau Ctrl+C và cleanup xác minh; exit backend bất ngờ trả lỗi sau cleanup.
     Errors: lỗi cố định nếu build, ACL, attestation, HTTP probe hoặc cleanup thất bại.
     Diagnostics: template publish chỉ phát nhãn stage cố định sau khi child backend dừng.
@@ -2087,10 +2111,17 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     if write_acceptance_smoke not in (None, 'template', 'device'):
         raise ValueError('Unsupported integrated write acceptance phase')
     acceptance_smoke = write_acceptance_smoke is not None
-    if sum((picker_smoke, workbench_smoke, denial_smoke, acceptance_smoke)) > 1:
+    command_smoke = command_broker_iid is not None
+    if command_smoke and not verify:
+        raise ValueError('Command simulator requires verified mode')
+    if command_binary is not None:
+        command_binary = Path(command_binary).resolve()
+        if not command_smoke or not command_binary.is_file() or command_binary.suffix.lower() != '.exe':
+            raise ValueError('Prebuilt auth-lab executable requires the Command simulator')
+    if sum((picker_smoke, workbench_smoke, denial_smoke, acceptance_smoke, command_smoke)) > 1:
         raise ValueError('Integrated smoke modes are mutually exclusive')
     browser_smoke = picker_smoke or workbench_smoke
-    bounded_smoke = browser_smoke or denial_smoke or acceptance_smoke
+    bounded_smoke = browser_smoke or denial_smoke or acceptance_smoke or command_smoke
     if browser_smoke and (not verify or port != 3000):
         raise ValueError('Integrated browser smoke requires verified mode on the Vite proxy port')
     if denial_smoke and (not verify or port != 3000):
@@ -2102,7 +2133,7 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
         ensure_picker_ports_available(port)
         browser_node_executable = resolve_picker_node()
         fixture_password = 'Aa1' + secrets.token_hex(16)
-    elif denial_smoke or acceptance_smoke:
+    elif denial_smoke or acceptance_smoke or command_smoke:
         ensure_denial_port_available(port)
         fixture_password = 'Aa1' + secrets.token_hex(16)
     else:
@@ -2127,11 +2158,16 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
     acceptance_smoke_complete = False
     acceptance_evidence = None
     template_publish_diagnostic = None
-    with nullcontext(integrated_build_target()) as target_dir:
-        print('INTEGRATED_LAB_STAGE_OFFLINE_BUILD', flush=True)
-        binary = build_integrated_binary(target_dir)
+    with nullcontext(integrated_build_target() if command_binary is None else None) as target_dir:
+        if command_binary is None:
+            print('INTEGRATED_LAB_STAGE_OFFLINE_BUILD', flush=True)
+            binary = build_integrated_binary(target_dir)
+        else:
+            print('INTEGRATED_LAB_STAGE_PREBUILT_COMMAND_LAB', flush=True)
+            binary = command_binary
         print('INTEGRATED_LAB_STAGE_DISPOSABLE_POSTGRES', flush=True)
-        with disposable_database(run_id, custody) as database:
+        database_options = {'command_fixture': True} if command_smoke else {}
+        with disposable_database(run_id, custody, **database_options) as database:
             backend = None
             server = None
             role_cleanup_safe = True
@@ -2163,6 +2199,13 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 if batch_one:
                     acl_evidence.update(verify_batch_one_projection(database, database_password))
                 print('INTEGRATED_LAB_STAGE_ACL_ATTESTED', flush=True)
+                if command_smoke:
+                    from batch_one_command_runtime import CommandSimulator
+
+                    simulator = CommandSimulator(
+                        database, command_broker_iid, port, fixture_password, database_password,
+                    )
+                    simulator.install_authority()
 
                 server = launcher.bridge.InspectionServer(
                     ('127.0.0.1', 0), launcher.bridge.InspectionHandler
@@ -2183,6 +2226,8 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                     'fixturePassword': fixture_password,
                     'denialSmoke': denial_smoke,
                 }
+                if command_smoke:
+                    config['commandFixture'] = True
                 print('INTEGRATED_LAB_STAGE_BACKEND_START', flush=True)
                 role_attestation = {}
                 denial_acl_attestation = {} if denial_smoke else None
@@ -2220,7 +2265,11 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                         'bAdminUserId': str(user_ids[4]),
                         'noninitiatorEmail': emails[3],
                     })
-                if verify and denial_smoke:
+                if command_smoke:
+                    simulator.run(fixture_evidence)
+                    http_evidence = {'commandSimulator': 'VERIFIED'}
+                    verification_complete = True
+                elif verify and denial_smoke:
                     http_evidence = verify_denial_http(
                         f'http://127.0.0.1:{http_port}', fixture_password, fixture_evidence
                     )
@@ -2335,7 +2384,10 @@ def run(verify=False, port=3000, picker_smoke=False, workbench_smoke=False,
                 if workbench_smoke:
                     evidence['workbenchVerification'] = browser_evidence
                 if verify and not acceptance_smoke:
-                    if denial_smoke:
+                    if command_smoke:
+                        print('PASS INTEGRATED_LAB_DISPOSABLE_DATABASE ACL PgPool_ROLE_ATTESTATION '
+                              'HTTP_TLS_COMMAND_SIMULATOR', flush=True)
+                    elif denial_smoke:
                         print('PASS INTEGRATED_LAB_DISPOSABLE_DATABASE ACL PgPool_ROLE_ATTESTATION '
                               'HTTP_DENIAL_MATRIX', flush=True)
                     else:
@@ -2486,9 +2538,12 @@ def main(argv=None):
     parser.add_argument('--run', action='store_true', required=True)
     parser.add_argument('--verify', action='store_true')
     parser.add_argument('--port', type=int, default=3000)
+    parser.add_argument('--command-broker-iid', type=Path)
+    parser.add_argument('--command-binary', type=Path)
     args = parser.parse_args(argv)
     try:
-        return run(args.verify, args.port)
+        return run(args.verify, args.port, command_broker_iid=args.command_broker_iid,
+                   command_binary=args.command_binary)
     except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         print('INTEGRATED_LAB_FAILED: no shared database reset; check retained ownership journal.',
               file=sys.stderr)

@@ -9,7 +9,7 @@ use iot_domain::{
     audit_write::AuditDetail,
     dashboard::{
         DashboardDetail, DashboardKey, DashboardName, DashboardSummary, MAX_DASHBOARD_REVISION,
-        ValueWidget,
+        DashboardWidget,
     },
     dashboard_candidate::validate_placement,
     identity::{AuditRecord, Principal, SessionProof},
@@ -44,7 +44,7 @@ pub trait DashboardTransaction: WorkspaceTransaction {
     fn first_unavailable_binding(
         &mut self,
         scope: &WorkspaceAdmission,
-        widgets: &[ValueWidget],
+        widgets: &[DashboardWidget],
     ) -> impl Future<Output = Result<Option<usize>, ApplicationError>> + Send;
 
     /// Ghi candidate hoặc tombstone theo owner/scope/revision và thêm outbox trong cùng giao dịch.
@@ -74,7 +74,7 @@ pub enum DashboardPageError {
 pub enum DashboardMutation {
     Patch {
         name: Option<DashboardName>,
-        widgets: Option<Vec<ValueWidget>>,
+        widgets: Option<Vec<DashboardWidget>>,
     },
     Delete,
 }

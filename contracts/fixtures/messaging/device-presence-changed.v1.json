@@ -18,10 +18,10 @@
     },
     "esp32HardwareStatus": "DEFERRED / NOT RUN"
   },
-  "clockSnapshotDraft": {
+  "clockSnapshot": {
     "schemaVersion": 2,
-    "contractStatus": "DRAFT_G1",
     "cases": [
+      { "id": "QUALIFIED-SYNCED", "clockStatus": "SYNCED", "valid": true },
       { "id": "CURRENT-SESSION-UNSYNCED", "clockStatus": "UNSYNCED", "valid": true },
       { "id": "ABSENT-OR-SUPERSEDED-EVIDENCE", "clockStatus": null, "valid": true },
       { "id": "EMPTY-STATUS", "clockStatus": "", "valid": false },

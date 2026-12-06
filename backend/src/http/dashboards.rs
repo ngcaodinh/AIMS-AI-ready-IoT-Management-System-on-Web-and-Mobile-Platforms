@@ -496,7 +496,8 @@ fn dashboard_widget_document_is_strict_and_canonical() {
     let mut null_config = canonical.clone();
     null_config["config"] = Value::Null;
     let mut invalid_kind = canonical.clone();
-    invalid_kind["type"] = json!("GAUGE");
+    // Nhãn chưa có trong contract vẫn phải bị từ chối khi các thuộc tính khác hợp lệ.
+    invalid_kind["type"] = json!("HTML");
     let mut invalid_uuid = canonical.clone();
     invalid_uuid["binding"]["deviceId"] = json!("10000000000040008000000000000001");
     let mut array_binding = canonical.clone();
@@ -536,4 +537,17 @@ fn dashboard_widget_document_is_strict_and_canonical() {
         };
         assert_eq!(error.code, "WIDGET_INVALID");
     }
+}
+
+/// Kiểm sáu widget contract đi qua đúng codec HTTP và JSONB, giữ binding và mobileOrder.
+#[test]
+fn dashboard_widget_document_round_trips_six_kinds() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../contracts/fixtures/api/dashboard.v1.json"
+    ))
+    .unwrap();
+    let widgets = &fixture["examples"][0]["payload"]["widgets"];
+    let parsed: Vec<DashboardWidgetDocument> = serde_json::from_value(widgets.clone()).unwrap();
+    assert_eq!(parsed.len(), 6);
+    assert_eq!(serde_json::to_value(parsed).unwrap(), *widgets);
 }

@@ -544,6 +544,10 @@ struct Config {
     // Chỉ startup loopback được launcher opt-in mới chạy các probe ACL an toàn.
     #[serde(default)]
     denial_smoke: bool,
+    // Launcher chỉ bật trên PostgreSQL disposable đã cấp riêng các hàm clock.
+    #[cfg(feature = "integrated-lab")]
+    #[serde(default)]
+    command_fixture: bool,
 }
 
 /** Seed đúng UUID mới của launcher; Input: pool probe, config không secret log. Errors: SQL/crypto đã lọc. */
@@ -706,6 +710,25 @@ async fn run() -> Result<(), ApplicationError> {
     attest_integrated_pool(&pool, config.denial_smoke).await?;
     #[cfg(feature = "integrated-lab")]
     let state = integrated_lab_state(state)?;
+    #[cfg(feature = "integrated-lab")]
+    let state = if config.command_fixture {
+        // Chỉ xác nhận quyền gọi routine; SQL vẫn buộc issuer khớp credential và boot.
+        let available: bool = sqlx::query_scalar(
+            "SELECT has_function_privilege('command_lab.lock_admission_clock(uuid,uuid)', 'EXECUTE')
+                 AND has_function_privilege('command_lab.read_admission_clock(uuid,uuid)', 'EXECUTE')
+                 AND has_function_privilege('command_lab.read_result_projection(uuid,uuid,uuid)', 'EXECUTE')
+                 AND has_function_privilege('command_lab.acknowledge_unknown_http(uuid,uuid,uuid,bigint,bytea,bytea,text,jsonb)', 'EXECUTE')",
+        )
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
+        if !available {
+            return Err(ApplicationError::Unavailable);
+        }
+        state.with_command_admission_fixture().with_command_result_fixture()
+    } else {
+        state
+    };
     if !config.skip_fixture_seed {
         seed_workspaces(&pool, &config).await?;
     }

@@ -1,6 +1,7 @@
 package dev.nexa.nexa_iot
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
@@ -8,6 +9,7 @@ import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -42,7 +44,9 @@ class MainActivity : FlutterActivity() {
     private fun cleanupAbandonedCsv() {
         if (!csvCacheInitialized.compareAndSet(false, true)) return
         cacheDir.listFiles()?.forEach { file ->
-            if (file.name.startsWith("nexa-csv-") && file.isDirectory) {
+            if ((file.name.startsWith("nexa-csv-") || file.name == "nexa-csv-share") &&
+                file.isDirectory
+            ) {
                 runCatching {
                     if (file.canonicalFile == file.absoluteFile) file.deleteRecursively()
                 }
@@ -55,6 +59,7 @@ class MainActivity : FlutterActivity() {
         when (call.method) {
             "csvCacheDirectory" -> result.success(cacheDir.path)
             "saveCsv" -> saveCsv(call, result)
+            "shareCsv" -> shareCsv(call, result)
             "digestCommandBody" -> {
                 val bytes = call.arguments as? ByteArray
                 if (bytes == null || bytes.size > 65536) {
@@ -72,29 +77,38 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /** Công bố CSV vào Downloads chỉ sau khi ghi đủ tệp được xác minh trong cache private. */
-    private fun saveCsv(call: MethodCall, result: MethodChannel.Result) {
+    /** Xác minh tệp CSV nằm trong thư mục cache private của app trước khi save hoặc share. */
+    private fun verifyPrivateCsvFile(
+        call: MethodCall,
+        result: MethodChannel.Result,
+    ): Pair<File, String>? {
         val path = call.argument<String>("path")
         val filename = call.argument<String>("filename")
         if (path == null || filename == null ||
             !Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\\.csv$", RegexOption.IGNORE_CASE).matches(filename)
         ) {
             result.error("INVALID_CSV_FILE", null, null)
-            return
+            return null
         }
         val file = try {
             File(path).canonicalFile
         } catch (_: IOException) {
             result.error("INVALID_CSV_FILE", null, null)
-            return
+            return null
         }
         val directory = file.parentFile
         if (directory == null || directory.parentFile != cacheDir.canonicalFile ||
             !directory.name.startsWith("nexa-csv-") || file.name != filename || !file.isFile
         ) {
             result.error("INVALID_CSV_FILE", null, null)
-            return
+            return null
         }
+        return file to filename
+    }
+
+    /** Công bố CSV vào Downloads chỉ sau khi ghi đủ tệp được xác minh trong cache private. */
+    private fun saveCsv(call: MethodCall, result: MethodChannel.Result) {
+        val (file, filename) = verifyPrivateCsvFile(call, result) ?: return
 
         // Mở descriptor trước khi rời Dart; cleanup của màn hình không làm file bị cắt giữa luồng.
         val input = try {
@@ -128,12 +142,56 @@ class MainActivity : FlutterActivity() {
                         throw IOException("CSV_PUBLISH_FAILED")
                     }
                 }
-                runOnUiThread { result.success(true) }
+                runOnUiThread {
+                    Toast.makeText(this, "Đã lưu tệp CSV vào Downloads", Toast.LENGTH_SHORT).show()
+                    result.success(true)
+                }
             } catch (_: Exception) {
                 destination?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
                 runOnUiThread { result.error("CSV_SAVE_FAILED", null, null) }
             }
         }.start()
+    }
+
+    /** Tạo bản sao trong thư mục con duy nhất thuộc `cacheDir/nexa-csv-share` và mở OS share sheet với URI bất biến. */
+    private fun shareCsv(call: MethodCall, result: MethodChannel.Result) {
+        val (file, filename) = verifyPrivateCsvFile(call, result) ?: return
+        val shareFile = try {
+            CsvShareStager.stageShareCopy(
+                cacheDir = cacheDir,
+                sourceFile = file,
+                filename = filename,
+            )
+        } catch (_: Exception) {
+            result.error("CSV_SHARE_FAILED", null, null)
+            return
+        }
+
+        val shareUri = try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", shareFile)
+        } catch (_: IllegalArgumentException) {
+            runCatching { shareFile.parentFile?.deleteRecursively() }
+            result.error("CSV_SHARE_FAILED", null, null)
+            return
+        }
+
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/csv"
+            putExtra(Intent.EXTRA_STREAM, shareUri)
+            putExtra(Intent.EXTRA_SUBJECT, filename)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = ClipData.newRawUri(filename, shareUri)
+        }
+        val chooserIntent = Intent.createChooser(sendIntent, "Chia sẻ tệp CSV").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(chooserIntent)
+            result.success(true)
+        } catch (_: RuntimeException) {
+            runCatching { shareFile.parentFile?.deleteRecursively() }
+            result.error("CSV_SHARE_UNAVAILABLE", null, null)
+        }
     }
 
     /** Mở trình lưu tài liệu Android khi hệ điều hành chưa có Downloads MediaStore. */

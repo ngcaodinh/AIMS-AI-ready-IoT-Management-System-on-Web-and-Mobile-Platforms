@@ -61,7 +61,23 @@ pub struct FreshCommand<'a> {
     pub key: &'a AdmissionKey<'a>,
 }
 
+pub struct DevicePresenceRead {
+    pub lifecycle: String,
+    pub connectivity: String,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub presence_version: i64,
+    pub snapshot_time: DateTime<Utc>,
+    pub clock_status: Option<&'static str>,
+}
+
 pub trait CommandAdmissionTransaction: DeviceTransaction {
+    /// Đọc presence và version đã commit của device trong scope tại một thời điểm DB.
+    fn device_presence(
+        &mut self,
+        scope: &WorkspaceAdmission,
+        device: Uuid,
+    ) -> impl Future<Output = Result<Option<DevicePresenceRead>, ApplicationError>> + Send;
+
     /// Acquire the scoped broker slot before taking any IAM or device lock.
     fn lock_fixture_command_clock(
         &mut self,
@@ -87,7 +103,8 @@ pub trait CommandAdmissionTransaction: DeviceTransaction {
         &mut self,
         scope: &WorkspaceAdmission,
         device: Uuid,
-        key: &AdmissionKey<'_>,
+        route: &str,
+        key_digest: &[u8; 32],
     ) -> impl Future<Output = Result<Option<CommandReplay>, ApplicationError>> + Send;
 
     /// Read presence and maintenance under the Device fence, without granting clock authority.
@@ -117,6 +134,48 @@ impl<S: DeviceStore<Transaction: CommandAdmissionTransaction>> CommandAdmissionS
     pub fn with_fixture_clock(mut self) -> Self {
         self.fixture_clock = true;
         self
+    }
+
+    /**
+     * Đọc presence đã lưu theo quyền Admin hoặc owner và chỉ trả clock status đã xác minh.
+     * Input: proof, workspace, device — session hiện tại và selector đã parse.
+     * Output: snapshot có UTC từ DB; clock null khi không có nguồn phù hợp.
+     */
+    pub async fn presence(
+        &self,
+        proof: &SessionProof,
+        workspace: Uuid,
+        device: Uuid,
+    ) -> Result<DevicePresenceRead, ApplicationError> {
+        let mut tx = self.store.begin_device().await?;
+        // Dùng thứ tự khóa giống admission và dispatcher để giữ nguyên fence trong lượt đọc.
+        let clock_fenced =
+            self.fixture_clock && tx.lock_fixture_command_clock(workspace, device).await?;
+        let locked = tx.lock_device_actor(proof, None).await?;
+        let principal =
+            locked
+                .session
+                .authorize_actor(&locked.account, proof, locked.observed_at, false)?;
+        let scope = tx
+            .lock_device_scope(workspace, principal.user_id())
+            .await?
+            .authorize(&principal, false)?;
+        let mut snapshot = tx
+            .device_presence(&scope, device)
+            .await?
+            .ok_or(ApplicationError::ResourceNotFound)?;
+        if clock_fenced {
+            let observation = tx.fixture_command_clock(workspace, device).await?;
+            snapshot.clock_status =
+                permits_fresh_deadline(observation, snapshot.snapshot_time.timestamp_millis())
+                    .then_some("SYNCED");
+        }
+        let now = tx.device_now().await?;
+        locked
+            .session
+            .authorize_actor(&locked.account, proof, now, false)?;
+        tx.commit_device().await?;
+        Ok(snapshot)
     }
 
     /// Verify the current actor and pinned capability before reading idempotency.
@@ -159,7 +218,9 @@ impl<S: DeviceStore<Transaction: CommandAdmissionTransaction>> CommandAdmissionS
             .iter()
             .find(|stream| stream.key == actuator && stream.accepts_set_value(requested))
             .ok_or(CommandAdmissionError::InvalidCapability)?;
-        let replay = tx.command_replay(&scope, device, key).await?;
+        let replay = tx
+            .command_replay(&scope, device, key.route, key.key_digest)
+            .await?;
         let now = tx.device_now().await?;
         locked
             .session
@@ -190,12 +251,7 @@ impl<S: DeviceStore<Transaction: CommandAdmissionTransaction>> CommandAdmissionS
             .authorize_actor(&locked.account, proof, now, false)
             .map_err(ApplicationError::from)?;
         let now_ms = now.timestamp_millis();
-        facts.clock_synced = clock.is_some_and(|(policy, observation)| {
-            command_expiry_ms(now_ms).is_some_and(|expires| {
-                verify_command_clock(policy, observation.binding, observation, now_ms, expires)
-                    .is_some()
-            })
-        });
+        facts.clock_synced = permits_fresh_deadline(clock, now_ms);
         match decide_admission::<()>(now_ms, key.request_digest, None, facts) {
             AdmissionDecision::Admit { .. } => {
                 let original = tx
@@ -246,4 +302,14 @@ impl<S: DeviceStore<Transaction: CommandAdmissionTransaction>> CommandAdmissionS
             }),
         }
     }
+}
+
+/// Dùng cùng policy và TTL để kiểm evidence cho presence và admit lệnh mới.
+fn permits_fresh_deadline(clock: Option<(ClockPolicy, ClockEvidence)>, now_ms: i64) -> bool {
+    clock.is_some_and(|(policy, observation)| {
+        command_expiry_ms(now_ms).is_some_and(|expires| {
+            verify_command_clock(policy, observation.binding, observation, now_ms, expires)
+                .is_some()
+        })
+    })
 }

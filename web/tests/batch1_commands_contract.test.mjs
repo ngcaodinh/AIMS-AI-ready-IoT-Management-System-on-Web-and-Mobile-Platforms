@@ -6,6 +6,7 @@ import {
   buildCommandRequestPayload,
   canonicalizeJson,
   computeCanonicalBodyHash,
+  evaluateAuthoritativeCommandReadiness,
   evaluateCommandInvalidation,
   evaluateDeviceControlEligibility,
   formatCommandStatusSummary,
@@ -264,5 +265,193 @@ test('018/067 ScopedPendingCommandStore isolates descriptors strictly by (accoun
     // Sau đúng 24h thì hết hạn descriptor chờ đối soát.
     const expiredMs = Date.parse('2026-12-04T09:56:00.000Z');
     assert.equal(store.list(ACCOUNT_A, WORKSPACE_A, expiredMs).length, 0);
+  },
+);
+
+test('589 evaluateAuthoritativeCommandReadiness enforces SYNCED-only, v1 display-only lock, 0..30s monotonic window, and relock after transitions/rejections',
+  /** Kiểm tra evaluator 589: chỉ SYNCED mới mở khóa, v1 bị khóa, cửa sổ lastSeen 0..30s dùng snapshotTime + monotonic elapsed dù Date.now lệch. */
+  async () => {
+    const {
+      applyDevicePresenceSnapshot,
+      applyDevicePresenceWsFrame,
+      captureDevicePresenceSnapshotFetchContext,
+      createDevicePresenceClientState,
+      invalidateDevicePresenceSnapshotReadiness,
+    } = await import('../src/features/devices/deviceContract.ts');
+
+    const baseDevice = {
+      lifecycle: 'ACTIVE',
+      connectivity: 'ONLINE',
+      lastSeen: '2026-12-03T10:00:00Z',
+      maintenance: 'NONE',
+      credentialStatus: 'ACTIVE',
+    };
+    const ctx = { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_ID };
+
+    // (1) V1 display-only (không có clockStatus) -> khóa điều khiển dù ONLINE và WS ready.
+    const v1Res = applyDevicePresenceSnapshot(
+      createDevicePresenceClientState(ctx, { wsReady: true }),
+      { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_ID, recoveryGeneration: 0 },
+      {
+        workspaceId: WORKSPACE_A,
+        deviceId: DEVICE_ID,
+        lifecycle: 'ACTIVE',
+        connectivity: 'ONLINE',
+        lastSeen: '2026-12-03T10:00:00Z',
+        presenceVersion: 0,
+        snapshotTime: '2026-12-03T10:00:10Z',
+      },
+      10_000,
+    );
+    const v1Readiness = evaluateAuthoritativeCommandReadiness({
+      device: baseDevice,
+      presenceState: v1Res.state,
+      realtimeSyncReady: true,
+      monotonicNowMs: 10_000,
+    });
+    assert.equal(v1Readiness.eligible, false);
+    assert.ok(v1Readiness.reasons.some((r) => r.includes('v1 chỉ-hiển-thị')));
+
+    // (2) Giá trị opaque khác exact `'SYNCED'` (vd `'UNSYNCED'`, `'SYNCED_DRAFT'`, `null`) -> bị khóa.
+    for (const nonSyncedStatus of ['UNSYNCED', 'SYNCED_DRAFT', null]) {
+      const nonSyncedState = applyDevicePresenceSnapshot(
+        createDevicePresenceClientState(ctx, { wsReady: true }),
+        { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_ID, recoveryGeneration: 0 },
+        {
+          workspaceId: WORKSPACE_A,
+          deviceId: DEVICE_ID,
+          lifecycle: 'ACTIVE',
+          connectivity: 'ONLINE',
+          lastSeen: '2026-12-03T10:00:00Z',
+          presenceVersion: 1,
+          snapshotTime: '2026-12-03T10:00:10Z',
+          clockStatus: nonSyncedStatus,
+        },
+        10_000,
+      ).state;
+      const check = evaluateAuthoritativeCommandReadiness({
+        device: baseDevice,
+        presenceState: nonSyncedState,
+        realtimeSyncReady: true,
+        monotonicNowMs: 10_000,
+      });
+      assert.equal(check.eligible, false);
+    }
+
+    // (3) V2 với exact SYNCED ở presenceVersion=0: tuổi = (snapshotTime + elapsed) - lastSeen.
+    // snapshotTime - lastSeen = 10s; tại +20s monotonic => tuổi đúng 30_000ms (hợp lệ), +20_001ms => 30_001ms (bị khóa).
+    let syncedState = applyDevicePresenceSnapshot(
+      createDevicePresenceClientState(ctx, { wsReady: true }),
+      { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_ID, recoveryGeneration: 0 },
+      {
+        workspaceId: WORKSPACE_A,
+        deviceId: DEVICE_ID,
+        lifecycle: 'ACTIVE',
+        connectivity: 'ONLINE',
+        lastSeen: '2026-12-03T10:00:00Z',
+        presenceVersion: 0,
+        snapshotTime: '2026-12-03T10:00:10Z',
+        clockStatus: 'SYNCED',
+      },
+      10_000,
+    ).state;
+
+    assert.equal(
+      evaluateAuthoritativeCommandReadiness({
+        device: baseDevice,
+        presenceState: syncedState,
+        realtimeSyncReady: true,
+        monotonicNowMs: 30_000,
+      }).eligible,
+      true,
+    );
+    assert.equal(
+      evaluateAuthoritativeCommandReadiness({
+        device: baseDevice,
+        presenceState: syncedState,
+        realtimeSyncReady: true,
+        monotonicNowMs: 30_001,
+      }).eligible,
+      false,
+    );
+
+    // (4) Guard quyền truy cập / writable target / bảo trì vẫn phải chặn kể cả khi SYNCED.
+    assert.equal(
+      evaluateAuthoritativeCommandReadiness({
+        device: baseDevice,
+        presenceState: syncedState,
+        realtimeSyncReady: true,
+        hasControlAccess: false,
+        monotonicNowMs: 10_000,
+      }).eligible,
+      false,
+    );
+    assert.equal(
+      evaluateAuthoritativeCommandReadiness({
+        device: baseDevice,
+        presenceState: syncedState,
+        realtimeSyncReady: true,
+        hasWritableTarget: false,
+        monotonicNowMs: 10_000,
+      }).eligible,
+      false,
+    );
+
+    // (5) WS transition hợp lệ làm mất hiệu lực clockStatus cho tới khi refetch V2 mới; hoặc relock khi server trả 409/403.
+    const transitionRes = applyDevicePresenceWsFrame(syncedState, {
+      eventId: '00000000-0000-4000-8000-000000000801',
+      type: 'device.presence.changed',
+      workspaceId: WORKSPACE_A,
+      resourceId: DEVICE_ID,
+      revision: 1,
+      occurredAt: '2026-12-03T10:00:12Z',
+      data: {
+        transitionId: '00000000-0000-4000-8000-000000000901',
+        from: 'ONLINE',
+        to: 'OFFLINE',
+        reason: 'NORMAL',
+        lastSeen: '2026-12-03T10:00:00Z',
+        maintenanceJobId: null,
+      },
+    });
+    assert.equal(transitionRes.outcome, 'TRANSITION_APPLIED');
+    syncedState = transitionRes.state;
+    assert.equal(
+      evaluateAuthoritativeCommandReadiness({
+        device: baseDevice,
+        presenceState: syncedState,
+        realtimeSyncReady: true,
+        monotonicNowMs: 10_000,
+      }).eligible,
+      false,
+    );
+
+    const relocked = invalidateDevicePresenceSnapshotReadiness(
+      applyDevicePresenceSnapshot(
+        syncedState,
+        captureDevicePresenceSnapshotFetchContext(syncedState),
+        {
+          workspaceId: WORKSPACE_A,
+          deviceId: DEVICE_ID,
+          lifecycle: 'ACTIVE',
+          connectivity: 'ONLINE',
+          lastSeen: '2026-12-03T10:00:14Z',
+          presenceVersion: 2,
+          snapshotTime: '2026-12-03T10:00:15Z',
+          clockStatus: 'SYNCED',
+        },
+        15_000,
+      ).state,
+      false,
+    );
+    assert.equal(
+      evaluateAuthoritativeCommandReadiness({
+        device: baseDevice,
+        presenceState: relocked,
+        realtimeSyncReady: true,
+        monotonicNowMs: 15_000,
+      }).eligible,
+      false,
+    );
   },
 );

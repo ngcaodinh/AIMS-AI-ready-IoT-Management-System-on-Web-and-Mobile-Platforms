@@ -95,6 +95,17 @@ class IntegratedAclTests(unittest.TestCase):
             'ON TABLE public.telemetry_receipts TO iot_repository_probe;',
             combined,
         )
+        # Route Command phải đọc được replay trước khi áp các điều kiện nhận lệnh.
+        self.assertIn(
+            'GRANT SELECT (workspace_id, user_id, route_key, key_digest, request_digest, '
+            'admitted_at, expires_at, state, response_status, command_id) '
+            'ON TABLE public.workspace_idempotency_records TO iot_repository_probe;',
+            combined,
+        )
+        command_grants = [sql for sql in combined if ' ON TABLE public.commands ' in sql]
+        self.assertEqual(len(command_grants), 1)
+        self.assertTrue(command_grants[0].startswith('GRANT SELECT ('))
+        self.assertIn('actor_user_id', command_grants[0])
         self.assertFalse(any(
             sql.startswith('GRANT') and (
                 ('public.outbox_events' in sql and sql.startswith('GRANT SELECT'))

@@ -1,6 +1,7 @@
 import '../../../core/validation/batch_wire.dart';
 import '../../auth/data/workspace_transport.dart';
 import '../../commands/data/command_models.dart';
+import '../../telemetry/data/http_telemetry_repository.dart';
 import '../../telemetry/data/telemetry_history_models.dart';
 import 'dashboard_detail.dart';
 import 'dashboard_list_item.dart';
@@ -76,6 +77,70 @@ final class HttpDashboardRepository implements DashboardRepository {
     String deviceId,
     String actuatorKey,
   ) async => throw const WorkspaceFailure('ACTUATOR_RUNTIME_UNAVAILABLE');
+
+  /// Đọc giá trị telemetry RAW mới nhất cho từng stream đã bind từ endpoint lịch sử có thẩm quyền.
+  /// Input
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: device — runtime thiết bị chứa descriptor stream đã pin.
+  /// Param: streamKeys — tập stream key duy nhất cần đọc điểm mới nhất.
+  /// Param: telemetry — repository telemetry dùng lại parser & quy tắc cursor/quality.
+  /// Param: nowUtc — mốc UTC tham chiếu tính cửa sổ 24h và ngưỡng stale >15s.
+  /// Output: bản đồ `streamKey -> LatestStreamReading` (giữ nguyên số 0 và null quality).
+  Future<Map<String, LatestStreamReading>> loadLatestReadings(
+    String workspaceId,
+    DashboardDeviceRuntime device,
+    Iterable<String> streamKeys, {
+    required HttpTelemetryRepository telemetry,
+    DateTime? nowUtc,
+  }) async {
+    final now = (nowUtc ?? DateTime.now()).toUtc();
+    final range = TelemetryRange(
+      from: now.subtract(const Duration(hours: 24)).toIso8601String(),
+      to: now.toIso8601String(),
+    );
+    final uniqueKeys = streamKeys
+        .where((key) => device.streams.containsKey(key))
+        .toSet();
+    final result = <String, LatestStreamReading>{};
+    await Future.wait(
+      uniqueKeys.map((streamKey) async {
+        try {
+          final page = await telemetry.fetchHistory(
+            TelemetryHistoryQuery(
+              workspaceId: workspaceId,
+              deviceId: device.deviceId,
+              stream: streamKey,
+              fromUtc: range.from,
+              toUtc: range.to,
+              resolution: TelemetryResolution.raw,
+              limit: 20,
+            ),
+          );
+          if (page.rawItems.isNotEmpty) {
+            final point = page.rawItems.last;
+            final effective = DateTime.tryParse(point.effectiveAt);
+            final stale = effective == null
+                ? true
+                : now.difference(effective) > const Duration(seconds: 15);
+            result[streamKey] = LatestStreamReading(
+              key: streamKey,
+              value: point.value,
+              quality: point.quality,
+              observedAt: point.observedAt,
+              receivedAt: point.receivedAt,
+              effectiveAt: point.effectiveAt,
+              timeBasis: point.timeBasis,
+              pointId: point.pointId,
+              isStale: stale,
+            );
+          }
+        } catch (_) {
+          // Lỗi đọc lịch sử của một stream không chặn hiển thị metadata/stream khác.
+        }
+      }),
+    );
+    return Map.unmodifiable(result);
+  }
 }
 
 /// Đọc metadata dashboard thuộc đúng chủ sở hữu và workspace.
@@ -180,12 +245,24 @@ DashboardDeviceRuntime parseDashboardDevice(
       'STRING': TelemetryStreamValueType.stringValue,
       'ENUM': TelemetryStreamValueType.enumValue,
     }, stream['type']);
+    final direction = stream['direction'];
+    final writable = direction == 'WRITE' || direction == 'READ_WRITE';
     descriptors[key] = TelemetryStreamDescriptor(
       key: key,
       valueType: type,
       unit: wireType<String?>(stream['unit']),
+      min: wireOptionalNumber(stream['min']),
+      max: wireOptionalNumber(stream['max']),
+      writable: writable,
     );
   }
+  final clockRaw = body.containsKey('clockStatus') ? body['clockStatus'] : null;
+  final clockStatus = switch (clockRaw) {
+    'SYNCED' => DeviceClockStatus.synced,
+    null => DeviceClockStatus.unknown,
+    String() => DeviceClockStatus.unsynced,
+    _ => throw const FormatException('INVALID_BATCH_ENUM'),
+  };
   return DashboardDeviceRuntime(
     deviceId: id,
     deviceName: wireType<String>(body['name']),
@@ -196,7 +273,11 @@ DashboardDeviceRuntime parseDashboardDevice(
       'SUSPENDED': DeviceLifecycleState.suspended,
       'ARCHIVED': DeviceLifecycleState.archived,
     }, body['lifecycle']),
-    connectivity: DeviceConnectivityState.unknown,
+    connectivity: wireEnum({
+      'ONLINE': DeviceConnectivityState.online,
+      'OFFLINE': DeviceConnectivityState.offline,
+      'UNKNOWN': DeviceConnectivityState.unknown,
+    }, body['connectivity']),
     maintenance: wireEnum({
       'NONE': DeviceMaintenanceState.none,
       'OTA': DeviceMaintenanceState.ota,
@@ -207,6 +288,8 @@ DashboardDeviceRuntime parseDashboardDevice(
       'REVOCATION_PENDING': DeviceCredentialState.revocationPending,
       'REVOKED': DeviceCredentialState.revoked,
     }, body['credentialStatus']),
+    clockStatus: clockStatus,
+    lastSeen: wireOptionalUtc(body['lastSeen']),
     snapshotAt: wireUtc(body['snapshotAt']),
     streams: Map.unmodifiable(descriptors),
   );

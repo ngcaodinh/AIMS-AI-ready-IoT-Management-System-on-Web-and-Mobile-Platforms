@@ -3,13 +3,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../../core/validation/uuid_validation.dart';
+import '../../../core/workspace_read_cache.dart';
 import '../../../ui/nexa_auth_theme.dart';
 import '../../devices/presentation/device_detail_screen.dart';
+import '../../devices/presentation/scoped_device_detail_panel.dart';
 import '../../workspaces/presentation/workspace_create_form.dart';
 import '../../workspaces/presentation/workspace_selection_screen.dart';
 import '../../workspaces/presentation/workspace_selection_state.dart';
 import '../data/app_auth_failure.dart';
 import '../data/app_session_state.dart';
+import '../data/workspace_transport.dart';
 import 'app_auth_coordinator.dart';
 import 'login_screen.dart';
 import 'login_view_state.dart';
@@ -32,6 +35,8 @@ class AppAuthApplication extends StatefulWidget {
     this.workspaceBuilder,
     this.batch3Builder,
     this.rulesBuilder,
+    this.workspaceTransport,
+    this.readCache,
   });
   final AppAuthCoordinator coordinator;
   final void Function(BuildContext context, AppSessionState session)?
@@ -42,6 +47,8 @@ class AppAuthApplication extends StatefulWidget {
   batch3Builder;
   final Widget Function(AppSessionState session, VoidCallback close)?
   rulesBuilder;
+  final WorkspaceTransport? workspaceTransport;
+  final WorkspaceReadCache? readCache;
 
   /// Output: host lifecycle/theming, không tái tạo repository khi rebuild.
   @override
@@ -442,42 +449,91 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
               _action('session-logout', 'Đăng xuất', logout),
           ],
         ),
-        AppAuthPage.deviceDetail => DeviceDetailScreen(
-          key: ValueKey(
-            'device-detail:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
-          ),
-          state: _coordinator.deviceDetail,
-          workspaceName: _workspaceName(state.selectedWorkspace!.name),
-          workspaceRoleLabel: state.selectedWorkspace!.role == 'ADMIN'
-              ? 'Quản trị viên'
-              : 'Thành viên',
-          workspaceOperational: state.selectedWorkspace!.isOperational,
-          switchableWorkspaces: _switchableWorkspaces(state),
-          onBack:
-              /// Đóng màn thiết bị và ngắt socket WS nhưng vẫn giữ workspace đang chọn.
-              () => _coordinator.closeDeviceDetail(expectedGeneration: epoch),
-          onRefresh:
-              /// Tải lại snapshot thiết bị từ server cho đúng ngữ cảnh hiện hành.
-              () => _coordinator.openDeviceDetail(
-                _coordinator.deviceDetail.deviceId ?? '',
-                expectedGeneration: epoch,
-                bypassCache: true,
-              ),
-          onReconnectRealtime:
-              /// Kết nối lại kênh realtime bằng ticket mới cho đúng `contextGeneration`.
-              () => _coordinator.reconnectDeviceRealtime(
-                expectedGeneration: epoch,
-              ),
-          onSwitchWorkspace:
-              /// Chuyển trực tiếp sang workspace khác, tăng `contextGeneration` và hủy cache cũ.
-              (option) => _coordinator.selectWorkspace(
-                option,
-                expectedGeneration: epoch,
-              ),
-          onChangeWorkspace: refresh,
-          onLogout: _coordinator.canLogout ? logout : null,
-          onToggleTheme: _toggleTheme,
-        ),
+        AppAuthPage.deviceDetail =>
+          widget.workspaceTransport != null &&
+                  state.selectedWorkspace != null &&
+                  state.profile != null
+              ? ScopedDeviceDetailPanel(
+                  key: ValueKey(
+                    'device-detail:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
+                  ),
+                  state: _coordinator.deviceDetail,
+                  transport: widget.workspaceTransport!,
+                  accountId: state.profile!.userId,
+                  workspaceId: state.selectedWorkspace!.id,
+                  workspaceName: _workspaceName(state.selectedWorkspace!.name),
+                  workspaceRole: state.selectedWorkspace!.role,
+                  workspaceRoleLabel: state.selectedWorkspace!.role == 'ADMIN'
+                      ? 'Quản trị viên'
+                      : 'Thành viên',
+                  workspaceOperational: state.selectedWorkspace!.isOperational,
+                  cache: widget.readCache ?? WorkspaceReadCache(),
+                  switchableWorkspaces: _switchableWorkspaces(state),
+                  onBack:
+                      /// Đóng màn thiết bị và ngắt socket WS nhưng vẫn giữ workspace đang chọn.
+                      () => _coordinator.closeDeviceDetail(
+                        expectedGeneration: epoch,
+                      ),
+                  onRefresh:
+                      /// Tải lại snapshot thiết bị từ server cho đúng ngữ cảnh hiện hành.
+                      () => _coordinator.openDeviceDetail(
+                        _coordinator.deviceDetail.deviceId ?? '',
+                        expectedGeneration: epoch,
+                        bypassCache: true,
+                      ),
+                  onReconnectRealtime:
+                      /// Kết nối lại kênh realtime bằng ticket mới cho đúng `contextGeneration`.
+                      () => _coordinator.reconnectDeviceRealtime(
+                        expectedGeneration: epoch,
+                      ),
+                  onSwitchWorkspace:
+                      /// Chuyển trực tiếp sang workspace khác, tăng `contextGeneration` và hủy cache cũ.
+                      (option) => _coordinator.selectWorkspace(
+                        option,
+                        expectedGeneration: epoch,
+                      ),
+                  onChangeWorkspace: refresh,
+                  onLogout: _coordinator.canLogout ? logout : null,
+                  onToggleTheme: _toggleTheme,
+                )
+              : DeviceDetailScreen(
+                  key: ValueKey(
+                    'device-detail:${state.selectedWorkspace!.id}:${_coordinator.contextGeneration}',
+                  ),
+                  state: _coordinator.deviceDetail,
+                  workspaceName: _workspaceName(state.selectedWorkspace!.name),
+                  workspaceRoleLabel: state.selectedWorkspace!.role == 'ADMIN'
+                      ? 'Quản trị viên'
+                      : 'Thành viên',
+                  workspaceOperational: state.selectedWorkspace!.isOperational,
+                  switchableWorkspaces: _switchableWorkspaces(state),
+                  onBack:
+                      /// Đóng màn thiết bị và ngắt socket WS nhưng vẫn giữ workspace đang chọn.
+                      () => _coordinator.closeDeviceDetail(
+                        expectedGeneration: epoch,
+                      ),
+                  onRefresh:
+                      /// Tải lại snapshot thiết bị từ server cho đúng ngữ cảnh hiện hành.
+                      () => _coordinator.openDeviceDetail(
+                        _coordinator.deviceDetail.deviceId ?? '',
+                        expectedGeneration: epoch,
+                        bypassCache: true,
+                      ),
+                  onReconnectRealtime:
+                      /// Kết nối lại kênh realtime bằng ticket mới cho đúng `contextGeneration`.
+                      () => _coordinator.reconnectDeviceRealtime(
+                        expectedGeneration: epoch,
+                      ),
+                  onSwitchWorkspace:
+                      /// Chuyển trực tiếp sang workspace khác, tăng `contextGeneration` và hủy cache cũ.
+                      (option) => _coordinator.selectWorkspace(
+                        option,
+                        expectedGeneration: epoch,
+                      ),
+                  onChangeWorkspace: refresh,
+                  onLogout: _coordinator.canLogout ? logout : null,
+                  onToggleTheme: _toggleTheme,
+                ),
         AppAuthPage.recovery => AuthStatusScreen(
           key: const ValueKey('app-recovery'),
           title: state.phase == AppSessionPhase.storageFailure

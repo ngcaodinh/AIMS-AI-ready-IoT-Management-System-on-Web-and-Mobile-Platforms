@@ -630,12 +630,12 @@ test('016–019 mock regression: lost 202 recovery via GET lookup/manual retry, 
     await expect(page.getByText(/404 \(COMMAND_INTENT_NOT_FOUND\)/)).toBeVisible();
 
     await page.getByRole('button', { name: 'Thử lại thủ công cùng Idempotency-Key' }).click();
-    expect(postAttempts).toBe(2);
     await expect(page.getByText('TIMED_OUT / UNKNOWN (rev 3)')).toBeVisible();
+    expect(postAttempts).toBe(2);
     await expect(page.locator('[data-reported-stream="fan"]')).toHaveText('Chưa có');
 
     await page.getByLabel('Lý do kiểm tra (1–1000 ký tự, bắt buộc)').fill('Đã kiểm tra công tắc cơ trực tiếp');
-    await page.getByLabel('Giá trị quan sát thủ công (tùy chọn)').fill('true');
+    await page.getByLabel('Giá trị quan sát thủ công (tùy chọn)').selectOption('true');
     await page.getByRole('button', { name: 'Gửi Acknowledge Unknown' }).click();
 
     await expect(page.getByText('Quan sát thủ công (MANUAL_OBSERVATION):')).toBeVisible();
@@ -958,5 +958,472 @@ test('067/042–043 WS subscribe/ACK: gates SWITCH until subscribe.ack + post-AC
       data: { resourceType: 'DASHBOARD', changeKind: 'DELETED' },
     }));
     await expect(page.getByText(/config\.updated DELETED rev 9/)).toBeVisible();
+  },
+);
+
+test('589 UI regression: v1 display-only / UNSYNCED / stale >30s stay locked; preflight failure aborts POST; 409 CLOCK_UNSYNCED relocks without auto-retry',
+  async ({ page }) => {
+    let presenceCalls = 0;
+    let postCmdCalls = 0;
+    let presenceMode = 'V1_DISPLAY_ONLY';
+
+    await setupAuthRoutes(page, async (route, req, url) => {
+      const p = url.pathname;
+      if (p === '/api/v1/templates' || p === '/api/v1/dashboards' || p === '/api/v1/devices') {
+        await route.fulfill({ status: 200, body: JSON.stringify({ items: [], nextCursor: null }) });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}` && req.method() === 'GET') {
+        await route.fulfill({ status: 200, body: JSON.stringify(makeDeviceDetail(WS_A_ID)) });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/presence` && req.method() === 'GET') {
+        presenceCalls += 1;
+        const now = Date.now();
+        if (presenceMode === 'V1_DISPLAY_ONLY') {
+          await route.fulfill({
+            status: 200,
+            body: JSON.stringify({
+              workspaceId: WS_A_ID,
+              deviceId: DEVICE_A_ID,
+              lifecycle: 'ACTIVE',
+              connectivity: 'ONLINE',
+              lastSeen: new Date(now - 2000).toISOString(),
+              presenceVersion: presenceCalls - 1,
+              snapshotTime: new Date(now).toISOString(),
+            }),
+          });
+          return true;
+        }
+        if (presenceMode === 'V2_UNSYNCED') {
+          await route.fulfill({
+            status: 200,
+            body: JSON.stringify({
+              workspaceId: WS_A_ID,
+              deviceId: DEVICE_A_ID,
+              lifecycle: 'ACTIVE',
+              connectivity: 'ONLINE',
+              lastSeen: new Date(now - 2000).toISOString(),
+              presenceVersion: presenceCalls,
+              snapshotTime: new Date(now).toISOString(),
+              clockStatus: 'UNSYNCED',
+            }),
+          });
+          return true;
+        }
+        if (presenceMode === 'V2_STALE') {
+          await route.fulfill({
+            status: 200,
+            body: JSON.stringify({
+              workspaceId: WS_A_ID,
+              deviceId: DEVICE_A_ID,
+              lifecycle: 'ACTIVE',
+              connectivity: 'ONLINE',
+              lastSeen: new Date(now - 35_000).toISOString(),
+              presenceVersion: presenceCalls,
+              snapshotTime: new Date(now).toISOString(),
+              clockStatus: 'SYNCED',
+            }),
+          });
+          return true;
+        }
+        if (presenceMode === 'V2_PREFLIGHT_DROP') {
+          await route.fulfill({
+            status: 200,
+            body: JSON.stringify({
+              workspaceId: WS_A_ID,
+              deviceId: DEVICE_A_ID,
+              lifecycle: 'ACTIVE',
+              connectivity: 'ONLINE',
+              lastSeen: new Date(now - 1000).toISOString(),
+              presenceVersion: presenceCalls,
+              snapshotTime: new Date(now).toISOString(),
+              clockStatus: 'UNSYNCED',
+            }),
+          });
+          return true;
+        }
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            workspaceId: WS_A_ID,
+            deviceId: DEVICE_A_ID,
+            lifecycle: 'ACTIVE',
+            connectivity: 'ONLINE',
+            lastSeen: new Date(now - 2000).toISOString(),
+            presenceVersion: presenceCalls,
+            snapshotTime: new Date(now).toISOString(),
+            clockStatus: 'SYNCED',
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/commands` && req.method() === 'POST') {
+        postCmdCalls += 1;
+        presenceMode = 'V2_UNSYNCED';
+        await route.fulfill({
+          status: 409,
+          body: JSON.stringify({ error: { code: 'CLOCK_UNSYNCED', message: 'clock drifted' } }),
+        });
+        return true;
+      }
+      return false;
+    });
+
+    await loginAndSelectWorkspace(page, 'Workspace A');
+    await page.getByRole('button', { name: 'Vận hành & Lịch sử (014–019)' }).click();
+    await page.getByPlaceholder('Nhập UUID thiết bị').fill(DEVICE_A_ID);
+    await page.getByRole('button', { name: 'Mở thiết bị' }).click();
+
+    const sendFanBtn = page.getByRole('button', { name: 'Gửi SET_VALUE (fan)' });
+
+    // (1) v1 display-only (không clockStatus): khóa điều khiển.
+    await expect(sendFanBtn).toBeDisabled();
+    await expect(page.getByText(/v1 chỉ-hiển-thị/i)).toBeVisible();
+
+    // (2) v2 UNSYNCED: vẫn khóa.
+    presenceMode = 'V2_UNSYNCED';
+    await page.getByRole('button', { name: 'Mở thiết bị' }).click();
+    await expect(sendFanBtn).toBeDisabled();
+    await expect(page.getByText(/SYNCED \(UNSYNCED\)/)).toBeVisible();
+
+    // (3) v2 SYNCED nhưng lastSeen cũ hơn snapshotTime 35s (>30s): vẫn khóa.
+    presenceMode = 'V2_STALE';
+    await page.getByRole('button', { name: 'Mở thiết bị' }).click();
+    await expect(sendFanBtn).toBeDisabled();
+    await expect(page.getByText(/0–30 giây/)).toBeVisible();
+
+    // (4) v2 SYNCED tươi: mở khóa; nhưng khi preflight ngay trước POST trả về UNSYNCED thì chặn không gọi POST /commands.
+    presenceMode = 'V2_SYNCED_FRESH';
+    await page.getByRole('button', { name: 'Mở thiết bị' }).click();
+    await expect(sendFanBtn).toBeEnabled();
+
+    presenceMode = 'V2_PREFLIGHT_DROP';
+    await sendFanBtn.click();
+    await expect(sendFanBtn).toBeDisabled();
+    expect(postCmdCalls).toBe(0);
+
+    // (5) Khi server trả 409 CLOCK_UNSYNCED trong POST /commands: relock + resync ngay, tuyệt đối không auto-retry.
+    presenceMode = 'V2_SYNCED_FRESH';
+    await page.getByRole('button', { name: 'Mở thiết bị' }).click();
+    await expect(sendFanBtn).toBeEnabled();
+    const callsBeforePost = presenceCalls;
+    await sendFanBtn.click();
+    await expect(page.getByText(/409 CLOCK_UNSYNCED/)).toBeVisible();
+    expect(postCmdCalls).toBe(1);
+    await expect.poll(() => presenceCalls).toBeGreaterThan(callsBeforePost);
+    await expect(sendFanBtn).toBeDisabled();
+  },
+);
+
+test('020 UI regression: CAS 412 conflict snapshot comparison + reapply, edit existing CHART widget, mobileOrder=0',
+  async ({ page }) => {
+    let dashboardRecord = makeSixWidgetDashboard(WS_B_ID, 1, 'Dashboard Gốc Rev1');
+    let patchCount = 0;
+
+    await setupAuthRoutes(page, async (route, req, url) => {
+      const p = url.pathname;
+      if (p === '/api/v1/dashboards' && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            items: [{
+              id: dashboardRecord.id,
+              workspaceId: dashboardRecord.workspaceId,
+              ownerId: dashboardRecord.ownerId,
+              name: dashboardRecord.name,
+              schemaVersion: 1,
+              revision: dashboardRecord.revision,
+              createdAt: dashboardRecord.createdAt,
+              updatedAt: dashboardRecord.updatedAt,
+            }],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/dashboards/${DASHBOARD_ID}` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: `"${dashboardRecord.revision}"` },
+          body: JSON.stringify(dashboardRecord),
+        });
+        return true;
+      }
+      if (p === `/api/v1/dashboards/${DASHBOARD_ID}` && req.method() === 'PATCH') {
+        patchCount += 1;
+        if (patchCount === 1) {
+          dashboardRecord = { ...dashboardRecord, revision: 2, name: 'Server Đã Sửa Rev2' };
+          await route.fulfill({
+            status: 412,
+            body: JSON.stringify({ error: { code: 'VERSION_CONFLICT', message: 'stale' } }),
+          });
+          return true;
+        }
+        const ifMatch = await req.headerValue('if-match');
+        expect(ifMatch).toBe('"2"');
+        const body = req.postDataJSON();
+        dashboardRecord = {
+          ...dashboardRecord,
+          name: body.name ?? dashboardRecord.name,
+          widgets: body.widgets ?? dashboardRecord.widgets,
+          revision: 3,
+        };
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: '"3"' },
+          body: JSON.stringify(dashboardRecord),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}` && req.method() === 'GET') {
+        await route.fulfill({ status: 200, body: JSON.stringify(makeDeviceDetail(WS_B_ID)) });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/presence` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            workspaceId: WS_B_ID,
+            deviceId: DEVICE_A_ID,
+            lifecycle: 'ACTIVE',
+            connectivity: 'ONLINE',
+            lastSeen: new Date(Date.now() - 2000).toISOString(),
+            presenceVersion: 1,
+            snapshotTime: new Date().toISOString(),
+            clockStatus: 'SYNCED',
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/presence` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            workspaceId: WS_B_ID,
+            deviceId: DEVICE_A_ID,
+            lifecycle: 'ACTIVE',
+            connectivity: 'ONLINE',
+            lastSeen: new Date(Date.now() - 2000).toISOString(),
+            presenceVersion: 2,
+            snapshotTime: new Date().toISOString(),
+            clockStatus: 'SYNCED',
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/telemetry` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            deviceId: DEVICE_A_ID,
+            stream: 'temp',
+            unit: '°C',
+            resolution: 'MINUTE',
+            aggregate: 'avg',
+            requestedRange: { from: '2026-12-03T00:00:00Z', to: '2026-12-03T01:00:00Z' },
+            coverageRange: null,
+            retentionTruncated: false,
+            snapshotAt: '2026-12-03T01:00:00Z',
+            totalItems: 0,
+            items: [],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      return false;
+    });
+
+    await loginAndSelectWorkspace(page, 'Workspace B');
+    await page.getByRole('button', { name: 'Dashboards (WB-08)' }).click();
+    await page.getByRole('button', { name: 'Mở Builder' }).click();
+
+    // Cho phép mobileOrder = 0 và sửa widget CHART hiện có.
+    const chartEditBtns = page.getByRole('button', { name: 'Sửa cấu hình' });
+    await chartEditBtns.last().click();
+    await page.getByLabel('Cửa sổ CHART (giây)').fill('7200');
+    await page.getByRole('button', { name: /Cập nhật widget đang sửa/ }).click();
+
+    await page.getByLabel('mobileOrder').first().fill('0');
+    await page.getByLabel('Tên Dashboard (nháp)').fill('Dashboard Nháp Reapply');
+    await page.getByRole('button', { name: /Lưu Dashboard/ }).click();
+
+    // Gặp 412 -> hiển thị bản server rev 2 để so sánh và cho phép áp nháp lên rev 2.
+    await expect(page.getByText(/Server rev 2:/)).toBeVisible();
+    await page.getByRole('button', { name: /Áp nháp lên rev 2/ }).click();
+    await page.getByRole('button', { name: /Lưu Dashboard \(If-Match rev 2\)/ }).click();
+
+    await expect(page.getByText('Đã lưu dashboard "Dashboard Nháp Reapply" (revision 3).')).toBeVisible();
+  },
+);
+
+test('B1-WEB-RAW UI regression: create/edit RAW chart and persisted RAW edit omit aggregate while >604800 windowSeconds is rejected',
+  async ({ page }) => {
+    const persistedRawWidgetId = '11111111-1111-4111-8111-111111111191';
+    let dashboardRecord = {
+      id: DASHBOARD_ID,
+      workspaceId: WS_B_ID,
+      ownerId: USER_ID,
+      revision: 1,
+      createdAt: '2026-12-03T10:00:00Z',
+      updatedAt: '2026-12-03T10:00:00Z',
+      name: 'Dashboard RAW Chart',
+      schemaVersion: 1,
+      widgets: [
+        {
+          id: persistedRawWidgetId,
+          type: 'CHART',
+          binding: { deviceId: DEVICE_A_ID, stream: 'temp' },
+          layout: { x: 0, y: 0, w: 12, h: 3 },
+          mobileOrder: 0,
+          config: { windowSeconds: 3600, resolution: 'RAW' },
+        },
+      ],
+    };
+    const capturedPatches = [];
+
+    await setupAuthRoutes(page, async (route, req, url) => {
+      const p = url.pathname;
+      if (p === '/api/v1/dashboards' && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            items: [{
+              id: dashboardRecord.id,
+              workspaceId: dashboardRecord.workspaceId,
+              ownerId: dashboardRecord.ownerId,
+              name: dashboardRecord.name,
+              schemaVersion: 1,
+              revision: dashboardRecord.revision,
+              createdAt: dashboardRecord.createdAt,
+              updatedAt: dashboardRecord.updatedAt,
+            }],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/dashboards/${DASHBOARD_ID}` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: `"${dashboardRecord.revision}"` },
+          body: JSON.stringify(dashboardRecord),
+        });
+        return true;
+      }
+      if (p === `/api/v1/dashboards/${DASHBOARD_ID}` && req.method() === 'PATCH') {
+        const body = req.postDataJSON();
+        capturedPatches.push(body);
+        dashboardRecord = {
+          ...dashboardRecord,
+          name: body.name ?? dashboardRecord.name,
+          widgets: body.widgets ?? dashboardRecord.widgets,
+          revision: dashboardRecord.revision + 1,
+        };
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: `"${dashboardRecord.revision}"` },
+          body: JSON.stringify(dashboardRecord),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}` && req.method() === 'GET') {
+        await route.fulfill({ status: 200, body: JSON.stringify(makeDeviceDetail(WS_B_ID)) });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/presence` && req.method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            workspaceId: WS_B_ID,
+            deviceId: DEVICE_A_ID,
+            lifecycle: 'ACTIVE',
+            connectivity: 'ONLINE',
+            lastSeen: new Date(Date.now() - 2000).toISOString(),
+            presenceVersion: 1,
+            snapshotTime: new Date().toISOString(),
+            clockStatus: 'SYNCED',
+          }),
+        });
+        return true;
+      }
+      if (p === `/api/v1/devices/${DEVICE_A_ID}/telemetry` && req.method() === 'GET') {
+        const resParam = url.searchParams.get('resolution') ?? 'RAW';
+        await route.fulfill({
+          status: 200,
+          body: JSON.stringify({
+            deviceId: DEVICE_A_ID,
+            stream: 'temp',
+            unit: '°C',
+            resolution: resParam,
+            aggregate: resParam === 'RAW' ? null : (url.searchParams.get('aggregate') ?? 'avg'),
+            requestedRange: { from: '2026-12-03T00:00:00Z', to: '2026-12-03T01:00:00Z' },
+            coverageRange: null,
+            retentionTruncated: false,
+            snapshotAt: '2026-12-03T01:00:00Z',
+            totalItems: 0,
+            items: [],
+            nextCursor: null,
+          }),
+        });
+        return true;
+      }
+      return false;
+    });
+
+    await loginAndSelectWorkspace(page, 'Workspace B');
+    await page.getByRole('button', { name: 'Dashboards (WB-08)' }).click();
+    await page.getByRole('button', { name: 'Mở Builder' }).click();
+
+    // 1. Mở widget CHART RAW đã lưu: Hàm tổng hợp bị khóa, >604800 bị từ chối và sửa hợp lệ vẫn bỏ aggregate.
+    await page.getByRole('button', { name: 'Sửa cấu hình' }).first().click();
+    await expect(page.getByLabel('Độ phân giải')).toHaveValue('RAW');
+    await expect(page.getByLabel('Hàm tổng hợp')).toBeDisabled();
+
+    const windowInput = page.getByLabel('Cửa sổ CHART (giây)');
+    await expect(windowInput).toHaveAttribute('max', '604800');
+    await windowInput.fill('604801');
+    await page.getByRole('button', { name: /Cập nhật widget đang sửa/ }).click();
+    await expect(page.getByText(/1–604800 giây/)).toBeVisible();
+
+    await windowInput.fill('1800');
+    await page.getByRole('button', { name: /Cập nhật widget đang sửa/ }).click();
+    await page.getByRole('button', { name: /Lưu Dashboard/ }).click();
+    await expect(page.getByText(/Đã lưu dashboard .* \(revision 2\)/)).toBeVisible();
+
+    expect(capturedPatches).toHaveLength(1);
+    const editedRawWidget = capturedPatches[0].widgets.find((w) => w.id === persistedRawWidgetId);
+    expect(editedRawWidget.config).toEqual({ windowSeconds: 1800, resolution: 'RAW' });
+    expect(Object.prototype.hasOwnProperty.call(editedRawWidget.config, 'aggregate')).toBe(false);
+
+    // 2. Tạo mới một widget CHART RAW ở đúng biên 604800 giây -> không gửi aggregate.
+    await page.getByLabel('Loại widget').selectOption('CHART');
+    await page.getByLabel('Cửa sổ CHART (giây)').fill('604800');
+    await page.getByLabel('Độ phân giải').selectOption('RAW');
+    await expect(page.getByLabel('Hàm tổng hợp')).toBeDisabled();
+    await page.getByRole('button', { name: /\+ Thêm widget vào nháp/ }).click();
+    await page.getByRole('button', { name: /Lưu Dashboard/ }).click();
+    await expect(page.getByText(/Đã lưu dashboard .* \(revision 3\)/)).toBeVisible();
+
+    expect(capturedPatches).toHaveLength(2);
+    expect(capturedPatches[1].widgets).toHaveLength(2);
+    const createdRawWidget = capturedPatches[1].widgets.find((w) => w.id !== persistedRawWidgetId);
+    expect(createdRawWidget.config).toEqual({ windowSeconds: 604800, resolution: 'RAW' });
+    expect(Object.prototype.hasOwnProperty.call(createdRawWidget.config, 'aggregate')).toBe(false);
+
+    // 3. Chuyển widget sang HOUR + max vẫn giữ nguyên hành vi aggregate cho non-RAW.
+    await page.getByRole('button', { name: 'Sửa cấu hình' }).last().click();
+    await page.getByLabel('Độ phân giải').selectOption('HOUR');
+    await expect(page.getByLabel('Hàm tổng hợp')).toBeEnabled();
+    await page.getByLabel('Hàm tổng hợp').selectOption('max');
+    await page.getByLabel('Cửa sổ CHART (giây)').fill('7200');
+    await page.getByRole('button', { name: /Cập nhật widget đang sửa/ }).click();
+    await page.getByRole('button', { name: /Lưu Dashboard/ }).click();
+    await expect(page.getByText(/Đã lưu dashboard .* \(revision 4\)/)).toBeVisible();
+
+    expect(capturedPatches).toHaveLength(3);
+    const editedHourWidget = capturedPatches[2].widgets.find((w) => w.id === createdRawWidget.id);
+    expect(editedHourWidget.config).toEqual({ windowSeconds: 7200, resolution: 'HOUR', aggregate: 'max' });
   },
 );

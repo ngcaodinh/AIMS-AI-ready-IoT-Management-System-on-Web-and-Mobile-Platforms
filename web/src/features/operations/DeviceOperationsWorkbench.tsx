@@ -1,14 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
 import { getDeviceDetailApi, getDevicePresenceSnapshotApi, recoverDeviceBySerialApi } from '../devices/deviceApi.ts';
-import type { DeviceDetailDto } from '../devices/deviceContract.ts';
+import {
+  applyDevicePresenceSnapshot,
+  applyDevicePresenceWsFrame,
+  captureDevicePresenceSnapshotFetchContext,
+  createDevicePresenceClientState,
+  formatDeviceClockStatus,
+  invalidateDevicePresenceSnapshotReadiness,
+  markDevicePresenceReconnect,
+  setDevicePresenceTransportReady,
+  type DeviceDetailDto,
+  type DevicePresenceClientState,
+} from '../devices/deviceContract.ts';
 import { getTelemetryHistoryApi } from '../telemetry/telemetryApi.ts';
 import {
   computePresetUtcRange,
   formatUtcTimestampInTimezone,
   type TelemetryScalarValue,
 } from '../telemetry/telemetryContract.ts';
-import type { CommandUpdatedEventDto } from '../commands/commandContract.ts';
+import {
+  evaluateAuthoritativeCommandReadiness,
+  type CommandUpdatedEventDto,
+} from '../commands/commandContract.ts';
 import { CommandControlPanel } from '../commands/CommandControlPanel.tsx';
 import { TelemetryHistoryPanel } from '../telemetry/TelemetryHistoryPanel.tsx';
 import {
@@ -19,6 +33,7 @@ import {
   type WorkspaceRealtimeStatus,
 } from '../workspace/realtimeClient.ts';
 import { isContractUuid, WorkspaceApiError } from '../workspace/workspaceApi.ts';
+import { normalizeProfileTimezone } from '../preferences/timezoneFormatter.ts';
 import '../dashboards/dashboards.css';
 
 interface DeviceOperationsWorkbenchProps {
@@ -26,6 +41,7 @@ interface DeviceOperationsWorkbenchProps {
   workspaceRole: 'ADMIN' | 'USER';
   accountId: string | null;
   session: SessionMetadata;
+  displayTimezone?: string;
   onSessionExpired?: () => void;
 }
 
@@ -49,14 +65,17 @@ export function DeviceOperationsWorkbench({
   workspaceRole,
   accountId,
   session,
+  displayTimezone = 'Asia/Bangkok',
   onSessionExpired,
 }: DeviceOperationsWorkbenchProps) {
+  const normalizedInitialTimezone = normalizeProfileTimezone(displayTimezone) ?? 'UTC';
   const [deviceIdInput, setDeviceIdInput] = useState<string>('');
   const [serialInput, setSerialInput] = useState<string>('');
   const [loadingDevice, setLoadingDevice] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [device, setDevice] = useState<DeviceDetailDto | null>(null);
-  const [clockStatus, setClockStatus] = useState<string | null | undefined>(undefined);
+  const [presenceState, setPresenceState] = useState<DevicePresenceClientState | null>(null);
+  const [freshnessTick, setFreshnessTick] = useState<number>(0);
   const [latestValues, setLatestValues] = useState<Map<string, TelemetryScalarValue | null>>(() => new Map());
   const [wsStatus, setWsStatus] = useState<WorkspaceRealtimeStatus>('disconnected');
   const [realtimeSyncReady, setRealtimeSyncReady] = useState<boolean>(false);
@@ -65,21 +84,38 @@ export function DeviceOperationsWorkbench({
   const [commandRefreshNonce, setCommandRefreshNonce] = useState<number>(0);
   const [telemetryRefreshNonce, setTelemetryRefreshNonce] = useState<number>(0);
   const [latestCommandEvent, setLatestCommandEvent] = useState<CommandUpdatedEventDto | null>(null);
-  const [timeZone, setTimeZone] = useState<string>('Asia/Bangkok');
+  const [timeZone, setTimeZone] = useState<string>(normalizedInitialTimezone);
+
+  // Đồng bộ lại múi giờ hiển thị khi hồ sơ WB-12 thay đổi từ tab Hồ sơ cá nhân.
+  useEffect(() => {
+    const nextNormalized = normalizeProfileTimezone(displayTimezone);
+    if (nextNormalized) {
+      setTimeZone(nextNormalized);
+    }
+  }, [displayTimezone]);
 
   const contextGenRef = useRef<number>(0);
+  const authGenRef = useRef<number>(0);
   const realtimeControllerRef = useRef<WorkspaceRealtimeController | null>(null);
   const coalescedSyncRef = useRef<CoalescedPostAckSyncRunner | null>(null);
-  const lastPresenceRevisionRef = useRef<number>(0);
   const lastDeviceRevisionRef = useRef<number>(0);
   const activeDeviceRef = useRef<DeviceDetailDto | null>(null);
   activeDeviceRef.current = device;
+  const presenceStateRef = useRef<DevicePresenceClientState | null>(null);
+  presenceStateRef.current = presenceState;
 
-  // Xóa sạch thiết bị, telemetry và command event ngay lập tức khi chuyển workspace.
+  /** Cập nhật đồng thời state React và ref để các handler bất đồng bộ luôn đọc đúng `recoveryGeneration`. */
+  function commitPresenceState(next: DevicePresenceClientState | null): void {
+    presenceStateRef.current = next;
+    setPresenceState(next);
+  }
+
+  // Xóa sạch thiết bị, telemetry và command event ngay lập tức khi chuyển workspace hoặc phiên auth.
   useEffect(() => {
     contextGenRef.current += 1;
+    authGenRef.current += 1;
     setDevice(null);
-    setClockStatus(undefined);
+    commitPresenceState(null);
     setLatestValues(new Map());
     setLatestCommandEvent(null);
     setTrackedCommandIds([]);
@@ -87,9 +123,21 @@ export function DeviceOperationsWorkbench({
     setRealtimeSyncReady(false);
     setRealtimeNotice(null);
     setLoadError(null);
-    lastPresenceRevisionRef.current = 0;
     lastDeviceRevisionRef.current = 0;
-  }, [workspaceId, accountId]);
+  }, [workspaceId, accountId, session.contextId]);
+
+  // Kiểm tra định kỳ độ tươi `snapshotTime + monotonic elapsed` để tự khóa khi vượt 30s lúc tab đang mở.
+  useEffect(() => {
+    if (presenceState?.clockStatus !== 'SYNCED' || presenceState.requiresSnapshotRefetch || presenceState.clockSnapshotInvalidated) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setFreshnessTick((prev) => prev + 1);
+    }, 5000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [presenceState]);
 
   /** Nạp chi tiết `DeviceDetailDto` theo UUID và thăm dò giá trị gần nhất của các stream (nếu 014 đã mount). */
   async function loadDeviceByUuid(targetId: string): Promise<void> {
@@ -104,44 +152,23 @@ export function DeviceOperationsWorkbench({
       const detail = await getDeviceDetailApi({ workspaceId, session }, targetId);
       if (contextGenRef.current !== expectedGen) return;
       setDevice(detail);
-      lastPresenceRevisionRef.current = 0;
       lastDeviceRevisionRef.current = detail.revision ?? 0;
-      setClockStatus(undefined);
+      const initialPresence = createDevicePresenceClientState(
+        {
+          authGeneration: authGenRef.current,
+          workspaceId,
+          deviceId: detail.id,
+        },
+        { wsReady: false },
+      );
+      commitPresenceState(initialPresence);
       setLatestCommandEvent(null);
       setRealtimeNotice(null);
 
-      const snapshotMap = new Map<string, TelemetryScalarValue | null>();
-      const { from, to } = computePresetUtcRange('24h');
-      await Promise.all(
-        detail.templateSnapshot.streams.slice(0, 6).map(async (stream) => {
-          try {
-            const history = await getTelemetryHistoryApi(
-              { workspaceId, session },
-              detail.id,
-              { from, to, stream: stream.key, resolution: 'RAW', limit: 10 },
-              undefined,
-              stream.type,
-            );
-            if (history.resolution === 'RAW' && history.items.length > 0) {
-              snapshotMap.set(stream.key, history.items[history.items.length - 1].value);
-            }
-          } catch {
-            // Không chặn nạp thiết bị nếu route lịch sử telemetry đang chưa mount.
-          }
-        }),
-      );
+      await probeDeviceLatestValues(detail, expectedGen);
       if (contextGenRef.current !== expectedGen) return;
-      setLatestValues(snapshotMap);
 
-      try {
-        const presenceSnap = await getDevicePresenceSnapshotApi({ workspaceId, session }, detail.id);
-        if (contextGenRef.current !== expectedGen) return;
-        if ('clockStatus' in presenceSnap) {
-          setClockStatus(presenceSnap.clockStatus);
-        }
-      } catch {
-        // Giữ clockStatus ở undefined nếu endpoint snapshot chưa sẵn sàng trên backend.
-      }
+      await fetchAndApplyAuthoritativePresence(detail.id, expectedGen);
     } catch (error) {
       if (contextGenRef.current !== expectedGen) return;
       if (
@@ -197,7 +224,7 @@ export function DeviceOperationsWorkbench({
   const activeDeviceId = device?.id ?? null;
 
   /**
-   * Thăm dò lại giá trị telemetry RAW mới nhất cho tối đa 6 stream đầu tiên của thiết bị đang mở.
+   * Thăm dò lại giá trị telemetry RAW mới nhất cho toàn bộ stream đã pin của thiết bị đang mở.
    * Input
    * Param: targetDevice — snapshot thiết bị hiện hành chứa template stream đã pin.
    * Param: expectedGen — thế hệ context tại thời điểm bắt đầu gọi HTTP.
@@ -209,26 +236,135 @@ export function DeviceOperationsWorkbench({
   ): Promise<void> {
     const snapshotMap = new Map<string, TelemetryScalarValue | null>();
     const { from, to } = computePresetUtcRange('24h');
-    await Promise.all(
-      targetDevice.templateSnapshot.streams.slice(0, 6).map(async (stream) => {
-        try {
-          const history = await getTelemetryHistoryApi(
-            { workspaceId, session },
-            targetDevice.id,
-            { from, to, stream: stream.key, resolution: 'RAW', limit: 10 },
-            undefined,
-            stream.type,
-          );
-          if (history.resolution === 'RAW' && history.items.length > 0) {
-            snapshotMap.set(stream.key, history.items[history.items.length - 1].value);
+    const allStreams = targetDevice.templateSnapshot.streams;
+    for (let idx = 0; idx < allStreams.length; idx += 6) {
+      const chunk = allStreams.slice(idx, idx + 6);
+      await Promise.all(
+        chunk.map(async (stream) => {
+          try {
+            const history = await getTelemetryHistoryApi(
+              { workspaceId, session },
+              targetDevice.id,
+              { from, to, stream: stream.key, resolution: 'RAW', limit: 10 },
+              undefined,
+              stream.type,
+            );
+            if (history.resolution === 'RAW' && history.items.length > 0) {
+              snapshotMap.set(stream.key, history.items[history.items.length - 1].value);
+            }
+          } catch {
+            // Không chặn luồng chính nếu endpoint telemetry lịch sử đang chưa mount.
           }
-        } catch {
-          // Không chặn luồng chính nếu endpoint telemetry lịch sử đang chưa mount.
-        }
-      }),
-    );
+        }),
+      );
+    }
     if (contextGenRef.current === expectedGen) {
       setLatestValues(snapshotMap);
+    }
+  }
+
+  /**
+   * Đọc snapshot `/api/v1/devices/{id}/presence` (`cache: no-store`) với fence
+   * `(authGeneration, workspaceId, deviceId, recoveryGeneration)` và xóa sẵn sàng ngay khi lỗi/thiếu.
+   * Input
+   * Param: targetDeviceId — UUID thiết bị đang mở.
+   * Param: expectedGen — thế hệ context lúc khởi tạo request.
+   * Output: `DevicePresenceClientState` mới nhất hoặc `null` nếu ngữ cảnh đã thay đổi.
+   */
+  async function fetchAndApplyAuthoritativePresence(
+    targetDeviceId: string,
+    expectedGen: number,
+  ): Promise<DevicePresenceClientState | null> {
+    const baseState = presenceStateRef.current;
+    if (!baseState || baseState.contextKey.deviceId !== targetDeviceId) {
+      return null;
+    }
+    const fetchCtx = captureDevicePresenceSnapshotFetchContext(baseState);
+    try {
+      const snap = await getDevicePresenceSnapshotApi({ workspaceId, session }, targetDeviceId);
+      if (contextGenRef.current !== expectedGen) return null;
+      const currentState = presenceStateRef.current;
+      if (!currentState || currentState.contextKey.deviceId !== targetDeviceId) return null;
+      const decision = applyDevicePresenceSnapshot(currentState, fetchCtx, snap);
+      if (decision.outcome === 'SNAPSHOT_APPLIED') {
+        commitPresenceState(decision.state);
+        setDevice((prev) =>
+          prev && prev.id === targetDeviceId
+            ? {
+                ...prev,
+                lifecycle: decision.state.lifecycle ?? prev.lifecycle,
+                connectivity: decision.state.connectivity,
+                lastSeen: decision.state.lastSeen,
+              }
+            : prev,
+        );
+        return decision.state;
+      }
+      return currentState;
+    } catch (error) {
+      if (contextGenRef.current !== expectedGen) return null;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && SESSION_INVALID_CODES.has(error.code)
+      ) {
+        onSessionExpired?.();
+        return null;
+      }
+      const currentState = presenceStateRef.current;
+      if (currentState && currentState.contextKey.deviceId === targetDeviceId) {
+        const cleared = invalidateDevicePresenceSnapshotReadiness(currentState, false);
+        commitPresenceState(cleared);
+        return cleared;
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Thăm dò lại toàn bộ GET `GET /devices/{id}/presence` mới trước khi phát `POST /commands` mới,
+   * đảm bảo không bao giờ gửi lệnh bằng snapshot cũ, thiếu `clockStatus` hoặc quá 30s.
+   * Output: `{ ok: true }` nếu mọi cổng 589 đạt; ngược lại khóa ngay sẵn sàng và trả lý do.
+   */
+  async function preflightCommandReadiness(): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const activeDev = activeDeviceRef.current;
+    if (!activeDev) {
+      return { ok: false, reason: 'Chưa có thiết bị được chọn trong workspace.' };
+    }
+    const expectedGen = contextGenRef.current;
+    const appliedPresence = await fetchAndApplyAuthoritativePresence(activeDev.id, expectedGen);
+    if (contextGenRef.current !== expectedGen) {
+      return { ok: false, reason: 'Ngữ cảnh thiết bị/workspace đã thay đổi.' };
+    }
+    const check = evaluateAuthoritativeCommandReadiness({
+      device: activeDeviceRef.current,
+      presenceState: appliedPresence,
+      realtimeSyncReady,
+      hasControlAccess: true,
+      hasWritableTarget: true,
+    });
+    if (!check.eligible) {
+      if (presenceStateRef.current) {
+        commitPresenceState(invalidateDevicePresenceSnapshotReadiness(presenceStateRef.current, false));
+      }
+      return { ok: false, reason: check.reasons.join(' ') };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Khóa lại quyền điều khiển và kích hoạt resync ngay khi `POST /commands` bị server từ chối
+   * (`409 CLOCK_UNSYNCED`, `DEVICE_OFFLINE`, `DEVICE_MAINTENANCE`, `DEVICE_BUSY` hoặc `403`).
+   */
+  function handleCommandRejectedRelock(): void {
+    const current = presenceStateRef.current;
+    if (current) {
+      commitPresenceState(invalidateDevicePresenceSnapshotReadiness(current, true));
+    }
+    if (coalescedSyncRef.current) {
+      coalescedSyncRef.current.requestSync();
+    } else if (activeDeviceRef.current) {
+      void fetchAndApplyAuthoritativePresence(activeDeviceRef.current.id, contextGenRef.current);
     }
   }
 
@@ -238,7 +374,7 @@ export function DeviceOperationsWorkbench({
    * Input
    * Param: targetId — UUID thiết bị đang mở.
    * Param: expectedGen — contextGeneration chống rò dữ liệu khi đổi workspace.
-   * Side effects: cập nhật `device`, `clockStatus`, `latestValues` và tăng nonce cho lệnh/telemetry.
+   * Side effects: cập nhật `device`, `presenceState`, `latestValues` và tăng nonce cho lệnh/telemetry.
    */
   async function refetchDeviceScope(targetId: string, expectedGen: number): Promise<void> {
     const latestDetail = await getDeviceDetailApi({ workspaceId, session }, targetId);
@@ -249,14 +385,7 @@ export function DeviceOperationsWorkbench({
     }
     await probeDeviceLatestValues(latestDetail, expectedGen);
     if (contextGenRef.current !== expectedGen) return;
-    try {
-      const presenceSnap = await getDevicePresenceSnapshotApi({ workspaceId, session }, latestDetail.id);
-      if (contextGenRef.current === expectedGen && 'clockStatus' in presenceSnap) {
-        setClockStatus(presenceSnap.clockStatus);
-      }
-    } catch {
-      // Giữ nguyên clockStatus nếu endpoint presence snapshot chưa mount.
-    }
+    await fetchAndApplyAuthoritativePresence(latestDetail.id, expectedGen);
     if (contextGenRef.current === expectedGen) {
       setCommandRefreshNonce((prev) => prev + 1);
       setTelemetryRefreshNonce((prev) => prev + 1);
@@ -330,11 +459,25 @@ export function DeviceOperationsWorkbench({
         setWsStatus(status);
         if (status !== 'authenticated') {
           setRealtimeSyncReady(false);
+          const current = presenceStateRef.current;
+          if (current) {
+            const disconnected = setDevicePresenceTransportReady(current, false);
+            commitPresenceState(
+              status === 'reconnecting' || status === 'disconnected'
+                ? markDevicePresenceReconnect(disconnected)
+                : disconnected,
+            );
+          }
         }
       },
-      onSubscribed: ({ isInitialForSocket }) => {
+      onSubscribed: ({ isInitialForSocket, isReconnect }) => {
         if (contextGenRef.current !== expectedGen) return;
         setRealtimeNotice(null);
+        const current = presenceStateRef.current;
+        if (current) {
+          const withReconnect = isReconnect ? markDevicePresenceReconnect(current) : current;
+          commitPresenceState(setDevicePresenceTransportReady(withReconnect, true));
+        }
         if (isInitialForSocket) {
           // Chờ `subscribe.ack` đầu tiên (hoặc sau reconnect) rồi mới chạy refetch hậu ACK có coalescing.
           syncRunner.requestSync();
@@ -357,7 +500,7 @@ export function DeviceOperationsWorkbench({
         setRealtimeSyncReady(false);
         setDevice(null);
         setLatestValues(new Map());
-        setClockStatus(undefined);
+        commitPresenceState(null);
         setRealtimeNotice(`Kết nối WebSocket bị đóng vì chính sách/xác thực (${String(code)}: ${reason}).`);
         void getDeviceDetailApi({ workspaceId, session }, activeDeviceId)
           .then((freshDetail) => {
@@ -383,32 +526,31 @@ export function DeviceOperationsWorkbench({
         syncRunner.notifyInvalidation();
 
         if (event.kind === 'presence' && event.event.resourceId === activeDeviceId) {
-          if (event.event.revision <= lastPresenceRevisionRef.current) {
-            return;
+          const current = presenceStateRef.current;
+          if (!current) return;
+          const decision = applyDevicePresenceWsFrame(current, event.event, {
+            authGeneration: authGenRef.current,
+            workspaceId,
+            deviceId: activeDeviceId,
+          });
+          commitPresenceState(decision.state);
+          if (decision.outcome === 'TRANSITION_APPLIED') {
+            const data = event.event.data;
+            setDevice((prev) =>
+              prev && prev.id === activeDeviceId
+                ? {
+                    ...prev,
+                    connectivity: data.to,
+                    maintenance: data.maintenanceJobId ? 'OTA' : 'NONE',
+                    lastSeen: data.lastSeen,
+                  }
+                : prev,
+            );
+            // Mọi transition hợp lệ xóa clock projection v2 cũ và yêu cầu refetch coalesced hậu ACK.
+            syncRunner.requestSync();
+          } else if (decision.shouldRefetchSnapshot) {
+            syncRunner.requestSync();
           }
-          lastPresenceRevisionRef.current = event.event.revision;
-          const data = event.event.data;
-          // Frame v1 xóa clock projection cũ cho tới khi refetch snapshot hoàn tất.
-          setClockStatus(null);
-          setDevice((prev) =>
-            prev && prev.id === activeDeviceId
-              ? {
-                  ...prev,
-                  connectivity: data.to,
-                  maintenance: data.maintenanceJobId ? 'OTA' : 'NONE',
-                  lastSeen: data.lastSeen,
-                }
-              : prev,
-          );
-          void getDevicePresenceSnapshotApi({ workspaceId, session }, activeDeviceId)
-            .then((snap) => {
-              if (contextGenRef.current === expectedGen && 'clockStatus' in snap) {
-                setClockStatus(snap.clockStatus);
-              }
-            })
-            .catch(() => {
-              // Bỏ qua nếu endpoint snapshot presence chưa sẵn sàng.
-            });
           return;
         }
 
@@ -565,7 +707,9 @@ export function DeviceOperationsWorkbench({
               </span>
               <span className="dev-badge dev-badge-neutral">{device.lifecycle}</span>
               <span className="dev-badge dev-badge-neutral">Maintenance: {device.maintenance}</span>
-              <span className="dev-badge dev-badge-neutral">Clock: {clockStatus ?? 'UNKNOWN'}</span>
+              <span className="dev-badge dev-badge-neutral">
+                Clock: {formatDeviceClockStatus(presenceState?.clockStatus)}
+              </span>
             </div>
             <p className="op-hint-line">
               lastSeen: {device.lastSeen ? formatUtcTimestampInTimezone(device.lastSeen, timeZone) : 'Chưa từng kết nối'} |{' '}
@@ -582,12 +726,16 @@ export function DeviceOperationsWorkbench({
             accountId={accountId}
             session={session}
             device={device}
-            clockStatus={clockStatus}
+            clockStatus={presenceState?.clockStatus}
+            presenceState={presenceState}
+            freshnessTick={freshnessTick}
             timeZone={timeZone}
             latestValues={latestValues}
             incomingCommandEvent={latestCommandEvent}
             realtimeSyncReady={realtimeSyncReady}
             externalCommandRefreshNonce={commandRefreshNonce}
+            onPreflightCommandReadiness={preflightCommandReadiness}
+            onCommandRejectedRelock={handleCommandRejectedRelock}
             onTrackedCommandIdsChange={setTrackedCommandIds}
             onSessionExpired={onSessionExpired}
           />

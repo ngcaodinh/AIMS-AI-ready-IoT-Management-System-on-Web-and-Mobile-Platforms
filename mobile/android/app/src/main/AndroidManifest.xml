@@ -31,6 +31,16 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- Cấp quyền đọc tạm theo từng URI cho tệp CSV xuất từ cache riêng khi chia sẻ qua OS. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/csv_file_paths" />
+        </provider>
     </application>
     <!-- Cho phép menu xử lý văn bản của engine mà không cấp quyền đọc dữ liệu ứng dụng khác. -->
     <queries>

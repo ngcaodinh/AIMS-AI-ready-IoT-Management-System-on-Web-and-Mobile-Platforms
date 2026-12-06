@@ -156,6 +156,7 @@ export const MAX_DASHBOARD_WIDGETS = 20;
 export const DASHBOARD_GRID_COLUMNS = 12;
 export const DASHBOARD_GRID_MAX_ROWS = 1000;
 export const MAX_MOBILE_ORDER = 2_147_483_647;
+export const MIN_CHART_WINDOW_SECONDS = 1;
 export const DEFAULT_CHART_WINDOW_SECONDS = 3600;
 export const MAX_CHART_WINDOW_SECONDS = 604_800;
 
@@ -404,7 +405,9 @@ export function parseDashboardWidget(raw: unknown): DashboardWidgetDto {
       }
       assertAllowedKeys(config, CHART_CONFIG_KEYS);
       if (config.windowSeconds !== undefined
-        && (!isPositiveInt(config.windowSeconds) || config.windowSeconds > MAX_CHART_WINDOW_SECONDS)) {
+        && (!isPositiveInt(config.windowSeconds)
+          || config.windowSeconds < MIN_CHART_WINDOW_SECONDS
+          || config.windowSeconds > MAX_CHART_WINDOW_SECONDS)) {
         throw new WorkspaceApiError('PROTOCOL_ERROR');
       }
       if (config.resolution !== undefined && (typeof config.resolution !== 'string' || !RESOLUTIONS.has(config.resolution))) {
@@ -432,6 +435,39 @@ export function parseDashboardWidget(raw: unknown): DashboardWidgetDto {
     default:
       throw new WorkspaceApiError('PROTOCOL_ERROR');
   }
+}
+
+/**
+ * Chuẩn hóa `config` cho widget `CHART` theo hợp đồng `dashboard.v1.json`:
+ * kiểm tra `windowSeconds` trong `[MIN_CHART_WINDOW_SECONDS, MAX_CHART_WINDOW_SECONDS]`
+ * và luôn bỏ qua `aggregate` khi `resolution === 'RAW'`.
+ * Input
+ * Param: windowSeconds — độ rộng cửa sổ lịch sử (giây).
+ * Param: resolution — độ phân giải telemetry (`RAW`, `MINUTE`, `HOUR`).
+ * Param: aggregate — hàm tổng hợp cho `MINUTE`/`HOUR` (bị bỏ qua với `RAW`).
+ * Output: object `config` hợp lệ cho `ChartWidgetDto`.
+ * Errors: ném `WorkspaceApiError('VALIDATION_ERROR', 422)` nếu `windowSeconds` không phải số nguyên trong ngưỡng hợp đồng.
+ */
+export function buildChartWidgetConfig(
+  windowSeconds: number,
+  resolution: TelemetryResolution,
+  aggregate?: TelemetryAggregate,
+): NonNullable<ChartWidgetDto['config']> {
+  if (
+    !Number.isSafeInteger(windowSeconds)
+    || windowSeconds < MIN_CHART_WINDOW_SECONDS
+    || windowSeconds > MAX_CHART_WINDOW_SECONDS
+  ) {
+    throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '/config/windowSeconds', code: 'RANGE' }]);
+  }
+  if (resolution === 'RAW') {
+    return { windowSeconds, resolution };
+  }
+  return {
+    windowSeconds,
+    resolution,
+    aggregate: aggregate ?? 'avg',
+  };
 }
 
 /**

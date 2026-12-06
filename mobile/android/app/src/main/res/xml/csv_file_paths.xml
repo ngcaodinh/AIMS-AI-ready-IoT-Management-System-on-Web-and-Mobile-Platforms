@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Chỉ chia sẻ bản sao CSV trong thư mục cache riêng để không lộ file tạm khác của app. -->
+    <cache-path
+        name="nexa_csv_share"
+        path="nexa-csv-share/" />
+</paths>

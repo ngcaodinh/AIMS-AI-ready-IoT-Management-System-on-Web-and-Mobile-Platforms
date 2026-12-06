@@ -95,11 +95,10 @@
       ],
       "additionalProperties": false
     },
-    "DevicePresenceSnapshotV2Draft": {
+    "DevicePresenceSnapshotV2": {
       "type": "object",
-      "description": "Draft authorized snapshot projection with clock evidence from the current admitted session. The WebSocket root continues to select the v1 transition envelope.",
+      "description": "Authorized HTTP snapshot with qualified clock evidence from the current device session. The WebSocket root continues to select the v1 transition envelope.",
       "x-schema-version": 2,
-      "x-contract-status": "DRAFT_G1",
       "properties": {
         "workspaceId": {
           "$ref": "#/$defs/DevicePresenceSnapshot/properties/workspaceId"
@@ -117,13 +116,16 @@
           "$ref": "#/$defs/DevicePresenceSnapshot/properties/lastSeen"
         },
         "presenceVersion": {
-          "$ref": "#/$defs/DevicePresenceSnapshot/properties/presenceVersion"
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Latest persisted transition sequence, or zero before the first transition."
         },
         "snapshotTime": {
           "$ref": "#/$defs/DevicePresenceSnapshot/properties/snapshotTime"
         },
         "clockStatus": {
-          "description": "Opaque status from authenticated current evidence, or null when absent or superseded. The firmware and telemetry owners still need to approve the enum.",
+          "description": "Opaque status from qualified current evidence. Only exact SYNCED enables control. Absent, expired, superseded or unqualified evidence yields null.",
           "type": ["string", "null"],
           "minLength": 1
         }

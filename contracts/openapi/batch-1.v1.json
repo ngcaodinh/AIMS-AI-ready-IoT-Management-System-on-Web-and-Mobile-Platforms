@@ -19,6 +19,48 @@
     }
   ],
   "paths": {
+    "/api/v1/devices/{id}/presence": {
+      "get": {
+        "operationId": "getDevicePresence",
+        "description": "Read the current scoped device presence snapshot. Missing, foreign and unassigned devices are concealed. Clock status is projected from qualified current device-session evidence. All responses are private, no-store.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Workspace-Id",
+            "required": true,
+            "schema": { "$ref": "../schemas/device/device-presence-event.v1.json#/$defs/Uuid" }
+          },
+          { "$ref": "./auth.v1.json#/components/parameters/AuthContext" },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": { "$ref": "../schemas/device/device-presence-event.v1.json#/$defs/Uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authoritative presence snapshot with DB UTC read time.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": { "const": "private, no-store" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/device/device-presence-event.v1.json#/$defs/DevicePresenceSnapshotV2" }
+              }
+            }
+          },
+          "400": { "description": "Malformed selector or session transport." },
+          "401": { "description": "Session absent, expired or revoked." },
+          "403": { "description": "Session or workspace policy denies this operation." },
+          "404": { "description": "Device absent or concealed from the current actor." },
+          "503": { "description": "Authoritative snapshot unavailable." }
+        }
+      }
+    },
     "/api/v1/devices/{id}/telemetry": {
       "get": {
         "operationId": "getTelemetryHistory",

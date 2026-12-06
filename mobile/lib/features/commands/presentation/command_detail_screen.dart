@@ -48,6 +48,7 @@ class CommandDetailScreen extends StatefulWidget {
 
 class _CommandDetailScreenState extends State<CommandDetailScreen> {
   final _reasonController = TextEditingController();
+  final _observedController = TextEditingController();
   final _formKey = GlobalKey<FormState>();
   // Lựa chọn quan sát thủ công tách riêng: null nghĩa là bỏ qua (không gửi observedValue).
   String _observedChoice = 'OMIT';
@@ -61,6 +62,7 @@ class _CommandDetailScreenState extends State<CommandDetailScreen> {
     if (oldWidget.state.generation != widget.state.generation &&
         oldWidget.state.workspaceId != widget.state.workspaceId) {
       _reasonController.clear();
+      _observedController.clear();
       _observedChoice = 'OMIT';
     }
   }
@@ -69,6 +71,7 @@ class _CommandDetailScreenState extends State<CommandDetailScreen> {
   @override
   void dispose() {
     _reasonController.dispose();
+    _observedController.dispose();
     super.dispose();
   }
 
@@ -249,6 +252,16 @@ class _CommandDetailScreenState extends State<CommandDetailScreen> {
             icon: Icons.sync_problem_rounded,
           ),
           const SizedBox(height: 12),
+          if (state.errorMessage != null) ...[
+            NexaInlineBanner(
+              key: const ValueKey('command-retry-preflight-blocked'),
+              title: 'Đã chặn gửi lại cùng Idempotency-Key',
+              description: state.errorMessage!,
+              tone: NexaStatusTone.danger,
+              icon: Icons.gpp_bad_outlined,
+            ),
+            const SizedBox(height: 12),
+          ],
           Text(
             'Yêu cầu điều khiển cho "${descriptor.actuatorKey}" đã gửi nhưng mất phản hồi HTTP 202.',
             style: Theme.of(context).textTheme.titleSmall,
@@ -702,6 +715,86 @@ class _CommandDetailScreenState extends State<CommandDetailScreen> {
                   ),
                 ],
               ),
+            ] else if (cmd.requestedValue is num ||
+                cmd.requestedValue is String) ...[
+              const SizedBox(height: 12),
+              Text(
+                'Quan sát thủ công (MANUAL_OBSERVATION — tùy chọn)',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    key: const ValueKey('ack-observed-omit'),
+                    label: const Text('Không ghi giá trị'),
+                    selected: _observedChoice == 'OMIT',
+                    onSelected: submitting
+                        ? null
+                        :
+                          /// Bỏ qua observedValue khi người dùng chỉ muốn ghi nhận lý do.
+                          (_) => setState(() => _observedChoice = 'OMIT'),
+                  ),
+                  ChoiceChip(
+                    key: const ValueKey('ack-observed-custom'),
+                    label: Text(
+                      cmd.requestedValue is num
+                          ? 'Ghi số quan sát'
+                          : 'Ghi trạng thái quan sát',
+                    ),
+                    selected: _observedChoice == 'CUSTOM',
+                    onSelected: submitting
+                        ? null
+                        :
+                          /// Mở ô nhập giá trị quan sát cho actuator NUMBER hoặc ENUM.
+                          (_) => setState(() => _observedChoice = 'CUSTOM'),
+                  ),
+                ],
+              ),
+              if (_observedChoice == 'CUSTOM') ...[
+                const SizedBox(height: 10),
+                TextFormField(
+                  key: ValueKey(
+                    cmd.requestedValue is num
+                        ? 'ack-observed-number'
+                        : 'ack-observed-enum',
+                  ),
+                  controller: _observedController,
+                  enabled: !submitting,
+                  keyboardType: cmd.requestedValue is num
+                      ? const TextInputType.numberWithOptions(
+                          decimal: true,
+                          signed: true,
+                        )
+                      : TextInputType.text,
+                  decoration: InputDecoration(
+                    labelText: cmd.requestedValue is num
+                        ? 'Giá trị số quan sát được'
+                        : 'Giá trị chuỗi/enum quan sát được',
+                    hintText: cmd.requestedValue is num
+                        ? 'Ví dụ: 42.5'
+                        : 'Ví dụ: AUTO',
+                  ),
+                  validator:
+                      /// Kiểm tra kiểu scalar của observedValue khớp actuator (NUMBER hoặc ENUM).
+                      (rawValue) {
+                        if (_observedChoice != 'CUSTOM') return null;
+                        final trimmed = (rawValue ?? '').trim();
+                        if (trimmed.isEmpty) {
+                          return 'Nhập giá trị quan sát hoặc chọn Không ghi giá trị.';
+                        }
+                        if (cmd.requestedValue is num) {
+                          final parsed = num.tryParse(trimmed);
+                          if (parsed == null || !parsed.isFinite) {
+                            return 'Giá trị số quan sát phải là số hữu hạn hợp lệ.';
+                          }
+                        }
+                        return null;
+                      },
+                ),
+              ],
             ],
             const SizedBox(height: 14),
             FilledButton.icon(
@@ -712,6 +805,10 @@ class _CommandDetailScreenState extends State<CommandDetailScreen> {
                       final Object? observed = switch (_observedChoice) {
                         'TRUE' => true,
                         'FALSE' => false,
+                        'CUSTOM' =>
+                          cmd.requestedValue is num
+                              ? num.parse(_observedController.text.trim())
+                              : _observedController.text.trim(),
                         _ => null,
                       };
                       widget.onAcknowledgeUnknown!(

@@ -8,7 +8,15 @@ import {
   WorkspaceApiError,
 } from '../workspace/workspaceApi.ts';
 import type { StreamOutputDto } from '../templates/templateContract.ts';
-import type { DeviceDto } from '../devices/deviceContract.ts';
+import type {
+  DeviceDetailDto,
+  DeviceDto,
+  DevicePresenceClientState,
+} from '../devices/deviceContract.ts';
+import {
+  estimatePresenceServerNowMs,
+  getMonotonicNowMs,
+} from '../devices/deviceContract.ts';
 
 export type CommandSource = 'MANUAL' | 'INTEGRATION' | 'AUTOMATION';
 export type CommandState =
@@ -678,13 +686,105 @@ export function evaluateDeviceControlEligibility(
   }
   if (device.connectivity !== 'ONLINE') {
     reasons.push(`Trạng thái kết nối là ${device.connectivity} (yêu cầu ONLINE).`);
-  } else if (!device.lastSeen || !Number.isFinite(Date.parse(device.lastSeen))
-    || (nowMs - Date.parse(device.lastSeen)) > DEVICE_CONTROL_MAX_LAST_SEEN_AGE_MS) {
-    reasons.push('Tín hiệu lastSeen đã quá 30 giây (stale ONLINE).');
+  } else {
+    const parsedLastSeen = device.lastSeen ? Date.parse(device.lastSeen) : Number.NaN;
+    const ageMs = Number.isFinite(parsedLastSeen) ? nowMs - parsedLastSeen : Number.NaN;
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > DEVICE_CONTROL_MAX_LAST_SEEN_AGE_MS) {
+      reasons.push('Tín hiệu lastSeen không nằm trong cửa sổ tươi 0–30 giây (stale hoặc lệch mốc).');
+    }
   }
   if (clockStatus !== 'SYNCED') {
     reasons.push(`Đồng hồ thiết bị chưa xác nhận đồng bộ (${clockStatus ?? 'UNKNOWN'}).`);
   }
+  return { eligible: reasons.length === 0, reasons };
+}
+
+export interface AuthoritativeCommandReadinessInput {
+  device: Pick<DeviceDetailDto, 'lifecycle' | 'connectivity' | 'lastSeen' | 'maintenance' | 'credentialStatus'> | null;
+  presenceState: DevicePresenceClientState | null;
+  realtimeSyncReady: boolean;
+  hasControlAccess?: boolean;
+  hasWritableTarget?: boolean;
+  monotonicNowMs?: number;
+}
+
+/**
+ * Đánh giá quyền sẵn sàng điều khiển theo đúng quyết định 589:
+ * kết hợp `DeviceDetailDto`, `DevicePresenceClientState` đã gắn fence (v2 có `clockStatus === 'SYNCED'`,
+ * `v1` chỉ hiển thị, xóa sẵn sàng sau transition/gap/reconnect/lỗi), đồng bộ WS hậu ACK,
+ * quyền truy cập/stream ghi được, và độ tươi `lastSeen` 0..30s tính theo `snapshotTime + monotonic elapsed`.
+ * Input
+ * Param: input — tập trạng thái thiết bị, presence state, cờ WS hậu ACK và quyền ghi.
+ * Output: `DeviceControlEligibility` kèm mọi lý do chặn rõ ràng.
+ */
+export function evaluateAuthoritativeCommandReadiness(
+  input: AuthoritativeCommandReadinessInput,
+): DeviceControlEligibility {
+  const {
+    device,
+    presenceState,
+    realtimeSyncReady,
+    hasControlAccess = true,
+    hasWritableTarget = true,
+    monotonicNowMs = getMonotonicNowMs(),
+  } = input;
+
+  const reasons: string[] = [];
+  if (!hasControlAccess) {
+    reasons.push('Vai trò/quyền hiện tại không được phép gửi lệnh điều khiển.');
+  }
+  if (!hasWritableTarget) {
+    reasons.push('Thiết bị/widget chưa gắn actuator ghi được (WRITE hoặc READ_WRITE).');
+  }
+  if (!realtimeSyncReady) {
+    reasons.push('Kênh đồng bộ WS hậu subscribe.ack chưa hoàn tất.');
+  }
+  if (!device) {
+    reasons.push('Chưa tải thông tin chi tiết thiết bị.');
+    return { eligible: false, reasons };
+  }
+  if (device.lifecycle !== 'ACTIVE') {
+    reasons.push(`Vòng đời thiết bị đang là ${device.lifecycle} (yêu cầu ACTIVE).`);
+  }
+  if (device.maintenance !== 'NONE') {
+    reasons.push(`Thiết bị đang bảo trì (${device.maintenance}).`);
+  }
+  if (device.credentialStatus !== 'ACTIVE') {
+    reasons.push(`Chứng thực thiết bị đang là ${device.credentialStatus} (yêu cầu ACTIVE).`);
+  }
+
+  if (!presenceState) {
+    reasons.push('Chưa có trạng thái presence theo ngữ cảnh hiện tại.');
+    return { eligible: false, reasons };
+  }
+  if (presenceState.requiresSnapshotRefetch) {
+    reasons.push('Đang chờ đồng bộ snapshot /devices/{id}/presence mới nhất sau kết nối lại hoặc chuyển trạng thái.');
+  }
+  if (presenceState.clockSnapshotInvalidated) {
+    reasons.push('Bằng chứng clockStatus cũ đã mất hiệu lực sau chuyển trạng thái WS v1; cần refetch snapshot v2.');
+  }
+  if (!presenceState.hasClockProjection) {
+    reasons.push('Snapshot presence hiện tại là v1 chỉ-hiển-thị (thiếu bằng chứng clockStatus v2).');
+  } else if (presenceState.clockStatus !== 'SYNCED') {
+    reasons.push(`Đồng hồ thiết bị chưa đạt trạng thái SYNCED (${presenceState.clockStatus ?? 'UNKNOWN'}).`);
+  }
+
+  if (presenceState.lifecycle !== null && presenceState.lifecycle !== 'ACTIVE') {
+    reasons.push(`Vòng đời trong snapshot presence là ${presenceState.lifecycle} (yêu cầu ACTIVE).`);
+  }
+  const effectiveConnectivity = presenceState.appliedVersion !== null ? presenceState.connectivity : device.connectivity;
+  if (effectiveConnectivity !== 'ONLINE') {
+    reasons.push(`Trạng thái kết nối là ${effectiveConnectivity} (yêu cầu ONLINE).`);
+  } else {
+    const serverNowMs = estimatePresenceServerNowMs(presenceState, monotonicNowMs);
+    const effectiveLastSeen = presenceState.lastSeen ?? device.lastSeen;
+    const lastSeenMs = effectiveLastSeen ? Date.parse(effectiveLastSeen) : Number.NaN;
+    const ageMs = serverNowMs !== null && Number.isFinite(lastSeenMs) ? serverNowMs - lastSeenMs : Number.NaN;
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > DEVICE_CONTROL_MAX_LAST_SEEN_AGE_MS) {
+      reasons.push('Tín hiệu lastSeen vượt ngoài cửa sổ tươi 0–30 giây theo snapshotTime + đồng hồ monotonic.');
+    }
+  }
+
   return { eligible: reasons.length === 0, reasons };
 }
 

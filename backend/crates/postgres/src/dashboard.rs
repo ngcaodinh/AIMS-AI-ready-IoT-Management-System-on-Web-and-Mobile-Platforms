@@ -2,10 +2,11 @@
 
 use crate::{DashboardWidgetDocument, PgUnitOfWork, storage_error};
 use chrono::{DateTime, Utc};
-use iot_application::{dashboard::DashboardTransaction, error::ApplicationError};
+use iot_application::{dashboard::DashboardTransaction, device_ports::DeviceTransaction, error::ApplicationError};
 use iot_domain::{
-    dashboard::{DashboardDetail, DashboardKey, DashboardName, DashboardSummary, ValueWidget},
-    template::valid_stream_key,
+    dashboard::{DashboardDetail, DashboardKey, DashboardName, DashboardSummary, DashboardWidget},
+    dashboard_candidate::{AuthorizedBinding, WidgetCandidate, validate_widget_binding},
+    template_snapshot::TemplateVersionSnapshot,
     workspace::{WorkspaceAdmission, WorkspaceRole},
 };
 use sqlx::{Row, postgres::PgRow, types::Json};
@@ -74,21 +75,21 @@ impl DashboardTransaction for PgUnitOfWork {
         Ok(Some((
             DashboardDetail {
                 summary: summary(&row)?,
-                widgets: widgets.into_iter().map(ValueWidget::from).collect(),
+                widgets: widgets.into_iter().map(DashboardWidget::from).collect(),
             },
             legacy,
         )))
     }
 
-    /** Khóa Device theo thứ tự UUID; chỉ stream đọc được trên pin hiện tại được chấp nhận. */
+    /** Khóa Device theo thứ tự UUID và áp ma trận sáu loại trên version pin hiện tại. */
     async fn first_unavailable_binding(
         &mut self,
         scope: &WorkspaceAdmission,
-        widgets: &[ValueWidget],
+        widgets: &[DashboardWidget],
     ) -> Result<Option<usize>, ApplicationError> {
         let mut pins = BTreeMap::new();
         for widget in widgets {
-            pins.insert(widget.binding.device_id, None::<Uuid>);
+            pins.insert(widget.device_id, None::<Uuid>);
         }
         for (device_id, pin) in &mut pins {
             // Lọc owner hoặc Admin ngay trong scope và giữ trạng thái/pin đến commit.
@@ -105,27 +106,31 @@ impl DashboardTransaction for PgUnitOfWork {
             .await
             .map_err(storage_error)?;
         }
+        let mut schemas = BTreeMap::<Uuid, TemplateVersionSnapshot>::new();
         for (index, widget) in widgets.iter().enumerate() {
-            let binding = &widget.binding;
-            let Some(pin) = pins[&binding.device_id] else {
+            let Some(pin) = pins[&widget.device_id] else {
                 return Ok(Some(index));
             };
-            if !valid_stream_key(&binding.stream) {
-                return Ok(Some(index));
-            }
-            // Định nghĩa published bất biến; chỉ lấy kết quả allowlist, không hydrate schema.
-            let readable: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM datastream_definitions
-                 WHERE workspace_id=$1 AND template_version_id=$2 AND stream_key=$3
-                   AND direction IN ('READ','READ_WRITE'))",
-            )
-            .bind(scope.workspace_id)
-            .bind(pin)
-            .bind(&binding.stream)
-            .fetch_one(&mut *self.transaction)
-            .await
-            .map_err(storage_error)?;
-            if !readable {
+            let binding = if let Some(key) = &widget.stream {
+                // Multiple widget cùng immutable pin dùng một snapshot đã validate từ repository.
+                let schema = match schemas.entry(pin) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(self.pinned_schema(scope.workspace_id, pin).await?)
+                    }
+                };
+                schema.content.draft().streams.iter().find(|stream| stream.key == *key)
+                    .map_or(AuthorizedBinding::Unavailable, AuthorizedBinding::Stream)
+            } else {
+                AuthorizedBinding::Presence
+            };
+            if validate_widget_binding(&WidgetCandidate {
+                id: &widget.id,
+                mobile_order: widget.mobile_order,
+                layout: widget.layout,
+                kind: widget.kind.candidate(),
+                binding,
+            }).is_err() {
                 return Ok(Some(index));
             }
         }

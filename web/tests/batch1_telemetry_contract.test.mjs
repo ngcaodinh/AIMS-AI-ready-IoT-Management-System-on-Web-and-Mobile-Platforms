@@ -295,3 +295,29 @@ test('015 exportTelemetryCsvApi validates 1..64 streams, sanitizes Content-Dispo
     }
   },
 );
+
+test('014/WB-12 normalizes Asia/Saigon and resolves shared display timezone dropdown options',
+  /** Kiểm tra chuẩn hóa Asia/Saigon -> Asia/Ho_Chi_Minh và danh sách lựa chọn múi giờ dùng chung toàn Batch 1. */
+  async () => {
+    const {
+      DISPLAY_TIMEZONE_OPTIONS,
+      resolveDisplayTimezoneOptions,
+    } = await import('../src/features/preferences/timezoneFormatter.ts');
+
+    const formatted = formatUtcTimestampInTimezone('2026-12-03T10:00:00Z', 'Asia/Saigon');
+    assert.match(formatted, /17:00/);
+    assert.match(formatted, /Asia\/Ho_Chi_Minh/);
+
+    assert.ok(DISPLAY_TIMEZONE_OPTIONS.includes('Asia/Ho_Chi_Minh'));
+    assert.ok(DISPLAY_TIMEZONE_OPTIONS.includes('Asia/Bangkok'));
+    assert.ok(DISPLAY_TIMEZONE_OPTIONS.includes('UTC'));
+    assert.deepEqual(
+      resolveDisplayTimezoneOptions('Europe/Paris'),
+      ['Europe/Paris', ...DISPLAY_TIMEZONE_OPTIONS],
+    );
+    assert.deepEqual(
+      resolveDisplayTimezoneOptions('Asia/Saigon'),
+      DISPLAY_TIMEZONE_OPTIONS,
+    );
+  },
+);

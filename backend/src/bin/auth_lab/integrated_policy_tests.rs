@@ -134,6 +134,7 @@ async fn integrated_lab_policy_supports_authenticated_create_and_pinned_registra
         enable_measurements: false,
         measurement_key: None,
         denial_smoke: false,
+        command_fixture: false,
     };
     iot_platform_backend::domain::input::validate_new_password(
         &config.fixture_password,

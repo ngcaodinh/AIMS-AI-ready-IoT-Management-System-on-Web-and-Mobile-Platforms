@@ -133,7 +133,8 @@ COMMIT;
 
 # Các tham số chỉ định DB sở hữu, binding synthetic và boot đã pin trước khi chạy MQTT thật.
 def native_smoke(pg, workspace, device, credential, boot, version, alias, incarnation, consumer,
-                 iid_file, reject_append, lose_commit, stored, command=False):
+                 iid_file, reject_append, lose_commit, stored, command=False, integrated=None):
+    """Dùng chung broker native; integrated giữ PostgreSQL launcher trong network namespace cô lập."""
     sys.path.insert(0, str(root / 'ops' / 'messaging'))
     from run_device_acl_tls import DeviceTlsAclLab, generate_certificates
     from device_acl import DEFAULT_ACCESS
@@ -142,8 +143,14 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
     image = iid_file.read_text(encoding='ascii').strip()
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
         raise RuntimeError('invalid fixture image digest')
-    server = 'journal-pg'
-    roles = ('iot_ingress_control_fixture','iot_ingress_producer_fixture','iot_ingress_consumer_fixture')
+    owner_sql = integrated.sql if integrated else sql
+    server = 'localhost' if integrated else 'journal-pg'
+    roles = integrated.ingress_roles if integrated else (
+        'iot_ingress_control_fixture','iot_ingress_producer_fixture','iot_ingress_consumer_fixture',
+    )
+    slot = integrated.slot if integrated else 'fixture-slot'
+    # HTTP fixture cần thời gian cho round trip qua bridge; lease vẫn hữu hạn và được kiểm ở mọi writer.
+    lease_seconds = 12 if integrated else 5
     if stored:
         roles += ('fixture_receipt_publisher',)
     if command:
@@ -174,7 +181,7 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
         bundle.mkdir()
         shutil.copyfile(keys/'ca.crt',bundle/'ca.crt')
         for role in roles:
-            if role == 'iot_ingress_consumer_fixture':
+            if role == roles[2]:
                 continue
             for ext in ('crt','key'):
                 shutil.copyfile(keys/(role+'.'+ext),bundle/(role+'.'+ext))
@@ -192,7 +199,8 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
                 service += 'options=-c statement_timeout=500\n'
         (bundle/'services').write_text(service,encoding='ascii')
         hba=stage/'pg_hba.conf'
-        hba.write_text('local all postgres trust\n'+''.join(f'hostssl {db} {role} all cert\n' for role in roles)+'host all all all reject\n',encoding='ascii')
+        local_hba = integrated.local_hba if integrated else 'local all postgres trust\n'
+        hba.write_text(local_hba+''.join(f'hostssl {db} {role} all cert\n' for role in roles)+'host all all all reject\n',encoding='ascii')
         pending=[keys/'ca.crt',keys/(server+'.crt'),keys/(server+'.key'),hba]
         for f in pending:
             run(dock+['cp',str(f),pg+':/tmp/'+f.name],stage='owned PostgreSQL fixture file')
@@ -201,16 +209,19 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
         run(dock+['exec','--user','root',pg,'chmod','600','/tmp/'+server+'.key'],stage='owned PostgreSQL TLS key mode')
         for setting,value in [('ssl','on'),('ssl_ca_file','/tmp/ca.crt'),('ssl_cert_file','/tmp/'+server+'.crt'),
             ('ssl_key_file','/tmp/'+server+'.key')]:
-            sql(f"ALTER SYSTEM SET {setting} = '{value}';", 'owned TLS setting')
-        run(dock+['exec','--user','postgres',pg,'cp','/tmp/pg_hba.conf','/var/lib/postgresql/data/pg_hba.conf'],stage='owned HBA replacement')
-        assert sql("SELECT pg_reload_conf();",'owned reload')=='t'
-        net=run(dock+['network','create','--internal','--label',session_label,'ao-472-native-'+instance],
-                stage='owned internal broker DB network')
+            owner_sql(f"ALTER SYSTEM SET {setting} = '{value}';", 'owned TLS setting')
+        hba_target = integrated.hba_path if integrated else '/var/lib/postgresql/data/pg_hba.conf'
+        run(dock+['exec','--user','postgres',pg,'cp','/tmp/pg_hba.conf',hba_target],stage='owned HBA replacement')
+        assert owner_sql("SELECT pg_reload_conf();",'owned reload')=='t'
+        net='container:'+pg if integrated else run(
+            dock+['network','create','--internal','--label',session_label,'ao-472-native-'+instance],
+            stage='owned internal broker DB network')
         broker_id=None
         attached=False
         try:
-            run(dock+['network','connect','--alias',server,net,pg],stage='attach owned PG')
-            attached=True
+            if not integrated:
+                run(dock+['network','connect','--alias',server,net,pg],stage='attach owned PG')
+                attached=True
             lab=DeviceTlsAclLab(mqtt_tls)
             broker='ao-472-native-'+instance
             lab.name=broker
@@ -225,7 +236,7 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
             if lose_commit:
                 init=init.replace('exec mosquitto', 'ingress_commit_relay_fixture & '
                     'while [ ! -f /run/ingress/relay-ready ]; do sleep 0.02; done; exec mosquitto')
-            options={'SLOT':'fixture-slot','TERM':'1','INCARNATION':incarnation,'WORKSPACE':workspace,
+            options={'SLOT':slot,'TERM':'1','INCARNATION':incarnation,'WORKSPACE':workspace,
                 'DEVICE':device,'PRINCIPAL':credential,'ALIAS':alias,'GENERATION':'1'}
             args=dock+['create','-i','--pull','never','--name',broker,'--network',net,
                 '--label',session_label,'--user','1883:1883','--cap-drop','ALL','--read-only']
@@ -252,25 +263,31 @@ def native_smoke(pg, workspace, device, credential, boot, version, alias, incarn
             lab.broker.stdin.close()
             lab.expect_event('native broker ready',r'.*mosquitto version 2\.1\.4 running')
             tls_sql="SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid) WHERE a.usename IN ('"+roles[0]+"','"+roles[1]+"') AND s.ssl AND s.client_dn IS NOT NULL;"
-            assert sql(tls_sql,'native mTLS independent monitor')=='2'
+            assert owner_sql(tls_sql,'native mTLS independent monitor')=='2'
             if command:
-                assert sql("""
+                assert owner_sql("""
                     SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid)
                     WHERE a.usename='iot_command_lab_publisher' AND s.ssl AND s.client_dn IS NOT NULL;
                 """, 'command publisher independent mTLS login') == '1'
             lab.control({'command':'setDefaultACLAccess','acls':[{'acltype':k,'allow':v} for k,v in DEFAULT_ACCESS.items()]})
             password=secrets.token_hex(24)
             lab.create_device(uuid.UUID(device),credential,alias,password)
-            sql(f"""
+            if integrated:
+                integrated.activate_binding()
+            control_role, producer_role, consumer_role = roles[:3]
+            owner_sql(f"""
 UPDATE public.devices SET firmware_version='1.0',firmware_digest=decode(repeat('aa',32),'hex') WHERE device_id='{device}';
-GRANT EXECUTE ON FUNCTION public.append_ingress_v1(text,bigint,uuid,bytea) TO iot_ingress_producer_fixture;
-GRANT EXECUTE ON FUNCTION public.append_ingress_lifecycle_v1(text,bigint,uuid,uuid,text,bigint,jsonb) TO iot_ingress_control_fixture;
+GRANT EXECUTE ON FUNCTION public.append_ingress_v1(text,bigint,uuid,bytea) TO {producer_role};
+GRANT EXECUTE ON FUNCTION public.append_ingress_lifecycle_v1(text,bigint,uuid,uuid,text,bigint,jsonb) TO {control_role};
 INSERT INTO public.ingress_slots (broker_slot,producer_role,consumer_role,control_role,consumer_id,term,incarnation,lease_until,record_limit,byte_limit)
-VALUES ('fixture-slot','iot_ingress_producer_fixture','iot_ingress_consumer_fixture','iot_ingress_control_fixture','{consumer}',1,'{incarnation}',clock_timestamp()+interval '5 seconds',10,16000);
-INSERT INTO public.ingress_issuer_bindings VALUES ('{workspace}','{device}',1,'{credential}','fixture-slot','{credential}','{alias}');
+VALUES ('{slot}','{producer_role}','{consumer_role}','{control_role}','{consumer}',1,'{incarnation}',clock_timestamp()+interval '{lease_seconds} seconds',10,16000);
+INSERT INTO public.ingress_issuer_bindings VALUES ('{workspace}','{device}',1,'{credential}','{slot}','{credential}','{alias}');
 """,'owned authoritative issuer seed after actual DynSec readback')
-            hello=dict(bootId=boot,model='ESP32',firmwareVersion='1.0',firmwareDigest='aa'*32,
+            hello=dict(bootId=boot,model=integrated.model if integrated else 'ESP32',firmwareVersion='1.0',firmwareDigest='aa'*32,
                        templateVersion=version,clockStatus='UNSYNCED')
+            if integrated:
+                integrated.verify_wire(broker_id, password, hello, incarnation)
+                return
             if lose_commit:
                 verify_lost_commit(lab, broker_id, pg, keys, credential, alias, device, password,
                                    hello, incarnation)
@@ -336,7 +353,8 @@ WHERE broker_slot='fixture-slot';
                 assert not run(dock+['ps','-aq','--filter',f'id={broker_id}'],stage='owned broker absent')
             if attached:
                 run(dock+['network','disconnect',net,pg],stage='detach owned PG')
-            run(dock+['network','rm',net],stage='owned internal network cleanup')
+            if not integrated:
+                run(dock+['network','rm',net],stage='owned internal network cleanup')
 def verify_lost_commit(lab, broker, pg, keys, credential, alias, device, password, hello, incarnation):
     """Giữ phản hồi TLS của COMMIT sau khi owner observer thấy producer vào deferred trigger."""
     producer = 'iot_ingress_producer_fixture'

@@ -185,6 +185,8 @@ class _MainAppState extends State<MainApp> {
         workspaceBuilder: _workspaceBuilder,
         batch3Builder: _batch3Builder,
         rulesBuilder: _rulesBuilder,
+        workspaceTransport: _session!.requestWorkspace,
+        readCache: _cache,
       );
     }
     return MaterialApp(

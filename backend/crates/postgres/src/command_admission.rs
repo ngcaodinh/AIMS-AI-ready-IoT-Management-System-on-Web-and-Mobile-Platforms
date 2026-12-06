@@ -3,7 +3,7 @@
 use iot_application::{
     command_admission::{
         AdmissionKey, CommandAdmissionError, CommandAdmissionTransaction, CommandReplay,
-        FreshCommand, OriginalAdmission,
+        DevicePresenceRead, FreshCommand, OriginalAdmission,
     },
     device_ports::DeviceTransaction,
     error::ApplicationError,
@@ -184,6 +184,45 @@ impl PgUnitOfWork {
 }
 
 impl CommandAdmissionTransaction for PgUnitOfWork {
+    /// Đọc runtime và transition cùng MVCC snapshot, chỉ trong scope Admin/owner đã khóa.
+    async fn device_presence(
+        &mut self,
+        scope: &WorkspaceAdmission,
+        device: Uuid,
+    ) -> Result<Option<DevicePresenceRead>, ApplicationError> {
+        // Param bind giữ tenant và thiết bị cố định; version 0 chỉ dùng trước transition đầu tiên.
+        let row = sqlx::query(
+            "SELECT d.lifecycle_status, coalesce(r.presence_state,'UNKNOWN') AS connectivity,
+                    r.last_seen_at, clock_timestamp() AS snapshot_time,
+                    coalesce((SELECT max(t.transition_sequence) FROM public.connectivity_transitions t
+                        WHERE (t.workspace_id,t.device_id)=(d.workspace_id,d.device_id)),0) AS version
+             FROM public.devices d LEFT JOIN public.device_runtime r USING(workspace_id,device_id)
+             WHERE d.workspace_id=$1 AND d.device_id=$2 AND ($3 OR d.owner_user_id=$4)",
+        )
+        .bind(scope.workspace_id)
+        .bind(device)
+        .bind(scope.role == iot_domain::workspace::WorkspaceRole::Admin)
+        .bind(scope.user_id)
+        .fetch_optional(&mut *self.transaction)
+        .await
+        .map_err(storage_error)?;
+        row.map(|row| {
+            let presence_version = row.try_get("version").map_err(storage_error)?;
+            if !(0..=9_007_199_254_740_991).contains(&presence_version) {
+                return Err(ApplicationError::Unavailable);
+            }
+            Ok(DevicePresenceRead {
+                lifecycle: row.try_get("lifecycle_status").map_err(storage_error)?,
+                connectivity: row.try_get("connectivity").map_err(storage_error)?,
+                last_seen: row.try_get("last_seen_at").map_err(storage_error)?,
+                snapshot_time: row.try_get("snapshot_time").map_err(storage_error)?,
+                presence_version,
+                clock_status: None,
+            })
+        })
+        .transpose()
+    }
+
     async fn lock_fixture_command_clock(
         &mut self,
         workspace: Uuid,
@@ -302,7 +341,8 @@ impl CommandAdmissionTransaction for PgUnitOfWork {
         &mut self,
         scope: &WorkspaceAdmission,
         device: Uuid,
-        key: &AdmissionKey<'_>,
+        route: &str,
+        key_digest: &[u8; 32],
     ) -> Result<Option<CommandReplay>, ApplicationError> {
         let row = sqlx::query(
             "SELECT i.request_digest,i.expires_at,c.command_id,c.admitted_at,c.deadline_at
@@ -315,8 +355,8 @@ impl CommandAdmissionTransaction for PgUnitOfWork {
         .bind(scope.workspace_id)
         .bind(device)
         .bind(scope.user_id)
-        .bind(key.route)
-        .bind(key.key_digest.as_slice())
+        .bind(route)
+        .bind(key_digest.as_slice())
         .fetch_optional(&mut *self.transaction)
         .await
         .map_err(storage_error)?;

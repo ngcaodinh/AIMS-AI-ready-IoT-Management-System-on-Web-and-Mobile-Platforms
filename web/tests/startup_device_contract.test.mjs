@@ -8,7 +8,9 @@ import {
   canClaimUsbCredential,
   captureDevicePresenceSnapshotFetchContext,
   createDevicePresenceClientState,
+  estimatePresenceServerNowMs,
   formatDeviceClockStatus,
+  invalidateDevicePresenceSnapshotReadiness,
   markDevicePresenceReconnect,
   parseClaimCredentialResponse,
   parseClockBearingDevicePresenceSnapshot,
@@ -169,8 +171,10 @@ test('presence snapshot parsers separate strict v1 from versioned v2 clock-beari
       (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
     );
 
-    // Đối chiếu toàn bộ case `clockSnapshotDraft` trong shared fixture (dùng `clockStatus`, không chèn `schemaVersion`).
-    for (const draftCase of fixture.clockSnapshotDraft.cases) {
+    // Đối chiếu toàn bộ case `clockSnapshot` (hoặc `clockSnapshotDraft` trên baseline cũ) trong shared fixture.
+    const clockCases = (fixture.clockSnapshot ?? fixture.clockSnapshotDraft)?.cases ?? [];
+    assert.ok(clockCases.length > 0);
+    for (const draftCase of clockCases) {
       const candidate = { ...legacyFromFixture, clockStatus: draftCase.clockStatus };
       assert.throws(
         () => parseDevicePresenceSnapshot(candidate),
@@ -227,11 +231,19 @@ test('presence snapshot parsers separate strict v1 from versioned v2 clock-beari
 
     const longOpaqueStatus = `SYNCED_${'A'.repeat(70)}`;
     const v2LongOpaque = parseClockBearingDevicePresenceSnapshot({
-      ...makePresenceSnapshot(),
+      ...makePresenceSnapshot({ presenceVersion: 0 }),
       clockStatus: longOpaqueStatus,
     });
+    assert.equal(v2LongOpaque.presenceVersion, 0);
     assert.equal(v2LongOpaque.clockStatus, longOpaqueStatus);
     assert.equal(formatDeviceClockStatus(v2LongOpaque.clockStatus), longOpaqueStatus);
+
+    const v2SyncedZero = parseClockBearingDevicePresenceSnapshot({
+      ...makePresenceSnapshot({ presenceVersion: 0 }),
+      clockStatus: 'SYNCED',
+    });
+    assert.equal(v2SyncedZero.presenceVersion, 0);
+    assert.equal(v2SyncedZero.clockStatus, 'SYNCED');
 
     const unsafeSnapshotText = JSON.stringify(makePresenceSnapshot()).replace(
       '"presenceVersion":1',
@@ -878,5 +890,71 @@ test('UsbCredentialPanel retains disabled issue/claim, authorized metadata polli
       assert.equal(/new\s+WebSocket\s*\(/.test(src), false);
       assert.equal(/(window\.)?(localStorage|sessionStorage)\s*[.\[]|console\.(log|info|debug|warn|error)\s*\(/.test(src), false);
     }
+  },
+);
+
+test('589 decision accepts presenceVersion=0 on GET snapshot, treats v1 as display-only, and enforces snapshotTime + monotonic elapsed window',
+  /** Kiểm tra quy tắc 589: snapshot presenceVersion=0 hợp lệ (còn WS v1 revision=0 vẫn không an toàn), v1 không cấp quyền SYNCED và đo tuổi theo snapshotTime + monotonic. */
+  () => {
+    const ctx = { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_A };
+    let state = createDevicePresenceClientState(ctx, { wsReady: true });
+
+    // (1) GET /devices/{id}/presence cho phép presenceVersion = 0 (khác với WS v1 revision >= 1).
+    const v2Rev0 = applyDevicePresenceSnapshot(
+      state,
+      captureDevicePresenceSnapshotFetchContext(state),
+      makePresenceSnapshot({
+        presenceVersion: 0,
+        lastSeen: '2026-12-02T09:00:00Z',
+        snapshotTime: '2026-12-02T09:00:10Z',
+        clockStatus: 'SYNCED',
+      }),
+      1_000,
+    );
+    assert.equal(v2Rev0.outcome, 'SNAPSHOT_APPLIED');
+    state = v2Rev0.state;
+    assert.equal(state.appliedVersion, 0);
+    assert.equal(state.hasClockProjection, true);
+    assert.equal(state.clockStatus, 'SYNCED');
+    assert.equal(state.snapshotReceivedMonotonicMs, 1_000);
+    assert.equal(
+      estimatePresenceServerNowMs(state, 1_000 + 20_000),
+      Date.parse('2026-12-02T09:00:30Z'),
+    );
+
+    // (2) WS v1 với revision=0 trên frame đầy đủ -> coi là UNSAFE_REVISION_REFETCH_SNAPSHOT và buộc refetch snapshot.
+    const invalidWsZero = applyDevicePresenceWsFrame(state, makePresenceFrame({ revision: 0 }));
+    assert.equal(invalidWsZero.outcome, 'UNSAFE_REVISION_REFETCH_SNAPSHOT');
+    assert.equal(invalidWsZero.shouldRefetchSnapshot, true);
+    assert.equal(invalidWsZero.state.requiresSnapshotRefetch, true);
+
+    // (3) Snapshot v1 (thiếu trường clockStatus) chỉ hiển thị (`hasClockProjection=false`), không mang trạng thái SYNCED.
+    const v1DisplayOnly = applyDevicePresenceSnapshot(
+      createDevicePresenceClientState(ctx, { wsReady: true }),
+      { authGeneration: 1, workspaceId: WORKSPACE_A, deviceId: DEVICE_A, recoveryGeneration: 0 },
+      makePresenceSnapshot({ presenceVersion: 0 }),
+      2_000,
+    );
+    assert.equal(v1DisplayOnly.outcome, 'SNAPSHOT_APPLIED');
+    assert.equal(v1DisplayOnly.state.hasClockProjection, false);
+    assert.equal(v1DisplayOnly.state.clockStatus, null);
+
+    // (4) invalidateDevicePresenceSnapshotReadiness xóa quyền điều khiển ngay lập tức khi có lỗi/reject 409 hoặc mất kết nối.
+    const invalidated = invalidateDevicePresenceSnapshotReadiness(state, false);
+    assert.equal(invalidated.requiresSnapshotRefetch, true);
+    assert.equal(invalidated.clockSnapshotInvalidated, true);
+    assert.equal(invalidated.clockStatus, null);
+
+    // (5) markDevicePresenceReconnect tăng recoveryGeneration để chặn fetch snapshot khởi tạo trước khi reconnect.
+    const preReconnectCtx = captureDevicePresenceSnapshotFetchContext(state);
+    const reconnected = markDevicePresenceReconnect(state, false);
+    assert.equal(reconnected.recoveryGeneration, state.recoveryGeneration + 1);
+    const staleBeforeReconnect = applyDevicePresenceSnapshot(
+      reconnected,
+      preReconnectCtx,
+      makePresenceSnapshot({ presenceVersion: 5, clockStatus: 'SYNCED' }),
+      5_000,
+    );
+    assert.equal(staleBeforeReconnect.outcome, 'STALE_CONTEXT_FETCH_IGNORED');
   },
 );

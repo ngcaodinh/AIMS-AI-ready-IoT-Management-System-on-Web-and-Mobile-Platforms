@@ -17,6 +17,7 @@ import {
   triggerBrowserCsvDownload,
   type TelemetryCsvDownloadResult,
 } from './telemetryApi.ts';
+import { resolveDisplayTimezoneOptions } from '../preferences/timezoneFormatter.ts';
 import { TelemetryChart } from './TelemetryChart.tsx';
 
 interface TelemetryHistoryPanelProps {
@@ -28,14 +29,6 @@ interface TelemetryHistoryPanelProps {
   onTimeZoneChange: (nextTimeZone: string) => void;
   onSessionExpired?: () => void;
 }
-
-const TIMEZONE_OPTIONS = [
-  'UTC',
-  'Asia/Bangkok',
-  'Asia/Tokyo',
-  'Europe/London',
-  'America/New_York',
-];
 
 const SESSION_INVALID_CODES = new Set([
   'SESSION_EXPIRED',
@@ -67,9 +60,15 @@ function formatTelemetryErrorMessage(error: unknown, kind: 'history' | 'csv'): s
       return 'Tên stream không tồn tại trong schema template đã pin của thiết bị (422 INVALID_STREAM).';
     case 'CURSOR_INVALID':
       return 'Con trỏ phân trang đã hết hạn hoặc không khớp bộ lọc (400 CURSOR_INVALID). Hãy tải lại dữ liệu từ đầu.';
+    case 'SCOPE_REQUIRED':
+      return 'Vai trò hiện tại không có quyền đọc telemetry hoặc xuất CSV trong workspace này (403 SCOPE_REQUIRED).';
     case 'RESOURCE_NOT_FOUND':
     case 'ENDPOINT_NOT_READY':
       return 'Không tìm thấy thiết bị hoặc endpoint telemetry lịch sử/CSV chưa sẵn sàng trên backend hiện tại.';
+    case 'NETWORK_ERROR':
+      return kind === 'csv'
+        ? 'Kết nối tải tệp CSV bị gián đoạn giữa chừng (NETWORK_ERROR). Không có tệp hoàn chỉnh nào được tạo — vui lòng thử lại.'
+        : 'Kết nối tải lịch sử telemetry bị gián đoạn (NETWORK_ERROR). Vui lòng thử tải lại.';
     case 'VALIDATION_ERROR':
       return 'Tham số truy vấn UTC hoặc danh sách stream chưa hợp lệ. Kiểm tra định dạng RFC3339-Z (from < to).';
     default:
@@ -391,7 +390,7 @@ export function TelemetryHistoryPanel({
         <label className="op-field">
           <span>Múi giờ hiển thị</span>
           <select value={timeZone} onChange={(e) => onTimeZoneChange(e.target.value)}>
-            {TIMEZONE_OPTIONS.map((tz) => (
+            {resolveDisplayTimezoneOptions(timeZone).map((tz) => (
               <option key={tz} value={tz}>
                 {tz}
               </option>

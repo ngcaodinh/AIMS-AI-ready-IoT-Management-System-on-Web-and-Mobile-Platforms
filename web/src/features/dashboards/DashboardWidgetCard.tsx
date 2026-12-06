@@ -1,19 +1,23 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
-import type { DeviceDetailDto } from '../devices/deviceContract.ts';
+import type {
+  DeviceDetailDto,
+  DevicePresenceClientState,
+} from '../devices/deviceContract.ts';
 import type { StreamOutputDto } from '../templates/templateContract.ts';
 import {
-  computePresetUtcRange,
   formatUtcTimestampInTimezone,
   resolveSeriesDisplayUnit,
   type RawTelemetryPointDto,
+  type TelemetryAggregate,
   type TelemetryBucketDto,
   type TelemetryHistoryDto,
+  type TelemetryResolution,
   type TelemetryScalarValue,
 } from '../telemetry/telemetryContract.ts';
 import { fetchAllTelemetrySeriesApi } from '../telemetry/telemetryApi.ts';
 import {
-  evaluateDeviceControlEligibility,
+  evaluateAuthoritativeCommandReadiness,
   formatCommandStatusSummary,
   type CommandDto,
 } from '../commands/commandContract.ts';
@@ -27,9 +31,19 @@ export interface BoundDeviceRuntimeState {
   loading: boolean;
   error: string | null;
   clockStatus: string | null | undefined;
+  presenceState?: DevicePresenceClientState | null;
   latestValues: ReadonlyMap<string, TelemetryScalarValue | null>;
   latestTimestamps: ReadonlyMap<string, { utc: string; timeBasis: 'DEVICE' | 'SERVER' }>;
   latestCommandsByStream: ReadonlyMap<string, CommandDto>;
+}
+
+export interface WidgetChartFetchParams {
+  deviceId: string;
+  streamKey: string;
+  streamType: StreamOutputDto['type'];
+  windowSeconds: number;
+  resolution: TelemetryResolution;
+  aggregate?: TelemetryAggregate;
 }
 
 interface DashboardWidgetCardProps {
@@ -43,7 +57,12 @@ interface DashboardWidgetCardProps {
   isMobileLayout: boolean;
   submittingCommand: boolean;
   realtimeSyncReady?: boolean;
+  freshnessTick?: number;
   telemetryRefreshNonce?: number;
+  fetchWidgetChartSeries?: (
+    params: WidgetChartFetchParams,
+    signal: AbortSignal,
+  ) => Promise<TelemetryHistoryDto>;
   onExecuteWidgetCommand: (
     deviceId: string,
     stream: StreamOutputDto,
@@ -133,6 +152,38 @@ function formatWidgetValue(value: TelemetryScalarValue | null | undefined): stri
 }
 
 /**
+ * Tạo khối badge chất lượng nguồn thời gian (`SERVER_TIME`), cảnh báo dữ liệu cũ (`>30s`)
+ * và mốc UTC đã định dạng dùng chung cho các widget đọc (`VALUE`, `GAUGE`, `STATUS STREAM`).
+ * Input
+ * Param: meta — metadata mốc thời gian mới nhất của stream (hoặc undefined).
+ * Param: isStale — true nếu dữ liệu đọc vượt quá 30 giây.
+ * Param: timeZone — múi giờ IANA đang chọn.
+ * Output: JSX hiển thị nhãn thời gian và badge chất lượng nếu có.
+ */
+function renderStreamReadingMeta(
+  meta: { utc: string; timeBasis: 'DEVICE' | 'SERVER' } | undefined,
+  isStale: boolean,
+  timeZone: string,
+) {
+  if (!meta && !isStale) return null;
+  return (
+    <>
+      <div className="dev-badge-row">
+        {meta?.timeBasis === 'SERVER' && (
+          <span className="dev-badge dev-badge-warn">SERVER_TIME</span>
+        )}
+        {isStale && (
+          <span className="dev-badge dev-badge-warn">Dữ liệu cũ (&gt;30s)</span>
+        )}
+      </div>
+      {meta && (
+        <p className="op-hint-line">{formatUtcTimestampInTimezone(meta.utc, timeZone)}</p>
+      )}
+    </>
+  );
+}
+
+/**
  * Thẻ widget runtime hiển thị đúng một trong 6 loại (`VALUE`, `GAUGE`, `STATUS`, `SWITCH`, `BUTTON`, `CHART`)
  * dựa trên cấu hình đã lưu; tách biệt hoàn toàn khỏi bản nháp builder và giữ nguyên cấu hình khi mất binding.
  * Input
@@ -150,13 +201,18 @@ export function DashboardWidgetCard({
   isMobileLayout,
   submittingCommand,
   realtimeSyncReady = true,
+  freshnessTick = 0,
   telemetryRefreshNonce = 0,
+  fetchWidgetChartSeries,
   onExecuteWidgetCommand,
 }: DashboardWidgetCardProps) {
   const [chartHistory, setChartHistory] = useState<TelemetryHistoryDto | null>(null);
   const [chartError, setChartError] = useState<string | null>(null);
   const [loadingChart, setLoadingChart] = useState<boolean>(false);
   const [buttonConfirmSnapshot, setButtonConfirmSnapshot] = useState<FrozenButtonSnapshot | null>(null);
+  const buttonTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const confirmCancelRef = useRef<HTMLButtonElement | null>(null);
+  const wasConfirmOpenRef = useRef<boolean>(false);
 
   const bindingCheck = useMemo(
     /** Kiểm tra tính tương thích liên kết của widget với thiết bị hiện hành. */
@@ -205,20 +261,32 @@ export function DashboardWidgetCard({
       setLoadingChart(true);
       setChartError(null);
       try {
-        const res = await fetchAllTelemetrySeriesApi(
-          { workspaceId, session },
-          widget.binding.deviceId,
-          {
-            from,
-            to,
-            stream: streamKey,
-            resolution,
-            ...(aggregate ? { aggregate } : {}),
-            limit: 60,
-          },
-          controller.signal,
-          boundStream.type,
-        );
+        const res = fetchWidgetChartSeries
+          ? await fetchWidgetChartSeries(
+              {
+                deviceId: widget.binding.deviceId,
+                streamKey,
+                streamType: boundStream.type,
+                windowSeconds,
+                resolution,
+                ...(aggregate ? { aggregate } : {}),
+              },
+              controller.signal,
+            )
+          : await fetchAllTelemetrySeriesApi(
+              { workspaceId, session },
+              widget.binding.deviceId,
+              {
+                from,
+                to,
+                stream: streamKey,
+                resolution,
+                ...(aggregate ? { aggregate } : {}),
+                limit: 60,
+              },
+              controller.signal,
+              boundStream.type,
+            );
         if (!active || controller.signal.aborted) return;
         setChartHistory(res);
       } catch (error) {
@@ -232,14 +300,12 @@ export function DashboardWidgetCard({
       }
     }
 
-    // Dùng preset fallback helper chỉ để giữ import nhất quán nếu cần.
-    void computePresetUtcRange;
     void loadWidgetChart();
     return () => {
       active = false;
       controller.abort();
     };
-  }, [workspaceId, session, widget, bindingCheck, telemetryRefreshNonce]);
+  }, [workspaceId, session, widget, bindingCheck, telemetryRefreshNonce, fetchWidgetChartSeries]);
 
   const cardStyle = isMobileLayout
     ? undefined
@@ -259,9 +325,18 @@ export function DashboardWidgetCard({
     : false;
 
   const eligibility = useMemo(
-    /** Kiểm tra 5 điều kiện an toàn gửi lệnh trước khi bật thao tác trên SWITCH hoặc BUTTON. */
-    () => evaluateDeviceControlEligibility(device, deviceRuntime?.clockStatus),
-    [device, deviceRuntime?.clockStatus],
+    /** Kiểm tra toàn bộ cổng sẵn sàng lệnh theo quyết định 589 trước khi bật thao tác SWITCH/BUTTON. */
+    () => {
+      void freshnessTick;
+      return evaluateAuthoritativeCommandReadiness({
+        device,
+        presenceState: deviceRuntime?.presenceState ?? null,
+        realtimeSyncReady,
+        hasControlAccess: true,
+        hasWritableTarget: bindingCheck.available && Boolean(stream),
+      });
+    },
+    [device, deviceRuntime?.presenceState, realtimeSyncReady, bindingCheck.available, stream, freshnessTick],
   );
   const canDispatchControl = eligibility.eligible && realtimeSyncReady;
 
@@ -271,6 +346,33 @@ export function DashboardWidgetCard({
       setButtonConfirmSnapshot(null);
     }
   }, [canDispatchControl, buttonConfirmSnapshot]);
+
+  // Chuyển focus an toàn vào modal xác nhận BUTTON khi mở và trả focus về nút mở khi đóng (`OQ-DASH-006`).
+  useEffect(() => {
+    const isOpen = Boolean(buttonConfirmSnapshot);
+    if (isOpen && !wasConfirmOpenRef.current) {
+      confirmCancelRef.current?.focus();
+    } else if (!isOpen && wasConfirmOpenRef.current) {
+      buttonTriggerRef.current?.focus();
+    }
+    wasConfirmOpenRef.current = isOpen;
+  }, [buttonConfirmSnapshot]);
+
+  // Hỗ trợ đóng hộp thoại xác nhận BUTTON bằng phím Escape.
+  useEffect(() => {
+    if (!buttonConfirmSnapshot) return;
+    /** Đóng hộp thoại khi người dùng bấm Escape mà không gửi lệnh. */
+    function handleKeyDown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setButtonConfirmSnapshot(null);
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [buttonConfirmSnapshot]);
 
   // Vẽ SVG gọn cho widget CHART (cũng ngắt nét qua điểm null hoặc bucket gap).
   const miniChartSvg = useMemo(() => {
@@ -352,17 +454,7 @@ export function DashboardWidgetCard({
             {formatWidgetValue(latestValue)}
             {typeof latestValue === 'number' && stream?.unit ? ` ${stream.unit}` : ''}
           </div>
-          <div className="dev-badge-row">
-            {latestMeta?.timeBasis === 'SERVER' && (
-              <span className="dev-badge dev-badge-warn">SERVER_TIME</span>
-            )}
-            {isStaleReading && (
-              <span className="dev-badge dev-badge-warn">Dữ liệu cũ (&gt;30s)</span>
-            )}
-          </div>
-          {latestMeta && (
-            <p className="op-hint-line">{formatUtcTimestampInTimezone(latestMeta.utc, timeZone)}</p>
-          )}
+          {renderStreamReadingMeta(latestMeta, isStaleReading, timeZone)}
         </div>
       )}
 
@@ -396,6 +488,7 @@ export function DashboardWidgetCard({
             {outOfRange && (
               <span className="dev-badge dev-badge-error">Ngoài thang đo [{gaugeMin}, {gaugeMax}]</span>
             )}
+            {renderStreamReadingMeta(latestMeta, isStaleReading, timeZone)}
           </div>
         );
       })()}
@@ -427,9 +520,7 @@ export function DashboardWidgetCard({
           <div>
             <p className="op-hint-line">{stream?.key ?? streamKey} (STREAM)</p>
             <div className="db-widget-value">{formatWidgetValue(latestValue)}</div>
-            {latestMeta && (
-              <p className="op-hint-line">{formatUtcTimestampInTimezone(latestMeta.utc, timeZone)}</p>
-            )}
+            {renderStreamReadingMeta(latestMeta, isStaleReading, timeZone)}
           </div>
         )
       )}
@@ -486,6 +577,7 @@ export function DashboardWidgetCard({
           </p>
           {latestCmd && <p className="op-hint-line">{formatCommandStatusSummary(latestCmd)}</p>}
           <button
+            ref={buttonTriggerRef}
             type="button"
             className="dev-btn dev-btn-primary"
             disabled={!canDispatchControl || submittingCommand}
@@ -567,6 +659,7 @@ export function DashboardWidgetCard({
                 Xác nhận gửi SET_VALUE
               </button>
               <button
+                ref={confirmCancelRef}
                 type="button"
                 className="dev-btn"
                 onClick={() => setButtonConfirmSnapshot(null)}

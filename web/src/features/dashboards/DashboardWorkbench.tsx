@@ -1,12 +1,29 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api.ts';
 import type { StreamOutputDto } from '../templates/templateContract.ts';
 import { getDeviceDetailApi, getDevicePresenceSnapshotApi, recoverDeviceBySerialApi } from '../devices/deviceApi.ts';
-import type { DeviceDetailDto } from '../devices/deviceContract.ts';
-import { getTelemetryHistoryApi } from '../telemetry/telemetryApi.ts';
-import { computePresetUtcRange, type TelemetryScalarValue } from '../telemetry/telemetryContract.ts';
+import {
+  applyDevicePresenceSnapshot,
+  applyDevicePresenceWsFrame,
+  captureDevicePresenceSnapshotFetchContext,
+  createDevicePresenceClientState,
+  invalidateDevicePresenceSnapshotReadiness,
+  markDevicePresenceReconnect,
+  setDevicePresenceTransportReady,
+  type DeviceDetailDto,
+  type DevicePresenceClientState,
+} from '../devices/deviceContract.ts';
+import { fetchAllTelemetrySeriesApi, getTelemetryHistoryApi } from '../telemetry/telemetryApi.ts';
+import {
+  computePresetUtcRange,
+  type TelemetryAggregate,
+  type TelemetryHistoryDto,
+  type TelemetryResolution,
+  type TelemetryScalarValue,
+} from '../telemetry/telemetryContract.ts';
 import {
   buildCommandRequestPayload,
+  evaluateAuthoritativeCommandReadiness,
   mergeCommandRevision,
   type CommandDto,
 } from '../commands/commandContract.ts';
@@ -21,9 +38,16 @@ import {
 } from '../workspace/realtimeClient.ts';
 import { isContractUuid, WorkspaceApiError } from '../workspace/workspaceApi.ts';
 import {
+  normalizeProfileTimezone,
+  resolveDisplayTimezoneOptions,
+} from '../preferences/timezoneFormatter.ts';
+import {
+  buildChartWidgetConfig,
   DASHBOARD_GRID_COLUMNS,
   DEFAULT_CHART_WINDOW_SECONDS,
+  MAX_CHART_WINDOW_SECONDS,
   MAX_DASHBOARD_WIDGETS,
+  MIN_CHART_WINDOW_SECONDS,
   sortWidgetsByMobileOrder,
   UnsupportedDashboardSchemaError,
   validateDashboardWidgetsAggregate,
@@ -43,6 +67,7 @@ import {
 import {
   DashboardWidgetCard,
   type BoundDeviceRuntimeState,
+  type WidgetChartFetchParams,
 } from './DashboardWidgetCard.tsx';
 import './dashboards.css';
 
@@ -50,6 +75,7 @@ interface DashboardWorkbenchProps {
   workspaceId: string;
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
+  displayTimezone?: string;
   onSessionExpired?: () => void;
 }
 
@@ -113,6 +139,18 @@ function formatDashboardError(error: unknown): string {
       return '404 DASHBOARD_NOT_FOUND: Không tìm thấy dashboard trong phạm vi chủ sở hữu và workspace hiện hành.';
     case 'ENDPOINT_NOT_READY':
       return 'Endpoint dashboard này chưa được mount đầy đủ trên backend hiện tại (404/405).';
+    case 'DEVICE_OFFLINE':
+      return '409 DEVICE_OFFLINE: Thiết bị đang ngoại tuyến hoặc vượt quá cửa sổ lastSeen.';
+    case 'DEVICE_MAINTENANCE':
+      return '409 DEVICE_MAINTENANCE: Thiết bị đang ở chế độ bảo trì OTA.';
+    case 'DEVICE_BUSY':
+      return '409 DEVICE_BUSY: Thiết bị đang xử lý một lệnh khác chưa xong.';
+    case 'CLOCK_UNSYNCED':
+      return '409 CLOCK_UNSYNCED: Đồng hồ thiết bị chưa xác nhận SYNCED. Hệ thống đã khóa lại nút điều khiển để resync.';
+    case 'COMMAND_INVALID':
+      return '422 COMMAND_INVALID: Tham số lệnh không hợp lệ theo template đã pin.';
+    case 'SERVICE_UNAVAILABLE':
+      return '503 SERVICE_UNAVAILABLE: Dịch vụ tiếp nhận lệnh hoặc đọc snapshot tạm thời chưa sẵn sàng.';
     default:
       return `${error.code} (HTTP ${error.status || 0})`;
   }
@@ -130,8 +168,10 @@ export function DashboardWorkbench({
   workspaceId,
   workspaceRole,
   session,
+  displayTimezone = 'Asia/Bangkok',
   onSessionExpired,
 }: DashboardWorkbenchProps) {
+  const normalizedInitialTimezone = normalizeProfileTimezone(displayTimezone) ?? 'UTC';
   const [items, setItems] = useState<DashboardListItemDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState<boolean>(false);
@@ -153,6 +193,8 @@ export function DashboardWorkbench({
   const [draftDirty, setDraftDirty] = useState<boolean>(false);
   const [savingPatch, setSavingPatch] = useState<boolean>(false);
   const [conflictActive, setConflictActive] = useState<boolean>(false);
+  const [conflictServerSnapshot, setConflictServerSnapshot] = useState<DashboardDto | null>(null);
+  const [loadingConflictServer, setLoadingConflictServer] = useState<boolean>(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState<boolean>(false);
   const [deletingDashboard, setDeletingDashboard] = useState<boolean>(false);
 
@@ -162,7 +204,8 @@ export function DashboardWorkbench({
   const [devicesRuntime, setDevicesRuntime] = useState<Record<string, BoundDeviceRuntimeState>>({});
   const [catalogNotice, setCatalogNotice] = useState<string | null>(null);
 
-  // State biểu mẫu thêm widget mới trong Builder Mode.
+  // State biểu mẫu thêm/sửa widget trong Builder Mode.
+  const [editingWidgetId, setEditingWidgetId] = useState<string | null>(null);
   const [newWidgetType, setNewWidgetType] = useState<WidgetType>('VALUE');
   const [newStatusSource, setNewStatusSource] = useState<'STREAM' | 'PRESENCE'>('STREAM');
   const [newWidgetDeviceId, setNewWidgetDeviceId] = useState<string>('');
@@ -170,17 +213,30 @@ export function DashboardWorkbench({
   const [newButtonValue, setNewButtonValue] = useState<string>('true');
   const [newGaugeMin, setNewGaugeMin] = useState<string>('0');
   const [newGaugeMax, setNewGaugeMax] = useState<string>('100');
+  const [newChartWindowSeconds, setNewChartWindowSeconds] = useState<string>(String(DEFAULT_CHART_WINDOW_SECONDS));
+  const [newChartResolution, setNewChartResolution] = useState<TelemetryResolution>('MINUTE');
+  const [newChartAggregate, setNewChartAggregate] = useState<TelemetryAggregate>('avg');
 
-  const [timeZone, setTimeZone] = useState<string>('Asia/Bangkok');
+  const [timeZone, setTimeZone] = useState<string>(normalizedInitialTimezone);
   const [wsStatus, setWsStatus] = useState<WorkspaceRealtimeStatus>('disconnected');
   const [realtimeSyncReady, setRealtimeSyncReady] = useState<boolean>(false);
   const [realtimeNotice, setRealtimeNotice] = useState<string | null>(null);
   const [telemetryRefreshNonce, setTelemetryRefreshNonce] = useState<number>(0);
+  const [freshnessTick, setFreshnessTick] = useState<number>(0);
   const [trackedCommandIds, setTrackedCommandIds] = useState<string[]>([]);
   const [submittingCommand, setSubmittingCommand] = useState<boolean>(false);
   const [actionStatus, setActionStatus] = useState<string | null>(null);
 
+  // Đồng bộ lại múi giờ hiển thị khi hồ sơ WB-12 thay đổi từ tab Hồ sơ cá nhân.
+  useEffect(() => {
+    const nextNormalized = normalizeProfileTimezone(displayTimezone);
+    if (nextNormalized) {
+      setTimeZone(nextNormalized);
+    }
+  }, [displayTimezone]);
+
   const contextGenRef = useRef<number>(0);
+  const authGenRef = useRef<number>(0);
   const realtimeControllerRef = useRef<WorkspaceRealtimeController | null>(null);
   const coalescedSyncRef = useRef<CoalescedPostAckSyncRunner | null>(null);
   const savedDashboardRef = useRef<DashboardDto | null>(null);
@@ -191,13 +247,15 @@ export function DashboardWorkbench({
   devicesRuntimeRef.current = devicesRuntime;
   const trackedCommandIdsRef = useRef<string[]>([]);
   trackedCommandIdsRef.current = trackedCommandIds;
-  const presenceRevisionRef = useRef<Record<string, number>>({});
   const deviceRevisionRef = useRef<Record<string, number>>({});
   const commandRevisionRef = useRef<Record<string, number>>({});
+  const chartInflightCacheRef = useRef<Map<string, Promise<TelemetryHistoryDto>>>(new Map());
 
-  // Reset hoàn toàn toàn bộ state dashboard + thiết bị khi đổi workspace để chặn rò rỉ chéo workspace.
+  // Reset hoàn toàn toàn bộ state dashboard + thiết bị khi đổi workspace hoặc auth context để chặn rò rỉ chéo workspace.
   useEffect(() => {
     contextGenRef.current += 1;
+    authGenRef.current += 1;
+    chartInflightCacheRef.current.clear();
     setItems([]);
     setNextCursor(null);
     setListError(null);
@@ -206,22 +264,40 @@ export function DashboardWorkbench({
     setUnsupportedSchemaVersion(null);
     setDetailError(null);
     setBuilderOpen(false);
+    setEditingWidgetId(null);
     setDraftName('');
     setDraftWidgets([]);
     setDraftDirty(false);
     setConflictActive(false);
+    setConflictServerSnapshot(null);
     setConfirmDeleteOpen(false);
     setDevicesRuntime({});
     setTrackedCommandIds([]);
     setWsStatus('disconnected');
     setRealtimeSyncReady(false);
     setRealtimeNotice(null);
-    presenceRevisionRef.current = {};
     deviceRevisionRef.current = {};
     commandRevisionRef.current = {};
     setCatalogNotice(null);
     setActionStatus(null);
-  }, [workspaceId]);
+  }, [workspaceId, session.contextId]);
+
+  // Kiểm tra định kỳ độ tươi `snapshotTime + monotonic elapsed` 0..30s cho các thiết bị đang mở SYNCED trên dashboard.
+  useEffect(() => {
+    const hasSyncedDevice = Object.values(devicesRuntime).some(
+      (item) =>
+        item.presenceState?.clockStatus === 'SYNCED'
+        && !item.presenceState.requiresSnapshotRefetch
+        && !item.presenceState.clockSnapshotInvalidated,
+    );
+    if (!hasSyncedDevice) return;
+    const timer = window.setInterval(() => {
+      setFreshnessTick((prev) => prev + 1);
+    }, 5000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [devicesRuntime]);
 
   // Nạp danh sách dashboard owner khi mở tab hoặc đổi workspace.
   useEffect(() => {
@@ -266,34 +342,24 @@ export function DashboardWorkbench({
     };
   }, [workspaceId, session, onSessionExpired]);
 
-  /** Nạp chi tiết một thiết bị qua UUID (`GET /devices/{id}`) kèm snapshot telemetry gần nhất nếu backend sẵn sàng. */
-  async function loadBoundDevice(deviceId: string, expectedGen: number): Promise<void> {
-    if (!isContractUuid(deviceId)) return;
-    setDevicesRuntime((prev) => ({
-      ...prev,
-      [deviceId]: prev[deviceId]
-        ? { ...prev[deviceId], loading: true, error: null }
-        : {
-            device: null,
-            loading: true,
-            error: null,
-            clockStatus: undefined,
-            latestValues: new Map(),
-            latestTimestamps: new Map(),
-            latestCommandsByStream: new Map(),
-          },
-    }));
-
-    try {
-      const detail = await getDeviceDetailApi({ workspaceId, session }, deviceId);
-      if (contextGenRef.current !== expectedGen) return;
-
-      const latestValues = new Map<string, TelemetryScalarValue | null>();
-      const latestTimestamps = new Map<string, { utc: string; timeBasis: 'DEVICE' | 'SERVER' }>();
-      const { from, to } = computePresetUtcRange('24h');
-      const probeStreams = detail.templateSnapshot.streams.slice(0, 6);
+  /**
+   * Thăm dò giá trị RAW mới nhất cho tất cả stream đã pin của một thiết bị gắn widget (chia lô 6 stream).
+   * Input
+   * Param: detail — chi tiết thiết bị đã pin template.
+   * Output: đối tượng `{ latestValues, latestTimestamps }`.
+   */
+  async function probeDeviceTelemetrySnapshots(detail: DeviceDetailDto): Promise<{
+    latestValues: Map<string, TelemetryScalarValue | null>;
+    latestTimestamps: Map<string, { utc: string; timeBasis: 'DEVICE' | 'SERVER' }>;
+  }> {
+    const latestValues = new Map<string, TelemetryScalarValue | null>();
+    const latestTimestamps = new Map<string, { utc: string; timeBasis: 'DEVICE' | 'SERVER' }>();
+    const { from, to } = computePresetUtcRange('24h');
+    const allStreams = detail.templateSnapshot.streams;
+    for (let idx = 0; idx < allStreams.length; idx += 6) {
+      const chunk = allStreams.slice(idx, idx + 6);
       await Promise.all(
-        probeStreams.map(async (stream) => {
+        chunk.map(async (stream) => {
           try {
             const history = await getTelemetryHistoryApi(
               { workspaceId, session },
@@ -315,26 +381,131 @@ export function DashboardWorkbench({
           }
         }),
       );
-      if (contextGenRef.current !== expectedGen) return;
+    }
+    return { latestValues, latestTimestamps };
+  }
 
-      let fetchedClockStatus: string | null | undefined;
-      try {
-        const presenceSnap = await getDevicePresenceSnapshotApi({ workspaceId, session }, detail.id);
-        if ('clockStatus' in presenceSnap) {
-          fetchedClockStatus = presenceSnap.clockStatus;
-        }
-      } catch {
-        // Endpoint presence snapshot có thể chưa mount; giữ nguyên clockStatus từ state hoặc undefined.
+  /**
+   * Đọc và áp dụng snapshot `/api/v1/devices/{id}/presence` cho một thiết bị gắn widget
+   * với fence `(authGeneration, workspaceId, deviceId, recoveryGeneration)` và fail-closed khi lỗi.
+   * Input
+   * Param: deviceId — UUID thiết bị gắn widget.
+   * Param: expectedGen — thế hệ context khi bắt đầu gọi HTTP.
+   * Param: basePresenceOverride — state presence khởi tạo nếu chưa có trong `devicesRuntimeRef`.
+   * Output: `DevicePresenceClientState` sau áp dụng hoặc `null` nếu ngữ cảnh đã đổi.
+   */
+  async function fetchAndApplyDevicePresence(
+    deviceId: string,
+    expectedGen: number,
+    basePresenceOverride?: DevicePresenceClientState,
+  ): Promise<DevicePresenceClientState | null> {
+    const baseState =
+      basePresenceOverride
+      ?? devicesRuntimeRef.current[deviceId]?.presenceState
+      ?? createDevicePresenceClientState(
+        { authGeneration: authGenRef.current, workspaceId, deviceId },
+        { wsReady: realtimeControllerRef.current !== null && wsStatus === 'authenticated' },
+      );
+    const fetchCtx = captureDevicePresenceSnapshotFetchContext(baseState);
+    try {
+      const presenceSnap = await getDevicePresenceSnapshotApi({ workspaceId, session }, deviceId);
+      if (contextGenRef.current !== expectedGen) return null;
+      const latestRuntime = devicesRuntimeRef.current[deviceId];
+      const targetBase = latestRuntime?.presenceState ?? baseState;
+      const decision = applyDevicePresenceSnapshot(targetBase, fetchCtx, presenceSnap);
+      const nextState = decision.outcome === 'SNAPSHOT_APPLIED' ? decision.state : targetBase;
+      setDevicesRuntime((prev) => {
+        const cur = prev[deviceId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [deviceId]: {
+            ...cur,
+            clockStatus: nextState.clockStatus,
+            presenceState: nextState,
+            device:
+              decision.outcome === 'SNAPSHOT_APPLIED' && cur.device
+                ? {
+                    ...cur.device,
+                    lifecycle: nextState.lifecycle ?? cur.device.lifecycle,
+                    connectivity: nextState.connectivity,
+                    lastSeen: nextState.lastSeen,
+                  }
+                : cur.device,
+          },
+        };
+      });
+      return nextState;
+    } catch (error) {
+      if (contextGenRef.current !== expectedGen) return null;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && SESSION_INVALID_CODES.has(error.code)
+      ) {
+        onSessionExpired?.();
+        return null;
       }
+      const targetBase = devicesRuntimeRef.current[deviceId]?.presenceState ?? baseState;
+      const cleared = invalidateDevicePresenceSnapshotReadiness(targetBase, false);
+      setDevicesRuntime((prev) => {
+        const cur = prev[deviceId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [deviceId]: {
+            ...cur,
+            clockStatus: null,
+            presenceState: cleared,
+          },
+        };
+      });
+      return cleared;
+    }
+  }
+
+  /** Nạp chi tiết một thiết bị qua UUID (`GET /devices/{id}`) kèm snapshot presence 589 và telemetry gần nhất. */
+  async function loadBoundDevice(deviceId: string, expectedGen: number): Promise<void> {
+    if (!isContractUuid(deviceId)) return;
+    const seedPresence =
+      devicesRuntimeRef.current[deviceId]?.presenceState
+      ?? createDevicePresenceClientState(
+        { authGeneration: authGenRef.current, workspaceId, deviceId },
+        { wsReady: wsStatus === 'authenticated' },
+      );
+
+    setDevicesRuntime((prev) => ({
+      ...prev,
+      [deviceId]: prev[deviceId]
+        ? { ...prev[deviceId], loading: true, error: null }
+        : {
+            device: null,
+            loading: true,
+            error: null,
+            clockStatus: seedPresence.clockStatus,
+            presenceState: seedPresence,
+            latestValues: new Map(),
+            latestTimestamps: new Map(),
+            latestCommandsByStream: new Map(),
+          },
+    }));
+
+    try {
+      const detail = await getDeviceDetailApi({ workspaceId, session }, deviceId);
       if (contextGenRef.current !== expectedGen) return;
 
+      const { latestValues, latestTimestamps } = await probeDeviceTelemetrySnapshots(detail);
+      if (contextGenRef.current !== expectedGen) return;
+
+      const currentRuntimePresence = devicesRuntimeRef.current[deviceId]?.presenceState ?? seedPresence;
       setDevicesRuntime((prev) => ({
         ...prev,
         [deviceId]: {
           device: detail,
           loading: false,
           error: null,
-          clockStatus: fetchedClockStatus ?? prev[deviceId]?.clockStatus,
+          clockStatus: currentRuntimePresence.clockStatus,
+          presenceState: currentRuntimePresence,
           latestValues,
           latestTimestamps,
           latestCommandsByStream: prev[deviceId]?.latestCommandsByStream ?? new Map(),
@@ -347,6 +518,8 @@ export function DashboardWorkbench({
         );
       }
       setNewWidgetDeviceId((prev) => prev || detail.id);
+
+      await fetchAndApplyDevicePresence(detail.id, expectedGen, currentRuntimePresence);
     } catch (error) {
       if (contextGenRef.current !== expectedGen) return;
       if (
@@ -363,7 +536,10 @@ export function DashboardWorkbench({
           device: null,
           loading: false,
           error: formatDashboardError(error),
-          clockStatus: undefined,
+          clockStatus: null,
+          presenceState: prev[deviceId]?.presenceState
+            ? invalidateDevicePresenceSnapshotReadiness(prev[deviceId].presenceState, false)
+            : seedPresence,
           latestValues: new Map(),
           latestTimestamps: new Map(),
           latestCommandsByStream: new Map(),
@@ -383,11 +559,13 @@ export function DashboardWorkbench({
       if (contextGenRef.current !== expectedGen) return;
 
       setSavedDashboard(dto);
+      setConflictServerSnapshot(null);
       if (!preserveDraft) {
         setDraftName(dto.name);
         setDraftWidgets(dto.widgets);
         setDraftDirty(false);
         setConflictActive(false);
+        setEditingWidgetId(null);
       }
 
       const uniqueDeviceIds = Array.from(new Set(dto.widgets.map((w) => w.binding.deviceId)));
@@ -438,32 +616,7 @@ export function DashboardWorkbench({
   async function refreshBoundDeviceTelemetry(deviceId: string, expectedGen: number): Promise<void> {
     const detail = devicesRuntimeRef.current[deviceId]?.device;
     if (!detail) return;
-    const latestValues = new Map<string, TelemetryScalarValue | null>();
-    const latestTimestamps = new Map<string, { utc: string; timeBasis: 'DEVICE' | 'SERVER' }>();
-    const { from, to } = computePresetUtcRange('24h');
-    await Promise.all(
-      detail.templateSnapshot.streams.slice(0, 6).map(async (stream) => {
-        try {
-          const history = await getTelemetryHistoryApi(
-            { workspaceId, session },
-            detail.id,
-            { from, to, stream: stream.key, resolution: 'RAW', limit: 20 },
-            undefined,
-            stream.type,
-          );
-          if (history.resolution === 'RAW' && history.items.length > 0) {
-            const latestPoint = history.items[history.items.length - 1];
-            latestValues.set(stream.key, latestPoint.value);
-            latestTimestamps.set(stream.key, {
-              utc: latestPoint.effectiveAt,
-              timeBasis: latestPoint.timeBasis,
-            });
-          }
-        } catch {
-          // Bỏ qua nếu endpoint telemetry lịch sử lỗi tạm thời.
-        }
-      }),
-    );
+    const { latestValues, latestTimestamps } = await probeDeviceTelemetrySnapshots(detail);
     if (contextGenRef.current !== expectedGen) return;
     setDevicesRuntime((prev) => {
       const current = prev[deviceId];
@@ -621,11 +774,48 @@ export function DashboardWorkbench({
         setWsStatus(status);
         if (status !== 'authenticated') {
           setRealtimeSyncReady(false);
+          setDevicesRuntime((prev) => {
+            const next: Record<string, BoundDeviceRuntimeState> = {};
+            for (const [devId, item] of Object.entries(prev)) {
+              if (!item.presenceState) {
+                next[devId] = item;
+                continue;
+              }
+              const disconnected = setDevicePresenceTransportReady(item.presenceState, false);
+              const updatedPresence =
+                status === 'reconnecting' || status === 'disconnected'
+                  ? markDevicePresenceReconnect(disconnected)
+                  : disconnected;
+              next[devId] = {
+                ...item,
+                presenceState: updatedPresence,
+                clockStatus: updatedPresence.clockStatus,
+              };
+            }
+            return next;
+          });
         }
       },
-      onSubscribed: ({ resources, isInitialForSocket }) => {
+      onSubscribed: ({ resources, isInitialForSocket, isReconnect }) => {
         if (contextGenRef.current !== expectedGen) return;
         setRealtimeNotice(null);
+        setDevicesRuntime((prev) => {
+          const next: Record<string, BoundDeviceRuntimeState> = {};
+          for (const [devId, item] of Object.entries(prev)) {
+            if (!item.presenceState) {
+              next[devId] = item;
+              continue;
+            }
+            const withReconnect = isReconnect ? markDevicePresenceReconnect(item.presenceState) : item.presenceState;
+            const readyPresence = setDevicePresenceTransportReady(withReconnect, true);
+            next[devId] = {
+              ...item,
+              presenceState: readyPresence,
+              clockStatus: readyPresence.clockStatus,
+            };
+          }
+          return next;
+        });
         if (isInitialForSocket) {
           syncRunner.requestSync();
           return;
@@ -709,9 +899,22 @@ export function DashboardWorkbench({
           }
           if (event.event.revision > activeRev) {
             const preserveDraft = draftDirtyRef.current;
-            void loadDashboardDetail(activeDashboardId, preserveDraft);
             if (preserveDraft) {
               setConflictActive(true);
+              setLoadingConflictServer(true);
+              void getDashboardApi({ workspaceId, session }, activeDashboardId)
+                .then((serverSnap) => {
+                  if (contextGenRef.current !== expectedGen) return;
+                  setConflictServerSnapshot(serverSnap);
+                  setLoadingConflictServer(false);
+                })
+                .catch(() => {
+                  if (contextGenRef.current === expectedGen) {
+                    setLoadingConflictServer(false);
+                  }
+                });
+            } else {
+              void loadDashboardDetail(activeDashboardId, false);
             }
           }
           return;
@@ -719,46 +922,38 @@ export function DashboardWorkbench({
 
         if (event.kind === 'presence') {
           const presence = event.event;
-          const prevRev = presenceRevisionRef.current[presence.resourceId] ?? 0;
-          if (presence.revision <= prevRev) {
-            return;
-          }
-          presenceRevisionRef.current[presence.resourceId] = presence.revision;
+          const current = devicesRuntimeRef.current[presence.resourceId];
+          if (!current?.presenceState) return;
+          const decision = applyDevicePresenceWsFrame(current.presenceState, presence, {
+            authGeneration: authGenRef.current,
+            workspaceId,
+            deviceId: presence.resourceId,
+          });
           setDevicesRuntime((prev) => {
-            const current = prev[presence.resourceId];
-            if (!current?.device) return prev;
+            const cur = prev[presence.resourceId];
+            if (!cur) return prev;
             return {
               ...prev,
               [presence.resourceId]: {
-                ...current,
-                // Frame chuyển trạng thái v1 đánh dấu clock projection trước đó hết hiệu lực cho tới khi refetch snapshot.
-                clockStatus: null,
-                device: {
-                  ...current.device,
-                  connectivity: presence.data.to,
-                  maintenance: presence.data.maintenanceJobId ? 'OTA' : 'NONE',
-                  lastSeen: presence.data.lastSeen,
-                },
+                ...cur,
+                presenceState: decision.state,
+                clockStatus: decision.state.clockStatus,
+                device:
+                  decision.outcome === 'TRANSITION_APPLIED' && cur.device
+                    ? {
+                        ...cur.device,
+                        connectivity: decision.state.connectivity,
+                        maintenance: presence.data.maintenanceJobId ? 'OTA' : 'NONE',
+                        lastSeen: decision.state.lastSeen,
+                      }
+                    : cur.device,
               },
             };
           });
-          void getDevicePresenceSnapshotApi({ workspaceId, session }, presence.resourceId)
-            .then((snap) => {
-              if (contextGenRef.current !== expectedGen) return;
-              if ('clockStatus' in snap) {
-                setDevicesRuntime((prev) => {
-                  const current = prev[presence.resourceId];
-                  if (!current) return prev;
-                  return {
-                    ...prev,
-                    [presence.resourceId]: { ...current, clockStatus: snap.clockStatus },
-                  };
-                });
-              }
-            })
-            .catch(() => {
-              // Bỏ qua nếu endpoint snapshot presence chưa sẵn sàng.
-            });
+          if (decision.outcome === 'TRANSITION_APPLIED' || decision.shouldRefetchSnapshot) {
+            // Mọi transition hợp lệ hoặc gap đều xóa sẵn sàng clock cũ và gom refetch hậu ACK.
+            syncRunner.requestSync();
+          }
           return;
         }
 
@@ -874,18 +1069,30 @@ export function DashboardWorkbench({
       );
     }
     return streams;
-  }, [selectedCatalogDevice, newWidgetType]);
+  }, [selectedCatalogDevice, newWidgetType, newStatusSource]);
 
-  // Đồng bộ lựa chọn stream mặc định trong form thêm widget khi đổi loại widget hoặc đổi thiết bị.
+  // Đồng bộ lựa chọn stream mặc định trong form thêm/sửa widget khi đổi loại widget hoặc đổi thiết bị.
   useEffect(() => {
     if (availableStreamsForBuilder.length === 0) {
       setNewWidgetStreamKey('');
       return;
     }
     if (!availableStreamsForBuilder.some((item) => item.key === newWidgetStreamKey)) {
-      setNewWidgetStreamKey(availableStreamsForBuilder[0].key);
+      const nextStream = availableStreamsForBuilder[0];
+      setNewWidgetStreamKey(nextStream.key);
+      if (newWidgetType === 'BUTTON') {
+        if (nextStream.type === 'BOOLEAN') setNewButtonValue('true');
+        else if (nextStream.type === 'ENUM') setNewButtonValue(String(nextStream.enumValues?.[0] ?? ''));
+        else setNewButtonValue(String(nextStream.min ?? 0));
+      }
     }
-  }, [availableStreamsForBuilder, newWidgetStreamKey]);
+  }, [availableStreamsForBuilder, newWidgetStreamKey, newWidgetType]);
+
+  const selectedBuilderStream = useMemo(
+    /** Stream đang được chọn trong biểu mẫu Builder để render ô nhập giá trị nút theo đúng kiểu. */
+    () => availableStreamsForBuilder.find((s) => s.key === newWidgetStreamKey) ?? null,
+    [availableStreamsForBuilder, newWidgetStreamKey],
+  );
 
   /** Tạo mới dashboard rỗng (`widgets: []`) và đưa thẳng vào workspace/danh sách owner. */
   async function handleCreateDashboard(): Promise<void> {
@@ -1009,9 +1216,52 @@ export function DashboardWorkbench({
     }
   }
 
-  /** Thêm một widget mới hợp lệ vào bản nháp builder (`draftWidgets`), chưa gửi lên server cho tới khi Save. */
+  /**
+   * Đưa thông tin widget hiện có trong bản nháp vào biểu mẫu Builder để chỉnh sửa tại chỗ.
+   * Param: widget — Widget bản nháp cần nạp lại thông số lên form.
+   * Output: Không trả về; cập nhật state biểu mẫu và cờ `editingWidgetId`.
+   */
+  function handleStartEditDraftWidget(widget: DashboardWidgetDto): void {
+    setEditingWidgetId(widget.id);
+    setNewWidgetType(widget.type);
+    setNewWidgetDeviceId(widget.binding.deviceId);
+    if ('stream' in widget.binding) {
+      setNewWidgetStreamKey(widget.binding.stream);
+    }
+    if (widget.type === 'STATUS') {
+      setNewStatusSource(widget.config?.source ?? ('stream' in widget.binding ? 'STREAM' : 'PRESENCE'));
+    } else if (widget.type === 'GAUGE') {
+      setNewGaugeMin(widget.config?.min !== undefined ? String(widget.config.min) : '0');
+      setNewGaugeMax(widget.config?.max !== undefined ? String(widget.config.max) : '100');
+    } else if (widget.type === 'BUTTON') {
+      setNewButtonValue(String(widget.config.value));
+    } else if (widget.type === 'CHART') {
+      setNewChartWindowSeconds(String(widget.config?.windowSeconds ?? DEFAULT_CHART_WINDOW_SECONDS));
+      setNewChartResolution(widget.config?.resolution ?? 'MINUTE');
+      setNewChartAggregate(widget.config?.aggregate ?? 'avg');
+    }
+    setActionStatus(`Đang sửa cấu hình widget ${widget.type} (${widget.id.slice(0, 8)}).`);
+  }
+
+  /**
+   * Thoát khỏi chế độ sửa widget trong Builder mà không làm mất bản nháp.
+   * Output: Không trả về; đặt lại `editingWidgetId` về null.
+   */
+  function handleCancelEditDraftWidget(): void {
+    setEditingWidgetId(null);
+    setActionStatus('Đã hủy chế độ sửa widget.');
+  }
+
+  /**
+   * Thêm mới hoặc cập nhật widget đang sửa trong bản nháp Builder (`draftWidgets`), chưa gửi server tới khi Save.
+   * Output: Không trả về; cập nhật `draftWidgets` và `draftDirty`.
+   */
   function handleAddWidgetToDraft(): void {
-    if (draftWidgets.length >= MAX_DASHBOARD_WIDGETS) {
+    const existingEditing = editingWidgetId
+      ? draftWidgets.find((item) => item.id === editingWidgetId) ?? null
+      : null;
+
+    if (!existingEditing && draftWidgets.length >= MAX_DASHBOARD_WIDGETS) {
       setActionStatus(`Đã đạt giới hạn tối đa ${MAX_DASHBOARD_WIDGETS} widget cho một dashboard.`);
       return;
     }
@@ -1019,9 +1269,15 @@ export function DashboardWorkbench({
       setActionStatus('Hãy nạp ít nhất một thiết bị hợp lệ vào kho thiết bị trước khi thêm widget.');
       return;
     }
-    const { y, mobileOrder } = findNextSlot(draftWidgets);
-    const id = createWidgetUuid();
-    const layout = { x: 0, y, w: 6, h: 2 };
+
+    const fallbackSlot = findNextSlot(draftWidgets);
+    const id = existingEditing ? existingEditing.id : createWidgetUuid();
+    const layout = existingEditing
+      ? existingEditing.layout
+      : newWidgetType === 'CHART'
+        ? { x: 0, y: fallbackSlot.y, w: DASHBOARD_GRID_COLUMNS, h: 3 }
+        : { x: 0, y: fallbackSlot.y, w: 6, h: 2 };
+    const mobileOrder = existingEditing ? existingEditing.mobileOrder : fallbackSlot.mobileOrder;
 
     let nextWidget: DashboardWidgetDto;
     if (newWidgetType === 'STATUS' && newStatusSource === 'PRESENCE') {
@@ -1068,7 +1324,12 @@ export function DashboardWorkbench({
         if (stream.type === 'BOOLEAN') {
           typedVal = newButtonValue === 'true';
         } else if (stream.type === 'NUMBER') {
-          typedVal = Number(newButtonValue);
+          const numericVal = Number(newButtonValue);
+          if (!Number.isFinite(numericVal)) {
+            setActionStatus('Giá trị nút nhấn kiểu NUMBER phải là số hợp lệ.');
+            return;
+          }
+          typedVal = numericVal;
         }
         nextWidget = {
           id,
@@ -1079,24 +1340,44 @@ export function DashboardWorkbench({
           config: { value: typedVal },
         };
       } else {
+        const trimmedWindow = newChartWindowSeconds.trim();
+        if (!/^\d+$/.test(trimmedWindow)) {
+          setActionStatus(
+            `Cửa sổ CHART (giây) phải là số nguyên từ ${MIN_CHART_WINDOW_SECONDS} đến ${MAX_CHART_WINDOW_SECONDS}.`,
+          );
+          return;
+        }
+        const parsedWindow = Number(trimmedWindow);
+        if (
+          !Number.isSafeInteger(parsedWindow)
+          || parsedWindow < MIN_CHART_WINDOW_SECONDS
+          || parsedWindow > MAX_CHART_WINDOW_SECONDS
+        ) {
+          setActionStatus(
+            `Cửa sổ CHART (giây) phải nằm trong khoảng ${MIN_CHART_WINDOW_SECONDS}–${MAX_CHART_WINDOW_SECONDS} giây.`,
+          );
+          return;
+        }
         nextWidget = {
           id,
           type: 'CHART',
           binding: { deviceId: selectedCatalogDevice.id, stream: stream.key },
-          layout: { x: 0, y, w: DASHBOARD_GRID_COLUMNS, h: 3 },
+          layout,
           mobileOrder,
-          config: {
-            windowSeconds: DEFAULT_CHART_WINDOW_SECONDS,
-            resolution: 'MINUTE',
-            aggregate: 'avg',
-          },
+          config: buildChartWidgetConfig(parsedWindow, newChartResolution, newChartAggregate),
         };
       }
     }
 
-    setDraftWidgets((prev) => [...prev, nextWidget]);
+    if (existingEditing) {
+      setDraftWidgets((prev) => prev.map((item) => (item.id === existingEditing.id ? nextWidget : item)));
+      setEditingWidgetId(null);
+      setActionStatus(`Đã cập nhật widget ${nextWidget.type} trong bản nháp (bấm Lưu Dashboard để gửi PATCH).`);
+    } else {
+      setDraftWidgets((prev) => [...prev, nextWidget]);
+      setActionStatus(`Đã thêm widget ${nextWidget.type} vào bản nháp (bấm Lưu Dashboard để gửi PATCH).`);
+    }
     setDraftDirty(true);
-    setActionStatus(`Đã thêm widget ${nextWidget.type} vào bản nháp (bấm Lưu Dashboard để gửi PATCH).`);
   }
 
   /** Cập nhật một trường bố cục (`x`, `y`, `w`, `h`) hoặc `mobileOrder` của widget trong bản nháp. */
@@ -1111,7 +1392,7 @@ export function DashboardWorkbench({
       prev.map((widget) => {
         if (widget.id !== widgetId) return widget;
         if (field === 'mobileOrder') {
-          return { ...widget, mobileOrder: Math.max(1, parsed) };
+          return { ...widget, mobileOrder: Math.max(0, parsed) };
         }
         return {
           ...widget,
@@ -1140,7 +1421,7 @@ export function DashboardWorkbench({
       const neighborId = sorted[swapIndex].id;
       return prev.map((item) => {
         if (item.id === currentId) {
-          return { ...item, mobileOrder: neighborOrder === currentOrder ? Math.max(1, currentOrder + delta) : neighborOrder };
+          return { ...item, mobileOrder: neighborOrder === currentOrder ? Math.max(0, currentOrder + delta) : neighborOrder };
         }
         if (item.id === neighborId) {
           return { ...item, mobileOrder: currentOrder };
@@ -1149,6 +1430,43 @@ export function DashboardWorkbench({
       });
     });
     setDraftDirty(true);
+  }
+
+  /**
+   * Tải bản snapshot mới nhất từ server khi gặp 412 VERSION_CONFLICT để đối chiếu nhưng vẫn giữ nguyên bản nháp.
+   * Param: dashboardId — UUID dashboard đang xung đột.
+   * Param: expectedGen — Generation ngữ cảnh để loại bỏ phản hồi cũ nếu đổi workspace.
+   * Output: Promise<void>.
+   */
+  async function loadConflictServerSnapshot(dashboardId: string, expectedGen: number): Promise<void> {
+    setLoadingConflictServer(true);
+    try {
+      const serverSnap = await getDashboardApi({ workspaceId, session }, dashboardId);
+      if (contextGenRef.current !== expectedGen) return;
+      setConflictServerSnapshot(serverSnap);
+    } catch {
+      // Bỏ qua lỗi phụ khi nạp snapshot so sánh; thông báo lỗi chính vẫn hiển thị.
+    } finally {
+      if (contextGenRef.current === expectedGen) {
+        setLoadingConflictServer(false);
+      }
+    }
+  }
+
+  /**
+   * Áp lại bản nháp hiện tại lên revision server mới nhất vừa tải để người dùng có thể bấm Lưu CAS tiếp.
+   * Output: Không trả về; cập nhật `savedDashboard` sang snapshot server mới và giữ nguyên `draftName`/`draftWidgets`.
+   */
+  function handleReapplyDraftOntoServer(): void {
+    if (!conflictServerSnapshot) return;
+    setSavedDashboard(conflictServerSnapshot);
+    setConflictActive(false);
+    setConflictServerSnapshot(null);
+    setDraftDirty(true);
+    setDetailError(null);
+    setActionStatus(
+      `Đã cập nhật mốc revision=${conflictServerSnapshot.revision} của server mà vẫn giữ nguyên bản nháp; hãy kiểm tra và bấm Lưu Dashboard.`,
+    );
   }
 
   /** Gửi `PATCH /api/v1/dashboards/{id}` kèm `If-Match` revision; giữ nguyên bản nháp nếu gặp 412. */
@@ -1172,6 +1490,7 @@ export function DashboardWorkbench({
       setDraftWidgets(updated.widgets);
       setDraftDirty(false);
       setConflictActive(false);
+      setConflictServerSnapshot(null);
       setItems((prev) =>
         prev.map((item) =>
           item.id === updated.id
@@ -1184,6 +1503,7 @@ export function DashboardWorkbench({
       if (contextGenRef.current !== expectedGen) return;
       if (error instanceof WorkspaceApiError && error.status === 412 && error.code === 'VERSION_CONFLICT') {
         setConflictActive(true);
+        void loadConflictServerSnapshot(savedDashboard.id, expectedGen);
       }
       setDetailError(formatDashboardError(error));
     } finally {
@@ -1221,7 +1541,52 @@ export function DashboardWorkbench({
     }
   }
 
-  /** Gửi lệnh `SET_VALUE` từ widget `SWITCH` hoặc `BUTTON` trên runtime canvas. */
+  /**
+   * Gộp các yêu cầu truy vấn lịch sử cho widget `CHART` có cùng tham số trong một lượt render để tránh gọi lặp API.
+   * Param: params — Thiết bị, stream, khung thời gian, độ phân giải và aggregate của widget CHART.
+   * Param: signal — Tín hiệu hủy cục bộ của từng card đang mount.
+   * Output: Promise<TelemetryHistoryDto> đã gộp theo chữ ký truy vấn.
+   */
+  const fetchDeduplicatedChartSeries = useCallback(
+    function fetchDeduplicatedChartSeriesImpl(
+      params: WidgetChartFetchParams,
+      signal: AbortSignal,
+    ): Promise<TelemetryHistoryDto> {
+      const cacheKey = `${authGenRef.current}:${workspaceId}:${params.deviceId}:${params.streamKey}:${params.streamType}:${params.windowSeconds}:${params.resolution}:${params.aggregate ?? 'none'}:${telemetryRefreshNonce}`;
+      let requestPromise = chartInflightCacheRef.current.get(cacheKey);
+      if (!requestPromise) {
+        const nowMs = Date.now();
+        const to = new Date(nowMs).toISOString();
+        const from = new Date(nowMs - params.windowSeconds * 1000).toISOString();
+        requestPromise = fetchAllTelemetrySeriesApi(
+          { workspaceId, session },
+          params.deviceId,
+          {
+            stream: params.streamKey,
+            from,
+            to,
+            resolution: params.resolution,
+            ...(params.aggregate ? { aggregate: params.aggregate } : {}),
+            limit: 60,
+          },
+          undefined,
+          params.streamType,
+        ).finally(() => {
+          if (chartInflightCacheRef.current.get(cacheKey) === requestPromise) {
+            chartInflightCacheRef.current.delete(cacheKey);
+          }
+        });
+        chartInflightCacheRef.current.set(cacheKey, requestPromise);
+      }
+      if (signal.aborted) {
+        return Promise.reject(new DOMException('Yêu cầu biểu đồ widget đã bị hủy.', 'AbortError'));
+      }
+      return requestPromise;
+    },
+    [workspaceId, session, telemetryRefreshNonce],
+  );
+
+  /** Gửi lệnh `SET_VALUE` từ widget `SWITCH` hoặc `BUTTON` trên runtime canvas sau preflight 589 fail-closed. */
   async function handleExecuteWidgetCommand(
     deviceId: string,
     stream: StreamOutputDto,
@@ -1231,6 +1596,28 @@ export function DashboardWorkbench({
     setSubmittingCommand(true);
     setActionStatus(null);
     try {
+      const runtimeBefore = devicesRuntimeRef.current[deviceId];
+      const freshPresence = await fetchAndApplyDevicePresence(
+        deviceId,
+        expectedGen,
+        runtimeBefore?.presenceState ?? undefined,
+      );
+      if (contextGenRef.current !== expectedGen) return;
+
+      const latestRuntime = devicesRuntimeRef.current[deviceId] ?? runtimeBefore;
+      const readiness = evaluateAuthoritativeCommandReadiness({
+        device: latestRuntime?.device ?? null,
+        presenceState: freshPresence,
+        realtimeSyncReady,
+        hasWritableTarget: stream.direction === 'WRITE' || stream.direction === 'READ_WRITE',
+      });
+      if (!readiness.eligible) {
+        setActionStatus(
+          `Bị khóa bởi kiểm tra an toàn 589 trước khi gửi lệnh: ${readiness.reasons.join('; ')}`,
+        );
+        return;
+      }
+
       const payload = buildCommandRequestPayload(stream, value);
       const key = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
@@ -1268,9 +1655,33 @@ export function DashboardWorkbench({
         `Đã gửi lệnh ${cmdDto.id} (${cmdDto.state}/${cmdDto.outcome}) tới ${stream.key}=${String(value)}.`,
       );
     } catch (error) {
-      if (contextGenRef.current === expectedGen) {
-        setActionStatus(formatDashboardError(error));
+      if (contextGenRef.current !== expectedGen) return;
+      if (
+        error instanceof WorkspaceApiError
+        && [401, 409].includes(error.status)
+        && SESSION_INVALID_CODES.has(error.code)
+      ) {
+        onSessionExpired?.();
+        return;
       }
+      if (error instanceof WorkspaceApiError && (error.status === 409 || error.status === 403)) {
+        setDevicesRuntime((prev) => {
+          const current = prev[deviceId];
+          if (!current) return prev;
+          return {
+            ...prev,
+            [deviceId]: {
+              ...current,
+              clockStatus: null,
+              presenceState: current.presenceState
+                ? invalidateDevicePresenceSnapshotReadiness(current.presenceState, false)
+                : current.presenceState,
+            },
+          };
+        });
+        void loadBoundDevice(deviceId, expectedGen);
+      }
+      setActionStatus(formatDashboardError(error));
     } finally {
       if (contextGenRef.current === expectedGen) {
         setSubmittingCommand(false);
@@ -1320,9 +1731,11 @@ export function DashboardWorkbench({
             <label className="op-field db-tz-inline">
               <span>Múi giờ</span>
               <select value={timeZone} onChange={(e) => setTimeZone(e.target.value)}>
-                <option value="Asia/Bangkok">Asia/Bangkok</option>
-                <option value="UTC">UTC</option>
-                <option value="Asia/Tokyo">Asia/Tokyo</option>
+                {resolveDisplayTimezoneOptions(timeZone).map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
               </select>
             </label>
           </div>
@@ -1442,7 +1855,29 @@ export function DashboardWorkbench({
           {conflictActive && savedDashboard && (
             <div className="dev-notice dev-notice-warning" role="alert">
               <strong>Xung đột phiên bản (412 VERSION_CONFLICT):</strong> Server đang ở revision mới hơn. Bản nháp chưa lưu vẫn giữ nguyên.
+              {loadingConflictServer && <p className="op-hint-line">Đang tải bản snapshot mới nhất từ server để đối chiếu...</p>}
+              {conflictServerSnapshot && (
+                <div className="op-hint-line">
+                  <div>
+                    <strong>Server rev {conflictServerSnapshot.revision}:</strong> &ldquo;{conflictServerSnapshot.name}&rdquo; ·{' '}
+                    {conflictServerSnapshot.widgets.length} widget ({conflictServerSnapshot.updatedAt})
+                  </div>
+                  <div>
+                    <strong>Bản nháp cục bộ (gốc rev {savedDashboard.revision}):</strong> &ldquo;{draftName}&rdquo; ·{' '}
+                    {draftWidgets.length} widget
+                  </div>
+                </div>
+              )}
               <div className="dev-actions-row">
+                {conflictServerSnapshot && (
+                  <button
+                    type="button"
+                    className="dev-btn dev-btn-primary"
+                    onClick={handleReapplyDraftOntoServer}
+                  >
+                    Áp nháp lên rev {conflictServerSnapshot.revision} (tiếp tục sửa)
+                  </button>
+                )}
                 <button
                   type="button"
                   className="dev-btn"
@@ -1451,6 +1886,23 @@ export function DashboardWorkbench({
                   }}
                 >
                   Tải bản mới nhất từ server (bỏ nháp)
+                </button>
+                <button
+                  type="button"
+                  className="dev-btn"
+                  disabled={loadingConflictServer}
+                  onClick={() => {
+                    void loadConflictServerSnapshot(savedDashboard.id, contextGenRef.current);
+                  }}
+                >
+                  Làm mới bản server để so sánh
+                </button>
+                <button
+                  type="button"
+                  className="dev-btn"
+                  onClick={() => setConflictActive(false)}
+                >
+                  Đóng cảnh báo (giữ nháp)
                 </button>
               </div>
             </div>
@@ -1632,11 +2084,45 @@ export function DashboardWorkbench({
                     {newWidgetType === 'BUTTON' && (
                       <label className="op-field">
                         <span>Giá trị cố định nút nhấn</span>
-                        <input
-                          type="text"
-                          value={newButtonValue}
-                          onChange={(e) => setNewButtonValue(e.target.value)}
-                        />
+                        {selectedBuilderStream?.type === 'BOOLEAN' ? (
+                          <select
+                            value={newButtonValue === 'false' ? 'false' : 'true'}
+                            onChange={(e) => setNewButtonValue(e.target.value)}
+                          >
+                            <option value="true">true</option>
+                            <option value="false">false</option>
+                          </select>
+                        ) : selectedBuilderStream?.type === 'ENUM' && selectedBuilderStream.enumValues?.length ? (
+                          <select
+                            value={
+                              selectedBuilderStream.enumValues.map(String).includes(newButtonValue)
+                                ? newButtonValue
+                                : String(selectedBuilderStream.enumValues[0])
+                            }
+                            onChange={(e) => setNewButtonValue(e.target.value)}
+                          >
+                            {selectedBuilderStream.enumValues.map((opt) => {
+                              const strOpt = String(opt);
+                              return (
+                                <option key={strOpt} value={strOpt}>
+                                  {strOpt}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        ) : selectedBuilderStream?.type === 'NUMBER' ? (
+                          <input
+                            type="number"
+                            value={newButtonValue}
+                            onChange={(e) => setNewButtonValue(e.target.value)}
+                          />
+                        ) : (
+                          <input
+                            type="text"
+                            value={newButtonValue}
+                            onChange={(e) => setNewButtonValue(e.target.value)}
+                          />
+                        )}
                       </label>
                     )}
 
@@ -1660,6 +2146,44 @@ export function DashboardWorkbench({
                         </label>
                       </>
                     )}
+
+                    {newWidgetType === 'CHART' && (
+                      <>
+                        <label className="op-field">
+                          <span>Cửa sổ CHART (giây)</span>
+                          <input
+                            type="number"
+                            min={MIN_CHART_WINDOW_SECONDS}
+                            max={MAX_CHART_WINDOW_SECONDS}
+                            value={newChartWindowSeconds}
+                            onChange={(e) => setNewChartWindowSeconds(e.target.value)}
+                          />
+                        </label>
+                        <label className="op-field">
+                          <span>Độ phân giải</span>
+                          <select
+                            value={newChartResolution}
+                            onChange={(e) => setNewChartResolution(e.target.value as TelemetryResolution)}
+                          >
+                            <option value="RAW">RAW</option>
+                            <option value="MINUTE">MINUTE</option>
+                            <option value="HOUR">HOUR</option>
+                          </select>
+                        </label>
+                        <label className="op-field">
+                          <span>Hàm tổng hợp</span>
+                          <select
+                            value={newChartAggregate}
+                            disabled={newChartResolution === 'RAW'}
+                            onChange={(e) => setNewChartAggregate(e.target.value as TelemetryAggregate)}
+                          >
+                            <option value="avg">avg</option>
+                            <option value="min">min</option>
+                            <option value="max">max</option>
+                          </select>
+                        </label>
+                      </>
+                    )}
                   </div>
 
                   <div className="dev-actions-row">
@@ -1668,8 +2192,19 @@ export function DashboardWorkbench({
                       className="dev-btn"
                       onClick={handleAddWidgetToDraft}
                     >
-                      + Thêm widget vào nháp ({draftWidgets.length}/{MAX_DASHBOARD_WIDGETS})
+                      {editingWidgetId
+                        ? `Cập nhật widget đang sửa (${editingWidgetId.slice(0, 8)})`
+                        : `+ Thêm widget vào nháp (${draftWidgets.length}/${MAX_DASHBOARD_WIDGETS})`}
                     </button>
+                    {editingWidgetId && (
+                      <button
+                        type="button"
+                        className="dev-btn"
+                        onClick={handleCancelEditDraftWidget}
+                      >
+                        Hủy sửa widget
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="dev-btn dev-btn-primary"
@@ -1710,6 +2245,13 @@ export function DashboardWorkbench({
                               <button
                                 type="button"
                                 className="dev-btn"
+                                onClick={() => handleStartEditDraftWidget(widget)}
+                              >
+                                Sửa cấu hình
+                              </button>
+                              <button
+                                type="button"
+                                className="dev-btn"
                                 onClick={() => handleStepMobileOrder(widget.id, -1)}
                                 aria-label={`Đưa widget ${widget.type} lên trước trên App`}
                               >
@@ -1727,6 +2269,9 @@ export function DashboardWorkbench({
                                 type="button"
                                 className="dev-btn dev-btn-danger"
                                 onClick={() => {
+                                  if (editingWidgetId === widget.id) {
+                                    setEditingWidgetId(null);
+                                  }
                                   setDraftWidgets((prev) => prev.filter((item) => item.id !== widget.id));
                                   setDraftDirty(true);
                                 }}
@@ -1779,7 +2324,7 @@ export function DashboardWorkbench({
                               <span>mobileOrder</span>
                               <input
                                 type="number"
-                                min={1}
+                                min={0}
                                 value={widget.mobileOrder}
                                 onChange={(e) =>
                                   handleUpdateDraftWidgetField(widget.id, 'mobileOrder', e.target.value)
@@ -1815,6 +2360,8 @@ export function DashboardWorkbench({
                         submittingCommand={submittingCommand}
                         realtimeSyncReady={realtimeSyncReady}
                         telemetryRefreshNonce={telemetryRefreshNonce}
+                        freshnessTick={freshnessTick}
+                        fetchWidgetChartSeries={fetchDeduplicatedChartSeries}
                         onExecuteWidgetCommand={handleExecuteWidgetCommand}
                       />
                     ))}

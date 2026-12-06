@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +20,9 @@ final class TrackedCommandDetail extends StatefulWidget {
     required this.canAcknowledge,
     required this.onBack,
     this.externalRefreshNonce = 0,
+    this.pendingRequestedValue,
+    this.verifyRetryPreflight,
+    this.retryBlockedReason,
     this.onCommandIdKnown,
   });
   final PendingCommandScope scope;
@@ -28,11 +32,28 @@ final class TrackedCommandDetail extends StatefulWidget {
   final bool canAcknowledge;
   final VoidCallback onBack;
   final int externalRefreshNonce;
+  // Chỉ giữ trong RAM khi user vừa bấm điều khiển ở phiên hiện tại để cho phép retry cùng key.
+  final Object? pendingRequestedValue;
+
+  /// Callback chạy preflight presence/WS/quyền theo scope hiện hành trước khi cho phép gửi lại cùng key.
+  /// Trả null nếu đủ điều kiện; trả thông điệp lý do tiếng Việt để chặn fail-closed.
+  final Future<String?> Function()? verifyRetryPreflight;
+
+  /// Lý do khóa điều khiển hiện tại (nếu đã biết ở host), vẫn giữ tra cứu chỉ đọc hoạt động.
+  final String? retryBlockedReason;
   final void Function(String commandId)? onCommandIdKnown;
 
   /// Tạo view theo dõi riêng cho actuator đang mở.
   @override
   State<TrackedCommandDetail> createState() => _TrackedCommandDetailState();
+}
+
+/// Báo preflight từ chối retry mà vẫn giữ descriptor để tra cứu chỉ đọc.
+final class _RetryBlocked implements Exception {
+  /// Giữ lý do khóa hiển thị trong màn đối soát lệnh.
+  const _RetryBlocked(this.message);
+
+  final String message;
 }
 
 final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
@@ -44,6 +65,7 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
   bool _inconclusive = false;
   bool _busy = false;
   int _generation = 0;
+  String? _retryBlockedMessage;
   ({String reason, Object? value, int revision, String key})? _ackDraft;
 
   /// Khởi động bằng GET và không dùng descriptor làm lệnh cần gửi.
@@ -139,10 +161,19 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
     _busy = true;
     setState(() => _phase = CommandDetailPhase.submittingAck);
     try {
-      final normalized = await _platform.invokeMethod<String>(
-        'normalizeReason',
-        reason.trim(),
-      );
+      String? normalized;
+      if (!Platform.isAndroid) {
+        normalized = reason.trim();
+      } else {
+        try {
+          normalized = await _platform.invokeMethod<String>(
+            'normalizeReason',
+            reason.trim(),
+          );
+        } on MissingPluginException {
+          normalized = reason.trim();
+        }
+      }
       if (!_current(expectedGeneration)) return;
       if (normalized == null)
         throw const FormatException('UNAVAILABLE_REASON_NORMALIZATION');
@@ -227,6 +258,88 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
     });
   }
 
+  /// Chủ động phát lại cùng Idempotency-Key và body chỉ sau khi preflight theo scope hiện tại đạt chuẩn.
+  /// Khi preflight khóa hoặc thiếu cấu hình xác minh, fail-closed không POST và giữ nguyên tra cứu chỉ đọc.
+  Future<void> _retrySameKey(int generation) async {
+    final pendingValue = widget.pendingRequestedValue;
+    final descriptor = _descriptor;
+    if (!_current(generation) ||
+        _busy ||
+        pendingValue == null ||
+        descriptor == null ||
+        !descriptor.submissionUncertain)
+      return;
+    final preflight = widget.verifyRetryPreflight;
+    if (preflight == null) {
+      setState(() {
+        _retryBlockedMessage = widget.retryBlockedReason ?? 'Không thể gửi lại vì thiếu bước xác minh trạng thái thiết bị/realtime hiện hành; chỉ có thể tra cứu chỉ đọc.';
+        _phase = CommandDetailPhase.ready;
+      });
+      return;
+    }
+    _busy = true;
+    setState(() {
+      _retryBlockedMessage = null;
+      _phase = CommandDetailPhase.loading;
+    });
+    final scope = widget.scope;
+    const contextChanged = 'Ngữ cảnh theo dõi lệnh đã thay đổi.';
+    try {
+      final result = await widget.tracker.submit(
+        scope,
+        pendingValue,
+        explicitRetry: true,
+
+        /// Chỉ cấp quyền retry khi scope còn hiện hành trước và sau GET presence.
+        beforeRetryPost: () async {
+          if (!_current(generation) || widget.scope != scope) {
+            throw const _RetryBlocked(contextChanged);
+          }
+          final preflightBlock = await preflight();
+          if (!_current(generation) || widget.scope != scope) {
+            throw const _RetryBlocked(contextChanged);
+          }
+          final blockReason = preflightBlock ?? widget.retryBlockedReason;
+          if (blockReason != null) throw _RetryBlocked(blockReason);
+        },
+      );
+      final latestDescriptor = await widget.tracker.pending(scope);
+      if (!_current(generation) || widget.scope != scope) return;
+      widget.onCommandIdKnown?.call(result.id);
+      setState(() {
+        _command = result;
+        _descriptor = latestDescriptor;
+        _inconclusive = false;
+        _phase = CommandDetailPhase.ready;
+      });
+      if (result.isPending) {
+        _poll?.cancel();
+        _poll = Timer(
+          const Duration(seconds: 2),
+
+          /// Poll trạng thái lệnh sau khi phát lại cùng key thành công.
+          () => unawaited(_refresh(generation)),
+        );
+      }
+    } on _RetryBlocked catch (error) {
+      if (!_current(generation) || widget.scope != scope) return;
+      setState(() {
+        _retryBlockedMessage = error.message;
+        _phase = CommandDetailPhase.ready;
+      });
+    } on CommandRepositoryException catch (error) {
+      final latestDescriptor = await widget.tracker.pending(widget.scope);
+      if (!_current(generation)) return;
+      if (latestDescriptor != null) _descriptor = latestDescriptor;
+      _showFailure(error);
+    } on Exception {
+      if (_current(generation))
+        setState(() => _phase = CommandDetailPhase.error);
+    } finally {
+      _busy = false;
+    }
+  }
+
   /// Đưa dữ liệu có thẩm quyền xuống UI hiện có, không khôi phục POST từ payload cũ.
   @override
   Widget build(BuildContext context) => CommandDetailScreen(
@@ -244,11 +357,17 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
       lookupInconclusive: _inconclusive,
       errorMessage: _phase == CommandDetailPhase.error && _descriptor == null
           ? 'Không còn dữ liệu theo dõi lệnh trên thiết bị.'
-          : null,
+          : (_retryBlockedMessage ?? widget.retryBlockedReason),
     ),
     onBack: widget.onBack,
     onRefresh: _refresh,
     onLookupIntent: _refresh,
+    onRetrySameKey:
+        widget.pendingRequestedValue != null &&
+            (_descriptor?.submissionUncertain ?? false) &&
+            widget.retryBlockedReason == null
+        ? _retrySameKey
+        : null,
     onAcknowledgeUnknown: widget.canAcknowledge ? _acknowledge : null,
   );
 }

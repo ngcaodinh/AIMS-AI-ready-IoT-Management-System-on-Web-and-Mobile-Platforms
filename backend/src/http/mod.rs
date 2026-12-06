@@ -253,6 +253,14 @@ impl HttpState {
         self.command_admission = self.command_admission.with_fixture_clock();
         self
     }
+
+    /// Bật projection result sau khi launcher xác nhận routine DB dành riêng cho lab.
+    #[cfg(feature = "integrated-lab")]
+    #[must_use]
+    pub fn with_command_result_fixture(mut self) -> Self {
+        self.command_read = self.command_read.with_fixture_results();
+        self
+    }
 }
 
 /// Error envelope allowlist; không giữ nguyên SQL/input/header trong lỗi.

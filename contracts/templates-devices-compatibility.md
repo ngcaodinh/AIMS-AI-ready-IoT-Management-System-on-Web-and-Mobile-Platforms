@@ -123,14 +123,15 @@ The strict WS v1 `device.presence.changed` frame maps `resourceId` to
 device ID and `revision` to `presenceVersion`. A snapshot refresh is
 required on a gap or reconnect. Stale and duplicate events cannot lower the
 applied version. The v1 snapshot has no clock field. The
-[`DevicePresenceSnapshotV2Draft`](schemas/device/device-presence-event.v1.json)
-is a separate schema definition for authorized snapshots. It requires
-`clockStatus` as a nonempty opaque string or explicit null for absent or
-superseded current-session evidence. Clock-only changes leave presence
-revision and transition emission alone. The enum and initial persisted
-version semantics await owner approval. Presence uses server ingress time.
-An authenticated UNSYNCED device can be online while the server clock rule
-still blocks control.
+[`DevicePresenceSnapshotV2`](schemas/device/device-presence-event.v1.json)
+is served by `GET /api/v1/devices/{id}/presence` with the same workspace and
+owner/Admin scope as detail. It requires `clockStatus` as a nonempty opaque
+string or explicit null for absent, expired, superseded or unqualified
+evidence. Only the exact value `SYNCED` enables control when the other
+admission conditions are met. `presenceVersion` is zero before the first
+persisted transition. Clock-only reads and changes preserve that version
+and emit no presence transition. The HTTP snapshot uses DB UTC for
+`snapshotTime` and server ingress time for `lastSeen`.
 
 ## Standalone contract and schema scope
 

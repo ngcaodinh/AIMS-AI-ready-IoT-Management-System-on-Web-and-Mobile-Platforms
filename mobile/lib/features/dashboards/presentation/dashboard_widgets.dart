@@ -177,10 +177,10 @@ class DashboardGaugeWidgetCard extends StatelessWidget {
     final gaugeConfig = widget.config;
     final num minVal = gaugeConfig is DashboardGaugeConfig
         ? gaugeConfig.min
-        : 0;
+        : (descriptor?.min ?? 0);
     final num maxVal = gaugeConfig is DashboardGaugeConfig
         ? gaugeConfig.max
-        : 100;
+        : (descriptor?.max ?? 100);
     final rawNum = reading?.value is num ? reading!.value! as num : null;
     final outOfRange = rawNum != null && (rawNum < minVal || rawNum > maxVal);
     final double? fraction = rawNum == null || maxVal <= minVal
@@ -427,6 +427,7 @@ class DashboardSwitchWidgetCard extends StatelessWidget {
       syncReady: syncReady,
       runtime: runtime,
       actuator: actuator,
+      streamKey: streamKey,
       boolReported: boolReported,
       stale: stale,
     );
@@ -542,6 +543,7 @@ class DashboardButtonWidgetCard extends StatelessWidget {
       syncReady: syncReady,
       runtime: runtime,
       actuator: actuator,
+      streamKey: streamKey,
     );
     final enabled =
         blockReason == null && literal != null && onConfirmCommand != null;
@@ -1123,6 +1125,7 @@ String? _resolveSwitchBlockReason({
   required bool syncReady,
   required DashboardDeviceRuntime? runtime,
   required ActuatorCommandSnapshot? actuator,
+  String? streamKey,
   required bool? boolReported,
   required bool stale,
 }) {
@@ -1130,6 +1133,7 @@ String? _resolveSwitchBlockReason({
     syncReady: syncReady,
     runtime: runtime,
     actuator: actuator,
+    streamKey: streamKey,
   );
   if (baseReason != null) return baseReason;
   if (boolReported == null || stale) {
@@ -1143,16 +1147,21 @@ String? _resolveSwitchBlockReason({
 /// Param: syncReady — đã hoàn tất đồng bộ snapshot sau WS subscribe ACK.
 /// Param: runtime — runtime thiết bị từ FEAT-TN-010.
 /// Param: actuator — snapshot lệnh hiện hành từ FEAT-TN-016–019.
+/// Param: streamKey — khóa stream mục tiêu để kiểm tra quyền ghi (WRITE/READ_WRITE).
 /// Output: lý do khóa điều khiển hoặc null khi sẵn sàng.
 String? _resolveControlBlockReason({
   required bool syncReady,
   required DashboardDeviceRuntime? runtime,
   required ActuatorCommandSnapshot? actuator,
+  String? streamKey,
 }) {
   if (!syncReady) return 'Đang đồng bộ hoặc mất realtime — tạm khóa điều khiển';
   if (runtime == null) return 'Chưa tải xong trạng thái thiết bị';
   final deviceBlock = runtime.controlBlockReason;
   if (deviceBlock != null) return deviceBlock;
+  if (streamKey != null && !runtime.isStreamWritable(streamKey)) {
+    return 'Stream "$streamKey" chỉ cho phép đọc (READ), không thể gửi lệnh';
+  }
   if (actuator?.hasInFlightOrUncertain ?? false) {
     return 'Actuator đang có lệnh chờ xử lý';
   }

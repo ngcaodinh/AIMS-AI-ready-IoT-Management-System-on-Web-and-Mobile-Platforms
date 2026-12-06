@@ -32,11 +32,34 @@ impl PgIdentityStore {
         lease: RuleSourceLease,
         version: Uuid,
     ) -> Result<ThresholdProduction, ApplicationError> {
+        self.produce_threshold_episode_with_policy(lease, version, false)
+            .await
+    }
+
+    /// Xử lý mẫu qua writer 2B, thêm clear receipt đúng episode trước khi ACK mẫu re-arm.
+    pub async fn produce_threshold_episode_with_events(
+        &self,
+        lease: RuleSourceLease,
+        version: Uuid,
+    ) -> Result<ThresholdProduction, ApplicationError> {
+        self.produce_threshold_episode_with_policy(lease, version, true)
+            .await
+    }
+
+    /// Giữ một transaction cho threshold state, Event clear và source lease bất kể writer được chọn.
+    async fn produce_threshold_episode_with_policy(
+        &self,
+        lease: RuleSourceLease,
+        version: Uuid,
+        event_projection: bool,
+    ) -> Result<ThresholdProduction, ApplicationError> {
         if lease.kind != RuleSourceKind::Threshold {
             return Err(ApplicationError::InvalidInput);
         }
         let mut tx = self.begin().await?;
-        let result = tx.produce_threshold_locked(lease, version).await;
+        let result = tx
+            .produce_threshold_locked(lease, version, event_projection)
+            .await;
         match result {
             Ok(outcome @ (ThresholdProduction::Fired | ThresholdProduction::Consumed { .. })) => {
                 tx.commit().await?;
@@ -56,6 +79,7 @@ impl PgUnitOfWork {
         &mut self,
         lease: RuleSourceLease,
         version: Uuid,
+        event_projection: bool,
     ) -> Result<ThresholdProduction, ApplicationError> {
         let target=sqlx::query_as::<_,(Uuid,i64,String,i32)>(
             "SELECT t.rule_id,t.generation,t.trigger_key,t.point_index FROM public.rule_source_target_fixture t
@@ -156,9 +180,25 @@ impl PgUnitOfWork {
             .consume(&policy, &sample, now)
             .map_err(|_| ApplicationError::Unavailable)?;
         store_threshold_state(self, &intake, next).await?;
+        if event_projection && decision == ThresholdDecision::Rearmed {
+            // Dùng receipt FIRED mới nhất của phiên bản nguồn theo thứ tự point, kể cả NOTIFY chưa chạy.
+            let episode = sqlx::query_scalar::<_, String>("SELECT trigger_key FROM public.rule_trigger_receipts
+                WHERE workspace_id=$1 AND rule_version_id=$2 AND source_device_id=$3
+                  AND source_stream_key=$4 AND episode_id IS NOT NULL AND reason_code<>'SKIPPED_COOLDOWN'
+                ORDER BY last_sample_received_at DESC,last_sample_envelope_id DESC,last_sample_point_index DESC LIMIT 1")
+                .bind(lease.workspace).bind(version).bind(lease.device).bind(&stream)
+                .fetch_optional(&mut *self.transaction).await.map_err(storage_error)?;
+            if let Some(episode) = episode {
+                self.stage_rule_episode_clear(lease.workspace, rule, version, &episode, now)
+                    .await?;
+            }
+        }
         let fired = matches!(decision, ThresholdDecision::Fired { .. });
         let samples = match decision {
-            ThresholdDecision::Fired { first_sample, last_sample } => Some((first_sample, last_sample)),
+            ThresholdDecision::Fired {
+                first_sample,
+                last_sample,
+            } => Some((first_sample, last_sample)),
             ThresholdDecision::SkippedCooldown => Some((sample.order, sample.order)),
             _ => None,
         };

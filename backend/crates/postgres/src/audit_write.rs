@@ -160,6 +160,10 @@ pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String
                 range(export.requested)
             )
         }
+        AuditDetail::EventAcknowledged { revision, .. }
+        | AuditDetail::EventResolved { revision, .. } => {
+            format!(r#", "revision_after":{revision}"#)
+        }
         AuditDetail::DeviceRegistered {
             template_version_id,
             actuator_count,

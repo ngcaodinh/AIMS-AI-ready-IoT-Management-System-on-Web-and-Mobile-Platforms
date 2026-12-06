@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Batch 2B committed realtime v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["eventId", "type", "workspaceId", "resourceId", "revision", "occurredAt", "data"],
+  "properties": {
+    "eventId": {"$ref": "#/$defs/Id"},
+    "type": {"enum": ["event.updated", "notification.created", "notification.updated", "execution.updated"]},
+    "workspaceId": {"$ref": "#/$defs/Id"},
+    "resourceId": {"$ref": "#/$defs/Id"},
+    "revision": {"type": "integer", "minimum": 1},
+    "occurredAt": {"type": "string", "format": "date-time"},
+    "data": {"type": "object"}
+  },
+  "allOf": [
+    {"if": {"properties": {"type": {"const": "event.updated"}}}, "then": {"properties": {"data": {"required": ["state"], "additionalProperties": false, "properties": {"state": {"enum": ["OPEN", "ACKNOWLEDGED", "RESOLVED"]}}}}}},
+    {"if": {"properties": {"type": {"const": "execution.updated"}}}, "then": {"properties": {"data": {"required": ["ruleId"], "additionalProperties": false, "properties": {"ruleId": {"$ref": "#/$defs/Id"}}}}}},
+    {"if": {"properties": {"type": {"const": "notification.created"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/NotificationCreated"}}}},
+    {"if": {"properties": {"type": {"const": "notification.updated"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/NotificationUpdated"}}}}
+  ],
+  "$defs": {
+    "Id": {"type": "string", "format": "uuid"},
+    "NotificationCreated": {
+      "type": "object",
+      "required": ["schemaVersion", "notificationId", "eventId", "kind"],
+      "additionalProperties": false,
+      "properties": {"schemaVersion": {"const": 1}, "notificationId": {"$ref": "#/$defs/Id"}, "eventId": {"$ref": "#/$defs/Id"}, "kind": {"const": "EVENT"}}
+    },
+    "NotificationUpdated": {
+      "type": "object",
+      "required": ["schemaVersion", "notificationId", "eventId", "kind", "readAt", "revision", "updatedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": {"const": 1}, "notificationId": {"$ref": "#/$defs/Id"},
+        "eventId": {"type": ["string", "null"], "format": "uuid"},
+        "kind": {"enum": ["EVENT", "PUSH_TEST"]}, "readAt": {"type": "string", "format": "date-time"},
+        "updatedAt": {"type": "string", "format": "date-time"}, "revision": {"const": 2}
+      },
+      "if": {"properties": {"kind": {"const": "PUSH_TEST"}}},
+      "then": {"properties": {"eventId": {"type": "null"}}},
+      "else": {"properties": {"eventId": {"$ref": "#/$defs/Id"}}}
+    }
+  }
+}

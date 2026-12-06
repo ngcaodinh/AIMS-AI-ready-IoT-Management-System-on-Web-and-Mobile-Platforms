@@ -57,6 +57,11 @@ SOURCE_NAMES = (
     "0044_push_dispatch_fences.sql",
     RULE_PUBLICATION_MIGRATION_NAME,
     "0046_rule_calendar_profile.sql",
+    "0053_rule_execution_history.sql",
+    "0054_event_commit_targets.sql",
+    "0055_rule_runtime_admission.sql",
+    "0056_automation_command_lease.sql",
+    "0057_batch2b_private_realtime.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (

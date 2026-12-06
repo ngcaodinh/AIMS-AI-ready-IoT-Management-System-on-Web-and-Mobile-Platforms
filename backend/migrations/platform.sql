@@ -7075,3 +7075,459 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 \endif
 COMMIT;
+
+\set migration_version platform-0053-rule-execution-history
+\set migration_checksum b608d442579fd50579e3cee1ad3d191aa412d036f2370a5000d41cbb9d000d2c
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Bổ sung provenance history cho decision và action của Batch 2B.
+ * Cột nullable giữ nguyên hàng cũ chưa đủ snapshot, không backfill từ draft hoặc telemetry hiện tại.
+ * ALTER kiểm constraint trên bảng hiện hữu; index phục vụ keyset theo thứ tự thống nhất của FEAT035.
+ */
+ALTER TABLE public.rule_executions
+    DROP CONSTRAINT rule_executions_state_check,
+    ADD CONSTRAINT rule_executions_state_check CHECK (state IN (
+        'RUNNING','WAITING','SUCCEEDED','PARTIAL','FAILED','CANCELLED','NEEDS_ATTENTION','NO_MATCH','SKIPPED'
+    )),
+    ADD COLUMN history_revision bigint CHECK (history_revision > 0),
+    ADD COLUMN history_updated_at timestamptz,
+    ADD COLUMN terminal_action_position integer CHECK (terminal_action_position BETWEEN 0 AND 4),
+    ADD CONSTRAINT ck_rule_execution_history_revision CHECK (
+        (history_revision IS NULL AND history_updated_at IS NULL)
+        OR (history_revision IS NOT NULL AND history_updated_at IS NOT NULL AND history_updated_at >= admitted_at)
+    );
+
+ALTER TABLE public.rule_execution_snapshots
+    ADD COLUMN trigger_snapshot jsonb CHECK (jsonb_typeof(trigger_snapshot) = 'object');
+
+ALTER TABLE public.action_executions
+    ADD COLUMN stable_action_id text CHECK (stable_action_id ~ '^[0-9a-f]{64}$'),
+    ADD COLUMN wait_due_at timestamptz,
+    ADD COLUMN result_code text CHECK (result_code IN (
+        'SUCCEEDED','FAILED_KNOWN','CANCELLED_GUARD','CANCELLED_DEADLINE','UNKNOWN'
+    )),
+    ADD CONSTRAINT uq_action_execution_stable_id UNIQUE (workspace_id,stable_action_id);
+
+-- Hỗ trợ tuple giảm dần cả hai thành phần sau khi giới hạn theo workspace/rule.
+CREATE INDEX ix_execution_history_keyset ON public.rule_executions (
+    workspace_id,rule_id,admitted_at DESC,rule_execution_id DESC
+) WHERE history_revision IS NOT NULL;
+
+-- Tách late evidence chiếu ra history khỏi Command ledger để không đảo thứ tự Device/Execution lock.
+CREATE TABLE public.execution_history_late_evidence (
+    workspace_id uuid NOT NULL,
+    rule_execution_id uuid NOT NULL,
+    action_position integer NOT NULL,
+    command_evidence_id uuid NOT NULL,
+    received_at timestamptz NOT NULL,
+    PRIMARY KEY (workspace_id,rule_execution_id,action_position,command_evidence_id),
+    FOREIGN KEY (workspace_id,rule_execution_id,action_position) REFERENCES public.action_executions,
+    FOREIGN KEY (workspace_id,rule_execution_id) REFERENCES public.rule_execution_snapshots ON DELETE CASCADE
+);
+
+COMMENT ON COLUMN public.rule_executions.history_revision IS
+    'Revision projection từ writer có provenance; NULL không đủ dữ liệu để công bố history v1.';
+COMMENT ON COLUMN public.rule_executions.history_updated_at IS
+    'Giờ cập nhật snapshot/timeline cùng commit với revision, không suy ra từ giờ HTTP.';
+COMMENT ON COLUMN public.rule_executions.terminal_action_position IS
+    'Vị trí action gây kết quả terminal theo thứ tự ưu tiên FEAT034, bắt đầu từ 0.';
+COMMENT ON COLUMN public.rule_execution_snapshots.trigger_snapshot IS
+    'Intake đã xác minh và đóng băng khi quyết định, không đọc latest trigger config.';
+COMMENT ON COLUMN public.action_executions.stable_action_id IS
+    'SHA-256 identity theo action-runtime v1, dùng chung khi chạy lại hoặc khôi phục.';
+COMMENT ON COLUMN public.action_executions.wait_due_at IS
+    'Thời điểm WAIT đã ghi lúc bắt đầu, tồn tại cả sau khi job kết thúc.';
+COMMENT ON COLUMN public.action_executions.result_code IS
+    'Nhóm kết quả action FEAT034, không thay trạng thái Command hay ActionExecution.';
+COMMENT ON TABLE public.execution_history_late_evidence IS
+    'Chiếu ID và mốc evidence an toàn cùng revision history; purge snapshot không đụng Command ledger.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0054-event-commit-targets
+\set migration_checksum 2192484a93cb6718348b9d458134e7b085da155e523e4912c31c52ac544b67b0
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Chốt đích webhook cùng occurrence Event và lưu quyết định clear trước khi NOTIFY được chạy.
+ * Phụ thuộc provenance Event của 0043. Không backfill target hay requeue Event lịch sử.
+ */
+CREATE TABLE public.event_webhook_targets (
+    workspace_id uuid NOT NULL,
+    occurrence_id uuid NOT NULL,
+    webhook_subscription_id uuid NOT NULL,
+    subscription_revision bigint NOT NULL CHECK (subscription_revision > 0),
+    endpoint_revision bigint NOT NULL CHECK (endpoint_revision > 0),
+    secret_version bigint NOT NULL CHECK (secret_version > 0),
+    owner_grant_generation bigint NOT NULL CHECK (owner_grant_generation > 0),
+    owner_authorization_version bigint NOT NULL CHECK (owner_authorization_version > 0),
+    PRIMARY KEY (workspace_id,occurrence_id,webhook_subscription_id),
+    FOREIGN KEY (workspace_id,occurrence_id) REFERENCES public.event_occurrences,
+    FOREIGN KEY (workspace_id,webhook_subscription_id,secret_version)
+        REFERENCES public.webhook_secret_versions
+);
+
+CREATE TABLE public.event_episode_clears (
+    workspace_id uuid NOT NULL REFERENCES public.workspaces,
+    episode_key text NOT NULL CHECK (btrim(episode_key) <> ''),
+    cleared_at timestamptz NOT NULL,
+    PRIMARY KEY (workspace_id,episode_key)
+);
+
+ALTER TABLE public.events
+    ADD COLUMN recipient_decision text CHECK (recipient_decision IN ('INBOX_COMMITTED','SUPPRESSED_PERMISSION')),
+    ADD COLUMN notify_execution_id uuid,
+    ADD COLUMN notify_action_id uuid,
+    ADD CONSTRAINT ck_event_notify_action_pair CHECK ((notify_execution_id IS NULL)=(notify_action_id IS NULL));
+
+-- Chặn một action tạo hai episode, giữ identity riêng với unique workspace/episode ở dưới.
+CREATE UNIQUE INDEX uq_events_notify_action ON public.events(workspace_id,notify_execution_id,notify_action_id)
+    WHERE notify_action_id IS NOT NULL;
+
+-- Mỗi episode key đã mang workspace và nguồn; constraint hỗ trợ đối chiếu conflict cùng scope.
+CREATE UNIQUE INDEX uq_events_workspace_episode ON public.events(workspace_id,episode_key)
+    WHERE wire_payload_digest IS NOT NULL;
+
+COMMENT ON TABLE public.event_webhook_targets IS
+    'Đích webhook đóng băng lúc commit occurrence; worker chỉ được thu hẹp quyền của snapshot này.';
+COMMENT ON TABLE public.event_episode_clears IS
+    'Quyết định clear từ nguồn đã xác minh; ACK, read và resolve thủ công không được ghi bảng này.';
+COMMENT ON COLUMN public.events.recipient_decision IS
+    'Quyết định recipient đóng băng lần đầu, NULL chỉ cho Event không có provenance từ writer 037.';
+COMMENT ON COLUMN public.events.notify_execution_id IS
+    'Execution ID của receipt NOTIFY, tách biệt episode key và vẫn giữ khi history hết hạn.';
+COMMENT ON COLUMN public.events.notify_action_id IS
+    'Action ID của receipt NOTIFY; không được dùng thay trigger episode của producer.';
+
+-- Dùng cùng wake channel của 0031; chỉ gửi ID sau commit, consumer vẫn kiểm scope khi đọc.
+CREATE TRIGGER notify_batch2b_realtime_outbox
+AFTER INSERT ON public.outbox_events
+FOR EACH ROW
+WHEN (NEW.workspace_id IS NOT NULL AND NEW.payload_schema_version=1
+    AND NEW.event_type IN ('event.updated','notification.created','NOTIFICATION_READ','execution.updated'))
+EXECUTE FUNCTION public.notify_realtime_outbox();
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0055-rule-runtime-admission
+\set migration_checksum 943cf8b43ac147d772abd90bfbcc6461c2f92d19f6815b1279781af245c97a98
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Thêm ledger rate và provenance guard cho execution 2B; không mở job cũ chưa có fence.
+ * Phụ thuộc 0053 và trạng thái runtime đã publish ở 0035–0038; không sửa dữ liệu legacy.
+ */
+CREATE TABLE public.rule_rate_admissions (
+    workspace_id uuid NOT NULL,
+    rule_id uuid NOT NULL,
+    rule_version_id uuid NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('EXECUTION','COMMAND')),
+    stable_intent_id text NOT NULL CHECK (btrim(stable_intent_id) <> ''),
+    episode_generation bigint NOT NULL CHECK (episode_generation > 0),
+    admitted_at timestamptz NOT NULL,
+    PRIMARY KEY (workspace_id,rule_id,kind,stable_intent_id),
+    FOREIGN KEY (workspace_id,rule_id,rule_version_id) REFERENCES public.rule_versions(workspace_id,rule_id,rule_version_id)
+);
+
+-- Range (t−60s,t] đếm theo rule, kể cả admission từ bản publish trước đó.
+CREATE INDEX ix_rule_rate_admissions_window ON public.rule_rate_admissions(workspace_id,rule_id,kind,admitted_at);
+-- Lấy mốc clock chống lùi của cả hai loại dưới cùng khóa RuleRuntime.
+CREATE INDEX ix_rule_rate_admissions_clock ON public.rule_rate_admissions(workspace_id,rule_id,admitted_at DESC);
+
+ALTER TABLE public.rule_executions
+    ADD COLUMN rule_generation_snapshot bigint CHECK (rule_generation_snapshot > 0),
+    ADD COLUMN owner_grant_generation_snapshot bigint CHECK (owner_grant_generation_snapshot > 0),
+    ADD COLUMN owner_authorization_version bigint CHECK (owner_authorization_version > 0),
+    ADD CONSTRAINT fk_rule_execution_owner_grant FOREIGN KEY
+        (workspace_id,owner_user_id_snapshot,owner_grant_generation_snapshot) REFERENCES public.membership_grants,
+    ADD CONSTRAINT ck_rule_execution_guard_provenance CHECK (
+        num_nonnulls(rule_generation_snapshot,owner_grant_generation_snapshot,owner_authorization_version) IN (0,3)
+    );
+
+ALTER TABLE public.action_executions
+    ADD COLUMN result_scope text CHECK (result_scope IN ('NONE','TARGET','ACTION','EXECUTION','POLICY_PROPAGATION'));
+
+COMMENT ON TABLE public.rule_rate_admissions IS
+    'Admission ổn định theo rule và loại trong cửa sổ trượt; DB clock được giữ không lùi theo ledger.';
+COMMENT ON COLUMN public.rule_executions.rule_generation_snapshot IS
+    'Runtime generation pin khi admission, không cấp quyền cho draft hoặc version đã thay.';
+COMMENT ON COLUMN public.rule_executions.owner_grant_generation_snapshot IS
+    'Grant owner lúc admission để tránh dùng job cũ sau remove và cấp lại quyền.';
+COMMENT ON COLUMN public.rule_executions.owner_authorization_version IS
+    'Mốc quyền đã re-evaluate, chỉ cập nhật dưới live lease bằng current DB policy.';
+COMMENT ON COLUMN public.action_executions.result_scope IS
+    'Phạm vi chặn successor theo FEAT034; tách từ result_code và trạng thái hiển thị.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0056-automation-command-lease
+\set migration_checksum 4c2605417cd140a031897c32736bb6c88aa0faa21e119682e33cc7746912d93e
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Gắn intent Command automation với lease generation đã commit của ActionJob.
+ * Row legacy giữ NULL và không đủ provenance để được final claim theo 2B.
+ */
+ALTER TABLE public.action_executions
+    ADD COLUMN command_job_generation bigint CHECK (command_job_generation > 0),
+    ADD CONSTRAINT ck_action_command_lease_has_intent CHECK (command_job_generation IS NULL OR command_id IS NOT NULL);
+
+COMMENT ON COLUMN public.action_executions.command_job_generation IS
+    'Generation của ActionJob khi commit Command intent; final claim chỉ nhận backlink và generation giống hệt.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;
+
+\set migration_version platform-0057-batch2b-private-realtime
+\set migration_checksum 68701648bcdbe9249fd59480752edffb547144f10d3e2dee49a26d00eb5873f7
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Chiếu invalidation Event/Notification/Execution v1 từ outbox đã commit.
+ * Runtime không cần SELECT payload thô. Socket vẫn kiểm session/authority và object policy trước mỗi frame.
+ */
+CREATE FUNCTION public.can_read_batch2b_realtime_v1(w uuid,actor uuid,role text,kind text,resource uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+    SELECT CASE kind
+      WHEN 'EXECUTION' THEN EXISTS (
+        SELECT FROM public.rule_executions e JOIN public.rules r USING(workspace_id,rule_id)
+        JOIN public.rule_execution_snapshots s USING(workspace_id,rule_execution_id)
+        WHERE e.workspace_id=w AND e.rule_execution_id=resource AND r.owner_user_id=actor
+          AND e.history_revision IS NOT NULL AND s.trigger_snapshot IS NOT NULL
+          AND e.admitted_at>=clock_timestamp()-interval '30 days')
+      WHEN 'EVENT' THEN EXISTS (
+        SELECT FROM public.events e LEFT JOIN public.devices d ON (d.workspace_id,d.device_id)=(e.workspace_id,e.source_device_id)
+        LEFT JOIN public.rules r ON (r.workspace_id,r.rule_id)=(e.workspace_id,e.source_rule_id)
+        WHERE e.workspace_id=w AND e.event_id=resource AND e.wire_event_type IS NOT NULL
+          AND e.wire_payload_digest IS NOT NULL AND CASE WHEN e.source_device_id IS NOT NULL
+            THEN d.device_id IS NOT NULL AND (role='ADMIN' OR d.owner_user_id=actor)
+            ELSE r.owner_user_id=actor END)
+      WHEN 'NOTIFICATION' THEN EXISTS (
+        SELECT FROM public.notifications n
+        LEFT JOIN public.events e ON (e.workspace_id,e.event_id)=(n.workspace_id,n.event_id)
+        LEFT JOIN public.devices d ON (d.workspace_id,d.device_id)=(e.workspace_id,e.source_device_id)
+        LEFT JOIN public.rules r ON (r.workspace_id,r.rule_id)=(e.workspace_id,e.source_rule_id)
+        LEFT JOIN public.devices target_device ON (target_device.workspace_id,target_device.device_id)=(n.workspace_id,n.target_device_id)
+        LEFT JOIN public.rule_executions target_run ON (target_run.workspace_id,target_run.rule_execution_id)
+            =(n.workspace_id,n.target_rule_execution_id)
+        LEFT JOIN public.rules target_rule ON (target_rule.workspace_id,target_rule.rule_id)=(target_run.workspace_id,target_run.rule_id)
+        WHERE n.workspace_id=w AND n.notification_id=resource AND n.recipient_user_id=actor
+          AND (n.kind='PUSH_TEST' OR (n.kind='EVENT' AND e.wire_payload_digest IS NOT NULL
+            AND CASE WHEN e.source_device_id IS NOT NULL THEN d.device_id IS NOT NULL AND (role='ADMIN' OR d.owner_user_id=actor)
+              ELSE r.owner_user_id=actor END
+            AND CASE n.target_type WHEN 'EVENT' THEN true
+              WHEN 'DEVICE' THEN target_device.device_id IS NOT NULL AND (role='ADMIN' OR target_device.owner_user_id=actor)
+              WHEN 'EXECUTION' THEN target_rule.owner_user_id=actor ELSE false END)))
+      ELSE false END
+$$;
+
+-- Dùng event key chính xác, tenant và resource authority; chỉ map metadata cần refetch, bỏ recipient routing.
+CREATE FUNCTION public.read_batch2b_realtime_outbox_v1(w uuid,occurrence uuid)
+RETURNS TABLE(event_id uuid,event_type text,resource_id text,revision text,created_at timestamptz,occurred_at text,data jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+    WITH entry AS (
+      SELECT o.*,CASE WHEN o.event_type='NOTIFICATION_READ' THEN o.payload->>'notificationId'
+                 ELSE o.payload->>'resourceId' END AS resource_key
+      FROM public.outbox_events o WHERE o.workspace_id=w AND o.outbox_event_id=occurrence
+        AND o.payload_schema_version=1 AND o.payload->>'workspaceId'=w::text
+    )
+    SELECT o.outbox_event_id,o.event_type,e.event_id::text,o.payload->>'revision',o.created_at,
+      o.payload->>'occurredAt',jsonb_build_object('state',o.payload->'data'->'state')
+    FROM entry o JOIN public.events e ON e.workspace_id=w AND e.event_id::text=o.resource_key
+    WHERE o.event_type='event.updated' AND o.payload->>'eventId'=occurrence::text
+      AND o.event_key='event:'||e.event_id||':'||(o.payload->>'revision')
+    UNION ALL
+    SELECT o.outbox_event_id,o.event_type,e.rule_execution_id::text,o.payload->>'revision',o.created_at,
+      o.payload->>'occurredAt',jsonb_build_object('ruleId',e.rule_id)
+    FROM entry o JOIN public.rule_executions e ON e.workspace_id=w AND e.rule_execution_id::text=o.resource_key
+    WHERE o.event_type='execution.updated' AND o.payload->>'eventId'=occurrence::text
+      AND o.event_key='execution:'||e.rule_execution_id||':'||(o.payload->>'revision')
+    UNION ALL
+    SELECT o.outbox_event_id,'notification.created',n.notification_id::text,'1',o.created_at,
+      o.payload->>'occurredAt',jsonb_build_object('schemaVersion',1,'notificationId',n.notification_id,
+        'eventId',n.event_id,'kind',n.kind)
+    FROM entry o JOIN public.notifications n ON n.workspace_id=w AND n.notification_id::text=o.resource_key
+    WHERE o.event_type='notification.created' AND n.kind='EVENT' AND n.event_id IS NOT NULL
+      AND o.payload->>'eventId'=occurrence::text AND o.event_key='notification-created:'||n.notification_id
+      AND o.payload->'data'->>'recipientId'=n.recipient_user_id::text
+    UNION ALL
+    SELECT o.outbox_event_id,'notification.updated',n.notification_id::text,'2',o.created_at,
+      o.payload->>'readAt',jsonb_build_object('schemaVersion',1,'notificationId',n.notification_id,
+        'eventId',n.event_id,'kind',n.kind,'readAt',o.payload->'readAt','revision',2,'updatedAt',o.payload->'updatedAt')
+    FROM entry o JOIN public.notifications n ON n.workspace_id=w AND n.notification_id::text=o.resource_key
+    WHERE o.event_type='NOTIFICATION_READ' AND o.event_key='notification-read:'||n.notification_id
+      AND o.payload->>'recipientId'=n.recipient_user_id::text AND n.read_at IS NOT NULL
+      AND o.payload->>'readAt'=to_char(n.read_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+$$;
+
+REVOKE ALL ON FUNCTION public.can_read_batch2b_realtime_v1(uuid,uuid,text,text,uuid),
+    public.read_batch2b_realtime_outbox_v1(uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.can_read_batch2b_realtime_v1(uuid,uuid,text,text,uuid),
+    public.read_batch2b_realtime_outbox_v1(uuid,uuid) TO iot_runtime;
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;

@@ -1,0 +1,61 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AIMS Rule Execution History",
+    "version": "1.0.0",
+    "description": "FEAT-TN-035 contract for immutable execution evidence. The current rule owner's authorized workspace scope controls all reads, including archived rules."
+  },
+  "security": [{"WebSession": []}, {"AppBearer": []}],
+  "paths": {
+    "/api/v1/rules/{id}/executions": {
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"$ref": "#/components/parameters/Workspace"}, {"$ref": "./auth.v1.json#/components/parameters/AuthContext"}],
+      "get": {
+        "operationId": "listRuleExecutions",
+        "description": "Lists committed decisions, including NO_MATCH and SKIPPED. Sort is createdAt DESC then executionId DESC. Range is [from,to), at most 30 days. An omitted bound is 30 days from the other bound. With both omitted, the first page pins database now as to. Dry runs are excluded. Each page is a current committed view.",
+        "parameters": [
+          {"name": "from", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "status", "in": "query", "schema": {"$ref": "../schemas/rule/execution-history.v1.json#/$defs/Status"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}},
+          {"name": "cursor", "in": "query", "schema": {"type": "string"}, "description": "Signed opaque keyset bound to actor, workspace, authorization versions, rule, UTC filters, sort, and expiry."}
+        ],
+        "responses": {
+          "200": {"description": "Scoped page with 30-day retention.", "headers": {"Cache-Control": {"schema": {"const": "no-store"}}}, "content": {"application/json": {"schema": {"$ref": "../schemas/rule/execution-history.v1.json#/$defs/Page"}}}},
+          "400": {"description": "Invalid cursor, workspace selector or rule UUID."},
+          "401": {"$ref": "./auth.v1.json#/components/responses/SessionInvalid"},
+          "403": {"$ref": "./auth.v1.json#/components/responses/AccessDenied"},
+          "404": {"$ref": "./auth.v1.json#/components/responses/ResourceNotFound"},
+          "409": {"description": "AUTH_CONTEXT_MISMATCH."},
+          "422": {"description": "Unsupported filter, invalid range or QUERY_TOO_LARGE."},
+          "503": {"$ref": "./auth.v1.json#/components/responses/ServiceUnavailable"}
+        }
+      }
+    },
+    "/api/v1/executions/{id}": {
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"$ref": "#/components/parameters/Workspace"}, {"$ref": "./auth.v1.json#/components/parameters/AuthContext"}],
+      "get": {
+        "operationId": "getRuleExecution",
+        "description": "Reads one coherent committed parent and timeline from frozen input and rule version. A Command link requires separate current authorization. Expired, foreign and missing history share the same not-found response.",
+        "responses": {
+          "200": {"description": "Frozen execution snapshot and current committed timeline.", "headers": {"Cache-Control": {"schema": {"const": "no-store"}}}, "content": {"application/json": {"schema": {"$ref": "../schemas/rule/execution-history.v1.json#/$defs/Detail"}}}},
+          "400": {"description": "Invalid workspace selector or execution UUID."},
+          "401": {"$ref": "./auth.v1.json#/components/responses/SessionInvalid"},
+          "403": {"$ref": "./auth.v1.json#/components/responses/AccessDenied"},
+          "404": {"$ref": "./auth.v1.json#/components/responses/ResourceNotFound"},
+          "409": {"description": "AUTH_CONTEXT_MISMATCH."},
+          "503": {"$ref": "./auth.v1.json#/components/responses/ServiceUnavailable"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "WebSession": {"$ref": "./auth.v1.json#/components/securitySchemes/WebSession"},
+      "AppBearer": {"$ref": "./auth.v1.json#/components/securitySchemes/AppBearer"}
+    },
+    "parameters": {
+      "Id": {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "Workspace": {"name": "X-Workspace-Id", "in": "header", "required": true, "schema": {"type": "string", "format": "uuid"}}
+    }
+  }
+}

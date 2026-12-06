@@ -1,5 +1,6 @@
 //! Tạo khóa idempotency v1 cho command từ action snapshot đã validate.
 
+use iot_application::error::ApplicationError;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -21,6 +22,28 @@ pub fn stable_action_id(
     hash.update([index]);
     hash.update(definition_hash);
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Tính khóa cho mọi action của immutable version, theo thứ tự đã lưu trong snapshot.
+pub fn rule_execution_action_keys(
+    rule_version: Uuid,
+    execution: Uuid,
+    definition: &Value,
+) -> Result<Vec<String>, ApplicationError> {
+    let actions = definition
+        .get("actions")
+        .and_then(Value::as_array)
+        .filter(|rows| (1..=5).contains(&rows.len()))
+        .ok_or(ApplicationError::Unavailable)?;
+    actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| {
+            let index = u8::try_from(index).map_err(|_| ApplicationError::Unavailable)?;
+            stable_action_id(rule_version, execution, index, action)
+                .map_err(|_| ApplicationError::Unavailable)
+        })
+        .collect()
 }
 
 #[cfg(test)]

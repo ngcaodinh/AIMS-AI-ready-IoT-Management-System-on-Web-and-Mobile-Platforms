@@ -102,6 +102,14 @@ pub enum AuditDetail {
         name_changed: bool,
         widgets_changed: bool,
     },
+    EventAcknowledged {
+        event_id: Uuid,
+        revision: i64,
+    },
+    EventResolved {
+        event_id: Uuid,
+        revision: i64,
+    },
     DeviceRegistered {
         device_id: Uuid,
         template_version_id: Uuid,
@@ -223,6 +231,8 @@ impl AuditDetail {
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
             Self::DashboardChanged { deleted: true, .. } => "DASHBOARD_DELETED",
             Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
+            Self::EventAcknowledged { .. } => "EVENT_ACKNOWLEDGED",
+            Self::EventResolved { .. } => "EVENT_RESOLVED",
             Self::DeviceRegistered { .. } => "DEVICE_REGISTERED",
             Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
             Self::DeviceSuspendAdmitted { .. } => "DEVICE_SUSPEND_ADMITTED",
@@ -275,6 +285,8 @@ impl AuditDetail {
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
             Self::DashboardChanged { deleted: true, .. } => "DASHBOARD_DELETED",
             Self::DashboardChanged { .. } => "DASHBOARD_UPDATED",
+            Self::EventAcknowledged { .. } => "EVENT_ACKNOWLEDGED",
+            Self::EventResolved { .. } => "EVENT_RESOLVED",
             Self::DeviceRegistered { .. } => "DEVICE_REGISTRY_CREATED",
             Self::DeviceMetadataPatched { .. } => "DEVICE_METADATA_PATCHED",
             Self::DeviceSuspendAdmitted { .. } => "DEVICE_SUSPEND_ADMITTED",
@@ -314,6 +326,9 @@ impl AuditDetail {
             Self::CommandAdmitted { command_id } => Some(("COMMAND", *command_id)),
             Self::DashboardCreated { dashboard_id }
             | Self::DashboardChanged { dashboard_id, .. } => Some(("DASHBOARD", *dashboard_id)),
+            Self::EventAcknowledged { event_id, .. } | Self::EventResolved { event_id, .. } => {
+                Some(("EVENT", *event_id))
+            }
             Self::DeviceRegistered { device_id, .. }
             | Self::DeviceMetadataPatched { device_id, .. }
             | Self::DeviceSuspendAdmitted { device_id, .. } => Some(("DEVICE", *device_id)),
@@ -365,6 +380,8 @@ impl AuditDetail {
                 | Self::WorkspacePushPreferenceChanged { .. }
                 | Self::NotificationRead { .. }
                 | Self::PushTestAdmitted { .. }
+                | Self::EventAcknowledged { .. }
+                | Self::EventResolved { .. }
                 | Self::DeviceRegistered { .. }
                 | Self::DeviceMetadataPatched { .. }
                 | Self::DeviceSuspendAdmitted { .. }

@@ -23,9 +23,10 @@ use iot_domain::{
     audit_write::RuleDraftField, dashboard::DashboardName, identity::SessionProof,
     template_value::DecimalLiteral,
 };
-use iot_postgres::RuleDraftDefinition;
+use iot_postgres::{RuleDraftDefinition, RunNowError, RunNowIntent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{HttpError, HttpState, allowed_fields, owner_config, read_json, security, templates};
@@ -79,6 +80,79 @@ pub(super) fn lifecycle_routes() -> Router<HttpState> {
     Router::new()
         .route("/api/v1/rules/{id}/disable", post(disable))
         .route("/api/v1/rules/{id}/archive", post(archive))
+}
+
+/// Gắn RunNow ở provider có writer 2B, dùng cùng session và owner policy với lifecycle.
+pub(super) fn runtime_routes() -> Router<HttpState> {
+    Router::new().route("/api/v1/rules/{id}/run", post(run_now))
+}
+
+/**
+ * Nhận một ý định chạy thật, cấp receipt sau commit và giữ khóa retry theo owner/rule.
+ * Param: state — adapter runtime đã provision và IAM dùng chung.
+ * Param: id — UUID của Rule trong workspace đã chọn.
+ * Param: request — session đầy đủ, workspace, Idempotency-Key và versionId tùy chọn.
+ * Output: 202 ADMITTED hoặc SKIPPED. Receipt không khẳng định kết quả actuator.
+ * Errors: session/scope, request sai, key khác body hoặc version/lifecycle conflict.
+ */
+async fn run_now(
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, HttpError> {
+    let headers = request.headers();
+    let (proof, workspace) = rule_session(&state, headers, true).await?;
+    let rule = templates::exact_uuid(&id, "/id", 400)?;
+    let key = security::single_header(headers, "idempotency-key")?
+        .ok_or_else(|| HttpError::code(400, "IDEMPOTENCY_KEY_REQUIRED"))?;
+    if !crate::device_messages::valid_idempotency_key(key) {
+        return Err(HttpError::code(400, "IDEMPOTENCY_KEY_INVALID"));
+    }
+    let key_digest = Sha256::digest(key.as_bytes()).into();
+    let body = read_json(request).await?;
+    allowed_fields(&body, &["versionId"])?;
+    let version = body
+        .get("versionId")
+        .map(|value| {
+            let text = value
+                .as_str()
+                .ok_or_else(|| HttpError::validation(422, "/versionId", "TYPE"))?;
+            templates::exact_uuid(text, "/versionId", 422)
+        })
+        .transpose()?;
+    // Hash UUID canonical và cờ version được chọn để retry so theo đúng ý định đã parse.
+    let mut body_hash = Sha256::new();
+    body_hash.update(b"rule-run-now:v1\0");
+    if let Some(version) = version {
+        body_hash.update(version.as_bytes());
+    }
+    let body_digest = body_hash.finalize().into();
+    let correlation = Uuid::new_v4();
+    let receipt = state
+        .rule_runtime
+        .admit_run_now(
+            &proof,
+            workspace,
+            RunNowIntent {
+                rule,
+                version,
+                key_digest: &key_digest,
+                body_digest: &body_digest,
+                correlation,
+            },
+            crate::adapters::command_action_key::rule_execution_action_keys,
+        )
+        .await
+        .map_err(|error| {
+            let failure = match error {
+                RunNowError::Application(error) => templates::api_error(error),
+                RunNowError::RuleNotPublished => HttpError::code(409, "RULE_NOT_PUBLISHED"),
+                RunNowError::RuleDisabled => HttpError::code(409, "RULE_DISABLED"),
+                RunNowError::VersionChanged => HttpError::code(409, "RULE_VERSION_CONFLICT"),
+            };
+            failure.correlated(correlation)
+        })?;
+    Ok(response(StatusCode::ACCEPTED, receipt))
 }
 
 /// Tắt Rule của owner và hủy bước chưa dispatch dưới aggregate If-Match.

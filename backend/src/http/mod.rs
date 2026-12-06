@@ -10,6 +10,8 @@ mod dashboards;
 mod devices;
 #[cfg(feature = "integrated-lab")]
 mod dry_run;
+#[cfg(feature = "integrated-lab")]
+mod event_mutations;
 mod invitations;
 mod members;
 mod notifications;
@@ -20,6 +22,8 @@ mod preferences;
 mod provisioning;
 mod push_installations;
 mod realtime;
+#[cfg(feature = "integrated-lab")]
+mod rule_history;
 #[cfg(feature = "integrated-lab")]
 mod rules;
 mod security;
@@ -87,6 +91,8 @@ pub struct HttpState {
     dashboards: DashboardService,
     #[cfg(feature = "integrated-lab")]
     rules: RuleDraftService,
+    #[cfg(feature = "integrated-lab")]
+    rule_runtime: PgIdentityStore,
     #[cfg(feature = "integrated-lab")]
     dry_run: iot_application::rule_dry_run::DryRunReader<PgIdentityStore>,
     #[cfg(feature = "integrated-lab")]
@@ -169,6 +175,8 @@ impl HttpState {
             #[cfg(feature = "integrated-lab")]
             rules: RuleDraftService::new(store.clone()),
             #[cfg(feature = "integrated-lab")]
+            rule_runtime: store.clone(),
+            #[cfg(feature = "integrated-lab")]
             dry_run: iot_application::rule_dry_run::DryRunReader::new(store.clone()),
             #[cfg(feature = "integrated-lab")]
             telemetry_history: HistoryService::new(store.clone(), crypto.clone()),
@@ -242,6 +250,18 @@ impl HttpState {
         let source = self
             .realtime_subscriptions
             .with_rule_projection(publication)
+            .await
+            .map_err(|_| ApplicationError::Unavailable)?;
+        self.realtime_subscriptions = Arc::new(source);
+        Ok(self)
+    }
+
+    /// Bật private Event/Notification/Execution feed chỉ sau preflight của runtime role.
+    #[cfg(feature = "integrated-lab")]
+    pub async fn with_batch2b_realtime_projection(mut self) -> Result<Self, ApplicationError> {
+        let source = self
+            .realtime_subscriptions
+            .with_batch2b_projection()
             .await
             .map_err(|_| ApplicationError::Unavailable)?;
         self.realtime_subscriptions = Arc::new(source);
@@ -640,4 +660,15 @@ pub fn integrated_lab_rule_dry_run_router(state: HttpState, budget: DryRunBudget
 pub fn integrated_lab_rule_lifecycle_router(state: HttpState) -> Router {
     integrated_lab_rule_publication_router(state.clone())
         .merge(rules::lifecycle_routes().with_state(state))
+}
+
+/// Gắn runtime 2B ở composition đã provision quyền DB và xác minh realtime projection.
+/// Param: state — IAM/session, writer runtime và private realtime cùng workspace policy.
+/// Output: router có RunNow, history và Event mutations bên cạnh các route lifecycle đã có.
+#[cfg(feature = "integrated-lab")]
+pub fn integrated_lab_batch2b_router(state: HttpState) -> Router {
+    integrated_lab_rule_lifecycle_router(state.clone())
+        .merge(rules::runtime_routes().with_state(state.clone()))
+        .merge(rule_history::routes().with_state(state.clone()))
+        .merge(event_mutations::routes().with_state(state))
 }

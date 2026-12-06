@@ -1,8 +1,9 @@
 //! DB writer dùng chung cho admission TRUE và RunNow dưới fence nguồn của Batch 2A.
 
 use crate::{
-    ConditionTraceDocument, PgUnitOfWork, event_producer::RuleEventIntent,
-    rule_evaluation::Evidence, storage_error,
+    AutomationProgress, ConditionTraceDocument, PgIdentityStore, PgUnitOfWork,
+    event_producer::RuleEventIntent, rule_evaluation::Evidence, rule_wait::WaitProgress,
+    storage_error,
 };
 use chrono::{DateTime, Utc};
 use iot_application::{error::ApplicationError, rule_evaluation::RuleTriggerIntake};
@@ -51,6 +52,30 @@ struct RateRule {
     rule: Uuid,
     version: Uuid,
     generation: i64,
+}
+
+impl PgIdentityStore {
+    /**
+     * Thực hiện một vòng runtime bounded cho tenant của worker, phục hồi từ DB sau restart.
+     * Param: workspace — scope do composition worker cấp, không nhận từ user session.
+     * Output: true khi có tiến độ đã commit. Mỗi loại việc dùng transaction riêng để giữ lease ngắn.
+     * MQTT dùng publisher final-claim của Command, tách khỏi vòng admission và history này.
+     */
+    pub async fn advance_rule_runtime(&self, workspace: Uuid) -> Result<bool, ApplicationError> {
+        let cancelled = self.advance_rule_runtime_invalidation(workspace).await?;
+        let commands = self.advance_rule_command_results(workspace).await?;
+        let local = self.advance_rule_local_action(workspace).await? != WaitProgress::Idle;
+        let automation = self.advance_rule_automation(workspace).await?;
+        let evidence = self.advance_rule_late_evidence(workspace).await?;
+        Ok(cancelled
+            || commands
+            || local
+            || evidence
+            || matches!(
+                automation,
+                AutomationProgress::Admitted(_) | AutomationProgress::FinishedWithoutCommand
+            ))
+    }
 }
 
 impl PgUnitOfWork {

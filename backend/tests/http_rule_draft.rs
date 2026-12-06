@@ -24,9 +24,9 @@ use iot_platform_backend::{
         rule_lifecycle::RuleRuntimeChange,
     },
     http::{
-        DryRunBudget, HttpState, audit_cursor, integrated_lab_router,
-        integrated_lab_rule_dry_run_router, integrated_lab_rule_lifecycle_router,
-        integrated_lab_rule_publication_router,
+        DryRunBudget, HttpState, audit_cursor, integrated_lab_batch2b_router,
+        integrated_lab_router, integrated_lab_rule_dry_run_router,
+        integrated_lab_rule_lifecycle_router, integrated_lab_rule_publication_router,
     },
     postgres::PgIdentityStore,
 };
@@ -1026,6 +1026,171 @@ async fn rule_lifecycle_cas_cancels_wait_without_removing_history() {
     assert_eq!(body["status"], "ARCHIVED");
     assert_eq!(body["publishedVersionId"], json!(id(802)));
     assert_eq!(body["draftRevision"], 4);
+}
+
+/**
+ * Kiểm đường 2B từ HTTP qua WAIT và NOTIFY có restart, đọc lịch sử và inbox theo tenant.
+ * Side effects: chỉ ghi vào PostgreSQL synthetic do launcher sở hữu.
+ */
+#[tokio::test]
+#[ignore = "requires the owned Batch 2B PostgreSQL fixture"]
+async fn batch2b_run_wait_notify_and_private_mutations() {
+    use iot_platform_backend::postgres::WaitProgress;
+
+    let (fixture, pool) = fixture_connection(&mut std::io::stdin().lock()).await;
+    let workspace = Uuid::parse_str(&id(101)).unwrap();
+    let state = HttpState::new(pool.clone(), [31; 32], "https://rule-fixture.invalid")
+        .await
+        .expect("batch2b fixture state")
+        .with_batch2b_realtime_projection()
+        .await
+        .expect("batch2b projection");
+    let router = integrated_lab_batch2b_router(state);
+    let run = format!("/api/v1/rules/{}/run", id(701));
+    // Kiểm hai HTTP receipt đồng thời dùng cùng idempotency key qua đúng router.
+    let (first, replay) = tokio::join!(
+        batch2b_run(&router, &fixture.owner, &run, json!({})),
+        batch2b_run(&router, &fixture.owner, &run, json!({}))
+    );
+    assert_eq!(first.0, StatusCode::ACCEPTED, "{:?}", first.1);
+    assert_eq!(first, replay);
+    assert_eq!(first.1["status"], "ADMITTED");
+    let execution = first.1["executionId"].as_str().unwrap();
+    let detail = format!("/api/v1/executions/{execution}");
+    assert_eq!(
+        get(&router, &fixture.admin, 101, &detail).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let worker = PgIdentityStore::new(pool.clone());
+    assert_eq!(
+        worker.advance_rule_local_action(workspace).await.unwrap(),
+        WaitProgress::Entered
+    );
+    let (_, _, waiting) = get(&router, &fixture.owner, 101, &detail).await;
+    assert_eq!(waiting["status"], "WAITING", "{waiting:?}");
+    let due_at = waiting["actionTimeline"][0]["dueAt"].clone();
+    assert!(due_at.is_string());
+    drop(worker);
+    let restarted = PgIdentityStore::new(pool);
+    assert_eq!(
+        restarted
+            .advance_rule_local_action(workspace)
+            .await
+            .unwrap(),
+        WaitProgress::Idle
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let (a, b) = tokio::join!(
+        restarted.advance_rule_local_action(workspace),
+        restarted.advance_rule_local_action(workspace)
+    );
+    assert_eq!(
+        [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .filter(|step| *step == WaitProgress::Advanced)
+            .count(),
+        1
+    );
+    restarted
+        .advance_rule_local_action(workspace)
+        .await
+        .unwrap();
+    let (_, _, finished) = get(&router, &fixture.owner, 101, &detail).await;
+    assert_eq!(finished["status"], "SUCCEEDED", "{finished:?}");
+    assert_eq!(finished["actionTimeline"][0]["dueAt"], due_at);
+    assert_eq!(finished["actionTimeline"][1]["type"], "NOTIFY");
+
+    let (_, _, inbox) = get(&router, &fixture.owner, 101, "/api/v1/notifications").await;
+    let items = inbox["items"].as_array().expect("inbox items");
+    assert_eq!(items.len(), 1, "{inbox:?}");
+    let notice = &items[0];
+    let event_id = notice["eventId"].as_str().unwrap();
+    let read = format!(
+        "/api/v1/notifications/{}/read",
+        notice["notificationId"].as_str().unwrap()
+    );
+    let ack = format!("/api/v1/events/{event_id}/ack");
+    let resolve = format!("/api/v1/events/{event_id}/resolve");
+    assert_eq!(
+        call(
+            &router,
+            &fixture.admin,
+            101,
+            &read,
+            Method::POST,
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, _, read_back) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &read,
+        Method::POST,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{read_back:?}");
+    assert!(read_back["readAt"].is_string());
+    let (status, _, event) = get(
+        &router,
+        &fixture.owner,
+        101,
+        &format!("/api/v1/events/{event_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{event:?}");
+    assert_eq!(event["state"], "OPEN");
+    let (status, _, acknowledged) =
+        call(&router, &fixture.owner, 101, &ack, Method::POST, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{acknowledged:?}");
+    assert_eq!(acknowledged["state"], "ACKNOWLEDGED");
+    let (status, _, resolved) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &resolve,
+        Method::POST,
+        Some(json!({"reason": "Fixture confirmed"})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved:?}");
+    assert_eq!(resolved["state"], "RESOLVED");
+    let (_, _, repeated) = call(
+        &router,
+        &fixture.owner,
+        101,
+        &resolve,
+        Method::POST,
+        Some(json!({"reason": "Different retry"})),
+        None,
+    )
+    .await;
+    assert_eq!(repeated["resolutionReason"], "Fixture confirmed");
+    assert_eq!(repeated["revision"], resolved["revision"]);
+    assert_eq!(repeated["idempotent"], true);
+}
+
+/// Gửi RunNow với key synthetic ổn định qua HTTP và trả đúng receipt đã decode.
+async fn batch2b_run(router: &Router, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::post(path)
+        .header("x-workspace-id", id(101))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "batch2b-fixture-key-v1")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 65_536).await.unwrap();
+    (parts.status, serde_json::from_slice(&bytes).unwrap())
 }
 
 /// Kiểm POST, CAS/no-op, audit và outbox không thể commit riêng, cùng quyền hiện hành.

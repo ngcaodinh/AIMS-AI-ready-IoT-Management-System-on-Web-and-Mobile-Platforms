@@ -157,6 +157,39 @@ impl RuleHistoryTransaction for PgUnitOfWork {
 
 impl PgIdentityStore {
     /**
+     * Khôi phục một projection late evidence bằng đối chiếu ledger, kể cả mất wake trong restart.
+     * Param: workspace — tenant của worker, dùng trong mọi khóa và join.
+     * Output: true nếu history có evidence mới đã commit, không phát hành successor.
+     */
+    pub async fn advance_rule_late_evidence(
+        &self,
+        workspace: Uuid,
+    ) -> Result<bool, ApplicationError> {
+        let execution: Option<Uuid> = sqlx::query_scalar(
+            "SELECT a.rule_execution_id
+             FROM public.command_evidence c JOIN public.action_executions a USING(workspace_id,command_id)
+             JOIN public.rule_execution_snapshots s USING(workspace_id,rule_execution_id)
+             WHERE c.workspace_id=$1 AND c.evidence_type='LATE_RESULT' AND s.trigger_snapshot IS NOT NULL
+               AND NOT EXISTS (SELECT FROM public.execution_history_late_evidence evidence
+                 WHERE (evidence.workspace_id,evidence.rule_execution_id,evidence.action_position,evidence.command_evidence_id)
+                   =(a.workspace_id,a.rule_execution_id,a.action_position,c.command_evidence_id))
+             ORDER BY c.received_at,c.command_evidence_id LIMIT 1",
+        )
+        .bind(workspace)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if let Some(execution) = execution {
+            Ok(self
+                .project_late_rule_evidence(workspace, execution)
+                .await?
+                > 0)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /**
      * Chiếu late command evidence đã commit vào history dưới execution lock, không khóa Device/Command.
      * Input: workspace của worker và execution đã tìm từ committed command evidence.
      * Output: số evidence mới; repeat hoặc snapshot đã purge không tạo revision/event mới.

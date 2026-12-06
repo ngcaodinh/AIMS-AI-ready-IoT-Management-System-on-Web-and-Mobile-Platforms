@@ -86,6 +86,7 @@ pub use rule_source_decision::{
     RuleActionKeys, RuleSourceDecision, RuleSourceKind, RuleSourceLease,
 };
 pub use rule_threshold_producer::ThresholdProduction;
+pub use rule_wait::WaitProgress;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 pub use workspace_reads::PgProjectionPayload;

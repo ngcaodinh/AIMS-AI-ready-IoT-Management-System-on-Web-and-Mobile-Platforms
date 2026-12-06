@@ -109,7 +109,7 @@ impl PgUnitOfWork {
             .await?;
         let action=sqlx::query("SELECT a.action_execution_id,a.stable_action_id,d.target_stream_key,
                   d.target_template_version_id, d.target_value,e.owner_grant_generation_snapshot,
-                  m.current_grant_generation,m.authorization_version,x.manual_epoch_at_start
+                  m.authorization_version,x.manual_epoch_at_start
               FROM public.rule_executions e JOIN public.action_executions a USING(workspace_id,rule_execution_id,rule_version_id)
               JOIN public.action_jobs j USING(workspace_id,rule_execution_id,action_position)
               JOIN public.rule_version_actions d USING(workspace_id,rule_version_id,action_position)

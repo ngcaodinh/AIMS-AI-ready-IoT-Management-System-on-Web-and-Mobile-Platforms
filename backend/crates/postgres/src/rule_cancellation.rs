@@ -11,6 +11,44 @@ use crate::{PgIdentityStore, PgUnitOfWork, storage_error};
 
 impl PgIdentityStore {
     /**
+     * Claim một invalidation nội bộ của tenant và áp bằng receipt đang sống.
+     * Param: workspace — tenant của worker; claim không lấy event từ HTTP hoặc payload chưa xác minh.
+     * Output: true khi cancellation và ACK cùng commit; một claim mất lease được retry tự nhiên.
+     */
+    pub(crate) async fn advance_rule_runtime_invalidation(
+        &self,
+        workspace: Uuid,
+    ) -> Result<bool, ApplicationError> {
+        // Claim transaction chỉ giữ outbox, commit trước khi lấy Workspace và các khóa nghiệp vụ.
+        let claim: Option<(Uuid, i64)> = sqlx::query_as(
+            "WITH candidate AS MATERIALIZED (
+            SELECT q.outbox_event_id FROM public.outbox_consumptions q
+            JOIN public.outbox_events e USING(outbox_event_id)
+            WHERE e.workspace_id=$1 AND e.event_type='RULE_RUNTIME_INVALIDATED'
+              AND q.consumer_code='RULE_RUNTIME_CANCELLATION' AND q.available_at<=clock_timestamp()
+              AND (q.state IN ('PENDING','RETRY_WAIT') OR
+                   (q.state='PROCESSING' AND q.lease_until<=clock_timestamp()))
+            ORDER BY q.available_at,q.outbox_event_id LIMIT 1 FOR UPDATE OF q SKIP LOCKED
+          ) UPDATE public.outbox_consumptions q SET state='PROCESSING',
+            lease_generation=lease_generation+1,attempt_count=attempt_count+1,
+            lease_until=clock_timestamp()+interval '30 seconds'
+          FROM candidate WHERE q.outbox_event_id=candidate.outbox_event_id
+            AND q.consumer_code='RULE_RUNTIME_CANCELLATION'
+          RETURNING q.outbox_event_id,q.lease_generation",
+        )
+        .bind(workspace)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if let Some((event, lease)) = claim {
+            self.apply_rule_runtime_invalidation(workspace, event, lease)
+                .await
+        } else {
+            Ok(false)
+        }
+    }
+
+    /**
      * Áp một occurrence đã claim cho đúng workspace/Rule/generation và ACK cùng transaction.
      * Input: ID worker lấy từ outbox, scope workspace và lease generation; payload không cấp quyền.
      * Output: true khi tiêu thụ, false cho claim cũ, scope sai hoặc occurrence chưa hợp lệ.

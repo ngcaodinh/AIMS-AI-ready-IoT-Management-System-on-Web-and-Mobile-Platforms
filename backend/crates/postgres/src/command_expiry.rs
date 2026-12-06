@@ -16,6 +16,31 @@ impl PgUnitOfWork {
         stream: &str,
         command: Uuid,
     ) -> Result<Option<i64>, ApplicationError> {
+        self.stage_preclaim_expiry(workspace, device, stream, command, "MANUAL")
+            .await
+    }
+
+    /// Hủy đúng Command automation đã quá TTL mà chưa được final claim, giữ link action để settle.
+    pub(crate) async fn stage_automation_command_expiry(
+        &mut self,
+        workspace: Uuid,
+        device: Uuid,
+        stream: &str,
+        command: Uuid,
+    ) -> Result<Option<i64>, ApplicationError> {
+        self.stage_preclaim_expiry(workspace, device, stream, command, "AUTOMATION")
+            .await
+    }
+
+    /// Dùng cùng khóa và CAS cho hai nguồn; origin là hằng từ adapter, không lấy từ request.
+    async fn stage_preclaim_expiry(
+        &mut self,
+        workspace: Uuid,
+        device: Uuid,
+        stream: &str,
+        command: Uuid,
+        origin: &str,
+    ) -> Result<Option<i64>, ApplicationError> {
         let workspace_exists: Option<i32> =
             sqlx::query_scalar("SELECT 1 FROM public.workspaces WHERE workspace_id=$1 FOR SHARE")
                 .bind(workspace)
@@ -57,7 +82,7 @@ impl PgUnitOfWork {
                      terminal_at=instant.now_at,revision=revision+1
                  FROM instant
                  WHERE workspace_id=$1 AND device_id=$2 AND stream_key=$3 AND command_id=$4
-                     AND origin_type='MANUAL' AND state='ADMITTED' AND dispatch_intent_at IS NULL
+                     AND origin_type=$5 AND state='ADMITTED' AND dispatch_intent_at IS NULL
                      AND deadline_at<=instant.now_at
                  RETURNING revision,terminal_at
              ), event AS (
@@ -75,6 +100,7 @@ impl PgUnitOfWork {
         .bind(device)
         .bind(stream)
         .bind(command)
+        .bind(origin)
         .fetch_optional(&mut *self.transaction)
         .await
         .map_err(storage_error)

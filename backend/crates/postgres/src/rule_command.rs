@@ -17,6 +17,45 @@ use crate::{
 
 impl PgIdentityStore {
     /**
+     * Đối soát một Command của runtime từ ledger sau restart, không tạo Command mới.
+     * Param: workspace — tenant do worker đã scope chọn.
+     * Output: true nếu một link terminal đã tiến; preclaim quá hạn được settle qua cùng CAS 018.
+     */
+    pub async fn advance_rule_command_results(
+        &self,
+        workspace: Uuid,
+    ) -> Result<bool, ApplicationError> {
+        // Round ưu tiên ledger đã terminal; sau đó mới lấy intent chưa claim và đã hết TTL.
+        let candidate: Option<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+            "SELECT c.command_id,c.device_id,c.stream_key,c.outcome='PENDING'
+             FROM public.commands c JOIN public.action_executions a
+               ON (a.workspace_id,a.command_id,a.action_execution_id)=(c.workspace_id,c.command_id,c.action_execution_id)
+             JOIN public.rule_executions e ON (e.workspace_id,e.rule_execution_id,e.rule_version_id)
+               =(a.workspace_id,a.rule_execution_id,a.rule_version_id)
+             WHERE c.workspace_id=$1 AND c.origin_type='AUTOMATION'
+               AND a.state IN ('DISPATCHING','AWAITING_RESULT') AND a.action_position=e.next_action_position
+               AND e.rule_generation_snapshot IS NOT NULL AND e.state IN ('RUNNING','WAITING')
+               AND (c.outcome<>'PENDING' OR
+                 (c.state='ADMITTED' AND c.dispatch_intent_at IS NULL AND c.deadline_at<=clock_timestamp()))
+             ORDER BY (c.outcome='PENDING'),coalesce(c.terminal_at,c.deadline_at),c.command_id LIMIT 1",
+        )
+        .bind(workspace)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        let Some((command, device, stream, expired_pending)) = candidate else {
+            return Ok(false);
+        };
+        if expired_pending {
+            let mut tx = self.begin().await?;
+            tx.stage_automation_command_expiry(workspace, device, &stream, command)
+                .await?;
+            tx.commit().await?;
+        }
+        self.settle_rule_command(workspace, command).await
+    }
+
+    /**
      * Chiếu đúng một Command automation terminal đã commit sang action còn chờ kết quả.
      * Input: workspace và command lấy từ work nội bộ đã xác thực, chỉ dùng làm locator.
      * Output: true nếu action tiến; retry, tenant sai, manual Command hoặc chưa terminal trả false.
@@ -98,7 +137,10 @@ impl PgUnitOfWork {
         .map_err(storage_error)?;
         // Command result commit không lấy execution lock, chỉ đọc outcome đã terminal từ PostgreSQL.
         let row = sqlx::query("SELECT a.state,c.state AS command_state,c.outcome,e.rule_version_id,e.deadline_at,
-                e.rule_generation_snapshot,e.owner_grant_generation_snapshot
+                e.rule_generation_snapshot,e.owner_grant_generation_snapshot,
+                EXISTS(SELECT FROM public.actuator_states s
+                    WHERE (s.workspace_id,s.device_id,s.stream_key)=(c.workspace_id,c.device_id,c.stream_key)
+                      AND s.manual_epoch>c.manual_epoch_snapshot) AS superseded
              FROM public.rule_executions e JOIN public.action_executions a USING(workspace_id,rule_execution_id,rule_version_id)
              JOIN public.action_jobs j USING(workspace_id,rule_execution_id,action_position)
              JOIN public.commands c ON (c.workspace_id,c.command_id,c.action_execution_id)
@@ -106,6 +148,7 @@ impl PgUnitOfWork {
              WHERE e.workspace_id=$1 AND e.rule_execution_id=$2 AND e.rule_id=$3 AND e.owner_user_id_snapshot=$4
                AND e.state IN ('RUNNING','WAITING') AND e.rule_generation_snapshot IS NOT NULL
                AND e.next_action_position=$5 AND a.action_position=$5 AND j.state=a.state
+               AND a.command_job_generation=j.lease_generation
                AND a.state IN ('DISPATCHING','AWAITING_RESULT') AND c.command_id=$6 AND c.origin_type='AUTOMATION'
                AND c.outcome<>'PENDING' FOR UPDATE OF e,a,j")
             .bind(locator.workspace).bind(locator.execution).bind(locator.rule).bind(locator.owner).bind(locator.position).bind(command)
@@ -148,6 +191,13 @@ impl PgUnitOfWork {
                 ActionResult::KnownFailure("EXPIRED_BEFORE_DISPATCH")
             }
             ("FAILED", "FAILED") => ActionResult::KnownFailure("DEVICE_REJECTED"),
+            ("FAILED", "CANCELLED")
+                if row
+                    .try_get::<bool, _>("superseded")
+                    .map_err(storage_error)? =>
+            {
+                ActionResult::TargetCancelled("CANCELLED_MANUAL_OVERRIDE")
+            }
             ("FAILED", "CANCELLED") => {
                 ActionResult::TargetCancelled("CANCELLED_TARGET_UNAVAILABLE")
             }

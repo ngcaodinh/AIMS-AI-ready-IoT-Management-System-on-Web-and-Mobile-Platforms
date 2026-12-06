@@ -22,6 +22,12 @@ export interface RuleConflictState {
   fetchError: string | null;
 }
 
+export interface RuleServerAheadState {
+  revision: number;
+  draftRevision: number;
+  snapshot: RuleDraftDto;
+}
+
 export interface RuleEditorState {
   base: RuleDraftDto | null;
   working: RuleDraftContentDto;
@@ -29,6 +35,7 @@ export interface RuleEditorState {
   dirty: boolean;
   inFlightSave: InFlightRuleSave | null;
   conflict: RuleConflictState | null;
+  serverAhead: RuleServerAheadState | null;
   unsupportedSchemaVersion: unknown | null;
   lastCommitNotice: string | null;
   uncertainSave: boolean;
@@ -94,6 +101,7 @@ export function createInitialRuleEditorState(defaultName = 'Rule mới'): RuleEd
     dirty: false,
     inFlightSave: null,
     conflict: null,
+    serverAhead: null,
     unsupportedSchemaVersion: null,
     lastCommitNotice: null,
     uncertainSave: false,
@@ -133,7 +141,10 @@ export function applyLoadedRuleDraft(
 ): RuleEditorState {
   const preserve = Boolean(options.preserveWorking);
   const serverContent = extractRuleDraftContent(dto);
-  if (!preserve) {
+  if (preserve && state.base && dto.revision < state.base.revision) {
+    return state;
+  }
+  if (!preserve || (!state.dirty && !state.conflict)) {
     return {
       base: dto,
       working: serverContent,
@@ -141,8 +152,11 @@ export function applyLoadedRuleDraft(
       dirty: false,
       inFlightSave: null,
       conflict: null,
+      serverAhead: null,
       unsupportedSchemaVersion: null,
-      lastCommitNotice: null,
+      lastCommitNotice: preserve
+        ? `Đã đồng bộ bản Rule mới nhất từ server (revision ${dto.revision}).`
+        : null,
       uncertainSave: false,
     };
   }
@@ -156,12 +170,21 @@ export function applyLoadedRuleDraft(
         fetchError: null,
       }
     : null;
+  const nextServerAhead: RuleServerAheadState | null =
+    !nextConflict && state.base && dto.revision > state.base.revision
+      ? {
+          revision: dto.revision,
+          draftRevision: dto.draftRevision,
+          snapshot: dto,
+        }
+      : state.serverAhead;
   const dirty = state.base
     ? computeChangedRuleFields(extractRuleDraftContent(state.base), state.working).length > 0
     : true;
   return {
     ...state,
     conflict: nextConflict,
+    serverAhead: nextServerAhead,
     unsupportedSchemaVersion: null,
     uncertainSave: false,
     dirty,
@@ -263,6 +286,7 @@ export function commitRuleSaveSuccess(
       dirty: false,
       inFlightSave: null,
       conflict: null,
+      serverAhead: null,
       unsupportedSchemaVersion: null,
       lastCommitNotice: null,
       uncertainSave: false,
@@ -276,6 +300,7 @@ export function commitRuleSaveSuccess(
     dirty: stillDirty,
     inFlightSave: null,
     conflict: null,
+    serverAhead: null,
     uncertainSave: false,
     lastCommitNotice: stillDirty
       ? `Đã lưu phiên bản gửi trước tại revision ${savedDto.revision}; các thay đổi bạn vừa nhập tiếp vẫn được giữ là bản nháp chưa lưu.`
@@ -386,7 +411,40 @@ export function reapplyWorkingOntoServerSnapshot(state: RuleEditorState): RuleEd
     base: server,
     dirty: computeChangedRuleFields(serverContent, state.working).length > 0,
     conflict: null,
+    serverAhead: null,
     lastCommitNotice: `Đã chuyển nền đối chiếu sang revision ${server.revision}; kiểm tra lại nội dung và bấm "Lưu nháp" nếu muốn ghi đè có chủ đích.`,
+  };
+}
+
+/**
+ * Mở panel đối chiếu xung đột từ thông báo `serverAhead` (WS `config.updated` khi đang có nháp chưa lưu).
+ * Input
+ * Param: state — trạng thái đang có `serverAhead`.
+ * Output: state với `conflict` mở sẵn `serverSnapshot` để người dùng đối chiếu.
+ */
+export function openRuleConflictFromServerAhead(state: RuleEditorState): RuleEditorState {
+  if (!state.serverAhead) return state;
+  return {
+    ...state,
+    conflict: {
+      currentRevisionFrom412: state.serverAhead.revision,
+      serverSnapshot: state.serverAhead.snapshot,
+      loadingServer: false,
+      fetchError: null,
+    },
+  };
+}
+
+/**
+ * Ẩn thông báo `serverAhead` mà vẫn giữ nguyên `working` và cờ `dirty`.
+ * Input
+ * Param: state — trạng thái hiện tại.
+ * Output: state không còn `serverAhead`.
+ */
+export function dismissRuleServerAhead(state: RuleEditorState): RuleEditorState {
+  return {
+    ...state,
+    serverAhead: null,
   };
 }
 

@@ -1192,6 +1192,7 @@ export function AuthPage() {
                   workspaceId={state.selected.id}
                   workspaceRole={state.selected.role}
                   session={activeSession}
+                  displayTimezone={activeDisplayTimezone}
                   onSessionExpired={
                     /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp lỗi 401/409 từ API RuleDraft. */
                     () => {

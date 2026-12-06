@@ -522,7 +522,7 @@ export function ProfilePreferencesPanel({
       <section className="pref-panel" aria-labelledby={headingId}>
         <div className="pref-head">
           <div>
-            <span className="pref-badge pref-badge-info">WB-12 · FEAT-TN-041 (GLOBAL PROFILE)</span>
+            <span className="pref-badge pref-badge-info">HỒ SƠ CÁ NHÂN</span>
             <h2 id={headingId}>Hồ sơ &amp; Múi giờ hiển thị cá nhân</h2>
           </div>
           <div className="pref-head-actions">
@@ -535,7 +535,7 @@ export function ProfilePreferencesPanel({
                 () => void syncServerPreferences(isDirty)
               }
             >
-              {isRefreshingMe ? 'Đang đồng bộ…' : 'Đồng bộ từ /me'}
+              {isRefreshingMe ? 'Đang đồng bộ…' : 'Đồng bộ lại'}
             </button>
             {onClose ? (
               <button
@@ -683,7 +683,7 @@ export function ProfilePreferencesPanel({
         <section className="pref-panel" aria-labelledby={`${headingId}-audit`}>
           <div className="pref-head">
             <div>
-              <span className="pref-badge pref-badge-info">WB-12 · FEAT-TN-040 (WORKSPACE AUDIT)</span>
+              <span className="pref-badge pref-badge-info">NHẬT KÝ KIỂM TOÁN</span>
               <h2 id={`${headingId}-audit`}>Nhật ký kiểm toán workspace ({workspaceName ?? workspaceId})</h2>
             </div>
             {workspaceRole === 'ADMIN' ? (

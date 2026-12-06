@@ -273,7 +273,7 @@ export function InboxEventsPanel({
       <section className="inbox-panel" aria-labelledby={headingId}>
         <div className="inbox-head">
           <div>
-            <span className="inbox-badge inbox-badge-info">WB-11 · FEAT-TN-037/038/046/048 PARITY</span>
+            <span className="inbox-badge inbox-badge-info">HỘP THƯ &amp; SỰ KIỆN</span>
             <h2 id={headingId}>Hộp thư cá nhân &amp; Sự kiện: {workspaceName}</h2>
           </div>
           <button

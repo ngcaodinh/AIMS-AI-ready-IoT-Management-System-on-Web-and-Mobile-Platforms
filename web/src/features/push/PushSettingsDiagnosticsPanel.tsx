@@ -501,7 +501,7 @@ export function PushSettingsDiagnosticsPanel({
       <section className="push-panel" aria-labelledby={headingId}>
         <div className="push-head">
           <div>
-            <span className="push-badge push-badge-info">WB-15 · FEAT-TN-048 (WORKSPACE PUSH)</span>
+            <span className="push-badge push-badge-info">THÔNG BÁO PUSH</span>
             <h2 id={headingId}>Cài đặt nhận push theo workspace: {workspaceName}</h2>
           </div>
           <button
@@ -672,7 +672,7 @@ export function PushSettingsDiagnosticsPanel({
       <section className="push-panel" aria-labelledby={`${headingId}-diag`}>
         <div className="push-head">
           <div>
-            <span className="push-badge push-badge-info">WB-15 · FEAT-TN-048 (ADMIN DIAGNOSTICS REDACTED)</span>
+            <span className="push-badge push-badge-info">CHẨN ĐOÁN GỬI THÔNG BÁO</span>
             <h2 id={`${headingId}-diag`}>Chẩn đoán giao thông báo đẩy (Push Delivery)</h2>
           </div>
           {workspaceRole === 'ADMIN' ? (

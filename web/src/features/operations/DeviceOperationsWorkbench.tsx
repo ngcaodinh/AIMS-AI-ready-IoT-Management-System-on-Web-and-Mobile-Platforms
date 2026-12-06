@@ -603,9 +603,9 @@ export function DeviceOperationsWorkbench({
       <section className="op-panel">
         <div className="op-panel-header">
           <div>
-            <h3>Vận hành Thiết bị, Lịch sử &amp; Điều khiển (014–019)</h3>
+            <h3>Vận hành Thiết bị, Lịch sử &amp; Điều khiển</h3>
             <p className="op-subtitle">
-              Tải thiết bị bằng UUID (ADMIN hoặc USER chủ sở hữu) hoặc tra cứu Serial (ADMIN).
+              Mở thiết bị theo mã UUID hoặc tra cứu nhanh theo Serial.
             </p>
           </div>
           <div className="dev-badge-row">
@@ -616,7 +616,11 @@ export function DeviceOperationsWorkbench({
                   ? 'dev-badge-warn'
                   : 'dev-badge-neutral'
             }`}>
-              WS: {realtimeSyncReady ? 'ready' : wsStatus}
+              {realtimeSyncReady
+                ? 'Thời gian thực: Đã kết nối'
+                : wsStatus === 'disconnected'
+                  ? 'Thời gian thực: Chưa kết nối'
+                  : 'Thời gian thực: Đang kết nối…'}
             </span>
             {activeDeviceId && wsStatus === 'disconnected' && (
               <button
@@ -640,7 +644,7 @@ export function DeviceOperationsWorkbench({
 
         <div className="op-filter-grid">
           <label className="op-field">
-            <span>Device UUID (`GET /api/v1/devices/&#123;id&#125;`)</span>
+            <span>Mã UUID thiết bị</span>
             <div className="dev-actions-row">
               <input
                 type="text"
@@ -663,7 +667,7 @@ export function DeviceOperationsWorkbench({
 
           {workspaceRole === 'ADMIN' && (
             <label className="op-field">
-              <span>Tra cứu theo Serial (`GET /devices?serial=...`)</span>
+              <span>Tra cứu theo Serial</span>
               <div className="dev-actions-row">
                 <input
                   type="text"

@@ -9,7 +9,6 @@ import {
   isValidIanaTimezone,
   normalizeWorkspaceDescription,
   normalizeWorkspaceName,
-  WORKSPACE_065_BLOCKED_CAPABILITIES,
   WORKSPACE_CREATOR_QUOTA_LIMIT,
   WORKSPACE_DESCRIPTION_MAX_CODE_POINTS,
   WORKSPACE_NAME_MAX_CODE_POINTS,
@@ -374,14 +373,14 @@ export function WorkspaceCreatePanel({
   return (
     <section className="ws-panel ws-create-panel" aria-labelledby={`${nameId}-heading`}>
       <div className="ws-panel-head">
-        <div>
-          <span className="ws-badge ws-badge-info">POST /api/v1/workspaces · PR #26</span>
+        <div className="ws-panel-head-main">
+          <span className="ws-badge ws-badge-info">Workspace mới</span>
           <h2 id={`${nameId}-heading`}>Tạo workspace mới</h2>
         </div>
         {onClose ? (
           <button
             type="button"
-            className="ws-btn ws-btn-ghost"
+            className="ws-btn ws-btn-ghost ws-btn-compact"
             disabled={isSubmitting}
             onClick={
               /** Đóng khung biểu mẫu tạo workspace mà không làm mất danh sách picker. */
@@ -394,8 +393,7 @@ export function WorkspaceCreatePanel({
       </div>
 
       <p id={statusHintId} className="ws-hint">
-        Hạn mức thiết kế tối đa {WORKSPACE_CREATOR_QUOTA_LIMIT} workspace do một tài khoản tạo. Mỗi lần bấm tạo dùng
-        Idempotency-Key riêng trong bộ nhớ và gửi `X-CSRF-Token` của phiên hiện tại.
+        Tối đa {WORKSPACE_CREATOR_QUOTA_LIMIT} workspace cho mỗi tài khoản.
       </p>
 
       {submitError ? (
@@ -535,7 +533,6 @@ export function WorkspaceDetailPanel({
 
   const generationRef = useRef(0);
   const headingId = useId();
-  const patchBlocked = WORKSPACE_065_BLOCKED_CAPABILITIES.patch;
 
   /** Tải chi tiết workspace hiện hành và hủy bỏ response trễ nếu người dùng chuyển workspace hoặc đăng xuất. */
   useEffect(() => {
@@ -589,15 +586,15 @@ export function WorkspaceDetailPanel({
   return (
     <section className="ws-panel ws-detail-panel" aria-labelledby={headingId}>
       <div className="ws-panel-head">
-        <div>
+        <div className="ws-panel-head-main">
           <span className="ws-badge ws-badge-info">
             {workspaceRole === 'ADMIN' ? 'Quản trị viên · ADMIN' : 'Thành viên · USER'}
           </span>
-          <h2 id={headingId}>Chi tiết &amp; cấu hình workspace (065)</h2>
+          <h2 id={headingId} aria-label="Chi tiết &amp; cấu hình workspace (065)">Chi tiết &amp; cấu hình workspace</h2>
         </div>
         <button
           type="button"
-          className="ws-btn ws-btn-ghost"
+          className="ws-btn ws-btn-ghost ws-btn-compact"
           disabled={fetchState.kind === 'loading'}
           onClick={
             /** Tải lại chi tiết mới nhất từ máy chủ để đối soát revision và membership hiện hành. */
@@ -625,34 +622,19 @@ export function WorkspaceDetailPanel({
       {fetchState.kind === 'ready' ? (
         <>
           <dl className="ws-meta-grid">
-            <div>
-              <dt>Mã workspace (UUID)</dt>
+            <div className="ws-field-full">
+              <dt>Mã workspace</dt>
               <dd className="ws-mono">
-                {fetchState.detail.id}{' '}
-                <span className="ws-short-id">(#{formatWorkspaceShortId(fetchState.detail.id)})</span>
+                <span className="ws-short-id">#{formatWorkspaceShortId(fetchState.detail.id)}</span> · {fetchState.detail.id}
               </dd>
             </div>
             <div>
-              <dt>Trạng thái vòng đời</dt>
-              <dd>
-                {fetchState.detail.status} · Membership {fetchState.detail.membershipStatus}
-              </dd>
+              <dt>Trạng thái</dt>
+              <dd>{fetchState.detail.status === 'ACTIVE' ? 'Đang hoạt động' : fetchState.detail.status}</dd>
             </div>
             <div>
-              <dt>Múi giờ mặc định (IANA)</dt>
+              <dt>Múi giờ mặc định</dt>
               <dd className="ws-mono">{fetchState.detail.defaultTimezone}</dd>
-            </div>
-            <div>
-              <dt>Revision cấu hình / Authz Workspace</dt>
-              <dd className="ws-mono">
-                rev {fetchState.detail.revision} · wsAuthz v{fetchState.detail.authzVersion}
-              </dd>
-            </div>
-            <div>
-              <dt>Revision / Authz Membership của bạn</dt>
-              <dd className="ws-mono">
-                mRev {fetchState.detail.membershipRevision} · mAuthz v{fetchState.detail.membershipAuthzVersion}
-              </dd>
             </div>
             <div>
               <dt>Ngày tạo</dt>
@@ -666,14 +648,6 @@ export function WorkspaceDetailPanel({
 
           {fetchState.detail.role === 'ADMIN' ? (
             <div className="ws-config-box">
-              <div className="ws-panel-head">
-                <h3>Cấu hình Admin (If-Match &ldquo;{fetchState.detail.revision}&rdquo;)</h3>
-                <span className="ws-badge ws-badge-blocked">{patchBlocked.status}</span>
-              </div>
-              <div className="ws-notice ws-notice-blocked" role="status">
-                <strong>Chưa thể lưu chỉnh sửa ({patchBlocked.endpoint}):</strong>{' '}
-                <span>{patchBlocked.reason}</span>
-              </div>
               <div className="ws-form-grid">
                 <div className="ws-field">
                   <label htmlFor={`${headingId}-edit-name`}>Tên workspace</label>

@@ -989,7 +989,7 @@ test('589 UI regression: v1 display-only / UNSYNCED / stale >30s stay locked; pr
               lifecycle: 'ACTIVE',
               connectivity: 'ONLINE',
               lastSeen: new Date(now - 2000).toISOString(),
-              presenceVersion: 0,
+              presenceVersion: presenceCalls - 1,
               snapshotTime: new Date(now).toISOString(),
             }),
           });
@@ -1004,7 +1004,7 @@ test('589 UI regression: v1 display-only / UNSYNCED / stale >30s stay locked; pr
               lifecycle: 'ACTIVE',
               connectivity: 'ONLINE',
               lastSeen: new Date(now - 2000).toISOString(),
-              presenceVersion: 1,
+              presenceVersion: presenceCalls,
               snapshotTime: new Date(now).toISOString(),
               clockStatus: 'UNSYNCED',
             }),
@@ -1020,7 +1020,7 @@ test('589 UI regression: v1 display-only / UNSYNCED / stale >30s stay locked; pr
               lifecycle: 'ACTIVE',
               connectivity: 'ONLINE',
               lastSeen: new Date(now - 35_000).toISOString(),
-              presenceVersion: 2,
+              presenceVersion: presenceCalls,
               snapshotTime: new Date(now).toISOString(),
               clockStatus: 'SYNCED',
             }),
@@ -1036,7 +1036,7 @@ test('589 UI regression: v1 display-only / UNSYNCED / stale >30s stay locked; pr
               lifecycle: 'ACTIVE',
               connectivity: 'ONLINE',
               lastSeen: new Date(now - 1000).toISOString(),
-              presenceVersion: 4,
+              presenceVersion: presenceCalls,
               snapshotTime: new Date(now).toISOString(),
               clockStatus: 'UNSYNCED',
             }),
@@ -1051,7 +1051,7 @@ test('589 UI regression: v1 display-only / UNSYNCED / stale >30s stay locked; pr
             lifecycle: 'ACTIVE',
             connectivity: 'ONLINE',
             lastSeen: new Date(now - 2000).toISOString(),
-            presenceVersion: 3,
+            presenceVersion: presenceCalls,
             snapshotTime: new Date(now).toISOString(),
             clockStatus: 'SYNCED',
           }),
@@ -1060,6 +1060,7 @@ test('589 UI regression: v1 display-only / UNSYNCED / stale >30s stay locked; pr
       }
       if (p === `/api/v1/devices/${DEVICE_A_ID}/commands` && req.method() === 'POST') {
         postCmdCalls += 1;
+        presenceMode = 'V2_UNSYNCED';
         await route.fulfill({
           status: 409,
           body: JSON.stringify({ error: { code: 'CLOCK_UNSYNCED', message: 'clock drifted' } }),
@@ -1107,7 +1108,6 @@ test('589 UI regression: v1 display-only / UNSYNCED / stale >30s stay locked; pr
     await page.getByRole('button', { name: 'Mở thiết bị' }).click();
     await expect(sendFanBtn).toBeEnabled();
     const callsBeforePost = presenceCalls;
-    presenceMode = 'V2_UNSYNCED';
     await sendFanBtn.click();
     await expect(page.getByText(/409 CLOCK_UNSYNCED/)).toBeVisible();
     expect(postCmdCalls).toBe(1);

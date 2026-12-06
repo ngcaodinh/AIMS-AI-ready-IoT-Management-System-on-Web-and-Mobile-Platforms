@@ -171,12 +171,11 @@ export function DeviceDetailWorkbench({
       <section className="dd-panel" aria-labelledby={headingId}>
         <div className="dd-head">
           <div>
-            <span className="dd-eyebrow">THIẾT BỊ · FEAT-TN-010 (WB-06)</span>
+            <span className="dd-eyebrow">THIẾT BỊ</span>
             <h2 id={headingId}>Mở chi tiết thiết bị theo UUID</h2>
             <p className="dd-subtitle">
-              Workspace: <strong>{workspaceName}</strong> · Vai trò: <strong>{workspaceRole}</strong>.
-              Backend chưa có danh sách <code>GET /api/v1/devices</code> (WB-05), nên WB-06 truy vấn trực tiếp
-              <code>GET /api/v1/devices/&#123;id&#125;</code> theo UUID. WS: <strong>{realtimeSynced ? 'ready' : wsStatus}</strong>.
+              Workspace: <strong>{workspaceName}</strong> · Vai trò:{' '}
+              <strong>{workspaceRole === 'ADMIN' ? 'Quản trị viên' : 'Thành viên'}</strong>
             </p>
             {realtimeNotice ? (
               <p className="dd-field-error" role="status">{realtimeNotice}</p>
@@ -230,7 +229,7 @@ export function DeviceDetailWorkbench({
               ) : null}
             </div>
             <p id={hintId} className="dd-subtitle">
-              Tài khoản USER chỉ xem được thiết bị mình sở hữu; thiết bị ngoại phạm vi hoặc của người khác sẽ trả 404 an toàn.
+              Tài khoản thành viên chỉ xem được thiết bị do mình sở hữu.
             </p>
             {inputError ? (
               <p id={`${inputId}-err`} className="dd-field-error" role="alert">{inputError}</p>

@@ -2096,7 +2096,7 @@ export function TemplatesWorkbench({
           <div className="tpl-page-head">
             <div>
               <h2 id="tpl-live-heading" ref={headingRef} tabIndex={-1}>
-                Templates (WB-03 · FEAT-TN-005 / 006)
+                Templates
               </h2>
               <p className="tpl-lead">
                 Workspace: <strong>{workspaceName}</strong> · Vai trò <strong>{workspaceRole}</strong>

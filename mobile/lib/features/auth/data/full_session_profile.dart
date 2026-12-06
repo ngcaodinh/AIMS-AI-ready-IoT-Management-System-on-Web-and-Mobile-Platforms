@@ -24,6 +24,21 @@ final class FullSessionProfile {
   /// Output: full MeProfile chỉ cho false; limited response phải được xử lý ngoài factory này.
   bool get mustChangePassword => false;
 
+  /// Tạo bản sao giữ nguyên danh tính tài khoản khi cập nhật `displayTimezone` và `preferencesRevision` sau CAS thành công.
+  /// Input
+  /// Param: displayTimezone — múi giờ IANA đã xác nhận từ máy chủ.
+  /// Param: preferencesRevision — revision mới (>= `this.preferencesRevision`).
+  /// Output: `FullSessionProfile` bất biến mới nếu revision không lùi.
+  FullSessionProfile withUpdatedPreferences({
+    required String displayTimezone,
+    required int preferencesRevision,
+  }) => FullSessionProfile._(
+    userId: userId,
+    email: email,
+    displayTimezone: displayTimezone,
+    preferencesRevision: preferencesRevision,
+  );
+
   /// Kiểm body trực tiếp của MeProfile0.2.1, không nhận login wrapper hoặc ép kiểu dữ liệu.
   /// Input
   /// Param: value — JSON không đáng tin; caller phải kiểm HTTP status/transport trước factory.

@@ -42,6 +42,7 @@ final class PreferencesController extends ChangeNotifier {
     String? workspaceRole,
     int contextGeneration = 0,
     bool Function()? isOnline,
+    bool Function()? isProfileOnline,
     void Function(String displayTimezone, int revision)? onProfileApplied,
   }) : _repository = repository,
        _accountId = accountId,
@@ -53,12 +54,14 @@ final class PreferencesController extends ChangeNotifier {
        _workspaceRole = workspaceRole,
        _contextGeneration = contextGeneration,
        _isOnline = isOnline ?? _alwaysOnline,
+       _isProfileOnline = isProfileOnline ?? (isOnline ?? _alwaysOnline),
        _onProfileApplied = onProfileApplied;
 
   static bool _alwaysOnline() => true;
 
   final PreferencesRepository _repository;
   final bool Function() _isOnline;
+  final bool Function() _isProfileOnline;
   final void Function(String displayTimezone, int revision)? _onProfileApplied;
 
   String _accountId;
@@ -356,7 +359,7 @@ final class PreferencesController extends ChangeNotifier {
   /// Side effects: không queue khi offline; nếu mất phản hồi sẽ đọc lại `GET /me` để đối soát.
   Future<void> saveProfileTimezone() async {
     if (_disposed) return;
-    if (!_isOnline()) {
+    if (!_isProfileOnline()) {
       _profilePhase = PreferenceMutationPhase.error;
       _profileMessage =
           'Đang ngoại tuyến hoặc chưa đồng bộ; không xếp hàng lưu múi giờ.';

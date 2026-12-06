@@ -70,6 +70,9 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
         final eventGate = inbox.capabilities.describe(
           Batch3CapabilityId.workspaceEvents,
         );
+        final eventMutationGate = inbox.capabilities.describe(
+          Batch3CapabilityId.workspaceEventMutations,
+        );
 
         return ListView(
           padding: const EdgeInsets.all(16),
@@ -123,6 +126,16 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
                               child: const Text('Đánh dấu đã đọc'),
                             ),
                     ),
+                  if (inbox.hasMoreNotifications) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      key: const ValueKey('inbox-load-more-notifications-btn'),
+                      onPressed: inbox.loadingNotifications
+                          ? null
+                          : () => inbox.loadNotifications(loadMore: true),
+                      child: const Text('Tải thêm thông báo'),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -137,6 +150,12 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
                       key: const ValueKey('inbox-events-blocked'),
                       text:
                           'BLOCKED_DEPENDENCY (${eventGate.endpoint}): ${eventGate.reason}',
+                    )
+                  else if (!eventMutationGate.isReady)
+                    _BlockedBox(
+                      key: const ValueKey('inbox-events-mutation-blocked'),
+                      text:
+                          'BLOCKED_DEPENDENCY (${eventMutationGate.endpoint}): ${eventMutationGate.reason}',
                     ),
                   OutlinedButton(
                     key: const ValueKey('inbox-load-events-btn'),
@@ -185,14 +204,18 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
                         children: [
                           if (ev.state == EventLifecycleState.open)
                             OutlinedButton(
-                              onPressed: inbox.mutatingId == ev.eventId
+                              onPressed:
+                                  (!eventMutationGate.isReady ||
+                                      inbox.mutatingId == ev.eventId)
                                   ? null
                                   : () => inbox.ackEvent(ev.eventId),
                               child: const Text('ACK'),
                             ),
                           if (ev.state != EventLifecycleState.resolved)
                             FilledButton.tonal(
-                              onPressed: inbox.mutatingId == ev.eventId
+                              onPressed:
+                                  (!eventMutationGate.isReady ||
+                                      inbox.mutatingId == ev.eventId)
                                   ? null
                                   : () => inbox.resolveEvent(
                                       ev.eventId,
@@ -203,6 +226,16 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
                         ],
                       ),
                     ),
+                  if (inbox.hasMoreEvents) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      key: const ValueKey('inbox-load-more-events-btn'),
+                      onPressed: inbox.loadingEvents
+                          ? null
+                          : () => inbox.loadEvents(loadMore: true),
+                      child: const Text('Tải thêm sự kiện'),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -289,13 +322,16 @@ class _SectionContainer extends StatelessWidget {
         border: Border.all(color: tokens.line),
         boxShadow: tokens.shadow,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(title, style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 10),
-          child,
-        ],
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 10),
+            child,
+          ],
+        ),
       ),
     );
   }

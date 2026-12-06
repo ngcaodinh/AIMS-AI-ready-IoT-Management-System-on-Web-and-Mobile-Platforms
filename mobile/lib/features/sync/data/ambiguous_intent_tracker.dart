@@ -316,6 +316,27 @@ final class AmbiguousIntentTracker {
     _items = List.unmodifiable(next);
   }
 
+  /// Xóa một descriptor đã kết thúc đối soát terminal (`reconciledTerminal`) theo thao tác rõ ràng của người dùng.
+  /// Input
+  /// Param: accountId — UUID tài khoản.
+  /// Param: workspaceId — UUID workspace chứa descriptor.
+  /// Param: idempotencyKey — khóa idempotency duy nhất của descriptor cần đóng.
+  Future<void> dismissReconciled(
+    String accountId,
+    String workspaceId,
+    String idempotencyKey,
+  ) async {
+    final next = [
+      for (final item in _items)
+        if (!(item.accountId == accountId &&
+            item.workspaceId == workspaceId &&
+            item.idempotencyKey == idempotencyKey))
+          item,
+    ];
+    await _store.writeAll(next);
+    _items = List.unmodifiable(next);
+  }
+
   /// Xóa toàn bộ descriptor khi logout hoặc chuyển tài khoản (`AT-WF-043-03`).
   Future<void> clearOnLogout() async {
     _items = const [];

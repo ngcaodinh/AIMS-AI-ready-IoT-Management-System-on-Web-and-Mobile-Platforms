@@ -217,7 +217,7 @@ final class HttpNotificationsRepository implements NotificationsRepository {
     String eventId, {
     bool Function()? isCurrent,
   }) async {
-    _ensureReady(Batch3CapabilityId.workspaceEvents);
+    _ensureReady(Batch3CapabilityId.workspaceEventMutations);
     final res = await _transport(
       Batch3HttpRequest(
         method: 'POST',
@@ -239,7 +239,6 @@ final class HttpNotificationsRepository implements NotificationsRepository {
     String reason, {
     bool Function()? isCurrent,
   }) async {
-    _ensureReady(Batch3CapabilityId.workspaceEvents);
     final trimmed = reason.trim();
     final length = countUnicodeCodePoints(trimmed);
     if (trimmed.isEmpty || length > maxResolveReasonCodePoints) {
@@ -249,6 +248,7 @@ final class HttpNotificationsRepository implements NotificationsRepository {
         status: 422,
       );
     }
+    _ensureReady(Batch3CapabilityId.workspaceEventMutations);
     final res = await _transport(
       Batch3HttpRequest(
         method: 'POST',

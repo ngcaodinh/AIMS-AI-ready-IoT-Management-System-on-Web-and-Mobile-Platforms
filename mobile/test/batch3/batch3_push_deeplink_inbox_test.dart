@@ -362,6 +362,7 @@ void main() {
           readyCapabilities: {
             Batch3CapabilityId.notificationsInbox,
             Batch3CapabilityId.workspaceEvents,
+            Batch3CapabilityId.workspaceEventMutations,
           },
         ),
         transport: (_, {isCurrent}) async =>
@@ -415,6 +416,7 @@ void main() {
           readyCapabilities: {
             Batch3CapabilityId.notificationsInbox,
             Batch3CapabilityId.workspaceEvents,
+            Batch3CapabilityId.workspaceEventMutations,
           },
         ),
         transport: (request, {isCurrent}) async {
@@ -552,6 +554,7 @@ void main() {
           readyCapabilities: {
             Batch3CapabilityId.notificationsInbox,
             Batch3CapabilityId.workspaceEvents,
+            Batch3CapabilityId.workspaceEventMutations,
           },
         ),
         transport: (request, {isCurrent}) async => Batch3HttpResponse(

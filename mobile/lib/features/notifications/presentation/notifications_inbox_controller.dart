@@ -292,9 +292,9 @@ final class NotificationsInboxController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    if (!capabilities.isReady(Batch3CapabilityId.workspaceEvents)) {
+    if (!capabilities.isReady(Batch3CapabilityId.workspaceEventMutations)) {
       _mutationError = capabilities
-          .describe(Batch3CapabilityId.workspaceEvents)
+          .describe(Batch3CapabilityId.workspaceEventMutations)
           .reason;
       notifyListeners();
       return;
@@ -336,9 +336,9 @@ final class NotificationsInboxController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    if (!capabilities.isReady(Batch3CapabilityId.workspaceEvents)) {
+    if (!capabilities.isReady(Batch3CapabilityId.workspaceEventMutations)) {
       _mutationError = capabilities
-          .describe(Batch3CapabilityId.workspaceEvents)
+          .describe(Batch3CapabilityId.workspaceEventMutations)
           .reason;
       notifyListeners();
       return;

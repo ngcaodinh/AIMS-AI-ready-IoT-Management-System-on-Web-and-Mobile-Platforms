@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../audit/data/http_audit_repository.dart';
+import '../../audit/presentation/audit_log_controller.dart';
 import '../../auth/data/app_session_state.dart';
 import '../../notifications/data/http_notifications_repository.dart';
 import '../../notifications/data/notification_models.dart';
@@ -74,12 +76,17 @@ class _Batch3HostScopeState extends State<Batch3HostScope> {
         transport: widget.transport,
         capabilities: widget.capabilities,
       );
+  late final HttpAuditRepository _auditRepo = HttpAuditRepository(
+    transport: widget.transport,
+    capabilities: widget.capabilities,
+  );
 
   late final PreferencesController _preferencesController;
   late final PushInstallationCoordinator _pushCoordinator;
   late final PushDeepLinkCoordinator _deepLinkCoordinator;
   NotificationsInboxController? _inboxController;
   RuleParityController? _ruleParityController;
+  AuditLogController? _auditController;
 
   @override
   void initState() {
@@ -153,6 +160,14 @@ class _Batch3HostScopeState extends State<Batch3HostScope> {
         intentTracker: _intentTracker,
         isOnline: () => _syncCoordinator.canMutate,
       );
+      _auditController = AuditLogController(
+        repository: _auditRepo,
+        accountId: profile.userId,
+        workspaceId: workspace.id,
+        isWorkspaceAdmin: workspace.role == 'ADMIN',
+        sessionGeneration: state.sessionGeneration,
+        contextGeneration: state.contextGeneration,
+      );
     }
 
     // Mở chế độ đọc/hiển thị sau khi session full đã xác thực ở tầng AppSessionRepository.
@@ -210,6 +225,13 @@ class _Batch3HostScopeState extends State<Batch3HostScope> {
         sessionGeneration: state.sessionGeneration,
         contextGeneration: state.contextGeneration,
       );
+      _auditController?.updateScope(
+        accountId: profile.userId,
+        workspaceId: workspace.id,
+        isWorkspaceAdmin: workspace.role == 'ADMIN',
+        sessionGeneration: state.sessionGeneration,
+        contextGeneration: state.contextGeneration,
+      );
     }
   }
 
@@ -220,6 +242,7 @@ class _Batch3HostScopeState extends State<Batch3HostScope> {
     _deepLinkCoordinator.dispose();
     _inboxController?.dispose();
     _ruleParityController?.dispose();
+    _auditController?.dispose();
     _syncCoordinator.dispose();
     super.dispose();
   }
@@ -234,6 +257,7 @@ class _Batch3HostScopeState extends State<Batch3HostScope> {
       inboxController: _inboxController,
       deepLinkCoordinator: _deepLinkCoordinator,
       ruleParityController: _ruleParityController,
+      auditController: _auditController,
       onClose: widget.onClose,
       onToggleTheme: widget.onToggleTheme,
     );

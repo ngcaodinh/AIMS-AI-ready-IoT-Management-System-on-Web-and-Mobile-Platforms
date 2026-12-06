@@ -354,6 +354,35 @@ class DeviceDetailScreen extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (detail.lifecycle == DeviceLifecycle.suspended) ...[
+          const _DeviceNoticeBanner(
+            key: ValueKey('device-suspended-banner'),
+            message: 'Thiết bị đang tạm ngưng (SUSPENDED) — điều khiển & ghi cấu hình đang khóa (409 DEVICE_STATE_CONFLICT khi đua tranh); dữ liệu telemetry lịch sử vẫn xem được ở chế độ chỉ đọc.',
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (detail.lifecycle == DeviceLifecycle.archived) ...[
+          const _DeviceNoticeBanner(
+            key: ValueKey('device-archived-banner'),
+            message: 'Thiết bị đã lưu trữ (ARCHIVED) — chỉ đọc vĩnh viễn, không thể điều khiển hay kích hoạt lại; dữ liệu telemetry lịch sử vẫn được bảo toàn.',
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (detail.credentialStatus ==
+            DeviceCredentialStatus.revocationPending) ...[
+          const _DeviceNoticeBanner(
+            key: ValueKey('device-revocation-pending-banner'),
+            message: 'Credential đang chờ thu hồi ở broker/thiết bị (REVOCATION_PENDING) — chưa hoàn tất thu hồi toàn phần (chưa phải REVOKED).',
+          ),
+          const SizedBox(height: 12),
+        ] else if (detail.credentialStatus ==
+            DeviceCredentialStatus.revoked) ...[
+          const _DeviceNoticeBanner(
+            key: ValueKey('device-revoked-banner'),
+            message: 'Credential đã thu hồi hoàn tất (REVOKED) — thiết bị không còn quyền kết nối hoặc nhận lệnh mới.',
+          ),
+          const SizedBox(height: 12),
+        ],
         if (detail.maintenance == DeviceMaintenance.ota) ...[
           const _DeviceNoticeBanner(
             key: ValueKey('device-ota-banner'),

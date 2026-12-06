@@ -17,6 +17,16 @@ import {
   parseDeviceDetailJsonText,
 } from '../src/features/devices/deviceDetailContract.ts';
 import { getDeviceDetailApi, probeDeviceDetailCapabilityApi } from '../src/features/devices/deviceDetailApi.ts';
+import {
+  buildDeviceLifecycleReasonPayload,
+  parseDeviceLifecycleOperationResponse,
+} from '../src/features/devices/deviceContract.ts';
+import {
+  archiveDeviceApi,
+  probeDeviceLifecycleCapabilitiesApi,
+  resumeDeviceApi,
+  suspendDeviceApi,
+} from '../src/features/devices/deviceApi.ts';
 import { WorkspaceApiError } from '../src/features/workspace/workspaceApi.ts';
 
 const WORKSPACE_A = '00000000-0000-4000-8000-000000000001';
@@ -463,6 +473,90 @@ test('010 probeDeviceDetailCapabilityApi detects mounted 400 VALIDATION_ERROR vs
     await assert.rejects(
       () => probeDeviceDetailCapabilityApi(CTX_A),
       (err) => err instanceof WorkspaceApiError && err.status === 401 && err.code === 'SESSION_REVOKED',
+    );
+  },
+);
+
+test('039 device suspend/resume/archive enforce NFC reason 1-500, If-Match CAS, REVOCATION_PENDING, and ENDPOINT_NOT_READY gate',
+  /** Kiểm tra hợp đồng vòng đời thiết bị FEAT-TN-039: chuẩn hóa reason, If-Match và chặn route đóng 404/405 thành ENDPOINT_NOT_READY. */
+  async () => {
+    globalThis.window = { setTimeout, clearTimeout };
+
+    assert.deepEqual(buildDeviceLifecycleReasonPayload('   Bảo\u0020trì   '), { reason: 'Bảo trì' });
+    assert.throws(
+      () => buildDeviceLifecycleReasonPayload('   '),
+      (err) => err instanceof WorkspaceApiError && err.status === 422 && err.code === 'VALIDATION_ERROR',
+    );
+    assert.throws(
+      () => buildDeviceLifecycleReasonPayload('x'.repeat(501)),
+      (err) => err instanceof WorkspaceApiError && err.status === 422 && err.code === 'VALIDATION_ERROR',
+    );
+
+    const parsedOp = parseDeviceLifecycleOperationResponse({
+      kind: 'DEVICE_LIFECYCLE',
+      operationId: '00000000-0000-4000-8000-000000000901',
+      deviceId: DEVICE_ID,
+      type: 'SUSPEND',
+      status: 'PENDING',
+      lifecycle: 'SUSPENDED',
+      connectivity: 'OFFLINE',
+      credentialStatus: 'REVOCATION_PENDING',
+      brokerStatus: 'PENDING',
+      revision: 3,
+      deadline: '2026-12-06T08:10:00Z',
+    });
+    assert.equal(parsedOp.credentialStatus, 'REVOCATION_PENDING');
+    assert.equal(parsedOp.brokerStatus, 'PENDING');
+
+    const seen = [];
+    const queue = [
+      // probe suspend -> 405 Allow: POST
+      new Response(null, { status: 405, headers: { Allow: 'POST' } }),
+      // probe resume -> 404
+      new Response('', { status: 404 }),
+      // probe archive -> 200 HTML
+      new Response('', { status: 200 }),
+      // suspend POST -> 202 PENDING REVOCATION_PENDING
+      jsonResponse({
+        kind: 'DEVICE_LIFECYCLE',
+        operationId: '00000000-0000-4000-8000-000000000902',
+        deviceId: DEVICE_ID,
+        type: 'SUSPEND',
+        status: 'PENDING',
+        lifecycle: 'SUSPENDED',
+        connectivity: 'OFFLINE',
+        credentialStatus: 'REVOCATION_PENDING',
+        brokerStatus: 'PENDING',
+        revision: 3,
+      }, 202),
+      // resume POST unmounted 405 -> ENDPOINT_NOT_READY
+      new Response('', { status: 405 }),
+      // archive POST -> 409 DEVICE_BUSY
+      jsonResponse({
+        error: { code: 'DEVICE_BUSY', message: 'command pending', details: {}, correlationId: 'corr-busy' },
+      }, 409),
+    ];
+
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url: String(url), method: init.method ?? 'GET', headers: init.headers, body: init.body });
+      return queue.shift();
+    };
+
+    const caps = await probeDeviceLifecycleCapabilitiesApi(CTX_A, DEVICE_ID);
+    assert.deepEqual(caps, { suspend: true, resume: false, archive: false });
+
+    const suspendOp = await suspendDeviceApi(CTX_A, DEVICE_ID, 2, 'Thu hồi khẩn cấp');
+    assert.equal(suspendOp.credentialStatus, 'REVOCATION_PENDING');
+    assert.equal(suspendOp.brokerStatus, 'PENDING');
+    assert.equal(seen[3].headers['If-Match'], '"2"');
+
+    await assert.rejects(
+      () => resumeDeviceApi(CTX_A, DEVICE_ID, 3, 'Cấp lại C2'),
+      (err) => err instanceof WorkspaceApiError && err.code === 'ENDPOINT_NOT_READY',
+    );
+    await assert.rejects(
+      () => archiveDeviceApi(CTX_A, DEVICE_ID, 3, 'Ngừng sử dụng'),
+      (err) => err instanceof WorkspaceApiError && err.status === 409 && err.code === 'DEVICE_BUSY',
     );
   },
 );

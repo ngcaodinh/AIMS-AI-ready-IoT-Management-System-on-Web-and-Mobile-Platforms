@@ -8,10 +8,13 @@ import {
 } from '../templates/templateContract.ts';
 import {
   buildDeviceCreatePayload,
+  buildDeviceLifecycleReasonPayload,
   parseActiveMembersPageDto,
   parseClaimCredentialResponse,
   parseCreateCredentialResponse,
   parseDeviceDetailJsonText,
+  parseDeviceDto,
+  parseDeviceLifecycleOperationResponse,
   parseDevicePresenceSnapshotJsonText,
   parseDeviceRecoveryPageDto,
   parseDeviceRegisteredDto,
@@ -22,6 +25,8 @@ import {
   type CreateCredentialResponse,
   type DeviceCreateInput,
   type DeviceDetailDto,
+  type DeviceDto,
+  type DeviceLifecycleOperationDto,
   type DevicePresenceSnapshotDto,
   type DeviceRecoveryPageDto,
   type DeviceRegisteredDto,
@@ -355,4 +360,178 @@ export async function claimUsbCredentialApi(
     },
   );
   return parseClaimCredentialResponse(body);
+}
+
+/**
+ * Chuyển lỗi 404/405 khi route vòng đời 039 chưa gắn trên backend thành `ENDPOINT_NOT_READY`, giữ nguyên 404 resource.
+ * Input
+ * Param: error — ngoại lệ từ `workspaceRequest`.
+ * Output: ném lại lỗi đã phân loại.
+ */
+function rethrowLifecycleRouteError(error: unknown): never {
+  if (
+    error instanceof WorkspaceApiError
+    && (error.status === 405 || (error.status === 404 && error.code === 'PROTOCOL_ERROR'))
+  ) {
+    throw new WorkspaceApiError('ENDPOINT_NOT_READY', error.status, [], error.correlationId);
+  }
+  throw error;
+}
+
+/**
+ * Thăm dò không gây mutation xem các endpoint vòng đời thiết bị FEAT-TN-039 (`/suspend`, `/resume`, `/archive`)
+ * đã mở trên backend hay đang bị đóng cổng (405 Allow: POST = sẵn sàng; 404/200 HTML = chưa gắn).
+ * Input
+ * Param: ctx — ngữ cảnh workspace và metadata phiên.
+ * Param: deviceId — UUID thiết bị cần kiểm tra affordance.
+ * Param: signal — tín hiệu hủy.
+ * Output: bản đồ capability cho từng hành động vòng đời 039.
+ */
+export async function probeDeviceLifecycleCapabilitiesApi(
+  ctx: LiveDeviceContext,
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<{ suspend: boolean; resume: boolean; archive: boolean }> {
+  const closed = { suspend: false, resume: false, archive: false };
+  if (!isContractUuid(ctx.workspaceId) || !isContractUuid(ctx.session.contextId) || !isContractUuid(deviceId)) {
+    return closed;
+  }
+  /** Thăm dò từng sub-route vòng đời bằng GET để nhận dạng chính xác 405 Allow: POST. */
+  async function checkAction(action: 'suspend' | 'resume' | 'archive'): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/${action}`, {
+        method: 'GET',
+        headers: {
+          'X-Workspace-Id': ctx.workspaceId,
+          'X-Auth-Context-Id': ctx.session.contextId,
+        },
+        credentials: 'include',
+        cache: 'no-store',
+        signal,
+      });
+      if (res.status === 405) {
+        return res.headers
+          .get('Allow')
+          ?.split(',')
+          .some((method) => method.trim().toUpperCase() === 'POST') ?? false;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  const [suspend, resume, archive] = await Promise.all([
+    checkAction('suspend'),
+    checkAction('resume'),
+    checkAction('archive'),
+  ]);
+  return { suspend, resume, archive };
+}
+
+/**
+ * Tạm ngừng thiết bị ở tầng ứng dụng và phát ý định thu hồi credential xuống broker (`POST /api/v1/devices/{id}/suspend`).
+ * Input
+ * Param: ctx — ngữ cảnh workspace và phiên Admin.
+ * Param: deviceId — UUID thiết bị cần tạm ngừng.
+ * Param: ifMatchRevision — aggregate revision hiện tại dùng cho `If-Match`.
+ * Param: reason — lý do tạm ngừng (1–500 ký tự).
+ * Param: signal — tín hiệu hủy.
+ * Output: `DeviceLifecycleOperationDto` với trạng thái `brokerStatus` tách biệt.
+ */
+export async function suspendDeviceApi(
+  ctx: LiveDeviceContext,
+  deviceId: string,
+  ifMatchRevision: number,
+  reason: string,
+  signal?: AbortSignal,
+): Promise<DeviceLifecycleOperationDto> {
+  if (!isContractUuid(deviceId)) {
+    throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
+  }
+  const payload = buildDeviceLifecycleReasonPayload(reason);
+  try {
+    const { body } = await workspaceRequest(`/devices/${encodeURIComponent(deviceId)}/suspend`, {
+      method: 'POST',
+      workspaceId: ctx.workspaceId,
+      session: ctx.session,
+      ifMatchRevision,
+      body: payload,
+      signal,
+    });
+    return parseDeviceLifecycleOperationResponse(body);
+  } catch (error) {
+    rethrowLifecycleRouteError(error);
+  }
+}
+
+/**
+ * Khởi tạo tiến trình khôi phục thiết bị đã `SUSPENDED` và `REVOKED` (`POST /api/v1/devices/{id}/resume`).
+ * Input
+ * Param: ctx — ngữ cảnh workspace và phiên Admin.
+ * Param: deviceId — UUID thiết bị đang `SUSPENDED`.
+ * Param: ifMatchRevision — revision hiện tại cho `If-Match`.
+ * Param: reason — lý do khôi phục (1–500 ký tự).
+ * Param: signal — tín hiệu hủy.
+ * Output: `DeviceLifecycleOperationDto` cha cho luồng cấp credential C2 mới.
+ */
+export async function resumeDeviceApi(
+  ctx: LiveDeviceContext,
+  deviceId: string,
+  ifMatchRevision: number,
+  reason: string,
+  signal?: AbortSignal,
+): Promise<DeviceLifecycleOperationDto> {
+  if (!isContractUuid(deviceId)) {
+    throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
+  }
+  const payload = buildDeviceLifecycleReasonPayload(reason);
+  try {
+    const { body } = await workspaceRequest(`/devices/${encodeURIComponent(deviceId)}/resume`, {
+      method: 'POST',
+      workspaceId: ctx.workspaceId,
+      session: ctx.session,
+      ifMatchRevision,
+      body: payload,
+      signal,
+    });
+    return parseDeviceLifecycleOperationResponse(body);
+  } catch (error) {
+    rethrowLifecycleRouteError(error);
+  }
+}
+
+/**
+ * Lưu trữ mềm thiết bị (`POST /api/v1/devices/{id}/archive`) sau khi đã thu hồi broker và không còn lệnh/OTA đang treo.
+ * Input
+ * Param: ctx — ngữ cảnh workspace và phiên Admin.
+ * Param: deviceId — UUID thiết bị ở trạng thái `REGISTERED` hoặc `SUSPENDED`.
+ * Param: ifMatchRevision — revision hiện tại cho `If-Match`.
+ * Param: reason — lý do lưu trữ (1–500 ký tự).
+ * Param: signal — tín hiệu hủy.
+ * Output: `DeviceDto` đã chuyển `ARCHIVED`, giữ nguyên lịch sử telemetry/audit.
+ */
+export async function archiveDeviceApi(
+  ctx: LiveDeviceContext,
+  deviceId: string,
+  ifMatchRevision: number,
+  reason: string,
+  signal?: AbortSignal,
+): Promise<DeviceDto> {
+  if (!isContractUuid(deviceId)) {
+    throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
+  }
+  const payload = buildDeviceLifecycleReasonPayload(reason);
+  try {
+    const { body } = await workspaceRequest(`/devices/${encodeURIComponent(deviceId)}/archive`, {
+      method: 'POST',
+      workspaceId: ctx.workspaceId,
+      session: ctx.session,
+      ifMatchRevision,
+      body: payload,
+      signal,
+    });
+    return parseDeviceDto(body);
+  } catch (error) {
+    rethrowLifecycleRouteError(error);
+  }
 }

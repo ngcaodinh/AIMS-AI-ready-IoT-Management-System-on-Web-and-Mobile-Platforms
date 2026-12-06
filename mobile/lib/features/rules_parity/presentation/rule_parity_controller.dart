@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/validation/batch_wire.dart';
 import '../../batch3/data/batch3_capability_gates.dart';
 import '../../batch3/data/batch3_http_transport.dart';
 import '../../sync/data/ambiguous_intent_tracker.dart';
@@ -45,6 +46,13 @@ final class RuleParityController extends ChangeNotifier {
   int? _dryRunSourceDraftGeneration;
   bool _dryRunStaleByEdit = false;
   String? _dryRunMessage;
+  String? _dryRunErrorCode;
+
+  bool _lifecycleBusy = false;
+  RuleLifecycleSummaryDto? _lastLifecycleSummary;
+  String? _lifecycleMessage;
+  String? _lifecycleErrorCode;
+  int? _lifecycleConflictRevision;
 
   bool _runNowBusy = false;
   RuleRunNowAdmissionDto? _lastRunNowAdmission;
@@ -56,6 +64,11 @@ final class RuleParityController extends ChangeNotifier {
   String? _executionsNextCursor;
   ExecutionDetailDto? _selectedExecution;
   String? _executionsMessage;
+
+  final Set<String> _seenWsEventIds = <String>{};
+  final Map<String, int> _lastWsRevisionByRule = <String, int>{};
+  String? _pendingRefetchRuleId;
+  int? _pendingRefetchRevision;
 
   /// Output: bảng cổng năng lực hiện hành.
   Batch3CapabilityRegistry get capabilities => _repository.capabilities;
@@ -69,8 +82,32 @@ final class RuleParityController extends ChangeNotifier {
   /// Output: thông điệp trạng thái Dry-run.
   String? get dryRunMessage => _dryRunMessage;
 
+  /// Output: mã lỗi Dry-run gần nhất (ví dụ `SIMULATION_INPUT_INVALID`, `SIMULATION_BUDGET_EXCEEDED`).
+  String? get dryRunErrorCode => _dryRunErrorCode;
+
   /// Output: đang chạy Dry-run hay không.
   bool get dryRunBusy => _dryRunBusy;
+
+  /// Output: true khi đang gửi yêu cầu xuất bản/bật/tắt/lưu trữ Rule.
+  bool get lifecycleBusy => _lifecycleBusy;
+
+  /// Output: bản tóm tắt Rule gần nhất từ server sau thao tác publish/lifecycle.
+  RuleLifecycleSummaryDto? get lastLifecycleSummary => _lastLifecycleSummary;
+
+  /// Output: thông điệp trạng thái publish/enable/disable/archive.
+  String? get lifecycleMessage => _lifecycleMessage;
+
+  /// Output: mã lỗi vòng đời gần nhất (`VERSION_CONFLICT`, `RULE_STATE_CONFLICT`, ...).
+  String? get lifecycleErrorCode => _lifecycleErrorCode;
+
+  /// Output: revision hiện hành từ 412 khi publish/enable/disable/archive bị xung đột CAS.
+  int? get lifecycleConflictRevision => _lifecycleConflictRevision;
+
+  /// Output: định danh Rule đang cần refetch sau khung WS `config.updated` (`resourceType == RULE`).
+  String? get pendingRefetchRuleId => _pendingRefetchRuleId;
+
+  /// Output: aggregate revision mới nhất quan sát từ WS `config.updated`.
+  int? get pendingRefetchRevision => _pendingRefetchRevision;
 
   /// Output: kết quả RunNow 202 gần nhất (`ADMITTED|SKIPPED`).
   RuleRunNowAdmissionDto? get lastRunNowAdmission => _lastRunNowAdmission;
@@ -121,6 +158,11 @@ final class RuleParityController extends ChangeNotifier {
     _dryRunSourceDraftGeneration = null;
     _dryRunStaleByEdit = false;
     _dryRunMessage = null;
+    _dryRunErrorCode = null;
+    _lastLifecycleSummary = null;
+    _lifecycleMessage = null;
+    _lifecycleErrorCode = null;
+    _lifecycleConflictRevision = null;
     _lastRunNowAdmission = null;
     _runNowSubmissionUncertain = false;
     _runNowMessage = null;
@@ -128,6 +170,10 @@ final class RuleParityController extends ChangeNotifier {
     _executionsNextCursor = null;
     _selectedExecution = null;
     _executionsMessage = null;
+    _seenWsEventIds.clear();
+    _lastWsRevisionByRule.clear();
+    _pendingRefetchRuleId = null;
+    _pendingRefetchRevision = null;
     notifyListeners();
   }
 
@@ -163,6 +209,7 @@ final class RuleParityController extends ChangeNotifier {
     final capturedWorkspace = _workspaceId;
     final capturedContext = _contextGeneration;
     _dryRunBusy = true;
+    _dryRunErrorCode = null;
     _dryRunMessage = 'Đang chạy mô phỏng SIMULATION...';
     notifyListeners();
 
@@ -182,17 +229,276 @@ final class RuleParityController extends ChangeNotifier {
       _lastDryRun = result;
       _dryRunSourceDraftGeneration = draftEditGeneration;
       _dryRunStaleByEdit = false;
-      _dryRunMessage =
-          'Hoàn tất mô phỏng SIMULATION (không tạo lệnh thiết bị).';
+      _dryRunErrorCode = null;
+      _dryRunMessage = 'Hoàn tất mô phỏng SIMULATION (không tạo lệnh thiết bị hay ghi audit/outbox).';
     } on Batch3ApiException catch (e) {
       if (_disposed || _contextGeneration != capturedContext) return;
-      _dryRunMessage = e.message;
+      _dryRunErrorCode = e.reason ?? e.code;
+      if (e.status == 404 && e.code == 'RULE_NOT_FOUND') {
+        _lastDryRun = null;
+        _dryRunSourceDraftGeneration = null;
+        _dryRunStaleByEdit = false;
+        _executions = const [];
+        _selectedExecution = null;
+        _dryRunMessage =
+            'Không tìm thấy Rule trong phạm vi sở hữu hiện hành (404).';
+      } else if (e.status == 412 && e.code == 'VERSION_CONFLICT') {
+        _dryRunMessage =
+            'Bản nháp trên server đã chuyển sang rev ${e.currentRevision ?? '?'} (412); hãy tải lại trước khi mô phỏng.';
+      } else if (e.status == 503 && e.reason == 'SIMULATION_BUDGET_EXCEEDED') {
+        _dryRunMessage = 'Vượt ngân sách thời gian/tài nguyên mô phỏng trên máy chủ (503 SIMULATION_BUDGET_EXCEEDED).';
+      } else {
+        _dryRunMessage = e.message;
+      }
     } finally {
       if (!_disposed) {
         _dryRunBusy = false;
         notifyListeners();
       }
     }
+  }
+
+  /// Xuất bản bản nháp thành phiên bản bất biến (`POST /api/v1/rules/{id}/publish` kèm `If-Match`).
+  /// Lưu ý: `{activate: false}` dùng cổng `rulePublish`; `{activate: true}` yêu cầu thêm `ruleLifecycle`.
+  Future<RuleLifecycleSummaryDto?> publishRule({
+    required String ruleId,
+    required int ifMatchRevision,
+    bool activate = false,
+  }) async {
+    if (_disposed) return null;
+    if (!_isOnline()) {
+      _lifecycleMessage =
+          'Đang ngoại tuyến hoặc chưa đồng bộ; không thể xuất bản Rule.';
+      notifyListeners();
+      return null;
+    }
+    if (!capabilities.isReady(Batch3CapabilityId.rulePublish)) {
+      _lifecycleMessage = capabilities
+          .describe(Batch3CapabilityId.rulePublish)
+          .reason;
+      notifyListeners();
+      return null;
+    }
+    if (activate && !capabilities.isReady(Batch3CapabilityId.ruleLifecycle)) {
+      _lifecycleMessage = capabilities
+          .describe(Batch3CapabilityId.ruleLifecycle)
+          .reason;
+      notifyListeners();
+      return null;
+    }
+
+    final capturedAccount = _accountId;
+    final capturedWorkspace = _workspaceId;
+    final capturedContext = _contextGeneration;
+    _lifecycleBusy = true;
+    _lifecycleErrorCode = null;
+    _lifecycleConflictRevision = null;
+    _lifecycleMessage = activate
+        ? 'Đang xuất bản và kích hoạt Rule...'
+        : 'Đang xuất bản bản nháp bất hoạt (activate=false)...';
+    notifyListeners();
+
+    try {
+      final summary = await _repository.publishRule(
+        capturedWorkspace,
+        ruleId,
+        activate: activate,
+        ifMatchRevision: ifMatchRevision,
+        isCurrent: () =>
+            !_disposed &&
+            _accountId == capturedAccount &&
+            _workspaceId == capturedWorkspace &&
+            _contextGeneration == capturedContext,
+      );
+      if (_disposed || _contextGeneration != capturedContext) return null;
+      _lastLifecycleSummary = summary;
+      _lifecycleMessage = activate
+          ? 'Đã xuất bản và kích hoạt (rev ${summary.revision}, active=${summary.activeVersionId ?? '-'}).'
+          : 'Đã xuất bản phiên bản bất hoạt (rev ${summary.revision}, published=${summary.publishedVersionId ?? '-'}).';
+      return summary;
+    } on Batch3ApiException catch (e) {
+      if (_disposed || _contextGeneration != capturedContext) return null;
+      _handleLifecycleException(e);
+      return null;
+    } finally {
+      if (!_disposed) {
+        _lifecycleBusy = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Bật hoặc tắt Rule (`POST /api/v1/rules/{id}/enable|disable` kèm `If-Match`).
+  Future<RuleLifecycleSummaryDto?> setRuleEnabled({
+    required String ruleId,
+    required bool enable,
+    required int ifMatchRevision,
+  }) async {
+    if (_disposed) return null;
+    if (!_isOnline()) {
+      _lifecycleMessage =
+          'Đang ngoại tuyến hoặc chưa đồng bộ; không thể đổi trạng thái Rule.';
+      notifyListeners();
+      return null;
+    }
+    if (!capabilities.isReady(Batch3CapabilityId.ruleLifecycle)) {
+      _lifecycleMessage = capabilities
+          .describe(Batch3CapabilityId.ruleLifecycle)
+          .reason;
+      notifyListeners();
+      return null;
+    }
+    final capturedAccount = _accountId;
+    final capturedWorkspace = _workspaceId;
+    final capturedContext = _contextGeneration;
+    _lifecycleBusy = true;
+    _lifecycleErrorCode = null;
+    _lifecycleConflictRevision = null;
+    _lifecycleMessage = enable ? 'Đang bật Rule...' : 'Đang tắt Rule...';
+    notifyListeners();
+
+    try {
+      final summary = await _repository.setRuleEnabled(
+        capturedWorkspace,
+        ruleId,
+        enable: enable,
+        ifMatchRevision: ifMatchRevision,
+        isCurrent: () =>
+            !_disposed &&
+            _accountId == capturedAccount &&
+            _workspaceId == capturedWorkspace &&
+            _contextGeneration == capturedContext,
+      );
+      if (_disposed || _contextGeneration != capturedContext) return null;
+      if (summary != null) {
+        _lastLifecycleSummary = summary;
+      }
+      _lifecycleMessage = enable
+          ? 'Đã bật Rule (${summary?.status.wireValue ?? 'ENABLED'}).'
+          : 'Đã tắt Rule (${summary?.status.wireValue ?? 'DISABLED'}).';
+      return summary;
+    } on Batch3ApiException catch (e) {
+      if (_disposed || _contextGeneration != capturedContext) return null;
+      _handleLifecycleException(e);
+      return null;
+    } finally {
+      if (!_disposed) {
+        _lifecycleBusy = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Lưu trữ vĩnh viễn Rule ở chế độ chỉ đọc (`POST /api/v1/rules/{id}/archive` kèm `If-Match`).
+  Future<RuleLifecycleSummaryDto?> archiveRule({
+    required String ruleId,
+    required int ifMatchRevision,
+  }) async {
+    if (_disposed) return null;
+    if (!_isOnline()) {
+      _lifecycleMessage =
+          'Đang ngoại tuyến hoặc chưa đồng bộ; không thể lưu trữ Rule.';
+      notifyListeners();
+      return null;
+    }
+    if (!capabilities.isReady(Batch3CapabilityId.ruleLifecycle)) {
+      _lifecycleMessage = capabilities
+          .describe(Batch3CapabilityId.ruleLifecycle)
+          .reason;
+      notifyListeners();
+      return null;
+    }
+    final capturedAccount = _accountId;
+    final capturedWorkspace = _workspaceId;
+    final capturedContext = _contextGeneration;
+    _lifecycleBusy = true;
+    _lifecycleErrorCode = null;
+    _lifecycleConflictRevision = null;
+    _lifecycleMessage = 'Đang lưu trữ Rule...';
+    notifyListeners();
+
+    try {
+      final summary = await _repository.archiveRule(
+        capturedWorkspace,
+        ruleId,
+        ifMatchRevision: ifMatchRevision,
+        isCurrent: () =>
+            !_disposed &&
+            _accountId == capturedAccount &&
+            _workspaceId == capturedWorkspace &&
+            _contextGeneration == capturedContext,
+      );
+      if (_disposed || _contextGeneration != capturedContext) return null;
+      if (summary != null) {
+        _lastLifecycleSummary = summary;
+      }
+      _lifecycleMessage = 'Đã chuyển Rule sang ARCHIVED (chỉ đọc; lịch sử thực thi cũ vẫn được giữ nguyên).';
+      return summary;
+    } on Batch3ApiException catch (e) {
+      if (_disposed || _contextGeneration != capturedContext) return null;
+      _handleLifecycleException(e);
+      return null;
+    } finally {
+      if (!_disposed) {
+        _lifecycleBusy = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  void _handleLifecycleException(Batch3ApiException e) {
+    _lifecycleErrorCode = e.code;
+    if (e.status == 412 && e.code == 'VERSION_CONFLICT') {
+      _lifecycleConflictRevision = e.currentRevision;
+      _lifecycleMessage =
+          'Xung đột CAS (412 VERSION_CONFLICT): server đang ở rev ${e.currentRevision ?? '?'}; hãy tải lại trạng thái mới nhất.';
+      return;
+    }
+    if (e.status == 404 && e.code == 'RULE_NOT_FOUND') {
+      _lastLifecycleSummary = null;
+      _lastDryRun = null;
+      _executions = const [];
+      _lifecycleMessage = 'Rule không tồn tại hoặc không thuộc quyền sở hữu (404 RULE_NOT_FOUND).';
+      return;
+    }
+    if (e.status == 409 && e.code == 'RULE_STATE_CONFLICT') {
+      _lifecycleMessage = 'Trạng thái vòng đời không cho phép thao tác này (409 RULE_STATE_CONFLICT).';
+      return;
+    }
+    _lifecycleMessage = e.correlationId != null
+        ? '${e.message} (correlationId=${e.correlationId})'
+        : e.message;
+  }
+
+  /// Tiếp nhận khung invalidation WebSocket `config.updated` cho `RULE`, khử trùng lặp `eventId` và chống giật lùi revision.
+  /// Input
+  /// Param: frame — khung `RuleRealtimeInvalidationFrame` đã giải mã đóng cấu trúc.
+  /// Output: true nếu khung hợp lệ, cùng workspace và mới hơn revision đã biết để kích hoạt refetch.
+  bool acceptRealtimeInvalidation(RuleRealtimeInvalidationFrame frame) {
+    if (_disposed || !sameWireId(frame.workspaceId, _workspaceId)) {
+      return false;
+    }
+    if (!_seenWsEventIds.add(frame.eventId)) {
+      return false;
+    }
+    final key = frame.resourceId.toLowerCase();
+    final previousRevision = _lastWsRevisionByRule[key];
+    if (previousRevision != null && frame.revision <= previousRevision) {
+      return false;
+    }
+    _lastWsRevisionByRule[key] = frame.revision;
+    _pendingRefetchRuleId = frame.resourceId;
+    _pendingRefetchRevision = frame.revision;
+    notifyListeners();
+    return true;
+  }
+
+  /// Xóa cờ chờ refetch sau khi luồng UI đã tải lại `RuleDraft` mới nhất từ server.
+  void clearPendingRefetch() {
+    if (_disposed || _pendingRefetchRuleId == null) return;
+    _pendingRefetchRuleId = null;
+    _pendingRefetchRevision = null;
+    notifyListeners();
   }
 
   /// Gửi `RunNow` sau khi người dùng đã xác nhận rõ ràng `versionId` đang active (`AT-WF-044`, `RC-WIZARD-003`).

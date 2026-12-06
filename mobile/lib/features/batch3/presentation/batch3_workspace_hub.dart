@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../audit/presentation/audit_log_controller.dart';
 import '../../notifications/presentation/notifications_inbox_controller.dart';
 import '../../notifications/presentation/notifications_inbox_screen.dart';
 import '../../notifications/presentation/push_deep_link_coordinator.dart';
@@ -25,6 +26,7 @@ class Batch3WorkspaceHub extends StatefulWidget {
     required this.deepLinkCoordinator,
     required this.ruleParityController,
     required this.onClose,
+    this.auditController,
     this.onToggleTheme,
     this.initialTabIndex = 0,
   });
@@ -36,6 +38,7 @@ class Batch3WorkspaceHub extends StatefulWidget {
   final NotificationsInboxController? inboxController;
   final PushDeepLinkCoordinator deepLinkCoordinator;
   final RuleParityController? ruleParityController;
+  final AuditLogController? auditController;
   final VoidCallback onClose;
   final VoidCallback? onToggleTheme;
   final int initialTabIndex;
@@ -118,6 +121,7 @@ class _Batch3WorkspaceHubState extends State<Batch3WorkspaceHub> {
                 0 => PreferencesAndSettingsScreen(
                   controller: widget.preferencesController,
                   workspaceName: widget.workspaceName,
+                  auditController: widget.auditController,
                 ),
                 1 => PushSettingsDiagnosticsScreen(
                   pushCoordinator: widget.pushCoordinator,

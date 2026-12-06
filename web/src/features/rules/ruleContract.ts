@@ -1677,3 +1677,571 @@ export function buildRulePatchPayload(
 export function hasOnlyAllowedRuleTopLevelKeys(payload: Record<string, unknown>): boolean {
   return Object.keys(payload).every((key) => CREATE_KEYS.has(key));
 }
+
+// --- Hợp đồng ứng viên Dry-Run v1 (FEAT-TN-029) & Publish/RunNow v1 (FEAT-TN-030) ---
+
+export const MAX_DRY_RUN_SAMPLES = 1000;
+
+export type DryRunTruth = 'TRUE' | 'FALSE' | 'UNKNOWN';
+export type DryRunSampleQuality = 'GOOD' | 'SERVER_TIME' | 'NULL';
+export type DryRunTimeBasis = 'DEVICE' | 'SERVER';
+export type DryRunActionPredictedOutcome = 'WOULD_ADMIT' | 'WOULD_SKIP' | 'WOULD_WAIT' | 'WOULD_FAIL';
+export type DryRunTriggerOutcome = 'ELIGIBLE' | 'INELIGIBLE' | 'UNKNOWN';
+
+export interface DryRunSampleInput {
+  deviceId: string;
+  stream: string;
+  receivedAt: string;
+  observedAt: string | null;
+  quality: DryRunSampleQuality;
+  timeBasis: DryRunTimeBasis;
+  value: RuleScalarValue | null;
+}
+
+export type RuleDryRunRequestInput = (
+  | { draft: RuleDraftContentDto }
+  | { versionId: string }
+) & (
+  | { liveSnapshot: true }
+  | { samples: readonly DryRunSampleInput[] }
+) & {
+  simulatedClock?: string;
+};
+
+export interface RuleDryRunPointRefDto {
+  deviceId: string;
+  stream: string;
+  envelopeId: string;
+  pointIndex: number;
+  receivedAt: string;
+}
+
+export type RuleConditionTraceNodeDto =
+  | {
+      path: string;
+      kind: 'AND' | 'OR';
+      truth: DryRunTruth;
+      reasonCode: string;
+    }
+  | {
+      path: string;
+      kind: 'VALUE';
+      truth: DryRunTruth;
+      reasonCode: string;
+      inputRef: { kind: 'STREAM'; deviceId: string; stream: string };
+    }
+  | {
+      path: string;
+      kind: 'DEVICE_STATE';
+      truth: DryRunTruth;
+      reasonCode: string;
+      inputRef: { kind: 'DEVICE'; deviceId: string };
+    }
+  | {
+      path: string;
+      kind: 'TIME_WINDOW';
+      truth: DryRunTruth;
+      reasonCode: string;
+      inputRef: { kind: 'TIMEZONE'; timezone: string };
+    };
+
+export interface RuleDryRunConditionTraceDto {
+  traceVersion: 1;
+  evaluationAt: string;
+  rootTruth: DryRunTruth;
+  nodes: RuleConditionTraceNodeDto[];
+}
+
+export interface RuleDryRunTriggerTraceDto {
+  type: RuleTriggerDto['type'];
+  outcome: DryRunTriggerOutcome;
+  reasonCode: string;
+}
+
+export interface RuleDryRunActionStepDto {
+  index: number;
+  type: RuleActionDto['type'];
+  plannedAt: string;
+  predictedOutcome: DryRunActionPredictedOutcome;
+  reasonCode: string;
+  waitUntil?: string;
+}
+
+export interface RuleDryRunWarningDto {
+  code: string;
+  severity: 'INFO' | 'WARNING';
+  messageKey: string;
+}
+
+export type RuleDryRunSourceDto =
+  | { kind: 'DRAFT'; ruleId: string; revision: number }
+  | { kind: 'PUBLISHED'; ruleId: string; versionId: string };
+
+export interface RuleDryRunResultDto {
+  schemaVersion: 1;
+  traceVersion: 1;
+  simulation: true;
+  workspaceId: string;
+  source: RuleDryRunSourceDto;
+  input: {
+    mode: 'SAMPLES' | 'LIVE_SNAPSHOT';
+    snapshotAt: string;
+    inputHash: string;
+    sampleCount: number;
+    pointRefs: RuleDryRunPointRefDto[];
+  };
+  conditionTrace: RuleDryRunConditionTraceDto;
+  triggerTrace: RuleDryRunTriggerTraceDto;
+  actionTimeline: RuleDryRunActionStepDto[];
+  warnings: RuleDryRunWarningDto[];
+  evaluatedAt: string;
+}
+
+export interface RuleRunNowResponseDto {
+  status: 'ADMITTED' | 'SKIPPED';
+  executionId: string | null;
+  versionId: string;
+  triggerId: string | null;
+  correlationId: string;
+  reasonCode: string | null;
+}
+
+const DRY_RUN_RESULT_KEYS = new Set<string>([
+  'schemaVersion',
+  'traceVersion',
+  'simulation',
+  'workspaceId',
+  'source',
+  'input',
+  'conditionTrace',
+  'triggerTrace',
+  'actionTimeline',
+  'warnings',
+  'evaluatedAt',
+]);
+const DRY_RUN_SOURCE_DRAFT_KEYS = new Set<string>(['kind', 'ruleId', 'revision']);
+const DRY_RUN_SOURCE_PUBLISHED_KEYS = new Set<string>(['kind', 'ruleId', 'versionId']);
+const DRY_RUN_INPUT_KEYS = new Set<string>(['mode', 'snapshotAt', 'inputHash', 'sampleCount', 'pointRefs']);
+const DRY_RUN_POINT_REF_KEYS = new Set<string>(['deviceId', 'stream', 'envelopeId', 'pointIndex', 'receivedAt']);
+const DRY_RUN_TRACE_KEYS = new Set<string>(['traceVersion', 'evaluationAt', 'rootTruth', 'nodes']);
+const DRY_RUN_TRIGGER_KEYS = new Set<string>(['type', 'outcome', 'reasonCode']);
+const DRY_RUN_STEP_KEYS = new Set<string>(['index', 'type', 'plannedAt', 'predictedOutcome', 'reasonCode', 'waitUntil']);
+const DRY_RUN_WARNING_KEYS = new Set<string>(['code', 'severity', 'messageKey']);
+const DRY_RUN_TRUTHS = new Set<string>(['TRUE', 'FALSE', 'UNKNOWN']);
+const DRY_RUN_TOKEN_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
+const CONDITION_TRACE_PATH_PATTERN = /^\/conditions(?:\/children\/[0-7]){0,2}$/;
+
+/**
+ * Kiểm tra và chuẩn hóa payload gửi tới `POST /api/v1/rules/{id}/dry-run` (FEAT-TN-029).
+ * Ràng buộc: chọn đúng 1 nguồn (`draft` XOR `versionId`), đúng 1 đầu vào (`liveSnapshot: true` XOR `samples`),
+ * tối đa 1000 sample có `receivedAt` không giảm, giữ đúng quy tắc `GOOD`/`SERVER_TIME`/`NULL`, kích thước <= 64 KiB.
+ * Input
+ * Param: request — cấu hình mô phỏng người dùng chọn.
+ * Param: deviceSources — map thiết bị đã nạp (dùng kiểm binding nếu mô phỏng draft).
+ * Output: JSON payload sạch sẵn sàng gửi server.
+ * Errors: ném `WorkspaceApiError(422|413)` với mã `SIMULATION_INPUT_INVALID` hoặc `VALIDATION_ERROR`.
+ */
+export function buildRuleDryRunPayload(
+  request: RuleDryRunRequestInput,
+  deviceSources?: ReadonlyMap<string, PinnedRuleDeviceSource>,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  if ('draft' in request) {
+    payload.draft = buildRuleCreatePayload(request.draft, deviceSources);
+  } else if ('versionId' in request) {
+    if (!isContractUuid(request.versionId)) {
+      throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '/versionId', code: 'FORMAT' }]);
+    }
+    payload.versionId = request.versionId.toLowerCase();
+  } else {
+    throw new WorkspaceApiError('VALIDATION_ERROR', 422, [{ path: '', code: 'REQUIRED' }]);
+  }
+
+  if ('liveSnapshot' in request) {
+    if (request.liveSnapshot !== true) {
+      throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: '/liveSnapshot', code: 'VALUE' }]);
+    }
+    payload.liveSnapshot = true;
+  } else if ('samples' in request) {
+    if (!Array.isArray(request.samples) || request.samples.length > MAX_DRY_RUN_SAMPLES) {
+      throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: '/samples', code: 'MAX_ITEMS' }]);
+    }
+    let previousReceivedMs = -Infinity;
+    const normalizedSamples = request.samples.map((sample, idx) => {
+      const path = `/samples/${idx}`;
+      if (!isContractUuid(sample.deviceId) || typeof sample.stream !== 'string' || sample.stream.trim().length === 0) {
+        throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path, code: 'FORMAT' }]);
+      }
+      if (!isUtcTimestamp(sample.receivedAt)) {
+        throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: `${path}/receivedAt`, code: 'FORMAT' }]);
+      }
+      const receivedMs = Date.parse(sample.receivedAt);
+      // Không tự sắp xếp hoặc sửa timestamp đi lùi theo FEAT-TN-029 §8.3.
+      if (receivedMs < previousReceivedMs) {
+        throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: `${path}/receivedAt`, code: 'NON_DECREASING' }]);
+      }
+      previousReceivedMs = receivedMs;
+
+      if (sample.observedAt !== null && !isUtcTimestamp(sample.observedAt)) {
+        throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: `${path}/observedAt`, code: 'FORMAT' }]);
+      }
+      const scalarOk =
+        sample.value === null
+        || typeof sample.value === 'boolean'
+        || typeof sample.value === 'string'
+        || (typeof sample.value === 'number' && Number.isFinite(sample.value));
+      if (!scalarOk) {
+        throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: `${path}/value`, code: 'TYPE' }]);
+      }
+      if (sample.quality === 'GOOD') {
+        if (sample.timeBasis !== 'DEVICE' || sample.observedAt === null || sample.value === null) {
+          throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path, code: 'QUALITY_MISMATCH' }]);
+        }
+      } else if (sample.quality === 'SERVER_TIME') {
+        if (sample.timeBasis !== 'SERVER' || sample.value === null) {
+          throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path, code: 'QUALITY_MISMATCH' }]);
+        }
+      } else if (sample.quality === 'NULL') {
+        if (sample.value !== null) {
+          throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path, code: 'QUALITY_MISMATCH' }]);
+        }
+      } else {
+        throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: `${path}/quality`, code: 'ENUM' }]);
+      }
+
+      return {
+        deviceId: sample.deviceId.toLowerCase(),
+        stream: sample.stream.trim(),
+        receivedAt: sample.receivedAt,
+        observedAt: sample.observedAt,
+        quality: sample.quality,
+        timeBasis: sample.timeBasis,
+        value: sample.value,
+      };
+    });
+    payload.samples = normalizedSamples;
+  } else {
+    throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: '', code: 'REQUIRED' }]);
+  }
+
+  if (request.simulatedClock !== undefined) {
+    if (!isUtcTimestamp(request.simulatedClock)) {
+      throw new WorkspaceApiError('SIMULATION_INPUT_INVALID', 422, [{ path: '/simulatedClock', code: 'FORMAT' }]);
+    }
+    payload.simulatedClock = request.simulatedClock;
+  }
+
+  const byteSize = new TextEncoder().encode(JSON.stringify(payload)).length;
+  if (byteSize > MAX_REST_BODY_BYTES) {
+    throw new WorkspaceApiError('VALIDATION_ERROR', 413, [{ path: '', code: 'BODY_TOO_LARGE' }]);
+  }
+  return payload;
+}
+
+/**
+ * Parse một node trong `conditionTrace.nodes` theo `condition-trace.v1.json`.
+ * Input
+ * Param: raw — đối tượng JSON node trong DFS trace.
+ * Output: `RuleConditionTraceNodeDto`.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu sai loại, sai path hoặc sai schema `inputRef`.
+ */
+function parseConditionTraceNode(raw: unknown): RuleConditionTraceNodeDto {
+  if (!isJsonRecord(raw)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  if (
+    typeof raw.path !== 'string'
+    || !CONDITION_TRACE_PATH_PATTERN.test(raw.path)
+    || typeof raw.kind !== 'string'
+    || typeof raw.truth !== 'string'
+    || !DRY_RUN_TRUTHS.has(raw.truth)
+    || typeof raw.reasonCode !== 'string'
+    || !DRY_RUN_TOKEN_PATTERN.test(raw.reasonCode)
+  ) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+
+  if (raw.kind === 'AND' || raw.kind === 'OR') {
+    assertAllowedKeys(raw, new Set(['path', 'kind', 'truth', 'reasonCode']));
+    return {
+      path: raw.path,
+      kind: raw.kind,
+      truth: raw.truth as DryRunTruth,
+      reasonCode: raw.reasonCode,
+    };
+  }
+
+  assertAllowedKeys(raw, new Set(['path', 'kind', 'truth', 'reasonCode', 'inputRef']));
+  if (!isJsonRecord(raw.inputRef)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  if (raw.kind === 'VALUE') {
+    assertAllowedKeys(raw.inputRef, new Set(['kind', 'deviceId', 'stream']));
+    if (raw.inputRef.kind !== 'STREAM' || !isContractUuid(raw.inputRef.deviceId) || typeof raw.inputRef.stream !== 'string') {
+      throw new WorkspaceApiError('PROTOCOL_ERROR');
+    }
+    return {
+      path: raw.path,
+      kind: 'VALUE',
+      truth: raw.truth as DryRunTruth,
+      reasonCode: raw.reasonCode,
+      inputRef: { kind: 'STREAM', deviceId: raw.inputRef.deviceId, stream: raw.inputRef.stream },
+    };
+  }
+  if (raw.kind === 'DEVICE_STATE') {
+    assertAllowedKeys(raw.inputRef, new Set(['kind', 'deviceId']));
+    if (raw.inputRef.kind !== 'DEVICE' || !isContractUuid(raw.inputRef.deviceId)) {
+      throw new WorkspaceApiError('PROTOCOL_ERROR');
+    }
+    return {
+      path: raw.path,
+      kind: 'DEVICE_STATE',
+      truth: raw.truth as DryRunTruth,
+      reasonCode: raw.reasonCode,
+      inputRef: { kind: 'DEVICE', deviceId: raw.inputRef.deviceId },
+    };
+  }
+  if (raw.kind === 'TIME_WINDOW') {
+    assertAllowedKeys(raw.inputRef, new Set(['kind', 'timezone']));
+    if (raw.inputRef.kind !== 'TIMEZONE' || typeof raw.inputRef.timezone !== 'string' || raw.inputRef.timezone.length === 0) {
+      throw new WorkspaceApiError('PROTOCOL_ERROR');
+    }
+    return {
+      path: raw.path,
+      kind: 'TIME_WINDOW',
+      truth: raw.truth as DryRunTruth,
+      reasonCode: raw.reasonCode,
+      inputRef: { kind: 'TIMEZONE', timezone: raw.inputRef.timezone },
+    };
+  }
+  throw new WorkspaceApiError('PROTOCOL_ERROR');
+}
+
+/**
+ * Parse phản hồi 200 của `POST /api/v1/rules/{id}/dry-run` theo `dry-run.v1.json`.
+ * Yêu cầu bắt buộc `simulation === true` và khớp `expectedWorkspaceId` để tránh nhầm với execution thật.
+ * Input
+ * Param: raw — JSON body từ server.
+ * Param: expectedWorkspaceId — UUID workspace hiện hành.
+ * Output: `RuleDryRunResultDto` đã kiểm toàn vẹn schema.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu thiếu `simulation: true`, sai workspace hoặc sai cấu trúc trace.
+ */
+export function parseRuleDryRunResult(raw: unknown, expectedWorkspaceId: string): RuleDryRunResultDto {
+  if (!isJsonRecord(raw)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  assertAllowedKeys(raw, DRY_RUN_RESULT_KEYS);
+  if (
+    raw.schemaVersion !== 1
+    || raw.traceVersion !== 1
+    || raw.simulation !== true
+    || !isContractUuid(raw.workspaceId)
+    || raw.workspaceId.toLowerCase() !== expectedWorkspaceId.toLowerCase()
+    || !isUtcTimestamp(raw.evaluatedAt)
+  ) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+
+  if (!isJsonRecord(raw.source) || !isContractUuid(raw.source.ruleId)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  let source: RuleDryRunSourceDto;
+  if (raw.source.kind === 'DRAFT') {
+    assertAllowedKeys(raw.source, DRY_RUN_SOURCE_DRAFT_KEYS);
+    if (!isPositiveInt(raw.source.revision)) throw new WorkspaceApiError('PROTOCOL_ERROR');
+    source = { kind: 'DRAFT', ruleId: raw.source.ruleId, revision: raw.source.revision };
+  } else if (raw.source.kind === 'PUBLISHED') {
+    assertAllowedKeys(raw.source, DRY_RUN_SOURCE_PUBLISHED_KEYS);
+    if (!isContractUuid(raw.source.versionId)) throw new WorkspaceApiError('PROTOCOL_ERROR');
+    source = { kind: 'PUBLISHED', ruleId: raw.source.ruleId, versionId: raw.source.versionId };
+  } else {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+
+  if (!isJsonRecord(raw.input)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  assertAllowedKeys(raw.input, DRY_RUN_INPUT_KEYS);
+  if (
+    (raw.input.mode !== 'SAMPLES' && raw.input.mode !== 'LIVE_SNAPSHOT')
+    || !isUtcTimestamp(raw.input.snapshotAt)
+    || typeof raw.input.inputHash !== 'string'
+    || !SHA256_HEX_PATTERN.test(raw.input.inputHash)
+    || !isNonNegativeInt(raw.input.sampleCount)
+    || raw.input.sampleCount > MAX_DRY_RUN_SAMPLES
+    || !Array.isArray(raw.input.pointRefs)
+    || raw.input.pointRefs.length > MAX_DRY_RUN_SAMPLES
+  ) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  const pointRefs: RuleDryRunPointRefDto[] = raw.input.pointRefs.map((ref) => {
+    if (!isJsonRecord(ref)) throw new WorkspaceApiError('PROTOCOL_ERROR');
+    assertAllowedKeys(ref, DRY_RUN_POINT_REF_KEYS);
+    if (
+      !isContractUuid(ref.deviceId)
+      || typeof ref.stream !== 'string'
+      || ref.stream.length === 0
+      || !isContractUuid(ref.envelopeId)
+      || !isNonNegativeInt(ref.pointIndex)
+      || ref.pointIndex > 9
+      || !isUtcTimestamp(ref.receivedAt)
+    ) {
+      throw new WorkspaceApiError('PROTOCOL_ERROR');
+    }
+    return {
+      deviceId: ref.deviceId,
+      stream: ref.stream,
+      envelopeId: ref.envelopeId,
+      pointIndex: ref.pointIndex,
+      receivedAt: ref.receivedAt,
+    };
+  });
+
+  if (!isJsonRecord(raw.conditionTrace)) throw new WorkspaceApiError('PROTOCOL_ERROR');
+  assertAllowedKeys(raw.conditionTrace, DRY_RUN_TRACE_KEYS);
+  if (
+    raw.conditionTrace.traceVersion !== 1
+    || !isUtcTimestamp(raw.conditionTrace.evaluationAt)
+    || typeof raw.conditionTrace.rootTruth !== 'string'
+    || !DRY_RUN_TRUTHS.has(raw.conditionTrace.rootTruth)
+    || !Array.isArray(raw.conditionTrace.nodes)
+    || raw.conditionTrace.nodes.length < 1
+    || raw.conditionTrace.nodes.length > 17
+  ) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  const nodes = raw.conditionTrace.nodes.map(parseConditionTraceNode);
+
+  if (!isJsonRecord(raw.triggerTrace)) throw new WorkspaceApiError('PROTOCOL_ERROR');
+  assertAllowedKeys(raw.triggerTrace, DRY_RUN_TRIGGER_KEYS);
+  if (
+    !['MANUAL', 'THRESHOLD', 'SCHEDULE', 'CONNECTIVITY'].includes(String(raw.triggerTrace.type))
+    || !['ELIGIBLE', 'INELIGIBLE', 'UNKNOWN'].includes(String(raw.triggerTrace.outcome))
+    || typeof raw.triggerTrace.reasonCode !== 'string'
+    || !DRY_RUN_TOKEN_PATTERN.test(raw.triggerTrace.reasonCode)
+  ) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+
+  if (!Array.isArray(raw.actionTimeline) || raw.actionTimeline.length > MAX_RULE_ACTIONS) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  const actionTimeline: RuleDryRunActionStepDto[] = raw.actionTimeline.map((step) => {
+    if (!isJsonRecord(step)) throw new WorkspaceApiError('PROTOCOL_ERROR');
+    assertAllowedKeys(step, DRY_RUN_STEP_KEYS);
+    if (
+      !isNonNegativeInt(step.index)
+      || step.index > MAX_RULE_ACTIONS - 1
+      || !['SET_VALUE', 'WAIT', 'NOTIFY'].includes(String(step.type))
+      || !isUtcTimestamp(step.plannedAt)
+      || !['WOULD_ADMIT', 'WOULD_SKIP', 'WOULD_WAIT', 'WOULD_FAIL'].includes(String(step.predictedOutcome))
+      || typeof step.reasonCode !== 'string'
+      || !DRY_RUN_TOKEN_PATTERN.test(step.reasonCode)
+    ) {
+      throw new WorkspaceApiError('PROTOCOL_ERROR');
+    }
+    if (step.predictedOutcome === 'WOULD_WAIT') {
+      if (step.type !== 'WAIT' || !isUtcTimestamp(step.waitUntil)) {
+        throw new WorkspaceApiError('PROTOCOL_ERROR');
+      }
+    } else if (step.waitUntil !== undefined) {
+      throw new WorkspaceApiError('PROTOCOL_ERROR');
+    }
+    return {
+      index: step.index,
+      type: step.type as RuleActionDto['type'],
+      plannedAt: step.plannedAt,
+      predictedOutcome: step.predictedOutcome as DryRunActionPredictedOutcome,
+      reasonCode: step.reasonCode,
+      ...(step.waitUntil !== undefined ? { waitUntil: step.waitUntil } : {}),
+    };
+  });
+
+  if (!Array.isArray(raw.warnings) || raw.warnings.length > 32) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  const warnings: RuleDryRunWarningDto[] = raw.warnings.map((warn) => {
+    if (!isJsonRecord(warn)) throw new WorkspaceApiError('PROTOCOL_ERROR');
+    assertAllowedKeys(warn, DRY_RUN_WARNING_KEYS);
+    if (
+      typeof warn.code !== 'string'
+      || !DRY_RUN_TOKEN_PATTERN.test(warn.code)
+      || (warn.severity !== 'INFO' && warn.severity !== 'WARNING')
+      || typeof warn.messageKey !== 'string'
+      || warn.messageKey.length === 0
+      || warn.messageKey.length > 128
+    ) {
+      throw new WorkspaceApiError('PROTOCOL_ERROR');
+    }
+    return {
+      code: warn.code,
+      severity: warn.severity,
+      messageKey: warn.messageKey,
+    };
+  });
+
+  return {
+    schemaVersion: 1,
+    traceVersion: 1,
+    simulation: true,
+    workspaceId: raw.workspaceId,
+    source,
+    input: {
+      mode: raw.input.mode,
+      snapshotAt: raw.input.snapshotAt,
+      inputHash: raw.input.inputHash,
+      sampleCount: raw.input.sampleCount,
+      pointRefs,
+    },
+    conditionTrace: {
+      traceVersion: 1,
+      evaluationAt: raw.conditionTrace.evaluationAt,
+      rootTruth: raw.conditionTrace.rootTruth as DryRunTruth,
+      nodes,
+    },
+    triggerTrace: {
+      type: raw.triggerTrace.type as RuleTriggerDto['type'],
+      outcome: raw.triggerTrace.outcome as DryRunTriggerOutcome,
+      reasonCode: raw.triggerTrace.reasonCode,
+    },
+    actionTimeline,
+    warnings,
+    evaluatedAt: raw.evaluatedAt,
+  };
+}
+
+/**
+ * Parse phản hồi 202 của `POST /api/v1/rules/{id}/run` (RunNow FEAT-TN-030).
+ * Input
+ * Param: raw — JSON body từ backend (trạng thái ADMITTED hoặc SKIPPED).
+ * Output: `RuleRunNowResponseDto`.
+ * Errors: ném `WorkspaceApiError('PROTOCOL_ERROR')` nếu thiếu trường định danh hoặc status lạ.
+ */
+export function parseRuleRunNowResponse(raw: unknown): RuleRunNowResponseDto {
+  if (!isJsonRecord(raw)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  assertAllowedKeys(raw, new Set(['executionId', 'status', 'versionId', 'triggerId', 'correlationId', 'reasonCode']));
+  if (
+    (raw.status !== 'ADMITTED' && raw.status !== 'SKIPPED')
+    || !isContractUuid(raw.versionId)
+    || !(raw.executionId === undefined || raw.executionId === null || isContractUuid(raw.executionId))
+    || !(raw.triggerId === undefined || raw.triggerId === null || isContractUuid(raw.triggerId))
+    || !isContractUuid(raw.correlationId)
+    || !(raw.reasonCode === undefined || raw.reasonCode === null || typeof raw.reasonCode === 'string')
+  ) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  if (raw.status === 'ADMITTED' && !isContractUuid(raw.executionId)) {
+    throw new WorkspaceApiError('PROTOCOL_ERROR');
+  }
+  return {
+    status: raw.status,
+    executionId: raw.executionId ?? null,
+    versionId: raw.versionId,
+    triggerId: raw.triggerId ?? null,
+    correlationId: raw.correlationId,
+    reasonCode: raw.reasonCode ?? null,
+  };
+}

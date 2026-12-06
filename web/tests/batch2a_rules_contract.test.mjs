@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   buildRuleCreatePayload,
+  buildRuleDryRunPayload,
   buildRulePatchPayload,
   collectDistinctDeviceIds,
   compareCanonicalDecimals,
@@ -13,10 +14,13 @@ import {
   countConditionLeaves,
   createDefaultRuleDraftContent,
   hasOnlyAllowedRuleTopLevelKeys,
+  MAX_DRY_RUN_SAMPLES,
   normalizeRuleName,
   parseRuleDraftDto,
+  parseRuleDryRunResult,
   parseRuleEtagRevision,
   parseRulePageDto,
+  parseRuleRunNowResponse,
   parseRuleTrigger,
   UnsupportedRuleSchemaError,
   validateNotifyMessage,
@@ -25,10 +29,16 @@ import {
 } from '../src/features/rules/ruleContract.ts';
 import {
   createRuleDraftApi,
+  dryRunRuleApi,
   getRuleDraftApi,
   listRulesApi,
   patchRuleDraftApi,
+  probeRuleMutationCapabilityApi,
+  publishRuleApi,
+  runRuleNowApi,
+  transitionRuleLifecycleApi,
 } from '../src/features/rules/ruleApi.ts';
+import { parseRealtimeInvalidationFrame } from '../src/features/workspace/realtimeClient.ts';
 import {
   applyConflictFieldResolution,
   applyLoadedRuleDraft,
@@ -506,3 +516,174 @@ test('023 ruleApi sends scoped headers + quoted If-Match, extracts 412/422/503, 
     globalThis.window = originalWindow;
   }
 });
+
+test('029 Dry-Run payload XORs, 1000-sample cap, and candidate fixture parser (contracts/fixtures/rule/dry-run.v1.json)',
+  /** Kiểm tra payload & response parser của FEAT-TN-029 đối chiếu trực tiếp với fixture dry-run.v1.json và ép simulation: true. */
+  () => {
+    const fixturePath = path.join(REPO_ROOT, 'contracts/fixtures/rule/dry-run.v1.json');
+    if (existsSync(fixturePath)) {
+      const fixture = JSON.parse(readFileSync(fixturePath, 'utf8'));
+      const firstSuccess = fixture.success[0];
+      const built = buildRuleDryRunPayload(firstSuccess.request.body);
+      assert.equal(built.samples?.length, 1);
+
+      const parsed = parseRuleDryRunResult(firstSuccess.response.body, firstSuccess.response.body.workspaceId);
+      assert.equal(parsed.simulation, true);
+      assert.equal(parsed.conditionTrace.traceVersion, 1);
+      assert.ok(parsed.actionTimeline.length >= 1);
+
+      // Chặn sai workspace trong phản hồi dry-run.
+      assert.throws(
+        () => parseRuleDryRunResult(firstSuccess.response.body, WS_ID),
+        (err) => err instanceof WorkspaceApiError && err.code === 'PROTOCOL_ERROR',
+      );
+    }
+
+    const baseDraft = createDefaultRuleDraftContent();
+    // Cho phép DRAFT + liveSnapshot: true.
+    const livePayload = buildRuleDryRunPayload({ draft: baseDraft, liveSnapshot: true });
+    assert.equal(livePayload.liveSnapshot, true);
+    assert.equal(livePayload.samples, undefined);
+
+    // Chặn vượt 1000 sample.
+    const samples = Array.from({ length: MAX_DRY_RUN_SAMPLES + 1 }, (_, i) => ({
+      deviceId: DEV_1,
+      stream: 'temp',
+      receivedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      observedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      quality: 'GOOD',
+      timeBasis: 'DEVICE',
+      value: i,
+    }));
+    assert.throws(
+      () => buildRuleDryRunPayload({ draft: baseDraft, samples }),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+  },
+);
+
+test('030 publishRuleApi (activate=false), lifecycle/runNow, capability probes (405 Allow: POST), and WS RULE v1 refetch frame',
+  /** Kiểm tra publish inactive, Idempotency-Key cho RunNow, ENDPOINT_NOT_READY khi route chưa mở và parse WS RULE v1. */
+  async () => {
+    const originalFetch = globalThis.fetch;
+    const originalWindow = globalThis.window;
+    globalThis.window = { setTimeout, clearTimeout };
+
+    const requests = [];
+    const summaryBase = {
+      id: RULE_ID,
+      workspaceId: WS_ID,
+      ownerId: OWNER_ID,
+      name: 'Rule Publish Test',
+      status: 'DISABLED',
+      publishedVersionId: PUB_VER_ID,
+      activeVersionId: null,
+      nextRunAt: null,
+      revision: 2,
+      draftRevision: 1,
+      createdAt: '2026-12-03T10:00:00Z',
+      updatedAt: '2026-12-03T10:05:00Z',
+    };
+
+    const queue = [
+      // 1) probe 405 Allow: GET, POST -> true
+      new Response(null, { status: 405, headers: { Allow: 'GET, POST' } }),
+      // 2) probe 404 -> false
+      new Response('', { status: 404 }),
+      // 3) POST publish { activate: false } with If-Match: "1" -> 200
+      new Response(JSON.stringify(summaryBase), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ETag: '"2"' },
+      }),
+      // 4) POST run -> 202 ADMITTED
+      new Response(JSON.stringify({
+        status: 'ADMITTED',
+        executionId: '00000000-0000-4000-8000-000000000199',
+        versionId: PUB_VER_ID,
+        triggerId: '00000000-0000-4000-8000-000000000198',
+        correlationId: '00000000-0000-4000-8000-000000000197',
+        reasonCode: null,
+      }), { status: 202, headers: { 'Content-Type': 'application/json' } }),
+      // 5) POST dry-run unmounted 405 empty -> ENDPOINT_NOT_READY
+      new Response('', { status: 405 }),
+      // 6) POST enable business 404 RULE_NOT_FOUND preserved
+      new Response(JSON.stringify({
+        error: { code: 'RULE_NOT_FOUND', message: 'not found', details: {}, correlationId: 'c404' },
+      }), { status: 404, headers: { 'Content-Type': 'application/json' } }),
+    ];
+
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url: String(url), method: init.method ?? 'GET', headers: init.headers, body: init.body });
+      return queue.shift();
+    };
+
+    try {
+      assert.equal(await probeRuleMutationCapabilityApi(CTX, RULE_ID, 'publish'), true);
+      assert.equal(await probeRuleMutationCapabilityApi(CTX, RULE_ID, 'dry-run'), false);
+
+      const published = await publishRuleApi(CTX, RULE_ID, 1, false);
+      assert.equal(published.publishedVersionId, PUB_VER_ID);
+      assert.equal(published.activeVersionId, null);
+      assert.equal(requests[2].headers['If-Match'], '"1"');
+      assert.deepEqual(JSON.parse(requests[2].body), { activate: false });
+
+      const runRes = await runRuleNowApi(CTX, RULE_ID, 'idem-runnow-00000001', PUB_VER_ID);
+      assert.equal(runRes.status, 'ADMITTED');
+      assert.equal(requests[3].headers['Idempotency-Key'], 'idem-runnow-00000001');
+
+      await assert.rejects(
+        () => dryRunRuleApi(CTX, RULE_ID, { draft: createDefaultRuleDraftContent(), liveSnapshot: true }, { ifMatchRevision: 2 }),
+        (err) => err instanceof WorkspaceApiError && err.code === 'ENDPOINT_NOT_READY',
+      );
+      await assert.rejects(
+        () => transitionRuleLifecycleApi(CTX, RULE_ID, 'enable', 2),
+        (err) => err instanceof WorkspaceApiError && err.status === 404 && err.code === 'RULE_NOT_FOUND',
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      globalThis.window = originalWindow;
+    }
+
+    const validRuleEvent = parseRealtimeInvalidationFrame(JSON.stringify({
+      eventId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee9',
+      type: 'config.updated',
+      workspaceId: WS_ID,
+      resourceId: RULE_ID,
+      revision: 2,
+      occurredAt: '2026-12-06T08:00:00Z',
+      data: { resourceType: 'RULE', changeKind: 'UPDATED' },
+    }), WS_ID);
+    assert.equal(validRuleEvent?.kind, 'rule');
+    assert.equal(validRuleEvent?.event.revision, 2);
+
+    // Khung WS RULE dư field lifecycle hoặc sai workspace bị từ chối.
+    assert.equal(parseRealtimeInvalidationFrame(JSON.stringify({
+      eventId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee8',
+      type: 'config.updated',
+      workspaceId: WS_ID,
+      resourceId: RULE_ID,
+      revision: 2,
+      occurredAt: '2026-12-06T08:00:00Z',
+      data: { resourceType: 'RULE', changeKind: 'UPDATED', status: 'ENABLED' },
+    }), WS_ID), null);
+    assert.equal(parseRealtimeInvalidationFrame(JSON.stringify({
+      eventId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee7',
+      type: 'config.updated',
+      workspaceId: '00000000-0000-4000-8000-000000000999',
+      resourceId: RULE_ID,
+      revision: 2,
+      occurredAt: '2026-12-06T08:00:00Z',
+      data: { resourceType: 'RULE', changeKind: 'UPDATED' },
+    }), WS_ID), null);
+
+    const parsedRunNow = parseRuleRunNowResponse({
+      status: 'SKIPPED',
+      executionId: null,
+      versionId: PUB_VER_ID,
+      triggerId: null,
+      correlationId: '00000000-0000-4000-8000-000000000196',
+      reasonCode: 'COOLDOWN_ACTIVE',
+    });
+    assert.equal(parsedRunNow.reasonCode, 'COOLDOWN_ACTIVE');
+  },
+);

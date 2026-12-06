@@ -268,6 +268,42 @@ final class HttpRuleRepository implements RuleRepository {
     }
     return draft;
   }
+
+  /// Tra cứu thiết bị thuộc workspace theo exact `serial` (`GET /api/v1/devices?serial=...`, chỉ dùng cho ADMIN).
+  /// Input
+  /// Param: workspaceId — UUID workspace hiện hành.
+  /// Param: serial — chuỗi serial cần tìm.
+  /// Output: danh sách UUID thiết bị khớp scope workspace (tối đa 100).
+  Future<List<String>> lookupDeviceIdsBySerial(
+    String workspaceId,
+    String serial,
+  ) async {
+    final trimmed = serial.trim();
+    if (trimmed.isEmpty) return const [];
+    final response = await _transport(
+      workspaceId,
+      WorkspaceRequest(
+        const ['devices'],
+        method: 'GET',
+        query: {'serial': trimmed},
+      ),
+    );
+    final body = wireObject(response.json, const {'items', 'nextCursor'});
+    final rawItems = wireType<List<Object?>>(body['items']);
+    final ids = <String>[];
+    for (final raw in rawItems) {
+      if (raw is! Map<String, Object?>) {
+        throw const FormatException('INVALID_DEVICE_RECOVERY_ITEM');
+      }
+      final id = wireUuid(raw['id']);
+      final itemWorkspaceId = wireUuid(raw['workspaceId']);
+      if (!sameWireId(itemWorkspaceId, workspaceId)) {
+        throw const FormatException('CROSS_WORKSPACE_DEVICE_RECOVERY');
+      }
+      ids.add(id);
+    }
+    return List<String>.unmodifiable(ids);
+  }
 }
 
 /// Phân tích `RulePage` từ `GET /api/v1/rules`, kiểm chặt quyền owner/workspace và chống trùng ID.
@@ -298,8 +334,5 @@ RulePage parseRulePage(
     }
     items.add(summary);
   }
-  return RulePage(
-    items: items,
-    nextCursor: wireCursor(body['nextCursor']),
-  );
+  return RulePage(items: items, nextCursor: wireCursor(body['nextCursor']));
 }

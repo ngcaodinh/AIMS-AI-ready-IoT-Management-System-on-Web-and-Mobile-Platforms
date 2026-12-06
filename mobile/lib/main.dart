@@ -8,6 +8,7 @@ import 'features/auth/data/app_auth_tls_configuration.dart';
 import 'features/auth/data/app_session_repository.dart';
 import 'features/auth/data/app_session_state.dart';
 import 'features/auth/data/session_token_store.dart';
+import 'features/auth/data/workspace_transport.dart';
 import 'features/auth/presentation/app_auth_application.dart';
 import 'features/auth/presentation/app_auth_coordinator.dart';
 import 'features/batch3/data/batch3_http_transport.dart';
@@ -16,6 +17,9 @@ import 'core/workspace_read_cache.dart';
 import 'features/dashboards/presentation/workspace_dashboard_flow.dart';
 import 'features/devices/data/device_realtime_client.dart';
 import 'features/rules/presentation/workspace_rules_flow.dart';
+import 'features/rules_parity/data/http_rule_parity_repository.dart';
+import 'features/rules_parity/presentation/rule_parity_controller.dart';
+import 'features/sync/data/ambiguous_intent_tracker.dart';
 import 'ui/nexa_auth_theme.dart';
 
 /// Khởi tạo binding trước secure storage; main dùng API thật, không chạy preview/mock.
@@ -156,19 +160,30 @@ class _MainAppState extends State<MainApp> {
     );
   }
 
-  /// Mở luồng RuleDraft owner-only theo đúng account và workspace đã được admission.
+  /// Mở luồng RuleDraft owner-only theo đúng account và workspace đã được admission, gắn `RuleParityController`.
   /// Input
   /// Param: state — trạng thái phiên đầy đủ đã chọn workspace.
   /// Param: close — callback quay lại màn tóm tắt workspace.
-  /// Output: `WorkspaceRulesFlow` gắn chặt `state.generation`.
+  /// Output: `_ScopedRulesParityHost` gắn chặt `state.generation`.
   Widget _rulesBuilder(AppSessionState state, VoidCallback close) {
+    final session = _session!;
+    final uri = _configuredUri!;
+    final createClient = _configuredClientFactory!;
     final workspace = state.selectedWorkspace!;
-    return WorkspaceRulesFlow(
+    return _ScopedRulesParityHost(
       key: ValueKey('rules:${state.generation}'),
+      sessionState: state,
       transport: _session!.requestWorkspace,
-      accountId: state.profile!.userId,
-      workspaceId: workspace.id,
-      workspaceName: workspace.name,
+      batch3Transport: (request, {isCurrent}) => session.executeBatch3Request(
+        (token, req, {isCurrent}) => HttpBatch3Client(
+          baseUri: uri,
+          tokenProvider: () => token,
+          createClient: createClient,
+        ).send(req, isCurrent: isCurrent),
+        request,
+        isCurrent: isCurrent,
+      ),
+      isWorkspaceAdmin: workspace.role == 'ADMIN',
       onClose: close,
     );
   }
@@ -197,6 +212,70 @@ class _MainAppState extends State<MainApp> {
         description: 'Chưa thể kết nối máy chủ. Liên hệ quản trị viên để cấu hình ứng dụng.',
         error: true,
       ),
+    );
+  }
+}
+
+/// Host gắn vòng đời `RuleParityController` cho `WorkspaceRulesFlow` theo đúng `state.generation`.
+final class _ScopedRulesParityHost extends StatefulWidget {
+  const _ScopedRulesParityHost({
+    super.key,
+    required this.sessionState,
+    required this.transport,
+    required this.batch3Transport,
+    required this.isWorkspaceAdmin,
+    required this.onClose,
+  });
+
+  final AppSessionState sessionState;
+  final WorkspaceTransport transport;
+  final Batch3Transport batch3Transport;
+  final bool isWorkspaceAdmin;
+  final VoidCallback onClose;
+
+  @override
+  State<_ScopedRulesParityHost> createState() => _ScopedRulesParityHostState();
+}
+
+final class _ScopedRulesParityHostState extends State<_ScopedRulesParityHost> {
+  late final RuleParityController _parityController;
+
+  @override
+  void initState() {
+    super.initState();
+    final profile = widget.sessionState.profile!;
+    final workspace = widget.sessionState.selectedWorkspace!;
+    _parityController = RuleParityController(
+      repository: HttpRuleParityRepository(transport: widget.batch3Transport),
+      accountId: profile.userId,
+      workspaceId: workspace.id,
+      sessionGeneration: widget.sessionState.sessionGeneration,
+      contextGeneration: widget.sessionState.contextGeneration,
+      intentTracker: AmbiguousIntentTracker(
+        store: const SecureAmbiguousIntentStore(),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _parityController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final profile = widget.sessionState.profile!;
+    final workspace = widget.sessionState.selectedWorkspace!;
+    return WorkspaceRulesFlow(
+      transport: widget.transport,
+      accountId: profile.userId,
+      workspaceId: workspace.id,
+      workspaceName: workspace.name,
+      displayTimezone: profile.displayTimezone,
+      isWorkspaceAdmin: widget.isWorkspaceAdmin,
+      parityController: _parityController,
+      onClose: widget.onClose,
     );
   }
 }

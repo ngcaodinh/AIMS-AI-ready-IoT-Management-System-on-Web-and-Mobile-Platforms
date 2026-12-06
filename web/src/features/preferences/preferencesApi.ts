@@ -163,13 +163,13 @@ export async function listAuditLogsApi(request: ListAuditLogsRequest): Promise<A
   const path = queryString ? `/audit-logs?${queryString}` : '/audit-logs';
 
   try {
-    const { body } = await workspaceRequest(path, {
+    const { body, headers } = await workspaceRequest(path, {
       method: 'GET',
       workspaceId: request.workspaceId,
       session: request.session,
       signal: request.signal,
     });
-    return parseAuditLogsPageDto(body, request.workspaceId);
+    return parseAuditLogsPageDto(body, request.workspaceId, headers?.get('X-Audit-Coverage') ?? null);
   } catch (error) {
     if (error instanceof WorkspaceApiError) {
       if ((error.status === 404 && error.code === 'RESOURCE_NOT_FOUND') || error.status === 405 || error.code === 'PROTOCOL_ERROR' && error.status === 404) {

@@ -33,7 +33,7 @@ const SESSION_INVALID_CODES = new Set<string>([
   'CSRF_INVALID',
 ]);
 
-export type RealtimeResourceType = 'DASHBOARD' | 'DEVICE' | 'COMMAND';
+export type RealtimeResourceType = 'DASHBOARD' | 'DEVICE' | 'COMMAND' | 'RULE';
 
 export interface RealtimeResourceRef {
   resourceType: RealtimeResourceType;
@@ -57,6 +57,19 @@ export interface DashboardConfigUpdatedEventDto {
   occurredAt: string;
   data: {
     resourceType: 'DASHBOARD';
+    changeKind: DashboardConfigChangeKind;
+  };
+}
+
+export interface RuleConfigUpdatedEventDto {
+  eventId: string;
+  type: 'config.updated';
+  workspaceId: string;
+  resourceId: string;
+  revision: number;
+  occurredAt: string;
+  data: {
+    resourceType: 'RULE';
     changeKind: DashboardConfigChangeKind;
   };
 }
@@ -92,6 +105,7 @@ export type RealtimeInvalidationEvent =
   | { kind: 'device_updated'; event: DeviceUpdatedEventDto }
   | { kind: 'command'; event: CommandUpdatedEventDto }
   | { kind: 'dashboard'; event: DashboardConfigUpdatedEventDto }
+  | { kind: 'rule'; event: RuleConfigUpdatedEventDto }
   | { kind: 'telemetry'; event: TelemetryStoredEventDto };
 
 export type RealtimeControlErrorCode = 'RESOURCE_NOT_FOUND' | 'INVALID_SUBSCRIPTION' | string;
@@ -162,6 +176,7 @@ export function dedupeRealtimeResources(
       item.resourceType !== 'DASHBOARD'
       && item.resourceType !== 'DEVICE'
       && item.resourceType !== 'COMMAND'
+      && item.resourceType !== 'RULE'
     ) {
       continue;
     }
@@ -347,7 +362,10 @@ export function parseRealtimeControlFrame(rawText: string): RealtimeControlFrame
         return null;
       }
       if (
-        (item.resourceType !== 'DASHBOARD' && item.resourceType !== 'DEVICE' && item.resourceType !== 'COMMAND')
+        (item.resourceType !== 'DASHBOARD'
+          && item.resourceType !== 'DEVICE'
+          && item.resourceType !== 'COMMAND'
+          && item.resourceType !== 'RULE')
         || !isContractUuid(item.resourceId)
       ) {
         return null;
@@ -431,9 +449,32 @@ export function parseRealtimeInvalidationFrame(
         || !isPositiveInt(parsed.revision)
         || !isUtcTimestamp(parsed.occurredAt)
         || !isJsonRecord(parsed.data)
-        || parsed.data.resourceType !== 'DASHBOARD'
         || (parsed.data.changeKind !== 'UPDATED' && parsed.data.changeKind !== 'DELETED')
       ) {
+        return null;
+      }
+      // Giữ frame refetch owner-only v1 cho RULE (chỉ chứa resourceType & changeKind, loại bỏ field dư/lifecycle).
+      if (parsed.data.resourceType === 'RULE') {
+        if (Object.keys(parsed.data).some((k) => k !== 'resourceType' && k !== 'changeKind')) {
+          return null;
+        }
+        return {
+          kind: 'rule',
+          event: {
+            eventId: parsed.eventId.toLowerCase(),
+            type: 'config.updated',
+            workspaceId: parsed.workspaceId.toLowerCase(),
+            resourceId: parsed.resourceId.toLowerCase(),
+            revision: parsed.revision,
+            occurredAt: parsed.occurredAt,
+            data: {
+              resourceType: 'RULE',
+              changeKind: parsed.data.changeKind,
+            },
+          },
+        };
+      }
+      if (parsed.data.resourceType !== 'DASHBOARD') {
         return null;
       }
       return {

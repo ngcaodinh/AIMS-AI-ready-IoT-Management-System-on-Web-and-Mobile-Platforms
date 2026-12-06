@@ -33,7 +33,25 @@ type AuditFetchState =
   | { kind: 'loading' }
   | { kind: 'blocked'; message: string }
   | { kind: 'error'; code: string; message: string }
-  | { kind: 'ready'; items: AuditLogDto[]; nextCursor: string | null };
+  | { kind: 'ready'; items: AuditLogDto[]; nextCursor: string | null; coverage: string | null };
+
+/**
+ * Diễn giải nhãn phạm vi chứng minh của header `X-Audit-Coverage` theo hợp đồng Batch 2A / Batch 3.
+ * Input
+ * Param: coverage — chuỗi `X-Audit-Coverage` do server trả về (hoặc `null`).
+ * Output: mô tả ngắn tiếng Việt giúp Quản trị viên biết các nguồn dữ liệu đã xác minh.
+ */
+function formatAuditCoverageLabel(coverage: string | null): string {
+  if (coverage === 'verified-batch3-rule-http-v1') {
+    return 'X-Audit-Coverage: verified-batch3-rule-http-v1 (Batch 3 + Rule HTTP writers đã xác minh; legacy/global nằm ngoài phạm vi)';
+  }
+  if (coverage === 'verified-batch3-http-v1') {
+    return 'X-Audit-Coverage: verified-batch3-http-v1 (Batch 3 HTTP writers đã xác minh; legacy/global nằm ngoài phạm vi)';
+  }
+  return coverage
+    ? `X-Audit-Coverage: ${coverage}`
+    : 'Phạm vi audit đã xác minh (không gồm legacy chưa đối soát và log global ngoài workspace)';
+}
 
 // Hai instant mẫu cách nhau 1 giờ đúng vào ranh giới lặp giờ DST mùa thu ở America/New_York để kiểm chứng offset phân biệt (RC-PREF-008).
 const SAMPLE_OBSERVED_UTC = '2026-11-01T05:30:00Z';
@@ -185,8 +203,10 @@ export function ProfilePreferencesPanel({
   const [fieldError, setFieldError] = useState('');
 
   // Bộ lọc nhật ký kiểm toán (Admin only khi đã chọn workspace).
+  const [auditActorId, setAuditActorId] = useState('');
   const [auditAction, setAuditAction] = useState('');
   const [auditResourceType, setAuditResourceType] = useState('');
+  const [auditResourceId, setAuditResourceId] = useState('');
   const [auditCorrelationId, setAuditCorrelationId] = useState('');
   const [auditFrom, setAuditFrom] = useState('');
   const [auditTo, setAuditTo] = useState('');
@@ -255,15 +275,22 @@ export function ProfilePreferencesPanel({
           filters: {
             ...(auditFrom.trim() ? { from: auditFrom.trim() } : {}),
             ...(auditTo.trim() ? { to: auditTo.trim() } : {}),
+            ...(auditActorId.trim() ? { actorId: auditActorId.trim() } : {}),
             ...(auditAction.trim() ? { action: auditAction.trim() } : {}),
             ...(auditResourceType.trim() ? { resourceType: auditResourceType.trim() } : {}),
+            ...(auditResourceId.trim() ? { resourceId: auditResourceId.trim() } : {}),
             ...(auditCorrelationId.trim() ? { correlationId: auditCorrelationId.trim() } : {}),
             limit: auditLimit,
           },
           signal: controller.signal,
         });
         if (controller.signal.aborted || activeGen !== auditGenerationRef.current) return;
-        setAuditState({ kind: 'ready', items: page.items, nextCursor: page.nextCursor });
+        setAuditState({
+          kind: 'ready',
+          items: page.items,
+          nextCursor: page.nextCursor,
+          coverage: page.coverage ?? null,
+        });
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
         if (activeGen !== auditGenerationRef.current) return;
@@ -481,8 +508,10 @@ export function ProfilePreferencesPanel({
         filters: {
           ...(auditFrom.trim() ? { from: auditFrom.trim() } : {}),
           ...(auditTo.trim() ? { to: auditTo.trim() } : {}),
+          ...(auditActorId.trim() ? { actorId: auditActorId.trim() } : {}),
           ...(auditAction.trim() ? { action: auditAction.trim() } : {}),
           ...(auditResourceType.trim() ? { resourceType: auditResourceType.trim() } : {}),
+          ...(auditResourceId.trim() ? { resourceId: auditResourceId.trim() } : {}),
           ...(auditCorrelationId.trim() ? { correlationId: auditCorrelationId.trim() } : {}),
           cursor,
           limit: auditLimit,
@@ -496,7 +525,12 @@ export function ProfilePreferencesPanel({
           (row) => [row.id, row] as const,
         ));
         for (const item of page.items) merged.set(item.id, item);
-        return { kind: 'ready', items: [...merged.values()], nextCursor: page.nextCursor };
+        return {
+          kind: 'ready',
+          items: [...merged.values()],
+          nextCursor: page.nextCursor,
+          coverage: page.coverage ?? prev.coverage,
+        };
       });
     } catch (error) {
       if (activeGen !== auditGenerationRef.current) return;
@@ -512,6 +546,19 @@ export function ProfilePreferencesPanel({
   /** Áp dụng bộ lọc mới cho nhật ký kiểm toán (đặt lại về trang đầu). */
   function handleApplyAuditFilters(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
+    setAuditReloadNonce((prev) => prev + 1);
+  }
+
+  /** Xóa toàn bộ bộ lọc đang nhập và tải lại trang đầu nhật ký kiểm toán mặc định. */
+  function handleResetAuditFilters(): void {
+    setAuditFrom('');
+    setAuditTo('');
+    setAuditActorId('');
+    setAuditAction('');
+    setAuditResourceType('');
+    setAuditResourceId('');
+    setAuditCorrelationId('');
+    setAuditLimit(AUDIT_DEFAULT_LIMIT);
     setAuditReloadNonce((prev) => prev + 1);
   }
 
@@ -732,13 +779,24 @@ export function ProfilePreferencesPanel({
                   />
                 </div>
                 <div className="pref-field">
+                  <label htmlFor={`${headingId}-actor`}>Actor UUID (actorId)</label>
+                  <input
+                    id={`${headingId}-actor`}
+                    className="pref-input pref-mono"
+                    type="text"
+                    value={auditActorId}
+                    placeholder="xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx"
+                    onChange={(e) => setAuditActorId(e.target.value)}
+                  />
+                </div>
+                <div className="pref-field">
                   <label htmlFor={`${headingId}-action`}>Hành động (action)</label>
                   <input
                     id={`${headingId}-action`}
                     className="pref-input pref-mono"
                     type="text"
                     value={auditAction}
-                    placeholder="DEVICE_UPDATED"
+                    placeholder="RULE_DRAFT_CHANGED"
                     onChange={(e) => setAuditAction(e.target.value)}
                   />
                 </div>
@@ -749,18 +807,29 @@ export function ProfilePreferencesPanel({
                     className="pref-input pref-mono"
                     type="text"
                     value={auditResourceType}
-                    placeholder="DEVICE"
+                    placeholder="RULE hoặc DEVICE"
                     onChange={(e) => setAuditResourceType(e.target.value)}
                   />
                 </div>
                 <div className="pref-field">
-                  <label htmlFor={`${headingId}-corr`}>Correlation ID</label>
+                  <label htmlFor={`${headingId}-resId`}>Resource UUID (resourceId)</label>
+                  <input
+                    id={`${headingId}-resId`}
+                    className="pref-input pref-mono"
+                    type="text"
+                    value={auditResourceId}
+                    placeholder="xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx"
+                    onChange={(e) => setAuditResourceId(e.target.value)}
+                  />
+                </div>
+                <div className="pref-field">
+                  <label htmlFor={`${headingId}-corr`}>Correlation UUID</label>
                   <input
                     id={`${headingId}-corr`}
                     className="pref-input pref-mono"
                     type="text"
                     value={auditCorrelationId}
-                    placeholder="corr_..."
+                    placeholder="xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx"
                     onChange={(e) => setAuditCorrelationId(e.target.value)}
                   />
                 </div>
@@ -779,6 +848,14 @@ export function ProfilePreferencesPanel({
                 <div className="pref-filter-submit">
                   <button type="submit" className="pref-btn pref-btn-secondary" disabled={auditState.kind === 'loading' || offline}>
                     Lọc nhật ký
+                  </button>
+                  <button
+                    type="button"
+                    className="pref-btn pref-btn-ghost"
+                    disabled={auditState.kind === 'loading' || offline}
+                    onClick={handleResetAuditFilters}
+                  >
+                    Xóa bộ lọc
                   </button>
                 </div>
               </form>
@@ -802,68 +879,96 @@ export function ProfilePreferencesPanel({
               ) : null}
 
               {auditState.kind === 'ready' ? (
-                auditState.items.length === 0 ? (
-                  <p className="pref-hint" role="status">Không có bản ghi kiểm toán nào khớp bộ lọc trong phạm vi lưu giữ.</p>
-                ) : (
-                  <div className="pref-table-wrap">
-                    <table className="pref-table">
-                      <thead>
-                        <tr>
-                          <th>Thời gian ({preferences.displayTimezone})</th>
-                          <th>Hành động / Pha</th>
-                          <th>Tài nguyên</th>
-                          <th>Actor</th>
-                          <th>Kết quả / Diff đã redaction</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {auditState.items.map((row) => (
-                          <tr key={row.id}>
-                            <td>
-                              <div>{formatUtcLabel(row.createdAt, preferences.displayTimezone)}</div>
-                              <div className="pref-mono pref-sub">{row.createdAt}</div>
-                            </td>
-                            <td>
-                              <strong className="pref-mono">{row.action}</strong>
-                              <div className="pref-sub">{row.phase} · {row.entryPoint}</div>
-                            </td>
-                            <td className="pref-mono">
-                              {row.resourceType}:{row.resourceId.slice(0, 8)}
-                            </td>
-                            <td className="pref-mono">
-                              {row.actorType}
-                              {row.actorId ? `:${row.actorId.slice(0, 8)}` : ''}
-                            </td>
-                            <td>
-                              <span>{row.result}</span>
-                              {row.reasonCode ? <span className="pref-mono pref-sub"> ({row.reasonCode})</span> : null}
-                              {row.changes.length > 0 ? (
-                                <div className="pref-mono pref-sub">
-                                  {row.changes.map((c) => c.field).join(', ')}
-                                </div>
-                              ) : null}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                    {auditState.nextCursor ? (
-                      <div className="pref-actions">
-                        <button
-                          type="button"
-                          className="pref-btn pref-btn-secondary"
-                          disabled={isLoadingMoreAudit || offline}
-                          onClick={
-                            /** Tải tiếp trang nhật ký kiểm toán bằng con trỏ đã ký từ backend. */
-                            () => void handleLoadMoreAudit()
-                          }
-                        >
-                          {isLoadingMoreAudit ? 'Đang tải thêm…' : 'Tải thêm nhật ký'}
-                        </button>
-                      </div>
-                    ) : null}
+                <>
+                  <div className="pref-notice pref-notice-info" role="status">
+                    {formatAuditCoverageLabel(auditState.coverage)}
                   </div>
-                )
+                  {auditState.items.length === 0 ? (
+                    <p className="pref-hint" role="status">Không có bản ghi kiểm toán nào khớp bộ lọc trong phạm vi lưu giữ.</p>
+                  ) : (
+                    <div className="pref-table-wrap">
+                      <table className="pref-table">
+                        <thead>
+                          <tr>
+                            <th>Thời gian ({preferences.displayTimezone})</th>
+                            <th>Hành động / Pha</th>
+                            <th>Tài nguyên &amp; Liên kết</th>
+                            <th>Actor &amp; Provenance</th>
+                            <th>Kết quả / Revision / Diff</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {auditState.items.map((row) => (
+                            <tr key={row.id}>
+                              <td>
+                                <div>{formatUtcLabel(row.createdAt, preferences.displayTimezone)}</div>
+                                <div className="pref-mono pref-sub">created: {row.createdAt}</div>
+                                <div className="pref-mono pref-sub">occurred: {row.occurredAt}</div>
+                              </td>
+                              <td>
+                                <strong className="pref-mono">{row.action}</strong>
+                                <div className="pref-sub">{row.phase} · {row.entryPoint}</div>
+                                <div className="pref-mono pref-sub">corr: {row.correlationId}</div>
+                              </td>
+                              <td className="pref-mono">
+                                <div>{row.resourceType}:{row.resourceId}</div>
+                                {row.links.length > 0 ? (
+                                  <div className="pref-sub">
+                                    links: {row.links.map((link) => `${link.resourceType}:${link.resourceId.slice(0, 8)}`).join(', ')}
+                                  </div>
+                                ) : null}
+                              </td>
+                              <td className="pref-mono">
+                                <div>
+                                  {row.actorType}
+                                  {row.actorId ? `:${row.actorId}` : ''}
+                                </div>
+                                {row.initiatedBy ? <div className="pref-sub">initiatedBy: {row.initiatedBy}</div> : null}
+                                {row.ruleOwnerId ? <div className="pref-sub">ruleOwner: {row.ruleOwnerId}</div> : null}
+                              </td>
+                              <td>
+                                <span>{row.result}</span>
+                                {row.reasonCode ? <span className="pref-mono pref-sub"> ({row.reasonCode})</span> : null}
+                                {row.revisionBefore !== null || row.revisionAfter !== null ? (
+                                  <div className="pref-mono pref-sub">
+                                    rev {row.revisionBefore ?? '—'} → {row.revisionAfter ?? '—'}
+                                  </div>
+                                ) : null}
+                                {row.changes.length > 0 ? (
+                                  <div className="pref-mono pref-sub">
+                                    {row.changes
+                                      .map((c) => {
+                                        if (c.before !== undefined || c.after !== undefined) {
+                                          return `${c.field}: ${String(c.before ?? '—')} → ${String(c.after ?? '—')}`;
+                                        }
+                                        return c.field;
+                                      })
+                                      .join('; ')}
+                                  </div>
+                                ) : null}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      {auditState.nextCursor ? (
+                        <div className="pref-actions">
+                          <button
+                            type="button"
+                            className="pref-btn pref-btn-secondary"
+                            disabled={isLoadingMoreAudit || offline}
+                            onClick={
+                              /** Tải tiếp trang nhật ký kiểm toán bằng con trỏ đã ký từ backend. */
+                              () => void handleLoadMoreAudit()
+                            }
+                          >
+                            {isLoadingMoreAudit ? 'Đang tải thêm…' : 'Tải thêm nhật ký'}
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+                </>
               ) : null}
             </>
           )}

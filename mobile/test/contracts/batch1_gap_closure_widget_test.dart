@@ -683,6 +683,12 @@ void main() {
               'nextCursor': null,
             });
           }
+          // Giữ điểm RAW trong cửa sổ freshness của request để test tập trung vào pending/retry.
+          final requestedFrom = request.query['from']!;
+          final requestedTo = request.query['to']!;
+          final effectiveAt = DateTime.parse(requestedTo)
+              .subtract(const Duration(seconds: 1))
+              .toIso8601String();
           return _resp({
             'deviceId': _devId,
             'stream': stream,
@@ -690,22 +696,22 @@ void main() {
             'resolution': 'RAW',
             'aggregate': null,
             'requestedRange': {
-              'from': request.query['from'] ?? '2026-12-06T09:00:00Z',
-              'to': request.query['to'] ?? '2026-12-06T10:00:20Z',
+              'from': requestedFrom,
+              'to': requestedTo,
             },
             'coverageRange': {
-              'from': '2026-12-06T10:00:10Z',
-              'to': '2026-12-06T10:00:15Z',
+              'from': requestedFrom,
+              'to': requestedTo,
             },
             'retentionTruncated': false,
-            'snapshotAt': '2026-12-06T10:00:20Z',
+            'snapshotAt': requestedTo,
             'totalItems': 1,
             'items': [
               {
                 'pointId': '00000000-0000-4000-8000-000000000599',
-                'effectiveAt': '2026-12-06T10:00:15Z',
-                'observedAt': '2026-12-06T10:00:15Z',
-                'receivedAt': '2026-12-06T10:00:15Z',
+                'effectiveAt': effectiveAt,
+                'observedAt': effectiveAt,
+                'receivedAt': effectiveAt,
                 'value': stream == 'temp' ? 55 : true,
                 'quality': 'GOOD',
                 'timeBasis': 'DEVICE',
@@ -773,8 +779,10 @@ void main() {
       );
       await tester.ensureVisible(switchFinder);
       await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(switchFinder).onChanged, isNotNull);
       await tester.tap(switchFinder);
       await tester.pumpAndSettle();
+      expect(recordedKeys, hasLength(1));
       expect(tester.widget<Switch>(switchFinder).value, isTrue);
       expect(
         find.byKey(const ValueKey('widget-command-w-switch')),

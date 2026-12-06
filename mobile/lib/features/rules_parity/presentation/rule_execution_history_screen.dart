@@ -40,6 +40,7 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
   final int draftEditGeneration;
   final ValueChanged<RuleLifecycleSummaryDto>? onRuleLifecycleChanged;
 
+  /// Tạo state giữ bộ điều khiển nhập liệu và cấu hình mô phỏng Dry-run cục bộ.
   @override
   State<RuleExecutionHistoryScreen> createState() =>
       _RuleExecutionHistoryScreenState();
@@ -61,12 +62,14 @@ class _RuleExecutionHistoryScreenState
       TextEditingController();
   String? _localDryRunError;
 
+  /// Khởi tạo giá trị device mẫu mặc định từ bản nháp hiện hành.
   @override
   void initState() {
     super.initState();
     _syncDefaultDevice();
   }
 
+  /// Đồng bộ lại device mẫu mặc định khi chuyển sang Rule khác.
   @override
   void didUpdateWidget(RuleExecutionHistoryScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -75,6 +78,7 @@ class _RuleExecutionHistoryScreenState
     }
   }
 
+  /// Điền UUID thiết bị đầu tiên tìm thấy trong trigger/conditions/actions vào ô mẫu Dry-run nếu đang trống.
   void _syncDefaultDevice() {
     if (_sampleDeviceController.text.isNotEmpty) return;
     final content = widget.workingDraftContent ?? widget.ruleDraft?.content;
@@ -89,6 +93,7 @@ class _RuleExecutionHistoryScreenState
     }
   }
 
+  /// Giải phóng các `TextEditingController` cục bộ khi đóng màn hình.
   @override
   void dispose() {
     _sampleDeviceController.dispose();
@@ -98,31 +103,38 @@ class _RuleExecutionHistoryScreenState
     super.dispose();
   }
 
+  /// Lấy UUID Rule hiệu lực ưu tiên từ kết quả vòng đời mới nhất, `ruleDraft`, rồi `sampleRuleId`.
   String? _resolveRuleId() =>
       widget.controller.lastLifecycleSummary?.id ??
       widget.ruleDraft?.id ??
       widget.sampleRuleId;
 
+  /// Lấy trạng thái vòng đời Rule mới nhất đang đồng bộ.
   RuleStatus? _resolveStatus() =>
       widget.controller.lastLifecycleSummary?.status ??
       widget.ruleDraft?.status;
 
+  /// Lấy aggregate revision mới nhất phục vụ kiểm tra `If-Match`.
   int? _resolveRevision() =>
       widget.controller.lastLifecycleSummary?.revision ??
       widget.ruleDraft?.revision;
 
+  /// Lấy `publishedVersionId` hiện tại của Rule nếu đã xuất bản.
   String? _resolvePublishedVersionId() =>
       widget.controller.lastLifecycleSummary?.publishedVersionId ??
       widget.ruleDraft?.publishedVersionId;
 
+  /// Lấy `activeVersionId` hiện tại của Rule nếu đang kích hoạt.
   String? _resolveActiveVersionId() =>
       widget.controller.lastLifecycleSummary?.activeVersionId ??
       widget.ruleDraft?.activeVersionId;
 
+  /// Lấy mốc `nextRunAt` UTC gần nhất (nếu Rule dùng lịch `SCHEDULE`).
   String? _resolveNextRunAt() =>
       widget.controller.lastLifecycleSummary?.nextRunAtUtc ??
       widget.ruleDraft?.nextRunAt;
 
+  /// Phân tích giá trị mẫu thô người dùng nhập thành `bool`, `num` hữu hạn hoặc `String`.
   Object? _parseSampleScalar(String raw) {
     final trimmed = raw.trim();
     if (trimmed == 'true') return true;
@@ -132,6 +144,7 @@ class _RuleExecutionHistoryScreenState
     return trimmed;
   }
 
+  /// Xác thực tham số và phát yêu cầu mô phỏng `POST /api/v1/rules/{id}/dry-run` (zero side effects).
   Future<void> _submitDryRun() async {
     final ruleId = _resolveRuleId();
     if (ruleId == null) {
@@ -214,6 +227,7 @@ class _RuleExecutionHistoryScreenState
     );
   }
 
+  /// Hiển thị hộp thoại xác nhận rõ `versionId` trước khi gọi `RunNow` (`FEAT-TN-030`).
   Future<void> _confirmAndRunNow(String ruleId, String versionId) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -243,6 +257,7 @@ class _RuleExecutionHistoryScreenState
     );
   }
 
+  /// Hiển thị hộp thoại xác nhận lưu trữ vĩnh viễn trước khi gọi `POST /rules/{id}/archive`.
   Future<void> _confirmAndArchive(String ruleId, int revision) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -274,6 +289,7 @@ class _RuleExecutionHistoryScreenState
     }
   }
 
+  /// Dựng danh sách thẻ Dry-run, Xuất bản/Vòng đời và Lịch sử thực thi theo từng capability gate.
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
@@ -764,7 +780,9 @@ class _RuleExecutionHistoryScreenState
   }
 }
 
+/// Thẻ hiển thị kết quả mô phỏng Dry-run (`SIMULATION`, `conditionTrace`, `triggerTrace`, `actionTimeline`).
 class _DryRunResultCard extends StatelessWidget {
+  /// Khởi tạo thẻ hiển thị kết quả Dry-run kèm đánh dấu nếu bản nháp đã bị sửa sau khi chạy thử.
   const _DryRunResultCard({
     required this.dryRun,
     required this.staleByEdit,
@@ -775,6 +793,7 @@ class _DryRunResultCard extends StatelessWidget {
   final bool staleByEdit;
   final String displayTimezone;
 
+  /// Dựng chi tiết kết quả mô phỏng kèm nhãn múi giờ hiển thị.
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -848,12 +867,15 @@ class _DryRunResultCard extends StatelessWidget {
   }
 }
 
+/// Khung thẻ giao diện chuẩn cho từng nhóm thao tác trên màn hình kiểm thử & vòng đời Rule.
 class _RuleCard extends StatelessWidget {
+  /// Khởi tạo thẻ chứa tiêu đề và nội dung con.
   const _RuleCard({required this.title, required this.child});
 
   final String title;
   final Widget child;
 
+  /// Dựng khung thẻ theo token giao diện Nexa.
   @override
   Widget build(BuildContext context) {
     final tokens = NexaAuthTokens.of(context);
@@ -877,11 +899,14 @@ class _RuleCard extends StatelessWidget {
   }
 }
 
+/// Khung thông báo trạng thái `BLOCKED_DEPENDENCY` cho các endpoint chưa mở trên backend.
 class _RuleGateBox extends StatelessWidget {
+  /// Khởi tạo hộp cảnh báo gate cho biết endpoint và lý do chưa sẵn sàng.
   const _RuleGateBox({super.key, required this.text});
 
   final String text;
 
+  /// Dựng hộp thông báo gate không giả lập dữ liệu.
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;

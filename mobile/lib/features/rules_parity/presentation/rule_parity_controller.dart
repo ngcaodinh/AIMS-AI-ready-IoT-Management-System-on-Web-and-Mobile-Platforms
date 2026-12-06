@@ -446,6 +446,7 @@ final class RuleParityController extends ChangeNotifier {
     }
   }
 
+  /// Phân loại lỗi HTTP vòng đời Rule (`412 VERSION_CONFLICT`, `404 RULE_NOT_FOUND`, `409 RULE_STATE_CONFLICT`) để giữ trạng thái an toàn.
   void _handleLifecycleException(Batch3ApiException e) {
     _lifecycleErrorCode = e.code;
     if (e.status == 412 && e.code == 'VERSION_CONFLICT') {

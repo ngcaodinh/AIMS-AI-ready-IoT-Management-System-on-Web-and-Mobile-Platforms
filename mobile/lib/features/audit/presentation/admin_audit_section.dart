@@ -17,6 +17,7 @@ class AdminAuditSection extends StatefulWidget {
   final AuditLogController controller;
   final String displayTimezone;
 
+  /// Tạo state quản lý bộ lọc `correlationId` và `resourceType` cục bộ.
   @override
   State<AdminAuditSection> createState() => _AdminAuditSectionState();
 }
@@ -25,12 +26,14 @@ class _AdminAuditSectionState extends State<AdminAuditSection> {
   final TextEditingController _correlationController = TextEditingController();
   String _resourceType = '';
 
+  /// Giải phóng controller nhập `correlationId` khi widget bị gỡ khỏi cây.
   @override
   void dispose() {
     _correlationController.dispose();
     super.dispose();
   }
 
+  /// Dựng giao diện nhật ký kiểm toán Admin hoặc thông báo bị chặn theo vai trò/gate.
   @override
   Widget build(BuildContext context) {
     final tokens = NexaAuthTokens.of(context);
@@ -163,7 +166,7 @@ class _AdminAuditSectionState extends State<AdminAuditSection> {
                     contentPadding: EdgeInsets.zero,
                     title: Text('${event.action} · ${event.resourceType}'),
                     subtitle: Text(
-                      'ID: ${event.resourceId} · Rev: ${event.revisionBefore ?? '-'} → ${event.revisionAfter}\n'
+                      'ID: ${event.resourceId} · Rev: ${event.revisionBefore ?? '-'} → ${event.revisionAfter ?? '-'}\n'
                       'Correlation: ${event.correlationId}\n'
                       'Trường đổi: ${event.changes.isEmpty ? 'no-op' : event.changes.map((c) => c.field).join(', ')}\n'
                       '${event.entryPoint} · ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(event.occurredAtUtc), widget.displayTimezone).label}',

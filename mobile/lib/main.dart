@@ -218,6 +218,7 @@ class _MainAppState extends State<MainApp> {
 
 /// Host gắn vòng đời `RuleParityController` cho `WorkspaceRulesFlow` theo đúng `state.generation`.
 final class _ScopedRulesParityHost extends StatefulWidget {
+  /// Khởi tạo host điều phối `RuleParityController` và `WorkspaceRulesFlow` theo scope hiện hành.
   const _ScopedRulesParityHost({
     super.key,
     required this.sessionState,
@@ -233,6 +234,7 @@ final class _ScopedRulesParityHost extends StatefulWidget {
   final bool isWorkspaceAdmin;
   final VoidCallback onClose;
 
+  /// Tạo state giữ `RuleParityController` gắn theo `sessionGeneration` và `contextGeneration`.
   @override
   State<_ScopedRulesParityHost> createState() => _ScopedRulesParityHostState();
 }
@@ -240,6 +242,7 @@ final class _ScopedRulesParityHost extends StatefulWidget {
 final class _ScopedRulesParityHostState extends State<_ScopedRulesParityHost> {
   late final RuleParityController _parityController;
 
+  /// Khởi tạo `RuleParityController` và gắn `SecureAmbiguousIntentStore` cho RunNow an toàn.
   @override
   void initState() {
     super.initState();
@@ -257,12 +260,30 @@ final class _ScopedRulesParityHostState extends State<_ScopedRulesParityHost> {
     );
   }
 
+  /// Đồng bộ lại scope của `RuleParityController` nếu `sessionState` đổi mà widget được tái sử dụng.
+  @override
+  void didUpdateWidget(_ScopedRulesParityHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final profile = widget.sessionState.profile;
+    final workspace = widget.sessionState.selectedWorkspace;
+    if (profile != null && workspace != null) {
+      _parityController.updateScope(
+        accountId: profile.userId,
+        workspaceId: workspace.id,
+        sessionGeneration: widget.sessionState.sessionGeneration,
+        contextGeneration: widget.sessionState.contextGeneration,
+      );
+    }
+  }
+
+  /// Giải phóng `RuleParityController` khi thoát luồng Rule.
   @override
   void dispose() {
     _parityController.dispose();
     super.dispose();
   }
 
+  /// Dựng `WorkspaceRulesFlow` kèm cấu hình Admin và `RuleParityController`.
   @override
   Widget build(BuildContext context) {
     final profile = widget.sessionState.profile!;

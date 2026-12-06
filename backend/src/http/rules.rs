@@ -68,7 +68,7 @@ pub(super) fn routes() -> Router<HttpState> {
         .route("/api/v1/rules/{id}/draft", get(detail).patch(patch))
 }
 
-/// Gắn riêng POST publish inactive cho fixture có quyền ghi immutable version.
+/// Gắn POST publish inactive cho provider đã kiểm quyền ghi immutable version.
 pub(super) fn publication_routes() -> Router<HttpState> {
     Router::new().route("/api/v1/rules/{id}/publish", post(publish_inactive))
 }
@@ -172,8 +172,8 @@ fn revision_response(
 }
 
 /**
- * Publish bản draft đã lưu với effective owner và CAS; chỉ hỗ trợ inactive trong lab.
- * Param: state — service sử dụng pool có publication writer ACL của fixture.
+ * Publish bản draft đã lưu với effective owner và CAS dưới capability inactive.
+ * Param: state — service sử dụng pool có publication writer ACL đã xác minh.
  * Param: id — UUID của rule cần publish, kiểm dưới owner scope.
  * Param: request — user session, workspace, strong If-Match và đúng body activate=false.
  * Output: metadata đã commit và ETag của aggregate; giữ active version và lịch.

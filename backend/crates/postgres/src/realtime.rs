@@ -379,7 +379,7 @@ impl PgIdentityStore {
         publication: bool,
     ) -> Result<Option<RuleRealtimeOutboxRow>, ApplicationError> {
         let statement = if publication {
-            "SELECT event_id,rule_id,revision,occurred_at FROM public.read_rule_publication_outbox_fixture_v2($1,$2)"
+            "SELECT event_id,rule_id,revision,occurred_at FROM public.read_rule_publication_outbox_v2($1,$2)"
         } else {
             "SELECT event_id,rule_id,revision,occurred_at FROM public.read_rule_realtime_outbox_v1($1,$2)"
         };

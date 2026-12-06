@@ -21,6 +21,7 @@ MIGRATIONS = ROOT / "backend/migrations/platform"
 TEST_ROOT = ROOT / "backend/tests/database/platform"
 TEMPLATE_GUARD_MIGRATION_NAME = "0026_template_publication_guard.sql"
 RULE_PROJECTION_MIGRATION_NAME = "0038_rule_realtime_projection.sql"
+RULE_PUBLICATION_MIGRATION_NAME = "0045_rule_inactive_publication.sql"
 SOURCE_NAMES = (
     "0001_identity.sql", "0002_devices.sql", "0003_automation.sql", "0004_events.sql",
     "0005_mobile.sql", "0006_integrations.sql", "0007_guards.sql",
@@ -54,6 +55,7 @@ SOURCE_NAMES = (
     "0042_push_installation_registration.sql",
     "0043_batch3_read_provenance.sql",
     "0044_push_dispatch_fences.sql",
+    RULE_PUBLICATION_MIGRATION_NAME,
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (
@@ -90,6 +92,14 @@ RULE_PROJECTION_OWNER_HANDOFF = """
 GRANT CREATE ON SCHEMA public TO iot_rule_projection_owner;
 ALTER FUNCTION public.read_rule_realtime_outbox_v1(uuid,uuid) OWNER TO iot_rule_projection_owner;
 REVOKE CREATE ON SCHEMA public FROM iot_rule_projection_owner;
+"""
+RULE_PUBLICATION_OWNER_HANDOFF = """
+/* Khôi phục hai owner sau pg_dump --no-owner, giữ quyền CREATE trong transaction restore. */
+GRANT CREATE ON SCHEMA public TO iot_rule_projection_owner, iot_rule_publication_guard_owner;
+ALTER FUNCTION public.read_rule_publication_outbox_v2(uuid,uuid) OWNER TO iot_rule_projection_owner;
+ALTER FUNCTION public.stamp_rule_publication_guard() OWNER TO iot_rule_publication_guard_owner;
+ALTER FUNCTION public.seal_rule_publication_child_guard() OWNER TO iot_rule_publication_guard_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_rule_projection_owner, iot_rule_publication_guard_owner;
 """
 EMPTY_GUARD = """
 /* Chỉ kiểm có hàng; không đọc/in verifier, token hoặc dữ liệu người dùng. */
@@ -547,7 +557,10 @@ def snapshot_sql():
             + template_guard_assertion("template_guard_parent_acl") + "\n"
             + migration_assertion(RULE_PROJECTION_MIGRATION_NAME, "rule_projection_owner")
             + RULE_PROJECTION_OWNER_HANDOFF
-            + migration_assertion(RULE_PROJECTION_MIGRATION_NAME, "rule_projection_acl"))
+            + migration_assertion(RULE_PROJECTION_MIGRATION_NAME, "rule_projection_acl")
+            + migration_assertion(RULE_PUBLICATION_MIGRATION_NAME, "rule_publication_owner")
+            + RULE_PUBLICATION_OWNER_HANDOFF
+            + migration_assertion(RULE_PUBLICATION_MIGRATION_NAME, "rule_publication_acl"))
 
 
 # Restore metadata kiểm cùng DB trống trong transaction, rollback khôi phục ledger và schema gốc.

@@ -879,7 +879,7 @@
               },
               "X-Audit-Coverage": {
                 "schema": {
-                  "const": "verified-batch3-http-v1"
+                  "enum": ["verified-batch3-http-v1", "verified-batch3-rule-http-v1"]
                 }
               }
             },
@@ -1356,13 +1356,17 @@
           "action": {
             "enum": [
               "WORKSPACE_PUSH_PREFERENCE_CHANGED",
-              "NOTIFICATION_READ"
+              "NOTIFICATION_READ",
+              "RULE_DRAFT_CREATED",
+              "RULE_DRAFT_CHANGED",
+              "RULE_PUBLISHED"
             ]
           },
           "resourceType": {
             "enum": [
               "MEMBERSHIP",
-              "NOTIFICATION"
+              "NOTIFICATION",
+              "RULE"
             ]
           },
           "resourceId": {
@@ -1395,7 +1399,14 @@
                 "field": {
                   "enum": [
                     "pushEnabled",
-                    "minSeverity"
+                    "minSeverity",
+                    "name",
+                    "trigger",
+                    "conditions",
+                    "actions",
+                    "policy",
+                    "publishedVersionId",
+                    "status"
                   ]
                 }
               },
@@ -1425,7 +1436,10 @@
           "entryPoint": {
             "enum": [
               "PATCH /api/v1/me/workspace-notification-preferences",
-              "POST /api/v1/notifications/{id}/read"
+              "POST /api/v1/notifications/{id}/read",
+              "POST /api/v1/rules",
+              "PATCH /api/v1/rules/{id}/draft",
+              "POST /api/v1/rules/{id}/publish"
             ]
           }
         },

@@ -9648,6 +9648,13 @@
           "default": null,
           "nullable": "YES",
           "description": "Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này."
+        },
+        {
+          "name": "name_snapshot",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance."
         }
       ],
       "indexes": [
@@ -13191,8 +13198,8 @@
       ]
     }
   ],
-  "trigger_count": 274,
-  "function_count": 53,
+  "trigger_count": 275,
+  "function_count": 57,
   "internal_tables": [
     {
       "name": "applied_migrations",

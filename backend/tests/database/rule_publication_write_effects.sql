@@ -22,7 +22,8 @@ SELECT (SELECT count(*)=3 FROM published)
         AND actor_user_id=owner_user_id AND session_id='00000000-0000-0000-0000-000000000411'
         AND resource_type='RULE' AND reason_code='RULE_PUBLISHED' AND outcome='SUCCESS'
         AND redacted_diff=jsonb_build_object('schema_version',1,'phase','MUTATION','result','COMMITTED',
-            'actor_type','USER','entry_point','HTTP','revision_before',revision-1,'revision_after',revision,
+            'actor_type','USER','http_projection_version',1,'entry_point','POST /api/v1/rules/{id}/publish',
+            'revision_before',revision-1,'revision_after',revision,
             'source_draft_revision',draft_revision,'diff',
             jsonb_build_array(jsonb_build_object('path','publishedVersionId','before',
                 CASE WHEN version_number=3 THEN '00000000-0000-0000-0000-000000000802'::uuid END,

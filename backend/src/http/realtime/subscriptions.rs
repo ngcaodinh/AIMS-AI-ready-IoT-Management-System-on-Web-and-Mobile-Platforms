@@ -128,7 +128,7 @@ impl SubscriptionSource {
             .await?;
         if publication {
             sqlx::query(
-                "SELECT event_id FROM public.read_rule_publication_outbox_fixture_v2($1,$1)",
+                "SELECT event_id FROM public.read_rule_publication_outbox_v2($1,$1)",
             )
             .bind(Uuid::nil())
             .execute(&self.pool)
@@ -223,7 +223,7 @@ async fn open_listener(pool: &PgPool, publication: bool) -> Result<PgListener, s
     listener.eager_reconnect(false);
     listener.listen(OUTBOX_CHANNEL).await?;
     if publication {
-        sqlx::query("SELECT event_id FROM public.read_rule_publication_outbox_fixture_v2($1,$1)")
+        sqlx::query("SELECT event_id FROM public.read_rule_publication_outbox_v2($1,$1)")
             .bind(Uuid::nil())
             .execute(&mut listener)
             .await?;

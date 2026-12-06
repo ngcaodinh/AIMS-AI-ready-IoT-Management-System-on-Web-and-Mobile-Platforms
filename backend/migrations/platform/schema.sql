@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict XXdcctdP9ITegKag9wKKGxcYzq9cNPekKVhdRS6IONb5hGXQoU7ohGw84juXqXU
+\restrict n40otPARD87fint9toi4aMTLiPVf8hYHineqQpXgUgTpwqi3gX6706fQHbMXzWm
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -1320,6 +1320,20 @@ $$;
 
 
 --
+-- Name: notify_rule_publication_v2(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_rule_publication_v2() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+    PERFORM pg_notify('iot_rule_publication_outbox_v2',NEW.outbox_event_id::text);
+    RETURN NEW;
+END $$;
+
+
+--
 -- Name: purge_expired_telemetry(integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1382,6 +1396,47 @@ WHERE workspace_id = target_workspace AND outbox_event_id = target_event
   AND event_type IN ('device.updated', 'device.presence.changed', 'telemetry.stored',
                      'config.updated', 'command.updated')
 $$;
+
+
+--
+-- Name: read_rule_publication_outbox_v2(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.read_rule_publication_outbox_v2(target_workspace uuid, target_event uuid) RETURNS TABLE(event_id uuid, rule_id uuid, revision bigint, occurred_at timestamp with time zone)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $_$
+    WITH candidate AS (
+        SELECT e.workspace_id,e.outbox_event_id,e.event_key,e.payload,e.created_at,
+            CASE WHEN e.payload->>'resourceId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->>'resourceId')::uuid END AS rule_id,
+            CASE WHEN e.payload->>'revision' ~ '^[1-9][0-9]{0,15}$'
+                 THEN (e.payload->>'revision')::bigint END AS revision,
+            CASE WHEN e.payload->>'correlationId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->>'correlationId')::uuid END AS correlation,
+            CASE WHEN e.payload->'data'->>'publishedVersionId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->'data'->>'publishedVersionId')::uuid END AS published,
+            CASE WHEN e.payload->'data'->>'activeVersionId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN (e.payload->'data'->>'activeVersionId')::uuid END AS active,
+            e.payload->'data'->>'status' AS status
+        FROM public.outbox_events e
+        WHERE e.workspace_id=target_workspace AND e.outbox_event_id=target_event
+          AND e.event_type='config.updated' AND e.payload_schema_version=2
+    )
+    SELECT outbox_event_id,rule_id,revision,created_at FROM candidate
+    WHERE rule_id<>'00000000-0000-0000-0000-000000000000'
+      AND correlation<>'00000000-0000-0000-0000-000000000000'
+      AND published<>'00000000-0000-0000-0000-000000000000'
+      AND revision BETWEEN 1 AND 9007199254740991
+      AND ((status='ENABLED' AND active<>'00000000-0000-0000-0000-000000000000')
+        OR (status IN ('DISABLED','ERROR_DISABLED') AND active IS NULL))
+      AND event_key='rule:'||rule_id::text||':'||revision::text
+      AND payload=jsonb_build_object('eventId',outbox_event_id,'type','config.updated','workspaceId',workspace_id,
+          'resourceId',rule_id,'revision',revision,'correlationId',correlation,
+          'occurredAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+          'data',jsonb_build_object('resourceType','RULE','changeKind','UPDATED','operation','PUBLISHED',
+              'status',status,'publishedVersionId',published,'activeVersionId',active))
+$_$;
 
 
 --
@@ -1453,6 +1508,25 @@ CREATE FUNCTION public.revoke_changed_account_sessions() RETURNS trigger
   UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE user_id=NEW.user_id AND revoked_at IS NULL;
  END IF;
  RETURN NULL;
+END $$;
+
+
+--
+-- Name: seal_rule_publication_child_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.seal_rule_publication_child_guard() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM public.rule_versions p
+        WHERE (p.workspace_id,p.rule_version_id)=(NEW.workspace_id,NEW.rule_version_id)
+          AND p.publication_transaction_id=pg_catalog.pg_current_xact_id()
+          AND p.publication_cluster_id=(SELECT system_identifier FROM pg_catalog.pg_control_system()))
+    THEN RAISE EXCEPTION 'Published content cannot be extended' USING ERRCODE='23514',
+        CONSTRAINT='ck_published_child_sealed'; END IF;
+    RETURN NEW;
 END $$;
 
 
@@ -1722,6 +1796,26 @@ BEGIN
     RETURN public.decide_ingress_v1(slot_name,slot_term,slot_incarnation,target_sequence,'ADMITTED','APPLIED');
 END
 $_$;
+
+
+--
+-- Name: stamp_rule_publication_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stamp_rule_publication_guard() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+    IF NEW.name_snapshot IS NULL OR NEW.name_snapshot<>btrim(NEW.name_snapshot)
+       OR NOT (NEW.name_snapshot IS NFC NORMALIZED)
+       OR char_length(NEW.name_snapshot) NOT BETWEEN 1 AND 100
+    THEN RAISE EXCEPTION 'Rule version name snapshot required' USING ERRCODE='23514',
+        CONSTRAINT='ck_rule_publication_name_snapshot'; END IF;
+    NEW.publication_transaction_id:=pg_catalog.pg_current_xact_id();
+    SELECT system_identifier INTO NEW.publication_cluster_id FROM pg_catalog.pg_control_system();
+    RETURN NEW;
+END $$;
 
 
 --
@@ -17427,6 +17521,12 @@ CREATE TABLE public.rule_versions (
     -- CHECK ((source_draft_revision > 0))
     source_draft_revision bigint,
 
+    -- Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    name_snapshot text,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_rule_versions_source_draft_revision CHECK ((source_draft_revision > 0)),
 
@@ -17576,6 +17676,13 @@ COMMENT ON COLUMN public.rule_versions.publication_cluster_id IS 'Identity clust
 --
 
 COMMENT ON COLUMN public.rule_versions.source_draft_revision IS 'Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này.';
+
+
+--
+-- Name: COLUMN rule_versions.name_snapshot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_versions.name_snapshot IS 'Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance.';
 
 
 --
@@ -25532,6 +25639,13 @@ CREATE TRIGGER notify_realtime_outbox AFTER INSERT ON public.outbox_events FOR E
 
 
 --
+-- Name: outbox_events notify_rule_publication_v2; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER notify_rule_publication_v2 AFTER INSERT ON public.outbox_events FOR EACH ROW WHEN (((new.workspace_id IS NOT NULL) AND (new.event_type = 'config.updated'::text) AND (new.payload_schema_version = 2) AND (((new.payload -> 'data'::text) ->> 'resourceType'::text) = 'RULE'::text) AND (((new.payload -> 'data'::text) ->> 'operation'::text) = 'PUBLISHED'::text))) EXECUTE FUNCTION public.notify_rule_publication_v2();
+
+
+--
 -- Name: api_key_devices tr_api_device_sealed; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -27180,7 +27294,7 @@ CREATE TRIGGER tr_publication_origin BEFORE INSERT OR UPDATE ON public.firmware_
 -- Name: rule_versions tr_publication_origin; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER tr_publication_origin BEFORE INSERT OR UPDATE ON public.rule_versions FOR EACH ROW EXECUTE FUNCTION public.enforce_publication_origin();
+CREATE TRIGGER tr_publication_origin BEFORE INSERT ON public.rule_versions FOR EACH ROW EXECUTE FUNCTION public.stamp_rule_publication_guard();
 
 
 --
@@ -27222,14 +27336,14 @@ CREATE TRIGGER tr_published_child BEFORE INSERT ON public.firmware_package_templ
 -- Name: rule_version_actions tr_published_child; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER tr_published_child BEFORE INSERT ON public.rule_version_actions FOR EACH ROW EXECUTE FUNCTION public.enforce_published_child_insert('rule_versions', 'rule_version_id');
+CREATE TRIGGER tr_published_child BEFORE INSERT ON public.rule_version_actions FOR EACH ROW EXECUTE FUNCTION public.seal_rule_publication_child_guard();
 
 
 --
 -- Name: rule_version_references tr_published_child; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER tr_published_child BEFORE INSERT ON public.rule_version_references FOR EACH ROW EXECUTE FUNCTION public.enforce_published_child_insert('rule_versions', 'rule_version_id');
+CREATE TRIGGER tr_published_child BEFORE INSERT ON public.rule_version_references FOR EACH ROW EXECUTE FUNCTION public.seal_rule_publication_child_guard();
 
 
 --
@@ -28801,6 +28915,7 @@ GRANT USAGE ON SCHEMA migration_control TO iot_dbeaver_reader;
 
 GRANT USAGE ON SCHEMA public TO iot_template_guard_owner;
 GRANT USAGE ON SCHEMA public TO iot_rule_projection_owner;
+GRANT USAGE ON SCHEMA public TO iot_rule_publication_guard_owner;
 GRANT USAGE ON SCHEMA public TO iot_dbeaver_reader;
 
 
@@ -29110,6 +29225,13 @@ REVOKE ALL ON FUNCTION public.notify_realtime_outbox() FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION notify_rule_publication_v2(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.notify_rule_publication_v2() FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION purge_expired_telemetry(batch_limit integer); Type: ACL; Schema: public; Owner: -
 --
 
@@ -29122,6 +29244,14 @@ REVOKE ALL ON FUNCTION public.purge_expired_telemetry(batch_limit integer) FROM 
 
 REVOKE ALL ON FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.read_realtime_outbox_v1(target_workspace uuid, target_event uuid) TO iot_runtime;
+
+
+--
+-- Name: FUNCTION read_rule_publication_outbox_v2(target_workspace uuid, target_event uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.read_rule_publication_outbox_v2(target_workspace uuid, target_event uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.read_rule_publication_outbox_v2(target_workspace uuid, target_event uuid) TO iot_runtime;
 
 
 --
@@ -29154,6 +29284,13 @@ REVOKE ALL ON FUNCTION public.revoke_changed_account_sessions() FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION seal_rule_publication_child_guard(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.seal_rule_publication_child_guard() FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION settle_ingress_lifecycle_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint); Type: ACL; Schema: public; Owner: -
 --
 
@@ -29172,6 +29309,13 @@ REVOKE ALL ON FUNCTION public.stage_ingress_presence_v1(slot_name text, slot_ter
 --
 
 REVOKE ALL ON FUNCTION public.stage_ingress_same_boot_hello_v1(slot_name text, slot_term bigint, slot_incarnation uuid, target_sequence bigint) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION stamp_rule_publication_guard(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.stamp_rule_publication_guard() FROM PUBLIC;
 
 
 --
@@ -34074,6 +34218,7 @@ GRANT SELECT(reference_kind) ON TABLE public.rule_version_references TO iot_dbea
 -- Name: COLUMN rule_versions.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(workspace_id) ON TABLE public.rule_versions TO iot_rule_publication_guard_owner;
 GRANT SELECT(workspace_id) ON TABLE public.rule_versions TO iot_dbeaver_reader;
 
 
@@ -34081,6 +34226,7 @@ GRANT SELECT(workspace_id) ON TABLE public.rule_versions TO iot_dbeaver_reader;
 -- Name: COLUMN rule_versions.rule_version_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(rule_version_id) ON TABLE public.rule_versions TO iot_rule_publication_guard_owner;
 GRANT SELECT(rule_version_id) ON TABLE public.rule_versions TO iot_dbeaver_reader;
 
 
@@ -34165,6 +34311,7 @@ GRANT SELECT(content_digest) ON TABLE public.rule_versions TO iot_dbeaver_reader
 -- Name: COLUMN rule_versions.publication_transaction_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(publication_transaction_id) ON TABLE public.rule_versions TO iot_rule_publication_guard_owner;
 GRANT SELECT(publication_transaction_id) ON TABLE public.rule_versions TO iot_dbeaver_reader;
 
 
@@ -34172,6 +34319,7 @@ GRANT SELECT(publication_transaction_id) ON TABLE public.rule_versions TO iot_db
 -- Name: COLUMN rule_versions.publication_cluster_id; Type: ACL; Schema: public; Owner: -
 --
 
+GRANT SELECT(publication_cluster_id) ON TABLE public.rule_versions TO iot_rule_publication_guard_owner;
 GRANT SELECT(publication_cluster_id) ON TABLE public.rule_versions TO iot_dbeaver_reader;
 
 
@@ -34180,6 +34328,13 @@ GRANT SELECT(publication_cluster_id) ON TABLE public.rule_versions TO iot_dbeave
 --
 
 GRANT SELECT(source_draft_revision) ON TABLE public.rule_versions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_versions.name_snapshot; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(name_snapshot) ON TABLE public.rule_versions TO iot_dbeaver_reader;
 
 
 --
@@ -36048,7 +36203,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict XXdcctdP9ITegKag9wKKGxcYzq9cNPekKVhdRS6IONb5hGXQoU7ohGw84juXqXU
+\unrestrict n40otPARD87fint9toi4aMTLiPVf8hYHineqQpXgUgTpwqi3gX6706fQHbMXzWm
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */
@@ -36142,3 +36297,53 @@ BEGIN
         RAISE EXCEPTION 'Rule projection privileges do not match the allowlist';
     END IF;
 END $rule_projection_acl$;
+DO $rule_publication_owner$
+DECLARE owner_id oid:=pg_catalog.to_regrole('iot_rule_publication_guard_owner');
+BEGIN
+    IF current_user<>'iot_migrator' OR owner_id IS NULL
+       OR EXISTS (SELECT FROM pg_catalog.pg_roles WHERE oid=owner_id AND
+          (rolcanlogin OR rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
+       OR (SELECT count(*) FROM pg_catalog.pg_auth_members WHERE roleid=owner_id)<>1
+       OR NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE roleid=owner_id AND member='iot_migrator'::regrole
+                      AND set_option AND NOT inherit_option AND NOT admin_option)
+       OR EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=owner_id)
+       OR pg_catalog.has_schema_privilege(owner_id,'public','CREATE')
+       OR NOT pg_catalog.has_function_privilege(owner_id,'pg_catalog.pg_control_system()','EXECUTE')
+    THEN RAISE EXCEPTION 'Rule publication guard owner not provisioned'; END IF;
+END $rule_publication_owner$;
+
+/* Khôi phục hai owner sau pg_dump --no-owner, giữ quyền CREATE trong transaction restore. */
+GRANT CREATE ON SCHEMA public TO iot_rule_projection_owner, iot_rule_publication_guard_owner;
+ALTER FUNCTION public.read_rule_publication_outbox_v2(uuid,uuid) OWNER TO iot_rule_projection_owner;
+ALTER FUNCTION public.stamp_rule_publication_guard() OWNER TO iot_rule_publication_guard_owner;
+ALTER FUNCTION public.seal_rule_publication_child_guard() OWNER TO iot_rule_publication_guard_owner;
+REVOKE CREATE ON SCHEMA public FROM iot_rule_projection_owner, iot_rule_publication_guard_owner;
+DO $rule_publication_acl$
+DECLARE
+    guard oid := 'iot_rule_publication_guard_owner'::regrole;
+    reader oid := 'iot_rule_projection_owner'::regrole;
+    runtime oid := 'iot_runtime'::regrole;
+BEGIN
+    IF pg_catalog.has_schema_privilege(guard,'public','CREATE')
+       OR pg_catalog.has_schema_privilege(reader,'public','CREATE')
+       OR pg_catalog.pg_has_role(runtime,guard,'MEMBER')
+       OR (SELECT array_agg(attname::text ORDER BY attname) FROM pg_catalog.pg_attribute
+           WHERE attrelid='public.rule_versions'::regclass AND attnum>0 AND NOT attisdropped
+             AND pg_catalog.has_column_privilege(guard,attrelid,attnum,'SELECT'))
+          IS DISTINCT FROM ARRAY['publication_cluster_id','publication_transaction_id','rule_version_id','workspace_id']
+       OR pg_catalog.has_any_column_privilege(guard,'public.rule_versions','INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
+       OR pg_catalog.has_table_privilege(guard,'public.rule_versions','DELETE,TRUNCATE,TRIGGER')
+       OR EXISTS (SELECT FROM pg_catalog.pg_proc p
+           WHERE p.oid IN ('public.stamp_rule_publication_guard()'::regprocedure,
+                           'public.seal_rule_publication_child_guard()'::regprocedure)
+             AND (p.proowner<>guard OR NOT p.prosecdef OR
+                  p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp'] OR
+                  pg_catalog.has_function_privilege(runtime,p.oid,'EXECUTE')))
+       OR NOT EXISTS (SELECT FROM pg_catalog.pg_proc p
+           WHERE p.oid='public.read_rule_publication_outbox_v2(uuid,uuid)'::regprocedure
+             AND p.proowner=reader AND p.prosecdef AND p.provolatile='s'
+             AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+             AND pg_catalog.has_function_privilege(runtime,p.oid,'EXECUTE')
+             AND NOT pg_catalog.has_function_privilege(runtime,p.oid,'EXECUTE WITH GRANT OPTION'))
+    THEN RAISE EXCEPTION 'Rule publication privileges do not match the allowlist'; END IF;
+END $rule_publication_acl$;

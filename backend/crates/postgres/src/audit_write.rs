@@ -66,7 +66,7 @@ pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String
                 )
             };
             format!(
-                r#","entry_point":"HTTP","revision_before":{},"revision_after":{},"source_draft_revision":{},"diff":[{{"path":"publishedVersionId","before":{before},"after":"{}"}}{status}]"#,
+                r#","http_projection_version":1,"entry_point":"POST /api/v1/rules/{{id}}/publish","revision_before":{},"revision_after":{},"source_draft_revision":{},"diff":[{{"path":"publishedVersionId","before":{before},"after":"{}"}}{status}]"#,
                 audit.revision_before,
                 audit.revision_after,
                 audit.source_draft_revision,
@@ -79,6 +79,11 @@ pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String
             let revision_before =
                 before.map_or_else(|| "null".to_owned(), |pair| pair.0.to_string());
             let draft_before = before.map_or_else(|| "null".to_owned(), |pair| pair.1.to_string());
+            let entry_point = if before.is_some() {
+                "PATCH /api/v1/rules/{id}/draft"
+            } else {
+                "POST /api/v1/rules"
+            };
             let diff = audit
                 .changed
                 .iter()
@@ -86,7 +91,7 @@ pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
-                r#", "revision_before":{revision_before},"revision_after":{},"draft_revision_before":{draft_before},"draft_revision_after":{},"noOp":{},"diff":[{diff}]"#,
+                r#", "http_projection_version":1,"entry_point":"{entry_point}","revision_before":{revision_before},"revision_after":{},"draft_revision_before":{draft_before},"draft_revision_after":{},"noOp":{},"diff":[{diff}]"#,
                 audit.revision,
                 audit.draft_revision,
                 audit.changed.is_empty()

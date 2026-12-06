@@ -68,6 +68,53 @@ class IntegratedTemplatePublishDiagnosticTests(unittest.TestCase):
 class IntegratedAclTests(unittest.TestCase):
     """Giữ role opt-in theo cột và buộc catalog readback khớp allowlist."""
 
+    def test_rule_publication_acl_excludes_marker_and_runtime_mutations(self):
+        """Giới hạn publisher ở cột nội dung mới và quyền gọi projection hẹp."""
+        statements = integrated.integrated_grants_sql(
+            batch_one=True, rule_realtime=True, rule_publication=True,
+        ).splitlines()
+        self.assertIn(
+            'GRANT EXECUTE ON FUNCTION public.read_rule_publication_outbox_v2(uuid,uuid) '
+            'TO iot_repository_probe;', statements,
+        )
+        self.assertTrue(any(line.startswith('GRANT INSERT (') and 'name_snapshot' in line
+                            and 'public.rule_versions TO' in line for line in statements))
+        self.assertFalse(any(
+            marker in line for line in statements for marker in (
+                'publication_transaction_id', 'publication_cluster_id', 'active_generation',
+                'rule_runtime TO', 'rule_executions TO',
+            )
+        ))
+        self.assertFalse(any(
+            line.startswith(('GRANT UPDATE', 'GRANT DELETE')) and 'public.rule_version' in line
+            for line in statements
+        ))
+
+    def test_shared_rule_draft_acl_keeps_runtime_and_versions_read_only(self):
+        """Launcher cấp quyền lưu draft và kiểm lại ACL, giữ version và lịch bất biến."""
+        statements = integrated.integrated_grants_sql(batch_one=True).splitlines()
+        role = 'iot_repository_probe'
+        self.assertIn(
+            'GRANT INSERT (workspace_id, rule_id, owner_user_id, name, created_at, updated_at) '
+            f'ON TABLE public.rules TO {role};', statements,
+        )
+        self.assertIn(
+            'GRANT UPDATE (name, revision, draft_revision, updated_at) '
+            f'ON TABLE public.rules TO {role};', statements,
+        )
+        for table in ('rule_draft_actions', 'rule_draft_references'):
+            with self.subTest(table=table):
+                self.assertIn(f'GRANT DELETE ON TABLE public.{table} TO {role};', statements)
+        for table in ('rules', 'rule_drafts', 'rule_draft_actions', 'rule_draft_references',
+                      'rule_versions', 'schedule_occurrences'):
+            self.assertIn(table, integrated.FEATURE_TABLES)
+        self.assertFalse(any(
+            line.startswith(('GRANT INSERT', 'GRANT UPDATE', 'GRANT DELETE')) and
+            any(f'public.{table} TO' in line for table in (
+                'rule_versions', 'schedule_occurrences', 'rule_runtime', 'rule_executions',
+            )) for line in statements
+        ))
+
     def test_combined_batch_grants_projection_and_history_with_no_raw_outbox_read(self):
         """Giữ quyền producer, chỉ mở cột đọc đã duyệt và không đổi launcher trước 0031."""
         base = integrated.integrated_grants_sql().splitlines()

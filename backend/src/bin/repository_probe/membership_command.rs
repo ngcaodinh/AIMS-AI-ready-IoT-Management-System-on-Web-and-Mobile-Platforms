@@ -32,7 +32,7 @@ pub(super) async fn seed(
     // Version/action cùng transaction INSERT; không thay bất kỳ published snapshot sau commit.
     sqlx::query("INSERT INTO rules(workspace_id,rule_id,owner_user_id,name) VALUES($1,$2,$3,'Probe uncertainty')")
         .bind(workspace).bind(rule).bind(context.config.user_ids[1]).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;
-    sqlx::query("INSERT INTO rule_versions(workspace_id,rule_version_id,rule_id,version_number,trigger_type,trigger_config,condition_ast,cooldown_seconds,priority,on_failure,content_digest) VALUES($1,$2,$3,1,'MANUAL','{}','{\"op\":\"AND\",\"children\":[]}',10,'NORMAL','STOP',$4)")
+    sqlx::query("INSERT INTO rule_versions(workspace_id,rule_version_id,rule_id,version_number,trigger_type,trigger_config,condition_ast,cooldown_seconds,priority,on_failure,content_digest,name_snapshot) VALUES($1,$2,$3,1,'MANUAL','{}','{\"op\":\"AND\",\"children\":[]}',10,'NORMAL','STOP',$4,'Probe uncertainty')")
         .bind(workspace).bind(version).bind(rule).bind([59_u8;32].as_slice()).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;
     sqlx::query("INSERT INTO rule_version_actions(workspace_id,rule_version_id,action_position,action_type,target_device_id,target_template_version_id,target_stream_key,target_value) VALUES($1,$2,0,'SET_VALUE',$3,$4,$5,'false')")
         .bind(workspace).bind(version).bind(device).bind(pin).bind(stream).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;

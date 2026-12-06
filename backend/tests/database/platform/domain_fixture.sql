@@ -22,8 +22,8 @@ INSERT INTO device_boot_sessions(workspace_id,device_id,boot_id,credential_gener
 INSERT INTO actuator_states(workspace_id,device_id,stream_key,pinned_template_version_id) SELECT workspace_id,device_id,'fan',template_version_id FROM devices;
 INSERT INTO rules(workspace_id,rule_id,owner_user_id,name,lifecycle_status)
  SELECT pg_temp.fixture_id(101),pg_temp.fixture_id(700+rule_number),pg_temp.fixture_id(1),'Rule '||rule_number,'DISABLED' FROM generate_series(1,11) AS rule_number;
-INSERT INTO rule_versions(workspace_id,rule_version_id,rule_id,version_number,trigger_type,trigger_config,condition_ast,cooldown_seconds,priority,on_failure,content_digest)
- SELECT workspace_id,pg_temp.fixture_id(800+row_number() OVER(ORDER BY rule_id)::int),rule_id,1,'MANUAL','{}','{"op":"AND","children":[]}',60,'NORMAL','STOP',decode(repeat('03',32),'hex') FROM rules;
+INSERT INTO rule_versions(workspace_id,rule_version_id,rule_id,version_number,trigger_type,trigger_config,condition_ast,cooldown_seconds,priority,on_failure,content_digest,name_snapshot)
+ SELECT workspace_id,pg_temp.fixture_id(800+row_number() OVER(ORDER BY rule_id)::int),rule_id,1,'MANUAL','{}','{"op":"AND","children":[]}',60,'NORMAL','STOP',decode(repeat('03',32),'hex'),name FROM rules;
 INSERT INTO rule_version_actions(workspace_id,rule_version_id,action_position,action_type,wait_seconds) SELECT workspace_id,rule_version_id,0,'WAIT',5 FROM rule_versions;
 INSERT INTO sessions(session_id,user_id,token_digest,auth_context_id,limited,client_type,issued_at,expires_at) VALUES
  (pg_temp.fixture_id(411),pg_temp.fixture_id(1),decode(repeat('11',32),'hex'),pg_temp.fixture_id(412),false,'ANDROID',now(),now()+interval '24 hours');

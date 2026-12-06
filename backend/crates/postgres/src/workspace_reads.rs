@@ -69,6 +69,7 @@ impl WorkspaceProjectionTransaction for PgUnitOfWork {
                     .bind(query.resource_type.as_deref())
                     .bind(query.resource_id.map(|id| id.to_string()))
                     .bind(query.correlation_id)
+                    .bind(query.include_rule_audit)
                     .fetch_all(&mut *self.transaction)
                     .await
                     .map_err(storage_error)?
@@ -161,7 +162,7 @@ FROM page p CROSS JOIN LATERAL (
 ) attempts ORDER BY p.created_at DESC,p.push_delivery_id DESC
 "#;
 
-// Chỉ marker version 1 và hai writer Batch 3 biết entry point. Không đổ metadata legacy vào changes.
+// Chỉ nhận bộ action/resource/reason/entry point của writer đã khai báo provenance khi commit.
 const AUDIT: &str = r#"
 SELECT a.audit_event_id,a.created_at,jsonb_strip_nulls(jsonb_build_object(
   'schemaVersion',1,'id',a.audit_event_id,'workspaceId',a.workspace_id,'actorType','USER',
@@ -174,6 +175,14 @@ SELECT a.audit_event_id,a.created_at,jsonb_strip_nulls(jsonb_build_object(
   'changes',CASE WHEN a.event_type='WORKSPACE_PUSH_PREFERENCE_CHANGED' THEN
       (CASE WHEN a.redacted_diff->'diff' ? 'pushEnabled' THEN '[{"field":"pushEnabled"}]'::jsonb ELSE '[]'::jsonb END)
       || (CASE WHEN a.redacted_diff->'diff' ? 'minSeverity' THEN '[{"field":"minSeverity"}]'::jsonb ELSE '[]'::jsonb END)
+      WHEN a.event_type IN ('RULE_DRAFT_CREATED','RULE_DRAFT_CHANGED') THEN
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('field',field) ORDER BY position),'[]'::jsonb)
+         FROM unnest(ARRAY['name','trigger','conditions','actions','policy']) WITH ORDINALITY AS allowed(field,position)
+         WHERE a.redacted_diff->'diff' @> jsonb_build_array(allowed.field))
+      WHEN a.event_type='RULE_PUBLISHED' THEN
+        '[{"field":"publishedVersionId"}]'::jsonb ||
+        CASE WHEN a.redacted_diff->'diff' @> '[{"path":"status"}]'::jsonb
+             THEN '[{"field":"status"}]'::jsonb ELSE '[]'::jsonb END
       ELSE '[]'::jsonb END,
   'links','[]'::jsonb,
   'occurredAt',to_char(a.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
@@ -187,7 +196,11 @@ WHERE a.workspace_id=$1 AND a.created_at >= $2 AND a.created_at < $3
  AND ((a.event_type,a.resource_type,a.reason_code,a.redacted_diff->>'entry_point')=
         ('WORKSPACE_PUSH_PREFERENCE_CHANGED','MEMBERSHIP','SELF_PUSH_PREFERENCE_CHANGED','PATCH /api/v1/me/workspace-notification-preferences')
    OR (a.event_type,a.resource_type,a.reason_code,a.redacted_diff->>'entry_point')=
-        ('NOTIFICATION_READ','NOTIFICATION','SELF_NOTIFICATION_READ','POST /api/v1/notifications/{id}/read'))
+        ('NOTIFICATION_READ','NOTIFICATION','SELF_NOTIFICATION_READ','POST /api/v1/notifications/{id}/read')
+   OR ($12::boolean AND (a.event_type,a.resource_type,a.reason_code,a.redacted_diff->>'entry_point') IN (
+        ('RULE_DRAFT_CREATED','RULE','RULE_DRAFT_CREATED','POST /api/v1/rules'),
+        ('RULE_DRAFT_CHANGED','RULE','RULE_DRAFT_CHANGED','PATCH /api/v1/rules/{id}/draft'),
+        ('RULE_PUBLISHED','RULE','RULE_PUBLISHED','POST /api/v1/rules/{id}/publish'))))
  AND ($4::timestamptz IS NULL OR (a.created_at,a.audit_event_id)<($4,$5))
  AND ($7::uuid IS NULL OR a.actor_user_id=$7)
  AND ($8::text IS NULL OR a.event_type=$8)

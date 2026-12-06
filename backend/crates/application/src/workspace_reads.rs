@@ -37,6 +37,7 @@ pub struct ProjectionQuery {
     pub resource_id: Option<Uuid>,
     pub correlation_id: Option<Uuid>,
     pub exact_id: Option<Uuid>,
+    pub include_rule_audit: bool,
 }
 
 /// Một hàng read model đã được allowlist kèm identity dùng tạo cursor tiếp theo.

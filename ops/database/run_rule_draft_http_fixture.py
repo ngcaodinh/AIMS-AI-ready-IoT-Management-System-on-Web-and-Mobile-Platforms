@@ -60,12 +60,15 @@ def fixture_id(number):
 def provision(write, password, tokens, run_id, evaluation=False, threshold_schema=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False):
     """Áp bundle có 0035, reuse IAM role tạm và cấp đúng ACL Rule của fixture đã chọn."""
     lab.bootstrap_database(DATABASE)
-    if threshold_schema:
-        # Giữ baseline cũ có dữ liệu cho phép thử nâng cấp 0037; các mode khác dùng bundle chuẩn.
-        paths = tuple(path for path in verifier.sources() if path.name[:4] not in ("0037", "0038"))
-        verifier.sql(verifier.bundle_sql(migration_sources=paths))
-    else:
+    if connectivity:
         verifier.sql((lab.MIGRATION_ROOT / "platform.sql").read_text(encoding="utf-8"))
+    else:
+        # Seed các version lịch sử trước 0045; mode publication áp forward sau seed.
+        excluded = {"0045"}
+        if threshold_schema:
+            excluded.update(("0037", "0038"))
+        paths = tuple(path for path in verifier.sources() if path.name[:4] not in excluded)
+        verifier.sql(verifier.bundle_sql(migration_sources=paths))
     applied = verifier.sql("""
         SELECT EXISTS(SELECT 1 FROM migration_control.applied_migrations
             WHERE version='platform-0035-rule-publication-metadata');
@@ -102,8 +105,6 @@ def provision(write, password, tokens, run_id, evaluation=False, threshold_schem
         files.append("rule_draft_write_acl.sql")
     if rule_realtime or publication:
         files.append("rule_realtime_projection_fixture.sql")
-    if publication:
-        files.append("rule_publication_projection_fixture.sql")
     if evaluation:
         files.append("rule_evaluation_acl.sql")
     for file in files:
@@ -690,8 +691,9 @@ def provision_publication_guard():
       'templateGuardEffective',pg_catalog.has_function_privilege('iot_template_guard_owner',p.oid,'EXECUTE'))
       FROM pg_catalog.pg_proc p WHERE p.oid='pg_catalog.pg_control_system()'::regprocedure;""").stdout.strip()
     print("RULE_PUBLICATION_BUILTIN_ACL "+inventory,flush=True)
-    verifier.sql(source("rule_publication_guard_bootstrap.sql"),role=lab.ADMIN)
-    verifier.sql(source("rule_publication_guard_candidate.sql"))
+    verifier.run_migration(verifier.MIGRATIONS / verifier.RULE_PUBLICATION_MIGRATION_NAME)
+    verifier.sql(f"SET ROLE iot_rule_projection_owner; GRANT EXECUTE ON FUNCTION "
+                 f"public.read_rule_publication_outbox_v2(uuid,uuid) TO {launcher.ROLE};", role=lab.ADMIN)
     acl=source("rule_publication_write_fixture.sql").replace("TO iot_runtime", f"TO {launcher.ROLE}")
     verifier.sql(acl)
     check_publication_guard_acl(2)
@@ -820,13 +822,12 @@ def verify_publication_cross_cluster_restore():
     with owned_rule_cluster():
         lab.bootstrap_database(DATABASE)
         verifier.sql(f"CREATE ROLE {launcher.ROLE} NOLOGIN NOSUPERUSER NOBYPASSRLS;", role=lab.ADMIN)
-        verifier.sql(source("rule_publication_guard_bootstrap.sql"), role=lab.ADMIN)
         # Reuse cách restore public catalog của verifier; không ghi generated bundle.
         result = verifier.sql(lab.prepare_restore_dump(dump), check=False)
         if result.returncode:
             raise RuntimeError("RULE_PUBLICATION_RESTORE_IMPORT")
         verifier.sql("GRANT USAGE ON SCHEMA public TO PUBLIC;\n" + verifier.TEMPLATE_GUARD_OWNER_HANDOFF
-                     + verifier.RULE_PROJECTION_OWNER_HANDOFF)
+                     + verifier.RULE_PROJECTION_OWNER_HANDOFF + verifier.RULE_PUBLICATION_OWNER_HANDOFF)
         # Bỏ grant riêng của fixture trong transaction rollback để kiểm đúng allowlist canonical.
         check_sql(f"""BEGIN;
             SET LOCAL ROLE iot_rule_projection_owner;
@@ -834,7 +835,6 @@ def verify_publication_cross_cluster_restore():
             RESET ROLE;
             {source("rule_realtime_projection_acl.sql")}
             ROLLBACK;""", "RULE_PROJECTION_RESTORED_ACL")
-        verifier.sql(source("rule_publication_guard_restore.sql"))
         if verifier.sql(cluster, role=lab.ADMIN).stdout.strip() == original_cluster:
             raise RuntimeError("RULE_PUBLICATION_RESTORE_NOT_INDEPENDENT")
         if verifier.sql(markers).stdout.strip() != original_markers:

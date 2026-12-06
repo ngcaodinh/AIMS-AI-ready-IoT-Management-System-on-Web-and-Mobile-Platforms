@@ -59,6 +59,12 @@
         "actor_type": {
           "const": "USER"
         },
+        "http_projection_version": {
+          "const": 1
+        },
+        "entry_point": {
+          "enum": ["POST /api/v1/rules", "PATCH /api/v1/rules/{id}/draft"]
+        },
         "revision_before": {
           "oneOf": [
             {

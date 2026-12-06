@@ -362,8 +362,8 @@ async fn seed_execution(
         .execute(&mut *transaction)
         .await
         .map_err(|_| ApplicationError::Unavailable)?;
-    sqlx::query("INSERT INTO rule_versions(workspace_id,rule_version_id,rule_id,version_number,trigger_type,trigger_config,condition_ast,cooldown_seconds,priority,on_failure,content_digest) VALUES($1,$2,$3,1,'MANUAL','{}','{\"type\":\"AND\",\"children\":[]}',10,'NORMAL','STOP',$4)")
-        .bind(workspace).bind(version).bind(rule).bind([49_u8;32].as_slice()).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;
+    sqlx::query("INSERT INTO rule_versions(workspace_id,rule_version_id,rule_id,version_number,trigger_type,trigger_config,condition_ast,cooldown_seconds,priority,on_failure,content_digest,name_snapshot) VALUES($1,$2,$3,1,'MANUAL','{}','{\"type\":\"AND\",\"children\":[]}',10,'NORMAL','STOP',$4,$5)")
+        .bind(workspace).bind(version).bind(rule).bind([49_u8;32].as_slice()).bind(format!("REPOSITORY_PROBE:{}", context.config.run_id)).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;
     if dispatching {
         sqlx::query("INSERT INTO rule_version_actions(workspace_id,rule_version_id,action_position,action_type,notification_config) VALUES($1,$2,0,'NOTIFY','{\"recipient\":\"OWNER\"}')")
             .bind(workspace).bind(version).execute(&mut *transaction).await.map_err(|_|ApplicationError::Unavailable)?;

@@ -97,6 +97,7 @@ def main():
         migrations=root/'backend/migrations'
         sql((migrations/'lab/template_guard_role.sql').read_text(encoding='utf-8'),'template guard')
         sql((migrations/'lab/rule_projection_owner.sql').read_text(encoding='utf-8'),'rule projection owner')
+        sql((migrations/'lab/rule_publication_guard_owner.sql').read_text(encoding='utf-8'),'rule publication owner')
         sql('SET ROLE iot_migrator;\n'+(migrations/'platform.sql').read_text(encoding='utf-8'),'platform bundle')
         print(f'COMMAND_CANONICAL_MIGRATION_LEDGER_PASS count={verify_canonical_migration_ledger()}')
         fixtures=root/'backend/tests/database'

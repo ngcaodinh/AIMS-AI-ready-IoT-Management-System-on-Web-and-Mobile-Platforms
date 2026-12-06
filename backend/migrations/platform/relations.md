@@ -561,7 +561,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một published definition.
 Khóa tối thiểu theo constraints: (workspace_id, rule_version_id); (workspace_id, rule_id, version_number).
-Thuộc tính: workspace_id, rule_version_id, rule_id, version_number, trigger_type, trigger_config, condition_ast, schema_version, cooldown_seconds, priority, on_failure, published_at, content_digest, publication_transaction_id, publication_cluster_id, source_draft_revision.
+Thuộc tính: workspace_id, rule_version_id, rule_id, version_number, trigger_type, trigger_config, condition_ast, schema_version, cooldown_seconds, priority, on_failure, published_at, content_digest, publication_transaction_id, publication_cluster_id, source_draft_revision, name_snapshot.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

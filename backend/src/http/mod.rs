@@ -100,6 +100,7 @@ pub struct HttpState {
     push_vault: Option<Arc<crate::adapters::push_vault::PushVault>>,
     fixture_push_test_admission: bool,
     verified_audit_projection: bool,
+    verified_rule_audit: bool,
     pub(super) signing_key: Arc<[u8; 32]>,
     pub(super) origin: Arc<str>,
 }
@@ -179,6 +180,7 @@ impl HttpState {
             push_vault: None,
             fixture_push_test_admission: false,
             verified_audit_projection: false,
+            verified_rule_audit: false,
             signing_key: Arc::new(signing_key),
             origin: Arc::from(origin),
         })
@@ -205,13 +207,21 @@ impl HttpState {
         self
     }
 
-    /// Bật projection RULE chỉ tại composition local có routine/quyền; launcher mặc định giữ tắt.
+    /// Mở rộng projection đã kiểm đến các writer Rule có marker mới khi runtime có quyền đọc audit.
+    #[must_use]
+    pub fn with_verified_rule_audit(mut self) -> Self {
+        self.verified_audit_projection = true;
+        self.verified_rule_audit = true;
+        self
+    }
+
+    /// Bật projection RULE tại composition đã kiểm routine và quyền đọc owner.
     #[cfg(feature = "integrated-lab")]
     pub async fn with_rule_realtime_projection(self) -> Result<Self, ApplicationError> {
         self.enable_rule_realtime_projection(false).await
     }
 
-    /// Bật thêm publication v2 cho owned socket fixture, giữ launch mặc định tắt.
+    /// Bật thêm publication v2 tại composition dùng schema và quyền đã xác minh.
     #[cfg(feature = "integrated-lab")]
     pub async fn with_rule_publication_projection(self) -> Result<Self, ApplicationError> {
         self.enable_rule_realtime_projection(true).await
@@ -589,9 +599,11 @@ pub fn integrated_lab_router(state: HttpState) -> Router {
         .merge(provisioning::routes().with_state(state))
 }
 
-/// Dựng router fixture publication bằng cùng IAM và pool đã cấp quyền cho lab.
-/// Param: state — state của disposable lab với publication writer ACL đã kiểm.
-/// Output: router có thêm POST publish inactive, chỉ dùng khi composition chủ động chọn.
+/**
+ * Gắn publication inactive vào router tích hợp sau khi launcher xác minh schema và ACL.
+ * Param: state — IAM và pool dùng chung với các route Rule và projection đã bật.
+ * Output: router có thêm POST publish inactive, giữ authorization của Rule draft.
+ */
 #[cfg(feature = "integrated-lab")]
 pub fn integrated_lab_rule_publication_router(state: HttpState) -> Router {
     integrated_lab_router(state.clone()).merge(rules::publication_routes().with_state(state))

@@ -6,7 +6,7 @@
 
 | Artifact | Cách dùng |
 | --- | --- |
-| [../platform.sql](../platform.sql) | Một file psql gồm 41 migration, gồm 0030–0038 và 0041–0044; không đăng ký 0039–0040, có target guard, ledger/checksum và transaction từng version |
+| [../platform.sql](../platform.sql) | Một file psql gồm 42 migration, gồm 0030–0038 và 0041–0045; không đăng ký 0039–0040, có target guard, ledger/checksum và transaction từng version |
 | `0001_identity.sql`…`0026_template_publication_guard.sql`, `0027_workspace_ota_quota.sql`, `0028_device_metadata.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
 | [schema.sql](schema.sql) | Schema-only snapshot có mục đích tiếng Việt trước từng bảng và công dụng từng cột; không chứa row/credential hoặc ledger history; chỉ dựng DB trống thay cho numbered migration |
 | [manifest.json](manifest.json) | 97 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ 88 relation catalog |
@@ -73,6 +73,14 @@ Trước khi áp bundle hoặc restore snapshot, quản trị viên lab chạy
 Role Rule là NOLOGIN, chỉ migrator được SET; snapshot chuyển ownership trong
 transaction và kiểm lại quyền EXECUTE cùng allowlist cột của owner. Không mở
 RuleDraft writer, publication v2 hoặc activate/RunNow mặc định.
+
+### Rule publication chưa kích hoạt (0045)
+
+Trước khi áp bundle hoặc restore snapshot, bootstrap chuẩn nạp thêm
+[`rule_publication_guard_owner.sql`](../lab/rule_publication_guard_owner.sql).
+Migration giữ tên lịch sử ở NULL, niêm phong hai bảng child cùng transaction tạo
+version, và cấp runtime quyền gọi projection v2. Launcher tích hợp cấp riêng
+các quyền ghi cột cần cho publication. Kích hoạt và RunNow cần admission có guard.
 
 ### Quota OTA theo workspace (FEAT-TN-065-B)
 

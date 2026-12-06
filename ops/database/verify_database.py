@@ -227,7 +227,7 @@ def bootstrap_database(database):
 
     # Chỉ cluster admin của đích platform cố định được chuẩn bị owner cho guard.
     if database == "iot_platform_lab":
-        for filename in ("template_guard_role.sql", "rule_projection_owner.sql"):
+        for filename in ("template_guard_role.sql", "rule_projection_owner.sql", "rule_publication_guard_owner.sql"):
             role_sql = (MIGRATION_ROOT / "lab" / filename).read_text(encoding="utf-8")
             sql(role_sql, role=ADMIN, database=database)
 

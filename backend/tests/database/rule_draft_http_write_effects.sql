@@ -8,6 +8,8 @@ SELECT count(*)=5 AND count(*) FILTER (WHERE a.event_type='RULE_DRAFT_CREATED')=
        AND o.payload->'data'='{"resourceType":"RULE","changeKind":"UPDATED"}'
        AND a.redacted_diff=jsonb_build_object(
            'schema_version',1,'phase','MUTATION','result','COMMITTED','actor_type','USER',
+           'http_projection_version',1,'entry_point',CASE a.event_type WHEN 'RULE_DRAFT_CREATED'
+                THEN 'POST /api/v1/rules' ELSE 'PATCH /api/v1/rules/{id}/draft' END,
            'revision_before',CASE r.revision WHEN 1 THEN NULL WHEN 10 THEN 9 ELSE 10 END,
            'revision_after',r.revision,
            'draft_revision_before',CASE r.revision WHEN 1 THEN NULL WHEN 10 THEN 4 ELSE 5 END,

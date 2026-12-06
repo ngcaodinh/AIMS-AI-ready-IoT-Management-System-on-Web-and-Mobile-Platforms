@@ -234,6 +234,9 @@ REVOKE ALL ON DATABASE postgres,template0,template1,{DATABASE} FROM PUBLIC;
             # Bootstrap owner trước migration; probe vẫn không có membership cluster.
             self.sql('POSTGRES_RULE_PROJECTION_BOOTSTRAP',
                      (directory / 'lab/rule_projection_owner.sql').read_text(encoding='utf-8'))
+        if any(filename.startswith('0045_') for filename, *_ in sources):
+            self.sql('POSTGRES_RULE_PUBLICATION_BOOTSTRAP',
+                     (directory / 'lab/rule_publication_guard_owner.sql').read_text(encoding='utf-8'))
         for filename, version, checksum, body in sources:
             # Mỗi migration và ledger commit cùng nhau; checkpoint trước version kế tiếp.
             await asyncio.sleep(0)

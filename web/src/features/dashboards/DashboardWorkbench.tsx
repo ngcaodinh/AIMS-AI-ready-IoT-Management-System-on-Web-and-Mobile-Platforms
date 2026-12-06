@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { normalizeProfileTimezone } from '../preferences/timezoneFormatter.ts';
 import type { SessionMetadata } from '../auth/api.ts';
 import type { StreamOutputDto } from '../templates/templateContract.ts';
 import { getDeviceDetailApi, getDevicePresenceSnapshotApi, recoverDeviceBySerialApi } from '../devices/deviceApi.ts';
@@ -50,6 +51,7 @@ interface DashboardWorkbenchProps {
   workspaceId: string;
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
+  displayTimezone?: string;
   onSessionExpired?: () => void;
 }
 
@@ -130,8 +132,10 @@ export function DashboardWorkbench({
   workspaceId,
   workspaceRole,
   session,
+  displayTimezone = 'Asia/Bangkok',
   onSessionExpired,
 }: DashboardWorkbenchProps) {
+  const normalizedInitialTimezone = normalizeProfileTimezone(displayTimezone) ?? 'UTC';
   const [items, setItems] = useState<DashboardListItemDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState<boolean>(false);
@@ -171,8 +175,16 @@ export function DashboardWorkbench({
   const [newGaugeMin, setNewGaugeMin] = useState<string>('0');
   const [newGaugeMax, setNewGaugeMax] = useState<string>('100');
 
-  const [timeZone, setTimeZone] = useState<string>('Asia/Bangkok');
+  const [timeZone, setTimeZone] = useState<string>(normalizedInitialTimezone);
   const [wsStatus, setWsStatus] = useState<WorkspaceRealtimeStatus>('disconnected');
+
+  // Đồng bộ lại múi giờ hiển thị khi hồ sơ WB-12 thay đổi từ tab Hồ sơ cá nhân (`FEAT-TN-041`).
+  useEffect(() => {
+    const nextNormalized = normalizeProfileTimezone(displayTimezone);
+    if (nextNormalized) {
+      setTimeZone(nextNormalized);
+    }
+  }, [displayTimezone]);
   const [realtimeSyncReady, setRealtimeSyncReady] = useState<boolean>(false);
   const [realtimeNotice, setRealtimeNotice] = useState<string | null>(null);
   const [telemetryRefreshNonce, setTelemetryRefreshNonce] = useState<number>(0);

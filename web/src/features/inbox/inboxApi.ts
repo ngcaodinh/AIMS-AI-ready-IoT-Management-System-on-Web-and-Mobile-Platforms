@@ -5,23 +5,32 @@ import {
   WorkspaceApiError,
 } from '../workspace/workspaceApi.ts';
 import {
+  parseEventDto,
   parseEventMutationDto,
   parseEventsPageDto,
   parseNotificationDto,
   parseNotificationsPageDto,
   validateEventResolveReason,
+  validateInboxQueryFilters,
+  type EventDto,
   type EventMutationDto,
   type EventsPageDto,
+  type InboxQueryFilters,
   type NotificationDto,
   type NotificationsPageDto,
 } from './inboxContract.ts';
 
-export interface ListInboxRequest {
+export interface ListInboxRequest extends InboxQueryFilters {
   workspaceId: string;
   session: SessionMetadata;
   currentUserId?: string;
-  cursor?: string;
-  limit?: number;
+  signal?: AbortSignal;
+}
+
+export interface EventDetailRequest {
+  workspaceId: string;
+  session: SessionMetadata;
+  eventId: string;
   signal?: AbortSignal;
 }
 
@@ -68,14 +77,32 @@ function rethrowListBlockedCheck(error: unknown): never {
 }
 
 /**
+ * Chuẩn hóa 404 thân rỗng (Axum route chưa mount -> `PROTOCOL_ERROR`) hoặc 405 trên mutation Event (`038`) thành `ENDPOINT_UNAVAILABLE`,
+ * nhưng giữ nguyên 404 nghiệp vụ có JSON body chuẩn (`RESOURCE_NOT_FOUND`, `EVENT_NOT_FOUND`).
+ * Input
+ * Param: error — ngoại lệ từ `workspaceRequest`.
+ */
+function rethrowEventMutationBlockedCheck(error: unknown): never {
+  if (error instanceof WorkspaceApiError) {
+    if (error.status === 405 || (error.status === 404 && error.code === 'PROTOCOL_ERROR')) {
+      throw new WorkspaceApiError('ENDPOINT_UNAVAILABLE', error.status, [], error.correlationId);
+    }
+  }
+  throw error;
+}
+
+/**
  * Tải danh sách hộp thư cá nhân của chính chủ qua `GET /api/v1/notifications` trong phạm vi workspace hiện hành.
  * Input
- * Param: request — `workspaceId`, `session`, `currentUserId` tùy chọn và tham số phân trang.
+ * Param: request — `workspaceId`, `session`, `currentUserId` tùy chọn và bộ lọc thời gian/phân trang.
  * Output: `NotificationsPageDto` chỉ chứa thông báo của chính chủ.
- * Errors: ném `WorkspaceApiError` cho 401/403/400 `CURSOR_INVALID`/503 hoặc `ENDPOINT_UNAVAILABLE`.
+ * Errors: ném `WorkspaceApiError` cho 401/403/400 `CURSOR_INVALID`/422/503 hoặc `ENDPOINT_UNAVAILABLE`.
  */
 export async function listNotificationsApi(request: ListInboxRequest): Promise<NotificationsPageDto> {
+  validateInboxQueryFilters(request);
   const params = new URLSearchParams();
+  if (request.from) params.set('from', request.from);
+  if (request.to) params.set('to', request.to);
   if (request.cursor) params.set('cursor', request.cursor);
   if (request.limit !== undefined) params.set('limit', String(request.limit));
   const query = params.toString();
@@ -90,6 +117,30 @@ export async function listNotificationsApi(request: ListInboxRequest): Promise<N
   } catch (error) {
     rethrowListBlockedCheck(error);
   }
+}
+
+/**
+ * Đọc chi tiết một thông báo cá nhân (`GET /api/v1/notifications/{id}`) để xác minh quyền nhận và trạng thái `readAt`/`pushTestStatus`
+ * trước khi mở đích điều hướng (`FEAT-TN-047`, không tự động đánh dấu đã đọc chỉ vì gọi GET).
+ * Input
+ * Param: request — `workspaceId`, `session`, `notificationId` và `currentUserId`.
+ * Output: `NotificationDto` thuộc chính chủ trong workspace hiện tại.
+ * Errors: 404 `RESOURCE_NOT_FOUND` nếu thông báo không tồn tại, thuộc người khác hoặc target đã bị thu hồi quyền.
+ */
+export async function getNotificationDetailApi(
+  request: NotificationActionRequest,
+): Promise<NotificationDto> {
+  if (!isContractUuid(request.notificationId)) {
+    throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
+  }
+  const canonicalId = request.notificationId.toLowerCase();
+  const { body } = await workspaceRequest(`/notifications/${encodeURIComponent(canonicalId)}`, {
+    method: 'GET',
+    workspaceId: request.workspaceId,
+    session: request.session,
+    signal: request.signal,
+  });
+  return parseNotificationDto(body, request.workspaceId, request.currentUserId);
 }
 
 /**
@@ -126,7 +177,10 @@ export async function markNotificationReadApi(
  * Errors: ném `WorkspaceApiError` cho 401/403/400/503 hoặc `ENDPOINT_UNAVAILABLE`.
  */
 export async function listEventsApi(request: ListInboxRequest): Promise<EventsPageDto> {
+  validateInboxQueryFilters(request);
   const params = new URLSearchParams();
+  if (request.from) params.set('from', request.from);
+  if (request.to) params.set('to', request.to);
   if (request.cursor) params.set('cursor', request.cursor);
   if (request.limit !== undefined) params.set('limit', String(request.limit));
   const query = params.toString();
@@ -144,6 +198,27 @@ export async function listEventsApi(request: ListInboxRequest): Promise<EventsPa
 }
 
 /**
+ * Đọc chi tiết một sự kiện đơn lẻ trong workspace (`GET /api/v1/events/{id}`) theo cùng chính sách quyền nguồn
+ * của `GET /events` (`FEAT-TN-047` mở đích EVENT, trả 404 khi bị ẩn/thu hồi quyền).
+ * Input
+ * Param: request — `workspaceId`, `session`, `eventId`.
+ * Output: `EventDto` đầy đủ đã kiểm scope workspace.
+ */
+export async function getEventDetailApi(request: EventDetailRequest): Promise<EventDto> {
+  if (!isContractUuid(request.eventId)) {
+    throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
+  }
+  const canonicalId = request.eventId.toLowerCase();
+  const { body } = await workspaceRequest(`/events/${encodeURIComponent(canonicalId)}`, {
+    method: 'GET',
+    workspaceId: request.workspaceId,
+    session: request.session,
+    signal: request.signal,
+  });
+  return parseEventDto(body, request.workspaceId);
+}
+
+/**
  * Xác nhận đã tiếp nhận sự kiện qua `POST /api/v1/events/{id}/ack` (tách biệt với `Notification.readAt` và không tự clear threshold).
  * Input
  * Param: request — `workspaceId`, `session`, `eventId`.
@@ -153,13 +228,17 @@ export async function ackEventApi(request: EventAckRequest): Promise<EventMutati
   if (!isContractUuid(request.eventId)) {
     throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
   }
-  const { body } = await workspaceRequest(`/events/${encodeURIComponent(request.eventId)}/ack`, {
-    method: 'POST',
-    workspaceId: request.workspaceId,
-    session: request.session,
-    signal: request.signal,
-  });
-  return parseEventMutationDto(body, request.eventId);
+  try {
+    const { body } = await workspaceRequest(`/events/${encodeURIComponent(request.eventId)}/ack`, {
+      method: 'POST',
+      workspaceId: request.workspaceId,
+      session: request.session,
+      signal: request.signal,
+    });
+    return parseEventMutationDto(body, request.eventId);
+  } catch (error) {
+    rethrowEventMutationBlockedCheck(error);
+  }
 }
 
 /**
@@ -173,12 +252,16 @@ export async function resolveEventApi(request: EventResolveRequest): Promise<Eve
     throw new WorkspaceApiError('RESOURCE_NOT_FOUND', 404);
   }
   const normalizedReason = validateEventResolveReason(request.reason);
-  const { body } = await workspaceRequest(`/events/${encodeURIComponent(request.eventId)}/resolve`, {
-    method: 'POST',
-    workspaceId: request.workspaceId,
-    session: request.session,
-    body: { reason: normalizedReason },
-    signal: request.signal,
-  });
-  return parseEventMutationDto(body, request.eventId);
+  try {
+    const { body } = await workspaceRequest(`/events/${encodeURIComponent(request.eventId)}/resolve`, {
+      method: 'POST',
+      workspaceId: request.workspaceId,
+      session: request.session,
+      body: { reason: normalizedReason },
+      signal: request.signal,
+    });
+    return parseEventMutationDto(body, request.eventId);
+  } catch (error) {
+    rethrowEventMutationBlockedCheck(error);
+  }
 }

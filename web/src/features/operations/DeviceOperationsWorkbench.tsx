@@ -19,6 +19,7 @@ import {
   type WorkspaceRealtimeStatus,
 } from '../workspace/realtimeClient.ts';
 import { isContractUuid, WorkspaceApiError } from '../workspace/workspaceApi.ts';
+import { normalizeProfileTimezone } from '../preferences/timezoneFormatter.ts';
 import '../dashboards/dashboards.css';
 
 interface DeviceOperationsWorkbenchProps {
@@ -26,6 +27,7 @@ interface DeviceOperationsWorkbenchProps {
   workspaceRole: 'ADMIN' | 'USER';
   accountId: string | null;
   session: SessionMetadata;
+  displayTimezone?: string;
   onSessionExpired?: () => void;
 }
 
@@ -49,8 +51,10 @@ export function DeviceOperationsWorkbench({
   workspaceRole,
   accountId,
   session,
+  displayTimezone = 'Asia/Bangkok',
   onSessionExpired,
 }: DeviceOperationsWorkbenchProps) {
+  const normalizedInitialTimezone = normalizeProfileTimezone(displayTimezone) ?? 'UTC';
   const [deviceIdInput, setDeviceIdInput] = useState<string>('');
   const [serialInput, setSerialInput] = useState<string>('');
   const [loadingDevice, setLoadingDevice] = useState<boolean>(false);
@@ -65,7 +69,15 @@ export function DeviceOperationsWorkbench({
   const [commandRefreshNonce, setCommandRefreshNonce] = useState<number>(0);
   const [telemetryRefreshNonce, setTelemetryRefreshNonce] = useState<number>(0);
   const [latestCommandEvent, setLatestCommandEvent] = useState<CommandUpdatedEventDto | null>(null);
-  const [timeZone, setTimeZone] = useState<string>('Asia/Bangkok');
+  const [timeZone, setTimeZone] = useState<string>(normalizedInitialTimezone);
+
+  // Đồng bộ lại múi giờ hiển thị khi hồ sơ WB-12 thay đổi từ tab Hồ sơ cá nhân (`FEAT-TN-041`).
+  useEffect(() => {
+    const nextNormalized = normalizeProfileTimezone(displayTimezone);
+    if (nextNormalized) {
+      setTimeZone(nextNormalized);
+    }
+  }, [displayTimezone]);
 
   const contextGenRef = useRef<number>(0);
   const realtimeControllerRef = useRef<WorkspaceRealtimeController | null>(null);
@@ -467,6 +479,7 @@ export function DeviceOperationsWorkbench({
             </p>
           </div>
           <div className="dev-badge-row">
+            <span className="dev-badge dev-badge-neutral">Múi giờ: {timeZone}</span>
             <span className={`dev-badge ${
               realtimeSyncReady
                 ? 'dev-badge-ok'

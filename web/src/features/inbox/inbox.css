@@ -184,3 +184,50 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: .8em;
 }
+
+.inbox-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.inbox-field {
+  display: grid;
+  gap: 5px;
+}
+
+.inbox-field label {
+  font-size: .78rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.inbox-detail-card {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--teal) 35%, var(--line));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--teal-soft) 30%, var(--surface));
+}
+
+.inbox-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.inbox-detail-grid dt {
+  font-size: .72rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.inbox-detail-grid dd {
+  margin: 2px 0 0;
+  font-size: .84rem;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}

@@ -104,6 +104,14 @@ function mapPreferenceApiError(error: unknown): {
         lostResponse: false,
       };
     }
+    if (error.code === 'AUDIT_UNAVAILABLE') {
+      return {
+        code: error.code,
+        message: '503 AUDIT_UNAVAILABLE: Hệ thống kiểm toán tạm gián đoạn; giao dịch cập nhật push preference đã được rollback an toàn.',
+        blocked: false,
+        lostResponse: false,
+      };
+    }
     if (error.code === 'SERVICE_UNAVAILABLE' || error.status >= 500 || error.code === 'NETWORK_ERROR') {
       return {
         code: error.code,
@@ -493,6 +501,15 @@ export function PushSettingsDiagnosticsPanel({
     setDiagReloadNonce((prev) => prev + 1);
   }
 
+  /** Xóa các bộ lọc chẩn đoán và tải lại cửa sổ 24h mặc định. */
+  function handleClearDiagnosticFilters(): void {
+    setDiagStatus('');
+    setDiagFrom('');
+    setDiagTo('');
+    setDiagLimit(PUSH_DIAGNOSTIC_DEFAULT_LIMIT);
+    setDiagReloadNonce((prev) => prev + 1);
+  }
+
   const isDirty = prefState.kind === 'ready'
     && (draftEnabled !== prefState.preference.pushEnabled || draftSeverity !== prefState.preference.minSeverity);
 
@@ -700,6 +717,7 @@ export function PushSettingsDiagnosticsPanel({
             <div className="push-notice push-notice-info" role="note">
               <strong>Chính sách redaction &amp; giới hạn quan sát:</strong> Chỉ hiển thị metadata vận hành đã lọc (không token, không proof, không recipientId/email, không nội dung tin nhắn, không raw body provider).
               Trạng thái <code>ACCEPTED</code> chỉ xác nhận FCM đã tiếp nhận request, <strong>không</strong> đồng nghĩa OS đã hiển thị banner hoặc người dùng đã đọc (<code>readAt</code>).
+              Kiểm thử <code>POST /api/v1/me/push-test</code> chỉ thực thi từ ứng dụng Android (AppBearer); trạng thái kết quả cá nhân hiển thị ở tab <strong>Hộp thư &amp; Sự kiện (WB-11)</strong>.
             </div>
 
             <form className="push-filters" onSubmit={handleApplyDiagnosticFilters}>
@@ -754,6 +772,14 @@ export function PushSettingsDiagnosticsPanel({
               <div className="push-filter-submit">
                 <button type="submit" className="push-btn push-btn-secondary" disabled={diagState.kind === 'loading' || offline}>
                   Áp dụng bộ lọc
+                </button>
+                <button
+                  type="button"
+                  className="push-btn push-btn-ghost"
+                  disabled={diagState.kind === 'loading' || offline}
+                  onClick={handleClearDiagnosticFilters}
+                >
+                  Xóa bộ lọc
                 </button>
               </div>
             </form>

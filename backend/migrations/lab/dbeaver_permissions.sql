@@ -32,7 +32,8 @@ DO $$ DECLARE relation_row record; safe_columns text; protected_columns text; BE
     AND (column_name IN ('last_request_digest','active_session_id_snapshot')
       OR (relation_row.schema_name='public'
         AND (relation_row.relation_name='command_final_attempts'
-          OR (relation_row.relation_name='command_resolutions' AND column_name='resolution_reason'))));
+          OR (relation_row.relation_name='command_resolutions' AND column_name='resolution_reason')
+          OR (relation_row.relation_name='device_operations' AND column_name='private_reason'))));
   IF protected_columns IS NOT NULL THEN
    EXECUTE format('REVOKE SELECT (%s) ON TABLE %I.%I FROM iot_dbeaver_reader',
        protected_columns,relation_row.schema_name,relation_row.relation_name);
@@ -45,7 +46,9 @@ DO $$ DECLARE relation_row record; safe_columns text; protected_columns text; BE
     AND column_name NOT IN ('last_request_digest','active_session_id_snapshot')
 
     AND NOT (relation_row.schema_name='public' AND relation_row.relation_name='command_resolutions'
-      AND column_name='resolution_reason');
+      AND column_name='resolution_reason')
+    AND NOT (relation_row.schema_name='public' AND relation_row.relation_name='device_operations'
+      AND column_name='private_reason');
   IF relation_row.schema_name='public' AND relation_row.relation_name='command_final_attempts' THEN
    CONTINUE;
   END IF;

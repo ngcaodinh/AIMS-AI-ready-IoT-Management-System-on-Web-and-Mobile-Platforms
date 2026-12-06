@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-06T13:56:51.392919+00:00",
+  "timestamp_utc": "2026-12-06T14:09:43.060073+00:00",
   "database": "iot_platform_lab",
   "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
   "migrations": {
@@ -174,6 +174,10 @@
     "0046_rule_calendar_profile.sql": {
       "status": "APPLIED",
       "sha256": "08bac18a405a6b90be17f83141ae1157aa7dc051fc791d8df0a2e2e34c492c5d"
+    },
+    "0047_device_suspend_intent.sql": {
+      "status": "APPLIED",
+      "sha256": "6a416c4804f657624462f29f4abe8866013fe598db91178b6307284c5ad7e89f"
     }
   },
   "table_count": 97,
@@ -191,14 +195,14 @@
   "documentation_coverage": {
     "table_count": 98,
     "view_count": 5,
-    "table_column_count": 946,
+    "table_column_count": 952,
     "view_column_count": 69
   },
   "fingerprint": [
-    "398b95c21eb09e87a0433d5d7598caf8",
+    "d002dd42f21402f47427978c47f713a2",
     "1ff91c37668eb344e5fc9429cd88cf95",
-    "a9284e3165abc8299d10b323b63da544",
-    "8ba11a9c47c2271e5289aee2ea5e92d2"
+    "13c98b6eb5b0eb1e27b9af37b6d5f2f8",
+    "55d10cc96b78f89c9a225f93065f2c09"
   ],
   "sql_checks": [
     "PASS:identity_two_workspaces",
@@ -398,7 +402,7 @@
     "PASS:canonical_schema_and_empty_data_preserved"
   ],
   "sql_pass_count": 195,
-  "aggregate_sha256": "34df66a39bc88a72cf22bc3e52c4fdd4acfd3b7f418d140361517d59457cf200",
+  "aggregate_sha256": "cdc5e116075f184c68e57d6d6cc596e7f825f3b40352bcd44711763b07a8d6d8",
   "scope": "CANONICAL_DATABASE_DDL_VERIFIED",
   "additional_databases_created": 0,
   "remaining_gates": [

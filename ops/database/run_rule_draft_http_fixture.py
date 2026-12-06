@@ -66,7 +66,7 @@ def provision(write, password, tokens, run_id, evaluation=False, threshold_schem
         # Seed các version lịch sử trước 0045; mode publication áp forward sau seed.
         excluded = {"0045"}
         if publication or rule_realtime:
-            excluded.add("0046")
+            excluded.update(("0046", "0047"))
         if threshold_schema:
             excluded.update(("0037", "0038"))
         paths = tuple(path for path in verifier.sources() if path.name[:4] not in excluded)
@@ -717,6 +717,7 @@ def provision_publication_guard():
     print("RULE_PUBLICATION_BUILTIN_ACL "+inventory,flush=True)
     verifier.run_migration(verifier.MIGRATIONS / verifier.RULE_PUBLICATION_MIGRATION_NAME)
     verifier.run_migration(verifier.MIGRATIONS / "0046_rule_calendar_profile.sql")
+    verifier.run_migration(verifier.MIGRATIONS / verifier.DEVICE_SUSPEND_MIGRATION_NAME)
     verifier.sql(f"SET ROLE iot_rule_projection_owner; GRANT EXECUTE ON FUNCTION "
                  f"public.read_rule_publication_outbox_v2(uuid,uuid) TO {launcher.ROLE};", role=lab.ADMIN)
     acl=source("rule_publication_write_fixture.sql").replace("TO iot_runtime", f"TO {launcher.ROLE}")

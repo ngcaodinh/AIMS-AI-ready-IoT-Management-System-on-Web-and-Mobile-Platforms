@@ -134,6 +134,8 @@ async fn integrated_lab_policy_supports_authenticated_create_and_pinned_registra
         enable_measurements: false,
         measurement_key: None,
         denial_smoke: false,
+        rule_realtime: false,
+        rule_publication: false,
     };
     iot_platform_backend::domain::input::validate_new_password(
         &config.fixture_password,
@@ -186,8 +188,8 @@ async fn integrated_lab_policy_supports_authenticated_create_and_pinned_registra
     let state = HttpState::new(pool.clone(), key, "http://localhost:5173")
         .await
         .unwrap();
-    let no_policy_router = auth_lab_router(state.clone());
-    let lab_router = auth_lab_router(integrated_lab_state(state).unwrap());
+    let no_policy_router = auth_lab_router(state.clone(), false);
+    let lab_router = auth_lab_router(integrated_lab_state(state).unwrap(), false);
 
     let draft_body = room_draft("G1_TEST_MODEL");
     let fail_closed_create = call(

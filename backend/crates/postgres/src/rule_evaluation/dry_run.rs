@@ -114,6 +114,8 @@ pub struct FrozenMeasurement {
 pub struct PgDryRunRead(PgUnitOfWork);
 
 impl DryRunStore for PgIdentityStore {
+    type Transaction = PgDryRunRead;
+
     /// Đặt read-only và repeatable read trước câu SELECT đầu để chụp scope và facts nguyên khối.
     async fn begin_dry_run(
         &self,

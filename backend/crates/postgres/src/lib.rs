@@ -17,6 +17,7 @@ mod device_suspend;
 mod idempotency;
 mod identity;
 mod ingress_journal;
+pub mod rule_calendar;
 mod rule_condition_trace;
 mod rule_connectivity;
 mod rule_draft;
@@ -28,9 +29,9 @@ pub use ingress_journal::{IngressDecision, JournalHead, JournalSlot};
 mod invitation;
 mod invitation_management;
 mod invitation_receipts;
+mod manual_override;
 mod member_creation;
 mod member_creation_receipts;
-mod manual_override;
 pub use manual_override::ManualOverrideScope;
 mod membership;
 mod membership_effects;
@@ -66,11 +67,15 @@ pub use observability::AuditFailureCounts;
 pub use rule_condition_trace::ConditionTraceDocument;
 pub use rule_connectivity::{CommittedConnectivitySource, ConnectivitySourceReason};
 pub use rule_draft::RuleDraftDefinition;
+pub use rule_evaluation::compile_predicate;
+pub use rule_evaluation::dry_run::{
+    DryRunFrame, FrozenDevice, FrozenMeasurement, PreviewAction, PreviewTrigger,
+};
 pub use rule_source_decision::{RuleSourceDecision, RuleSourceKind, RuleSourceLease};
 pub use rule_threshold_producer::ThresholdProduction;
-pub use workspace_reads::PgProjectionPayload;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
+pub use workspace_reads::PgProjectionPayload;
 
 /// Factory unit of work dùng pool được composition root cung cấp, không tự tìm config secret.
 #[derive(Clone)]

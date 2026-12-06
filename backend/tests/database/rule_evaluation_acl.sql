@@ -4,7 +4,8 @@
 GRANT UPDATE (updated_at) ON public.rules,public.devices TO iot_runtime;
 GRANT SELECT (workspace_id,rule_id,active_generation,current_rule_version_id),
       UPDATE (active_generation) ON public.rule_runtime TO iot_runtime;
-GRANT SELECT (workspace_id,rule_version_id,rule_id,trigger_config,condition_ast)
+GRANT SELECT (workspace_id,rule_version_id,rule_id,trigger_config,condition_ast,
+              calendar_policy_version,tzdb_version,tzdb_artifact_sha256)
 ON public.rule_versions TO iot_runtime;
 GRANT SELECT (workspace_id,rule_version_id,action_position,action_type,target_device_id,target_template_version_id,target_stream_key)
 ON public.rule_version_actions TO iot_runtime;

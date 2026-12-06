@@ -8,8 +8,10 @@ use crate::{
     ports::{IdentityStore, IdentityTransaction, WorkspaceTransaction},
 };
 use iot_domain::{
+    audit_write::RuleLifecycleOperation,
     identity::{Principal, SessionProof},
     rule_lifecycle::{RuleLifecycleMutation, RuleRuntimeChange, RuleStatus, RuleVersionPointers},
+    rule_schedule::CalendarProfile,
     workspace::WorkspaceAdmission,
 };
 
@@ -86,19 +88,46 @@ pub struct InactiveRulePublication<'a> {
     pub version_id: Uuid,
     pub status: RuleStatus,
     pub digest: [u8; 32],
+    pub calendar: Option<CalendarProfile>,
     pub correlation_id: Uuid,
     pub pins: Vec<RulePublicationPin>,
+}
+
+pub struct RuleLifecycleWrite<'a> {
+    pub scope: &'a WorkspaceAdmission,
+    pub principal: &'a Principal,
+    pub before: &'a RuleSummary,
+    pub before_status: RuleStatus,
+    pub pointers: RuleVersionPointers,
+    pub runtime_change: RuleRuntimeChange,
+    pub operation: RuleLifecycleOperation,
+    pub correlation_id: Uuid,
+}
+
+pub trait RuleLifecycleTransaction: RuleDraftWriteTransaction {
+    /// Giữ WorkspaceQuota và RuleRuntime theo thứ tự chung với admission trước khóa aggregate CAS.
+    fn lock_lifecycle_runtime(
+        &mut self,
+        scope: &WorkspaceAdmission,
+        rule_id: Uuid,
+    ) -> impl Future<Output = Result<(), RuleWriteError>> + Send;
+
+    /// Ghi fence, CAS, audit và cancellation intent atomically, không đổi history đã dispatch.
+    fn persist_lifecycle(
+        &mut self,
+        change: RuleLifecycleWrite<'_>,
+    ) -> impl Future<Output = Result<DateTime<Utc>, RuleWriteError>> + Send;
 }
 
 pub trait RulePublicationTransaction:
     RuleDraftWriteTransaction<Pins = Vec<RulePublicationPin>>
 {
-    /// Đọc definition exact JSONB sau khóa Rule và validation, giữ lexical decimal cho digest.
+    /// Đọc definition exact JSONB và pin lịch sau khóa Rule để hash đúng artifact.
     fn publication_definition(
         &mut self,
         scope: &WorkspaceAdmission,
         rule: Uuid,
-    ) -> impl Future<Output = Result<String, RuleWriteError>> + Send;
+    ) -> impl Future<Output = Result<(String, Option<CalendarProfile>), RuleWriteError>> + Send;
     /// Ghi parent/children bất biến, CAS pointer và effects cùng transaction, không chạy runtime.
     fn persist_inactive_publication(
         &mut self,
@@ -439,7 +468,7 @@ impl<S: IdentityStore<Transaction: RulePublicationTransaction>> RuleDraftService
      * Publish bản đang khóa, chỉ cập nhật published pointer và aggregate revision có CAS.
      * Input: proof/workspace/rule từ request nội bộ và correlation server cấp.
      * Param: precondition — kiểm yêu cầu inactive và đọc aggregate revision sau owner fence.
-     * Param: digest — canonical hash của chính definition exact và pins đã kiểm dưới cùng lock.
+     * Param: digest — canonical hash của definition exact, binding pins và profile lịch dưới cùng lock.
      * Output: metadata Rule sau commit, giữ active pointer và draft revision ban đầu.
      * # Errors
      * Lỗi scope/CAS, binding, thiếu resolver pin, audit/outbox hoặc commit.
@@ -451,7 +480,12 @@ impl<S: IdentityStore<Transaction: RulePublicationTransaction>> RuleDraftService
         rule: Uuid,
         correlation_id: Uuid,
         precondition: impl FnOnce() -> Result<i64, E>,
-        digest: impl FnOnce(&str, &[RulePublicationPin]) -> Result<[u8; 32], ApplicationError> + Send,
+        digest: impl FnOnce(
+            &str,
+            &[RulePublicationPin],
+            Option<CalendarProfile>,
+        ) -> Result<[u8; 32], ApplicationError>
+        + Send,
     ) -> Result<RuleSummary, E> {
         let mut tx = self.store.begin().await.map_err(RuleWriteError::from)?;
         let (principal, scope, now) = Self::admit(&mut tx, proof, workspace)
@@ -475,8 +509,8 @@ impl<S: IdentityStore<Transaction: RulePublicationTransaction>> RuleDraftService
             .0
             .status;
         let pins = tx.validate_draft(&scope, &draft.definition).await?;
-        let definition = tx.publication_definition(&scope, rule).await?;
-        let digest = digest(&definition, &pins).map_err(RuleWriteError::from)?;
+        let (definition, calendar) = tx.publication_definition(&scope, rule).await?;
+        let digest = digest(&definition, &pins, calendar).map_err(RuleWriteError::from)?;
         Self::admit(&mut tx, proof, workspace)
             .await
             .map_err(RuleWriteError::from)?;
@@ -488,6 +522,7 @@ impl<S: IdentityStore<Transaction: RulePublicationTransaction>> RuleDraftService
                 version_id,
                 status,
                 digest,
+                calendar,
                 correlation_id,
                 pins,
             })
@@ -503,12 +538,82 @@ impl<S: IdentityStore<Transaction: RulePublicationTransaction>> RuleDraftService
     }
 }
 
-/// Dùng chung state machine cho preflight và publish, nhận version ID do server tạo.
-fn publication_pointers(
-    summary: &RuleSummary,
-    version_id: Uuid,
-    activate: bool,
-) -> Result<(RuleVersionPointers, RuleRuntimeChange), RuleWriteError> {
+impl<S: IdentityStore<Transaction: RuleLifecycleTransaction>> RuleDraftService<S> {
+    /**
+     * Tắt hoặc lưu trữ Rule dưới owner CAS rồi commit gen fence cùng effects.
+     * Input
+     * Param: proof — actor session hiện hành.
+     * Param: workspace — tenant nhận mutation.
+     * Param: rule — Rule thuộc owner.
+     * Param: operation — Disable hoặc Archive do route chọn.
+     * Param: correlation_id — ID của request do server cấp.
+     * Param: precondition — đọc quoted revision sau scope.
+     * Output: metadata và revision đã commit; command đã claim vẫn thuộc execution cũ.
+     */
+    pub async fn change_lifecycle<E: From<RuleWriteError>>(
+        &self,
+        proof: &SessionProof,
+        workspace: Uuid,
+        rule: Uuid,
+        operation: RuleLifecycleOperation,
+        correlation_id: Uuid,
+        precondition: impl FnOnce() -> Result<i64, E> + Send,
+    ) -> Result<RuleSummary, E> {
+        let mut tx = self.store.begin().await.map_err(RuleWriteError::from)?;
+        let (principal, scope, now) = Self::admit(&mut tx, proof, workspace)
+            .await
+            .map_err(RuleWriteError::from)?;
+        tx.lock_lifecycle_runtime(&scope, rule).await?;
+        let revision = tx
+            .lock_rule_revision(&scope, rule)
+            .await
+            .map_err(RuleWriteError::from)?
+            .ok_or(RuleWriteError::Application(
+                ApplicationError::ResourceNotFound,
+            ))?;
+        revision.check_mutation(precondition()?)?;
+        let before = tx
+            .read_rule_draft(&scope, rule, now)
+            .await
+            .map_err(RuleWriteError::from)?
+            .ok_or(RuleWriteError::Application(ApplicationError::Unavailable))?
+            .summary;
+        let mutation = match operation {
+            RuleLifecycleOperation::Disable => RuleLifecycleMutation::Disable,
+            RuleLifecycleOperation::Archive => RuleLifecycleMutation::Archive,
+        };
+        let previous_pointers = version_pointers(&before)?;
+        let (pointers, runtime_change) = previous_pointers
+            .transition(mutation)
+            .map_err(|_| RuleWriteError::StateConflict)?;
+        Self::admit(&mut tx, proof, workspace)
+            .await
+            .map_err(RuleWriteError::from)?;
+        let written_at = tx
+            .persist_lifecycle(RuleLifecycleWrite {
+                scope: &scope,
+                principal: &principal,
+                before: &before,
+                before_status: previous_pointers.status,
+                pointers,
+                runtime_change,
+                operation,
+                correlation_id,
+            })
+            .await?;
+        let summary = tx
+            .read_rule_draft(&scope, rule, written_at)
+            .await
+            .map_err(RuleWriteError::from)?
+            .ok_or(RuleWriteError::Application(ApplicationError::Unavailable))?
+            .summary;
+        tx.commit().await.map_err(RuleWriteError::from)?;
+        Ok(summary)
+    }
+}
+
+/// Decode trạng thái theo enum domain trước khi dùng chung cho lifecycle và publish.
+fn version_pointers(summary: &RuleSummary) -> Result<RuleVersionPointers, RuleWriteError> {
     let status = match summary.status.as_str() {
         "DRAFT" => RuleStatus::Draft,
         "DISABLED" => RuleStatus::Disabled,
@@ -517,14 +622,23 @@ fn publication_pointers(
         "ARCHIVED" => RuleStatus::Archived,
         _ => return Err(ApplicationError::Unavailable.into()),
     };
-    RuleVersionPointers {
+    Ok(RuleVersionPointers {
         status,
         published: summary.published_version_id,
         active: summary.active_version_id,
-    }
-    .transition(RuleLifecycleMutation::Publish {
-        version_id,
-        activate,
     })
-    .map_err(|_| RuleWriteError::StateConflict)
+}
+
+/// Dùng chung state machine cho preflight và publish, nhận version ID do server tạo.
+fn publication_pointers(
+    summary: &RuleSummary,
+    version_id: Uuid,
+    activate: bool,
+) -> Result<(RuleVersionPointers, RuleRuntimeChange), RuleWriteError> {
+    version_pointers(summary)?
+        .transition(RuleLifecycleMutation::Publish {
+            version_id,
+            activate,
+        })
+        .map_err(|_| RuleWriteError::StateConflict)
 }

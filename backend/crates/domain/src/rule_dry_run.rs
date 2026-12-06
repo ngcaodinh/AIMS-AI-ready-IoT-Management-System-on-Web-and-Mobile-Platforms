@@ -59,6 +59,7 @@ pub enum ThresholdSimulationError {
     TooManySamples,
     InvalidSampleTime { index: usize },
     Transition(ThresholdError),
+    Cancelled,
 }
 
 /**
@@ -75,6 +76,24 @@ pub fn simulate_threshold(
     samples: &[ThresholdSample],
     simulated_at: DateTime<Utc>,
 ) -> Result<Vec<ThresholdDecision>, ThresholdSimulationError> {
+    simulate_threshold_until(policy, samples, simulated_at, || false)
+}
+
+/**
+ * Dùng cùng transition FEAT025 với checkpoint hủy theo budget của request.
+ * Input
+ * Param: policy — ngưỡng/hold/cooldown đã validate.
+ * Param: samples — các điểm đã chuẩn hóa theo thứ tự nhận.
+ * Param: simulated_at — mốc logic cuối của kịch bản.
+ * Param: cancelled — kiểm deadline hoặc disconnect trước mỗi điểm.
+ * Output: toàn bộ quyết định theo thứ tự mẫu; khi hủy không trả trace từng phần.
+ */
+pub fn simulate_threshold_until(
+    policy: &ThresholdPolicy,
+    samples: &[ThresholdSample],
+    simulated_at: DateTime<Utc>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Vec<ThresholdDecision>, ThresholdSimulationError> {
     // FEAT029 giới hạn công việc kể cả khi caller chưa có HTTP body limit.
     if samples.len() > 1000 {
         return Err(ThresholdSimulationError::TooManySamples);
@@ -87,6 +106,9 @@ pub fn simulate_threshold(
     let mut previous_at = None;
     let mut decisions = Vec::with_capacity(samples.len());
     for (index, sample) in samples.iter().enumerate() {
+        if cancelled() {
+            return Err(ThresholdSimulationError::Cancelled);
+        }
         let received_at = sample.order.received_at;
         if received_at > simulated_at || previous_at.is_some_and(|at| received_at < at) {
             return Err(ThresholdSimulationError::InvalidSampleTime { index });

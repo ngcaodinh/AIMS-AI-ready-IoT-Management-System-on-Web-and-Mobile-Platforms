@@ -65,6 +65,8 @@ def provision(write, password, tokens, run_id, evaluation=False, threshold_schem
     else:
         # Seed các version lịch sử trước 0045; mode publication áp forward sau seed.
         excluded = {"0045"}
+        if publication or rule_realtime:
+            excluded.add("0046")
         if threshold_schema:
             excluded.update(("0037", "0038"))
         paths = tuple(path for path in verifier.sources() if path.name[:4] not in excluded)
@@ -256,6 +258,12 @@ def run_test(binary, input_data, write, archive=False, rule_realtime=False, publ
                     check_sql(f"""SELECT EXISTS(SELECT FROM public.user_preferences
                         WHERE user_id='{fixture_id(3)}' AND display_timezone='Asia/Ho_Chi_Minh');""",
                         "RULE_PROFILE_TIMEZONE_CHANGED")
+                elif publication and line == "RULE_PREVIEW_BEFORE":
+                    preview_before = publication_snapshot()
+                elif publication and line == "RULE_PREVIEW_AFTER":
+                    if preview_before != publication_snapshot():
+                        raise RuntimeError("RULE_PREVIEW_CHANGED_PERSISTED_STATE")
+                    print("PASS:029_owned_rule_preview_no_effects", flush=True)
                 elif publication and line == "RULE_PUBLISH_DENY_AUDIT":
                     check_sql(source("rule_publication_write_effects.sql"), "RULE_PUBLICATION_EFFECTS")
                     committed = observe()
@@ -692,10 +700,29 @@ def provision_publication_guard():
       FROM pg_catalog.pg_proc p WHERE p.oid='pg_catalog.pg_control_system()'::regprocedure;""").stdout.strip()
     print("RULE_PUBLICATION_BUILTIN_ACL "+inventory,flush=True)
     verifier.run_migration(verifier.MIGRATIONS / verifier.RULE_PUBLICATION_MIGRATION_NAME)
+    verifier.run_migration(verifier.MIGRATIONS / "0046_rule_calendar_profile.sql")
     verifier.sql(f"SET ROLE iot_rule_projection_owner; GRANT EXECUTE ON FUNCTION "
                  f"public.read_rule_publication_outbox_v2(uuid,uuid) TO {launcher.ROLE};", role=lab.ADMIN)
     acl=source("rule_publication_write_fixture.sql").replace("TO iot_runtime", f"TO {launcher.ROLE}")
     verifier.sql(acl)
+    # Chỉ fixture preview có quyền đọc nội dung immutable; launcher shared vẫn giữ ACL publication.
+    verifier.sql(f"""
+        GRANT SELECT (trigger_config,condition_ast,schema_version,cooldown_seconds,priority,on_failure,
+            calendar_policy_version,tzdb_version,tzdb_artifact_sha256)
+            ON public.rule_versions TO {launcher.ROLE};
+        GRANT SELECT (action_definition_id,action_type,target_device_id,target_stream_key,
+            target_template_version_id,target_value,notification_config)
+            ON public.rule_version_actions TO {launcher.ROLE};
+        GRANT SELECT (reference_kind,device_id,stream_key)
+            ON public.rule_version_references TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,stream_key,template_version_id,latest_marker_sequence,
+            rule_eligible_marker_sequence,latest_received_at,eligibility_reason)
+            ON public.device_latest_values TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,envelope_id,ingestion_sequence,observed_at,received_at,time_basis)
+            ON public.telemetry_envelopes TO {launcher.ROLE};
+        GRANT SELECT (workspace_id,device_id,envelope_id,stream_key,point_index,quality,value_type,
+            numeric_value,boolean_value,text_value)
+            ON public.telemetry_points TO {launcher.ROLE};""")
     check_publication_guard_acl(2)
 
 

@@ -7011,3 +7011,67 @@ DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
 \endif
 \endif
 COMMIT;
+
+\set migration_version platform-0046-rule-calendar-profile
+\set migration_checksum 08bac18a405a6b90be17f83141ae1157aa7dc051fc791d8df0a2e2e34c492c5d
+
+/* Template psql của runner; hai marker chỉ được thay bằng file SQL nguồn trong repo.
+ * migration_version/checksum là literal qua :'name', không chèn input vào SQL.
+ * DDL và ledger commit cùng nhau; advisory lock dùng chung cho mọi version/runner.
+ */
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+SELECT pg_advisory_xact_lock(17001,1);
+/* Lịch sử runner lab: lưu checksum và thời điểm áp thật, không chứa credential.
+ * Phải chạy trong transaction đã lấy advisory lock; không thay SQLx production history.
+ */
+CREATE SCHEMA IF NOT EXISTS migration_control;
+CREATE TABLE IF NOT EXISTS migration_control.applied_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT NOT EXISTS(
+    SELECT 1 FROM migration_control.applied_migrations WHERE version=:'migration_version'
+) AS should_apply \gset
+\if :should_apply
+/* Ghi provenance lịch của RuleVersion mới; ALTER lấy khóa ngắn, không backfill version
+ * lịch sử vì không có bằng chứng về artifact dùng lúc publish.
+ */
+ALTER TABLE public.rule_versions
+    ADD COLUMN calendar_policy_version integer,
+    ADD COLUMN tzdb_version text,
+    ADD COLUMN tzdb_artifact_sha256 text,
+    ADD CONSTRAINT ck_rule_versions_calendar_profile CHECK (
+        num_nonnulls(calendar_policy_version,tzdb_version,tzdb_artifact_sha256)=0
+        OR (num_nonnulls(calendar_policy_version,tzdb_version,tzdb_artifact_sha256)=3
+            AND calendar_policy_version>0
+            AND tzdb_version ~ '^[0-9]{4}[a-z]+$'
+            AND tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'
+            AND (trigger_type='SCHEDULE'
+                OR jsonb_path_exists(condition_ast,'$.** ? (@.type == "TIME_WINDOW")')))
+    );
+
+COMMENT ON COLUMN public.rule_versions.calendar_policy_version IS
+    'Phiên bản chính sách lịch đã pin khi publish; NULL nếu không có thời gian hoặc chưa ghi provenance lịch sử.';
+COMMENT ON COLUMN public.rule_versions.tzdb_version IS
+    'Phiên bản IANA của artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.';
+COMMENT ON COLUMN public.rule_versions.tzdb_artifact_sha256 IS
+    'SHA-256 hex lowercase của byte artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.';
+
+INSERT INTO migration_control.applied_migrations(version,checksum)
+    VALUES(:'migration_version',:'migration_checksum');
+\echo APPLIED
+\else
+SELECT checksum=:'migration_checksum' AS checksum_matches
+    FROM migration_control.applied_migrations WHERE version=:'migration_version' \gset
+\if :checksum_matches
+\echo ALREADY_APPLIED
+\else
+/* Drift phải rollback, không UPDATE checksum để hợp thức hóa lịch sử bị thay đổi. */
+DO $$ BEGIN RAISE EXCEPTION 'migration checksum drift'; END $$;
+\endif
+\endif
+COMMIT;

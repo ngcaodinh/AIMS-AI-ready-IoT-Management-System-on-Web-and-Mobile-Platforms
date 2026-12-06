@@ -9655,6 +9655,27 @@
           "default": null,
           "nullable": "YES",
           "description": "Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance."
+        },
+        {
+          "name": "calendar_policy_version",
+          "type": "integer",
+          "default": null,
+          "nullable": "YES",
+          "description": "Phiên bản chính sách lịch đã pin khi publish; NULL nếu không có thời gian hoặc chưa ghi provenance lịch sử."
+        },
+        {
+          "name": "tzdb_version",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "Phiên bản IANA của artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh."
+        },
+        {
+          "name": "tzdb_artifact_sha256",
+          "type": "text",
+          "default": null,
+          "nullable": "YES",
+          "description": "SHA-256 hex lowercase của byte artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh."
         }
       ],
       "indexes": [
@@ -9672,6 +9693,11 @@
         }
       ],
       "constraints": [
+        {
+          "name": "ck_rule_versions_calendar_profile",
+          "type": "c",
+          "definition": "CHECK (((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 0) OR ((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 3) AND (calendar_policy_version > 0) AND (tzdb_version ~ '^[0-9]{4}[a-z]+$'::text) AND (tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'::text) AND ((trigger_type = 'SCHEDULE'::text) OR jsonb_path_exists(condition_ast, '$.**?(@.\"type\" == \"TIME_WINDOW\")'::jsonpath)))))"
+        },
         {
           "name": "ck_rule_versions_source_draft_revision",
           "type": "c",

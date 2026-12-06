@@ -6,7 +6,7 @@
 
 | Artifact | Cách dùng |
 | --- | --- |
-| [../platform.sql](../platform.sql) | Một file psql gồm 42 migration, gồm 0030–0038 và 0041–0045; không đăng ký 0039–0040, có target guard, ledger/checksum và transaction từng version |
+| [../platform.sql](../platform.sql) | Một file psql gồm 43 migration, gồm 0030–0038 và 0041–0046; không đăng ký 0039–0040, có target guard, ledger/checksum và transaction từng version |
 | `0001_identity.sql`…`0026_template_publication_guard.sql`, `0027_workspace_ota_quota.sql`, `0028_device_metadata.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
 | [schema.sql](schema.sql) | Schema-only snapshot có mục đích tiếng Việt trước từng bảng và công dụng từng cột; không chứa row/credential hoặc ledger history; chỉ dựng DB trống thay cho numbered migration |
 | [manifest.json](manifest.json) | 97 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ 88 relation catalog |

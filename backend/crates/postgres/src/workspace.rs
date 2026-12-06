@@ -12,7 +12,7 @@ use uuid::Uuid;
  * Param: value — literal role lấy từ membership đã scope.
  * Output: enum domain hoặc unavailable nếu schema/data không khớp.
  */
-fn parse_role(value: &str) -> Result<WorkspaceRole, ApplicationError> {
+pub(crate) fn parse_role(value: &str) -> Result<WorkspaceRole, ApplicationError> {
     match value {
         "ADMIN" => Ok(WorkspaceRole::Admin),
         "USER" => Ok(WorkspaceRole::User),

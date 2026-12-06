@@ -250,7 +250,7 @@ BATCH_ONE_COLUMN_PRIVILEGES = {
     },
 }
 
-# Writer 0045 tạo version và child một lần; chỉ aggregate pointer có UPDATE.
+# Writer 0045/0046 tạo version và pin một lần; chỉ aggregate pointer có UPDATE.
 RULE_PUBLICATION_COLUMN_PRIVILEGES = {
     'rules': COLUMN_PRIVILEGES['rules'] | {
         'UPDATE': COLUMN_PRIVILEGES['rules']['UPDATE'] + ('published_rule_version_id', 'lifecycle_status'),
@@ -260,7 +260,8 @@ RULE_PUBLICATION_COLUMN_PRIVILEGES = {
         'INSERT': _columns('workspace_id', 'rule_id', 'rule_version_id', 'version_number', 'trigger_type',
                            'trigger_config', 'condition_ast', 'schema_version', 'cooldown_seconds',
                            'priority', 'on_failure', 'content_digest', 'published_at',
-                           'source_draft_revision', 'name_snapshot'),
+                           'source_draft_revision', 'name_snapshot', 'calendar_policy_version',
+                           'tzdb_version', 'tzdb_artifact_sha256'),
     },
     'rule_version_actions': {
         'SELECT': _columns('workspace_id', 'rule_version_id', 'action_position', 'wait_seconds'),

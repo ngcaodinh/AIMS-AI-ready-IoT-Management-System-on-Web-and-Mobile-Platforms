@@ -489,7 +489,10 @@ COLUMN_OVERRIDES = {
     "rule_draft_actions": {"action_definition_id": "UUID từ định nghĩa draft v1, ổn định khi đổi thứ tự; NULL khi hàng lịch sử không có UUID."},
     "rule_version_actions": {"action_definition_id": "UUID định nghĩa đã pin theo version; tách biệt với action_execution_id và giữ NULL lịch sử."},
     "rule_versions": {"source_draft_revision": "Draft revision đã pin khi publish; NULL khi lịch sử không ghi provenance này.",
-                      "name_snapshot": "Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance."},
+                      "name_snapshot": "Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance.",
+                      "calendar_policy_version": "Phiên bản chính sách lịch đã pin khi publish; NULL nếu không có thời gian hoặc chưa ghi provenance lịch sử.",
+                      "tzdb_version": "Phiên bản IANA của artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.",
+                      "tzdb_artifact_sha256": "SHA-256 hex lowercase của byte artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh."},
     "rules": {"published_rule_version_id": "Version publish gần nhất trong cùng rule và workspace; độc lập với version đang chạy."},
     "ingress_issuer_bindings": {
         "workspace_id": "Workspace sở hữu credential được đối chiếu trong mapping issuer.",

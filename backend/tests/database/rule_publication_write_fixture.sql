@@ -3,7 +3,7 @@ GRANT UPDATE (published_rule_version_id,lifecycle_status) ON public.rules TO iot
 GRANT SELECT (workspace_id,rule_id,rule_version_id,version_number,published_at),
       INSERT (workspace_id,rule_id,rule_version_id,version_number,trigger_type,trigger_config,condition_ast,
               schema_version,cooldown_seconds,priority,on_failure,content_digest,published_at,
-              source_draft_revision,name_snapshot)
+              source_draft_revision,name_snapshot,calendar_policy_version,tzdb_version,tzdb_artifact_sha256)
 ON public.rule_versions TO iot_runtime;
 GRANT SELECT (workspace_id,rule_version_id,action_position,wait_seconds),
       INSERT (workspace_id,rule_version_id,action_position,action_definition_id,action_type,wait_seconds,

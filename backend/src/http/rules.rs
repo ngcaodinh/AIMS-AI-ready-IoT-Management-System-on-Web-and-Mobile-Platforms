@@ -18,6 +18,7 @@ use iot_application::{
         DraftContent, MAX_RULE_REVISION, RuleDraft, RulePageError, RuleSummary, RuleWriteError,
     },
 };
+use iot_domain::audit_write::RuleLifecycleOperation;
 use iot_domain::{
     audit_write::RuleDraftField, dashboard::DashboardName, identity::SessionProof,
     template_value::DecimalLiteral,
@@ -32,7 +33,7 @@ use super::{HttpError, HttpState, allowed_fields, owner_config, read_json, secur
 const CURSOR_PURPOSE: &[u8] = b"rule-owner-list-v1:";
 
 /// Rule yêu cầu user session; bearer API key đúng profile cũng không có quyền management.
-async fn rule_session(
+pub(super) async fn rule_session(
     state: &HttpState,
     headers: &HeaderMap,
     mutation: bool,
@@ -71,6 +72,65 @@ pub(super) fn routes() -> Router<HttpState> {
 /// Gắn POST publish inactive cho provider đã kiểm quyền ghi immutable version.
 pub(super) fn publication_routes() -> Router<HttpState> {
     Router::new().route("/api/v1/rules/{id}/publish", post(publish_inactive))
+}
+
+/// Gắn route đổi trạng thái vào fixture được cấp quyền ghi fence và audit.
+pub(super) fn lifecycle_routes() -> Router<HttpState> {
+    Router::new()
+        .route("/api/v1/rules/{id}/disable", post(disable))
+        .route("/api/v1/rules/{id}/archive", post(archive))
+}
+
+/// Tắt Rule của owner và hủy bước chưa dispatch dưới aggregate If-Match.
+async fn disable(
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, HttpError> {
+    lifecycle(state, id, request, RuleLifecycleOperation::Disable).await
+}
+
+/// Lưu trữ Rule đã tắt của owner, giữ version và lịch sử thực thi.
+async fn archive(
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, HttpError> {
+    lifecycle(state, id, request, RuleLifecycleOperation::Archive).await
+}
+
+/// Kiểm session/owner, chấp nhận body rỗng hoặc object rỗng, trả revision đã commit.
+async fn lifecycle(
+    state: HttpState,
+    id: String,
+    request: Request,
+    operation: RuleLifecycleOperation,
+) -> Result<Response, HttpError> {
+    let headers = request.headers().clone();
+    let (proof, workspace) = rule_session(&state, &headers, true).await?;
+    let id = templates::exact_uuid(&id, "/id", 400)?;
+    let body = if headers.contains_key(axum::http::header::CONTENT_TYPE) {
+        read_json(request).await?
+    } else {
+        let bytes = axum::body::to_bytes(request.into_body(), 65_536)
+            .await
+            .map_err(|_| HttpError::validation(413, "", "BODY_TOO_LARGE"))?;
+        if !bytes.is_empty() {
+            return Err(HttpError::validation(422, "", "TYPE"));
+        }
+        Map::new()
+    };
+    let correlation = Uuid::new_v4();
+    let saved = state
+        .rules
+        .change_lifecycle(&proof, workspace, id, operation, correlation, || {
+            let revision = owner_config::if_match(&headers, MAX_RULE_REVISION)?;
+            allowed_fields(&body, &[])?;
+            Ok(revision)
+        })
+        .await
+        .map_err(|error: HttpError| error.correlated(correlation))?;
+    revision_response(saved.revision, StatusCode::OK, Metadata::from(saved))
 }
 
 #[derive(Serialize)]
@@ -204,9 +264,7 @@ async fn publish_inactive(
                     None => Err(HttpError::validation(422, "/activate", "TYPE")),
                 }
             },
-            |definition, pins| {
-                crate::adapters::rule_version_digest::rule_version_digest(definition, pins, None)
-            },
+            crate::adapters::rule_version_digest::rule_version_digest,
         )
         .await
         .map_err(|error: HttpError| error.correlated(correlation))?;
@@ -356,7 +414,7 @@ async fn patch(
 }
 
 /// Kiểm depth/null trước typed serde; thay nguyên top-level field rồi diff theo thứ tự contract.
-fn candidate(
+pub(super) fn candidate(
     current: Option<&RuleDraft<RuleDraftDefinition>>,
     mut input: Map<String, Value>,
 ) -> Result<(DraftContent<RuleDraftDefinition>, Vec<RuleDraftField>), HttpError> {

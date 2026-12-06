@@ -87,6 +87,7 @@ pub struct TelemetryExportAudit {
 pub enum AuditDetail {
     RuleDraftSaved(RuleDraftAudit),
     RulePublished(RulePublicationAudit),
+    RuleLifecycleChanged(RuleLifecycleAudit),
     TelemetryExportPrepared(TelemetryExportAudit),
     CommandAdmitted {
         command_id: Uuid,
@@ -216,6 +217,7 @@ impl AuditDetail {
         match self {
             Self::RuleDraftSaved(audit) => audit.event_type(),
             Self::RulePublished(_) => "RULE_PUBLISHED",
+            Self::RuleLifecycleChanged(audit) => audit.operation.event_type(),
             Self::TelemetryExportPrepared(_) => "DATA_EXPORTED",
             Self::CommandAdmitted { .. } => "COMMAND_ADMITTED",
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
@@ -267,6 +269,7 @@ impl AuditDetail {
         match self {
             Self::RuleDraftSaved(audit) => audit.event_type(),
             Self::RulePublished(_) => "RULE_PUBLISHED",
+            Self::RuleLifecycleChanged(audit) => audit.operation.event_type(),
             Self::TelemetryExportPrepared(_) => "EXPORT_PREPARED",
             Self::CommandAdmitted { .. } => "COMMAND_ADMITTED",
             Self::DashboardCreated { .. } => "DASHBOARD_CREATED",
@@ -306,6 +309,7 @@ impl AuditDetail {
         match self {
             Self::RuleDraftSaved(audit) => Some(("RULE", audit.rule_id)),
             Self::RulePublished(audit) => Some(("RULE", audit.rule_id)),
+            Self::RuleLifecycleChanged(audit) => Some(("RULE", audit.rule_id)),
             Self::TelemetryExportPrepared(export) => Some(("DEVICE", export.device_id)),
             Self::CommandAdmitted { command_id } => Some(("COMMAND", *command_id)),
             Self::DashboardCreated { dashboard_id }
@@ -353,6 +357,7 @@ impl AuditDetail {
             Self::WorkspaceCreated { .. }
                 | Self::RuleDraftSaved(_)
                 | Self::RulePublished(_)
+                | Self::RuleLifecycleChanged(_)
                 | Self::DashboardCreated { .. }
                 | Self::DashboardChanged { .. }
                 | Self::TelemetryExportPrepared(_)
@@ -424,6 +429,44 @@ pub struct RulePublicationAudit {
     pub published_after: Uuid,
     pub status_before: crate::rule_lifecycle::RuleStatus,
     pub status_after: crate::rule_lifecycle::RuleStatus,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Nguồn ghi FEAT030-C riêng; không suy provenance từ event_type khi đọc audit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleLifecycleOperation {
+    Disable,
+    Archive,
+}
+
+impl RuleLifecycleOperation {
+    /// Trả loại audit hữu hạn do service sở hữu cho từng transition.
+    pub const fn event_type(self) -> &'static str {
+        match self {
+            Self::Disable => "RULE_DISABLED",
+            Self::Archive => "RULE_ARCHIVED",
+        }
+    }
+
+    /// Trả entry point đã chốt để phân biệt producer HTTP với worker bất đồng bộ.
+    pub const fn entry_point(self) -> &'static str {
+        match self {
+            Self::Disable => "POST /api/v1/rules/{id}/disable",
+            Self::Archive => "POST /api/v1/rules/{id}/archive",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RuleLifecycleAudit {
+    pub rule_id: Uuid,
+    pub operation: RuleLifecycleOperation,
+    pub revision_before: i64,
+    pub revision_after: i64,
+    pub status_before: crate::rule_lifecycle::RuleStatus,
+    pub status_after: crate::rule_lifecycle::RuleStatus,
+    pub previous_active: Option<Uuid>,
+    pub obsolete_generation: Option<i64>,
     pub occurred_at: chrono::DateTime<chrono::Utc>,
 }
 

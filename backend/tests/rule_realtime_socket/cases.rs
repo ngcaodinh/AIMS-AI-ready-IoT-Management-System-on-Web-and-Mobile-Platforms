@@ -259,7 +259,7 @@ pub(super) async fn round_trip(fixture: &FixtureInput, pool: &PgPool, input: &mu
                 rid.parse().unwrap(),
                 Uuid::new_v4(),
                 || Ok::<_, iot_platform_backend::application::rule_draft::RuleWriteError>(11),
-                |definition, pins| rule_version_digest(definition, pins, None),
+                rule_version_digest,
             )
             .await
             .unwrap();

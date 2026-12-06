@@ -73,6 +73,23 @@ pub(crate) fn redacted_metadata(detail: &AuditDetail, has_actor: bool) -> String
                 audit.published_after
             )
         }
+        AuditDetail::RuleLifecycleChanged(audit) => {
+            // Chỉ ghi metadata hữu hạn để đối soát fence; không đưa definition hay giá trị action vào audit.
+            let active = audit
+                .previous_active
+                .map_or_else(|| "null".to_owned(), |id| format!(r#""{id}""#));
+            let generation = audit
+                .obsolete_generation
+                .map_or_else(|| "null".to_owned(), |value| value.to_string());
+            format!(
+                r#","entry_point":"{}","revision_before":{},"revision_after":{},"status_before":"{}","status_after":"{}","previous_active_version_id":{active},"obsolete_generation":{generation}"#,
+                audit.operation.entry_point(),
+                audit.revision_before,
+                audit.revision_after,
+                audit.status_before.as_str(),
+                audit.status_after.as_str(),
+            )
+        }
         AuditDetail::RuleDraftSaved(audit) => {
             // Shape cố định của v1: chỉ tên field allowlist và hai cặp revision.
             let before = audit.previous_revisions;

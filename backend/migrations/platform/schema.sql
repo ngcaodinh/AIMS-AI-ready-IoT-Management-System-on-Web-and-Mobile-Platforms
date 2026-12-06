@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict n40otPARD87fint9toi4aMTLiPVf8hYHineqQpXgUgTpwqi3gX6706fQHbMXzWm
+\restrict 7XXEuYMv6mBqpCCybCj0aDd3TJ3N2huRgdGrJK2gtG23n6Hdgkmu9mWJAusaec1
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg12+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg12+2)
@@ -17414,6 +17414,13 @@ CREATE TABLE public.rule_versions (
     -- vụ.
     -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_rule_versions_calendar_profile: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 0) OR
+    -- ((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 3) AND (calendar_policy_version >
+    -- 0) AND (tzdb_version ~ '^[0-9]{4}[a-z]+$'::text) AND (tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'::text) AND
+    -- ((trigger_type = 'SCHEDULE'::text) OR jsonb_path_exists(condition_ast, '$.**?(@."type" ==
+    -- "TIME_WINDOW")'::jsonpath)))))
     -- Ràng buộc hiện hành rule_versions_trigger_type_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
     -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((trigger_type = ANY (ARRAY['THRESHOLD'::text, 'SCHEDULE'::text, 'CONNECTIVITY'::text, 'MANUAL'::text])))
@@ -17436,6 +17443,13 @@ CREATE TABLE public.rule_versions (
     -- nghiệp vụ.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_rule_versions_calendar_profile: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 0) OR
+    -- ((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 3) AND (calendar_policy_version >
+    -- 0) AND (tzdb_version ~ '^[0-9]{4}[a-z]+$'::text) AND (tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'::text) AND
+    -- ((trigger_type = 'SCHEDULE'::text) OR jsonb_path_exists(condition_ast, '$.**?(@."type" ==
+    -- "TIME_WINDOW")'::jsonpath)))))
     -- Ràng buộc hiện hành rule_versions_condition_ast_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
     -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((jsonb_typeof(condition_ast) = 'object'::text))
@@ -17526,6 +17540,47 @@ CREATE TABLE public.rule_versions (
     -- vụ.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     name_snapshot text,
+
+    -- Phiên bản chính sách lịch đã pin khi publish; NULL nếu không có thời gian hoặc chưa ghi provenance lịch sử.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_versions_calendar_profile: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 0) OR
+    -- ((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 3) AND (calendar_policy_version >
+    -- 0) AND (tzdb_version ~ '^[0-9]{4}[a-z]+$'::text) AND (tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'::text) AND
+    -- ((trigger_type = 'SCHEDULE'::text) OR jsonb_path_exists(condition_ast, '$.**?(@."type" ==
+    -- "TIME_WINDOW")'::jsonpath)))))
+    calendar_policy_version integer,
+
+    -- Phiên bản IANA của artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_versions_calendar_profile: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 0) OR
+    -- ((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 3) AND (calendar_policy_version >
+    -- 0) AND (tzdb_version ~ '^[0-9]{4}[a-z]+$'::text) AND (tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'::text) AND
+    -- ((trigger_type = 'SCHEDULE'::text) OR jsonb_path_exists(condition_ast, '$.**?(@."type" ==
+    -- "TIME_WINDOW")'::jsonpath)))))
+    tzdb_version text,
+
+    -- SHA-256 hex lowercase của byte artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_versions_calendar_profile: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 0) OR
+    -- ((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 3) AND (calendar_policy_version >
+    -- 0) AND (tzdb_version ~ '^[0-9]{4}[a-z]+$'::text) AND (tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'::text) AND
+    -- ((trigger_type = 'SCHEDULE'::text) OR jsonb_path_exists(condition_ast, '$.**?(@."type" ==
+    -- "TIME_WINDOW")'::jsonpath)))))
+    tzdb_artifact_sha256 text,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_versions_calendar_profile CHECK (((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 0) OR ((num_nonnulls(calendar_policy_version, tzdb_version, tzdb_artifact_sha256) = 3) AND (calendar_policy_version > 0) AND (tzdb_version ~ '^[0-9]{4}[a-z]+$'::text) AND (tzdb_artifact_sha256 ~ '^[0-9a-f]{64}$'::text) AND ((trigger_type = 'SCHEDULE'::text) OR jsonb_path_exists(condition_ast, '$.**?(@."type" == "TIME_WINDOW")'::jsonpath))))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_rule_versions_source_draft_revision CHECK ((source_draft_revision > 0)),
@@ -17683,6 +17738,27 @@ COMMENT ON COLUMN public.rule_versions.source_draft_revision IS 'Draft revision 
 --
 
 COMMENT ON COLUMN public.rule_versions.name_snapshot IS 'Tên bất biến từ draft đã pin khi publish; NULL nếu phiên bản lịch sử thiếu provenance.';
+
+
+--
+-- Name: COLUMN rule_versions.calendar_policy_version; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_versions.calendar_policy_version IS 'Phiên bản chính sách lịch đã pin khi publish; NULL nếu không có thời gian hoặc chưa ghi provenance lịch sử.';
+
+
+--
+-- Name: COLUMN rule_versions.tzdb_version; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_versions.tzdb_version IS 'Phiên bản IANA của artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.';
+
+
+--
+-- Name: COLUMN rule_versions.tzdb_artifact_sha256; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_versions.tzdb_artifact_sha256 IS 'SHA-256 hex lowercase của byte artifact lịch đã pin khi publish; NULL nếu không có profile đã xác minh.';
 
 
 --
@@ -34338,6 +34414,27 @@ GRANT SELECT(name_snapshot) ON TABLE public.rule_versions TO iot_dbeaver_reader;
 
 
 --
+-- Name: COLUMN rule_versions.calendar_policy_version; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(calendar_policy_version) ON TABLE public.rule_versions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_versions.tzdb_version; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(tzdb_version) ON TABLE public.rule_versions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_versions.tzdb_artifact_sha256; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(tzdb_artifact_sha256) ON TABLE public.rule_versions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN rules.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -36203,7 +36300,7 @@ GRANT SELECT(archived_at) ON TABLE public.workspaces TO iot_dbeaver_reader;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict n40otPARD87fint9toi4aMTLiPVf8hYHineqQpXgUgTpwqi3gX6706fQHbMXzWm
+\unrestrict 7XXEuYMv6mBqpCCybCj0aDd3TJ3N2huRgdGrJK2gtG23n6Hdgkmu9mWJAusaec1
 
 
 /* Khôi phục ACL mặc định public mà pg_dump có thể lược bỏ. */

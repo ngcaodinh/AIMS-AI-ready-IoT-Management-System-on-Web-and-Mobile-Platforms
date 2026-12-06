@@ -5,11 +5,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 pub(super) use iot_application::rule_draft::RulePublicationPin as PinnedReference;
-use iot_application::rule_draft::RuleWriteError;
+use iot_application::{error::ApplicationError, rule_draft::RuleWriteError};
 use iot_domain::{
-    preferences::DisplayTimezone,
+    rule_schedule::{ScheduleMode, resolve_occurrence},
     template::valid_stream_key,
     template_value::DecimalLiteral,
     workspace::{WorkspaceAdmission, WorkspaceRole},
@@ -64,10 +64,11 @@ fn unavailable(path: &str) -> RuleWriteError {
 }
 
 /// Kiểm candidate và khóa tối đa năm Device theo UUID; không hydrate binding từ tenant khác.
-pub(super) async fn validate(
+pub(crate) async fn validate(
     tx: &mut PgUnitOfWork,
     scope: &WorkspaceAdmission,
     definition: &RuleDraftDefinition,
+    snapshot_at: Option<DateTime<Utc>>,
 ) -> Result<Vec<PinnedReference>, RuleWriteError> {
     let mut refs = Vec::new();
     let mut times = BTreeSet::new();
@@ -105,20 +106,25 @@ pub(super) async fn validate(
             ));
         }
     }
-    validate_timezones(tx, times, once).await?;
+    validate_timezones(tx, times, once, snapshot_at).await?;
     for (device, (path, pin)) in &mut devices {
         // Lock order UUID ổn định; dùng SELECT scope/owner/lifecycle và cột pin đã duyệt.
-        *pin = sqlx::query_scalar(
+        const DEVICE_PIN: &str =
             "SELECT template_version_id FROM devices WHERE workspace_id=$1 AND device_id=$2
-               AND lifecycle_status<>'ARCHIVED' AND (owner_user_id=$3 OR $4) FOR SHARE",
-        )
-        .bind(scope.workspace_id)
-        .bind(device)
-        .bind(scope.user_id)
-        .bind(scope.role == WorkspaceRole::Admin)
-        .fetch_optional(&mut *tx.transaction)
-        .await
-        .map_err(storage_error)?;
+            AND lifecycle_status<>'ARCHIVED' AND (owner_user_id=$3 OR $4)";
+        let query = if snapshot_at.is_some() {
+            DEVICE_PIN.to_owned()
+        } else {
+            format!("{DEVICE_PIN} FOR SHARE")
+        };
+        *pin = sqlx::query_scalar(&query)
+            .bind(scope.workspace_id)
+            .bind(device)
+            .bind(scope.user_id)
+            .bind(scope.role == WorkspaceRole::Admin)
+            .fetch_optional(&mut *tx.transaction)
+            .await
+            .map_err(storage_error)?;
         if pin.is_none() {
             return Err(unavailable(path));
         }
@@ -395,47 +401,35 @@ fn valid_message(mut text: &str) -> bool {
     !text.contains("}}")
 }
 
-/// Dùng catalog PostgreSQL đã có; từ chối ONCE trong gap hoặc occurrence đầu tiên đã qua.
+/// Dùng resolver chuẩn bị publish để kiểm zone và từ chối ONCE trong gap hoặc đã qua.
 async fn validate_timezones(
     tx: &mut PgUnitOfWork,
     times: BTreeSet<&str>,
     once: Option<(NaiveDateTime, &str)>,
+    snapshot_at: Option<DateTime<Utc>>,
 ) -> Result<(), RuleWriteError> {
+    if times.is_empty() {
+        return Ok(());
+    }
+    let (calendar, _) = crate::rule_calendar::current().ok_or(ApplicationError::Unavailable)?;
     for zone in times {
-        let exists: bool = if DisplayTimezone::new(zone).is_some() {
-            // Bind exact name; timezone OFFSET/POSIX không có trong catalog không được nội suy.
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=$1)")
-                .bind(zone)
-                .fetch_one(&mut *tx.transaction)
-                .await
-                .map_err(storage_error)?
-        } else {
-            false
-        };
-        if !exists {
+        if calendar.zone(zone).is_none() {
             return Err(field("/trigger/timezone", "SCHEDULE_INVALID", "TIMEZONE"));
         }
     }
     if let Some((local, zone)) = once {
-        // Lấy offset trước/sau transition; round-trip xác nhận gap và min chọn instant đầu khi lặp.
-        let future: bool = sqlx::query_scalar(
-            "WITH offsets AS (
-                SELECT DISTINCT (instant AT TIME ZONE $2)-(instant AT TIME ZONE 'UTC') AS offset_value
-                FROM generate_series(($1::timestamp AT TIME ZONE 'UTC')-interval '2 days',
-                     ($1::timestamp AT TIME ZONE 'UTC')+interval '2 days',interval '12 hours') AS instant
-             ), candidates AS (
-                SELECT ($1::timestamp-offset_value) AT TIME ZONE 'UTC' AS instant FROM offsets
-             )
-             SELECT coalesce(min(instant)>clock_timestamp(),false) FROM candidates
-             WHERE instant AT TIME ZONE $2=$1::timestamp",
-        ).bind(local).bind(zone).fetch_one(&mut *tx.transaction).await.map_err(storage_error)?;
-        if !future {
-            return Err(field(
-                "/trigger/date",
-                "SCHEDULE_INVALID",
-                "ONCE_NOT_FUTURE",
-            ));
-        }
+        let zone = calendar.zone(zone).ok_or(ApplicationError::Unavailable)?;
+        // Đọc đồng hồ PostgreSQL sau transaction fence, không dùng wall clock của API.
+        let now = match snapshot_at {
+            Some(at) => at,
+            None => sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx.transaction)
+                .await
+                .map_err(storage_error)?,
+        };
+        let date = local.date();
+        resolve_occurrence(&ScheduleMode::Once(date), date, zone.to_utc(local), now)
+            .map_err(|_| field("/trigger/date", "SCHEDULE_INVALID", "ONCE_NOT_FUTURE"))?;
     }
     Ok(())
 }

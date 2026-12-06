@@ -55,7 +55,7 @@ impl RuleDraftWriteTransaction for PgUnitOfWork {
         scope: &WorkspaceAdmission,
         definition: &RuleDraftDefinition,
     ) -> Result<Self::Pins, RuleWriteError> {
-        validate(self, scope, definition).await
+        validate(self, scope, definition, None).await
     }
 
     /// Commit ở application; lỗi ở CAS, aggregate, audit hoặc outbox làm rollback toàn bộ.
@@ -242,14 +242,34 @@ async fn persist_effects(
         })
         .await
         .map_err(|_| RuleWriteError::AuditUnavailable)?;
-    // Giữ RULE ngoài projection DASHBOARD cũ; consumer mới phải kiểm owner trước lúc gửi.
+    append_rule_invalidation(
+        transaction,
+        save.scope.workspace_id,
+        save.rule_id,
+        revision,
+        saved_at,
+        save.correlation_id,
+    )
+    .await
+}
+
+/// Ghi đúng một invalidation theo revision đã commit; consumer kiểm lại owner trước khi gửi.
+pub(super) async fn append_rule_invalidation(
+    transaction: &mut PgUnitOfWork,
+    workspace: Uuid,
+    rule: Uuid,
+    revision: i64,
+    occurred_at: DateTime<Utc>,
+    correlation: Uuid,
+) -> Result<(), RuleWriteError> {
+    // Giữ payload tối thiểu của projection RULE v1 và bind mọi giá trị của mutation.
     sqlx::query("INSERT INTO outbox_events(outbox_event_id,workspace_id,event_key,event_type,payload_schema_version,payload,created_at)
                  VALUES($1,$2,$3,'config.updated',1,jsonb_build_object(
                    'eventId',$1::uuid,'type','config.updated','workspaceId',$2::uuid,'resourceId',$4::uuid,
                    'revision',$5::bigint,'occurredAt',to_char($6::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                    'data',jsonb_build_object('resourceType','RULE','changeKind','UPDATED'),'correlationId',$7::uuid),$6)")
-        .bind(Uuid::new_v4()).bind(save.scope.workspace_id).bind(format!("rule:{}:{revision}",save.rule_id))
-        .bind(save.rule_id).bind(revision).bind(saved_at).bind(save.correlation_id)
+        .bind(Uuid::new_v4()).bind(workspace).bind(format!("rule:{rule}:{revision}"))
+        .bind(rule).bind(revision).bind(occurred_at).bind(correlation)
         .execute(&mut *transaction.transaction).await.map_err(storage_error)?;
     Ok(())
 }

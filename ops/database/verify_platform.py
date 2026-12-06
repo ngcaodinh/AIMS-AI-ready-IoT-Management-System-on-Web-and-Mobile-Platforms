@@ -56,6 +56,7 @@ SOURCE_NAMES = (
     "0043_batch3_read_provenance.sql",
     "0044_push_dispatch_fences.sql",
     RULE_PUBLICATION_MIGRATION_NAME,
+    "0046_rule_calendar_profile.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (

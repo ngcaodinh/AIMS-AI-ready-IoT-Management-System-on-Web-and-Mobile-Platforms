@@ -1377,11 +1377,12 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
     _presenceGates[devKey] = initialGate;
     final fetchAuthGen = _authGeneration;
     final fetchRecoveryGen = initialGate.recoveryGeneration;
+    final fetchWorkspace = widget.workspaceId;
     DevicePresenceSnapshot preflightSnap;
     try {
       preflightSnap = await fetchDevicePresenceSnapshot(
         widget.transport,
-        widget.workspaceId,
+        fetchWorkspace,
         device.deviceId,
         clock: _monotonicClock,
       );
@@ -1403,14 +1404,14 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
     final applied = currentGate.applySnapshot(
       preflightSnap,
       fetchAuthGeneration: fetchAuthGen,
-      fetchWorkspaceId: widget.workspaceId,
+      fetchWorkspaceId: fetchWorkspace,
       fetchDeviceId: devKey,
       fetchRecoveryGeneration: fetchRecoveryGen,
     );
     _presenceGates[devKey] = applied.state;
-    final latestDevice = _detail?.deviceFor(deviceId) ?? device;
-    final latestWritable = latestDevice.isStreamWritable(actuatorKey);
-    if (!_wsSubscribed ||
+    final latestDevice = _detail?.deviceFor(deviceId);
+    if (latestDevice == null ||
+        !_wsSubscribed ||
         !applied.state.wsReady ||
         applied.outcome != PresenceSnapshotOutcome.applied) {
       const msg =
@@ -1422,7 +1423,7 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
     final eligibility = applied.state.evaluateControlReadiness(
       currentElapsed: _monotonicClock.elapsed,
       hasWriteAccess: latestDevice.authorized,
-      isWritableCapability: latestWritable,
+      isWritableCapability: latestDevice.isStreamWritable(actuatorKey),
       credentialStatus: _toDetailCredential(latestDevice.credentialStatus),
       maintenanceOverride: _toDetailMaintenance(latestDevice.maintenance),
       lifecycleOverride: _toDetailLifecycle(latestDevice.lifecycle),
@@ -1461,8 +1462,6 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
       generation,
     );
     if (blockReason != null || !_current(generation)) return;
-    final gate = _gateFor(devKey);
-
     _sessionRequestedValues[scope] = value;
     try {
       final command = await _tracker.submit(scope, value);
@@ -1474,6 +1473,7 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
       if (latestRead is DashboardDetail) {
         _wsController?.setResources(_desiredResources(latestRead));
       }
+      final latestDevice = _detail?.deviceFor(devKey);
       _updateActuatorSnapshot(
         scope,
         ActuatorCommandSnapshot(
@@ -1482,10 +1482,10 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow>
           activeCommand: command,
           pendingDescriptor: descriptor,
         ),
-        deviceUpdate: _projectGateOntoRuntime(
-          _detail?.deviceFor(device.deviceId) ?? device,
-          gate,
-        ),
+        // Lệnh có thể hoàn tất sau disconnect; giữ gate và thiết bị đang hiển thị.
+        deviceUpdate: latestDevice == null
+            ? null
+            : _projectGateOntoRuntime(latestDevice, _gateFor(devKey)),
       );
       _rescheduleFreshWindowTimer();
     } on CommandRepositoryException catch (error) {

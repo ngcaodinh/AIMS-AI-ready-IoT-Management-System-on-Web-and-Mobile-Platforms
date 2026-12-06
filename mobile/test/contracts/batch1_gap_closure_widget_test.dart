@@ -695,14 +695,8 @@ void main() {
             'unit': stream == 'temp' ? '°C' : null,
             'resolution': 'RAW',
             'aggregate': null,
-            'requestedRange': {
-              'from': requestedFrom,
-              'to': requestedTo,
-            },
-            'coverageRange': {
-              'from': requestedFrom,
-              'to': requestedTo,
-            },
+            'requestedRange': {'from': requestedFrom, 'to': requestedTo},
+            'coverageRange': {'from': requestedFrom, 'to': requestedTo},
             'retentionTruncated': false,
             'snapshotAt': requestedTo,
             'totalItems': 1,

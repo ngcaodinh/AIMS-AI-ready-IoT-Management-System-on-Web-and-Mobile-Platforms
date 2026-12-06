@@ -48,6 +48,14 @@ final class TrackedCommandDetail extends StatefulWidget {
   State<TrackedCommandDetail> createState() => _TrackedCommandDetailState();
 }
 
+/// Báo preflight từ chối retry mà vẫn giữ descriptor để tra cứu chỉ đọc.
+final class _RetryBlocked implements Exception {
+  /// Giữ lý do khóa hiển thị trong màn đối soát lệnh.
+  const _RetryBlocked(this.message);
+
+  final String message;
+}
+
 final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
   static const _platform = MethodChannel('dev.nexa.nexa_iot/batch1');
   CommandDetailPhase _phase = CommandDetailPhase.loading;
@@ -274,24 +282,29 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
       _retryBlockedMessage = null;
       _phase = CommandDetailPhase.loading;
     });
+    final scope = widget.scope;
+    const contextChanged = 'Ngữ cảnh theo dõi lệnh đã thay đổi.';
     try {
-      final blockReason = await preflight();
-      if (!_current(generation)) return;
-      if (blockReason != null) {
-        // Giữ nguyên descriptor để nút tra cứu chỉ đọc (lookup) vẫn khả dụng khi gửi lại bị khóa.
-        setState(() {
-          _retryBlockedMessage = blockReason;
-          _phase = CommandDetailPhase.ready;
-        });
-        return;
-      }
       final result = await widget.tracker.submit(
-        widget.scope,
+        scope,
         pendingValue,
         explicitRetry: true,
+
+        /// Chỉ cấp quyền retry khi scope còn hiện hành trước và sau GET presence.
+        beforeRetryPost: () async {
+          if (!_current(generation) || widget.scope != scope) {
+            throw const _RetryBlocked(contextChanged);
+          }
+          final preflightBlock = await preflight();
+          if (!_current(generation) || widget.scope != scope) {
+            throw const _RetryBlocked(contextChanged);
+          }
+          final blockReason = preflightBlock ?? widget.retryBlockedReason;
+          if (blockReason != null) throw _RetryBlocked(blockReason);
+        },
       );
-      final latestDescriptor = await widget.tracker.pending(widget.scope);
-      if (!_current(generation)) return;
+      final latestDescriptor = await widget.tracker.pending(scope);
+      if (!_current(generation) || widget.scope != scope) return;
       widget.onCommandIdKnown?.call(result.id);
       setState(() {
         _command = result;
@@ -308,6 +321,12 @@ final class _TrackedCommandDetailState extends State<TrackedCommandDetail> {
           () => unawaited(_refresh(generation)),
         );
       }
+    } on _RetryBlocked catch (error) {
+      if (!_current(generation) || widget.scope != scope) return;
+      setState(() {
+        _retryBlockedMessage = error.message;
+        _phase = CommandDetailPhase.ready;
+      });
     } on CommandRepositoryException catch (error) {
       final latestDescriptor = await widget.tracker.pending(widget.scope);
       if (!_current(generation)) return;

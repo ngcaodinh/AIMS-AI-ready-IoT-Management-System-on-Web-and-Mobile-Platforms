@@ -388,12 +388,7 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
       widget.state,
       widget.workspaceOperational,
     );
-    final stream = detail.templateSnapshot.streams
-        .where((s) => s.key == actuatorKey)
-        .firstOrNull;
-    final writable =
-        stream != null && stream.direction != TemplateStreamDirection.read;
-    if (!transportReady || !writable) {
+    if (!transportReady || !_canWriteActuator(detail, actuatorKey)) {
       const msg =
           'Điều kiện realtime, workspace hoặc quyền ghi của actuator chưa sẵn sàng.';
       _rejectRelockAndResync(msg);
@@ -420,7 +415,14 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
       _rejectRelockAndResync(msg);
       return msg;
     }
-    if (!mounted) return 'Ngữ cảnh thiết bị đã thay đổi.';
+    final latestDetail = widget.state.detail;
+    if (!mounted ||
+        widget.state.contextGeneration != fetchAuthGen ||
+        widget.workspaceId != fetchWorkspace ||
+        latestDetail == null ||
+        latestDetail.id != detail.id) {
+      return 'Ngữ cảnh thiết bị đã thay đổi.';
+    }
     final nowTransportReady = _isTransportReady(
       widget.state,
       widget.workspaceOperational,
@@ -436,10 +438,10 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
     _gate = applied.state;
     final eligibility = _gate.evaluateControlReadiness(
       currentElapsed: _monotonicClock.elapsed,
-      isWritableCapability: writable,
-      credentialStatus: detail.credentialStatus,
-      maintenanceOverride: detail.maintenance,
-      lifecycleOverride: detail.lifecycle,
+      isWritableCapability: _canWriteActuator(latestDetail, actuatorKey),
+      credentialStatus: latestDetail.credentialStatus,
+      maintenanceOverride: latestDetail.maintenance,
+      lifecycleOverride: latestDetail.lifecycle,
     );
     if (!nowTransportReady ||
         !_gate.wsReady ||
@@ -454,6 +456,20 @@ final class _ScopedDeviceDetailPanelState extends State<ScopedDeviceDetailPanel>
     return null;
   }
 
+  /// Kiểm tra quyền Admin/chủ thiết bị, capability và quyền ghi đã pin cho actuator trong scope hiện hành.
+  bool _canWriteActuator(DeviceDetailSnapshot detail, String actuatorKey) =>
+      (widget.workspaceRole == 'ADMIN' ||
+          detail.ownerId.toLowerCase() == widget.accountId.toLowerCase()) &&
+      detail.capabilities.any(
+        (capability) => capability.stream == actuatorKey,
+      ) &&
+      detail.templateSnapshot.streams.any(
+        (stream) =>
+            stream.key == actuatorKey &&
+            stream.direction != TemplateStreamDirection.read,
+      );
+
+  /// Xác nhận giá trị, chạy preflight và gửi lệnh trong scope thiết bị đang mở.
   Future<void> _promptAndSendCommand(DeviceCapabilityCommand cap) async {
     final detail = widget.state.detail;
     if (detail == null) return;

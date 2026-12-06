@@ -542,7 +542,12 @@ void main() {
       );
 
       final repo = HttpCommandRepository(transport);
-      final tracker = CommandIntentTracker(repo, pendingStore);
+      final tracker = CommandIntentTracker(
+        repo,
+        pendingStore,
+        // Cố định digest khớp descriptor để kiểm thử riêng bước preflight của retry.
+        digest: (_) async => 'f' * 64,
+      );
 
       await tester.pumpWidget(
         MaterialApp(

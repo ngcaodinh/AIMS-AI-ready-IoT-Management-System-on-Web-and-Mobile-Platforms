@@ -156,11 +156,12 @@ final class CommandIntentTracker {
     },
   );
 
-  /// Gửi intent mới đã được xác nhận hoặc retry do người dùng chọn với đúng key và body.
+  /// Gửi intent mới hoặc retry đúng key/body, chạy kiểm tra retry sau khi đã đọc secure storage.
   Future<CommandDto> submit(
     PendingCommandScope scope,
     Object value, {
     bool explicitRetry = false,
+    Future<void> Function()? beforeRetryPost,
   }) => _exclusive(
     scope,
 
@@ -214,6 +215,8 @@ final class CommandIntentTracker {
         value: value,
         idempotencyKey: descriptor.idempotencyKey,
       );
+      // Kiểm tra scope và presence hiện hành sát POST của lượt retry, sau khi hoàn tất mọi thao tác local.
+      if (explicitRetry && beforeRetryPost != null) await beforeRetryPost();
       final CommandDto result;
       try {
         result = await _repository.submitSetValue(request);

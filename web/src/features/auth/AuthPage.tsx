@@ -754,7 +754,9 @@ export function AuthPage() {
                             <span className="auth-workspace-id" title={workspace.id}>
                               ID: {formatWorkspaceShortId(workspace.id)}
                             </span>
-                            <span className="auth-workspace-status">{workspace.status}</span>
+                            <span className="auth-workspace-status">
+                              {workspace.status === 'ACTIVE' ? 'Đang hoạt động' : workspace.status}
+                            </span>
                           </div>
                         </div>
                         <button
@@ -866,7 +868,7 @@ export function AuthPage() {
               <dl className="auth-session-summary">
                 <div><dt>Tài khoản đang sử dụng</dt><dd>{state.profile?.email}</dd></div>
                 <div><dt>Workspace hiện tại</dt><dd>{state.selected?.name}</dd></div>
-                <div><dt>Múi giờ hiển thị (WB-12)</dt><dd>{activeDisplayTimezone}</dd></div>
+                <div><dt>Múi giờ hiển thị</dt><dd>{activeDisplayTimezone}</dd></div>
               </dl>
 
               {hasWorkbenchTabs && state.selected ? (

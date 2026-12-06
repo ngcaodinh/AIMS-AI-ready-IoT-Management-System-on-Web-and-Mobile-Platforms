@@ -1291,9 +1291,9 @@ export function DashboardWorkbench({
       <div className="db-panel">
         <div className="op-panel-header">
           <div>
-            <h3>Dashboards Workspace ({workspaceRole}) — `FEAT-TN-020`</h3>
+            <h3>Dashboards Workspace</h3>
             <p className="op-subtitle">
-              Lưới 12 cột trên Web đồng bộ `mobileOrder` với App; mọi lưu thay đổi dùng CAS <code>If-Match</code>.
+              Thiết kế bố cục 12 cột trên Web và tự động đồng bộ thứ tự hiển thị 1 cột trên ứng dụng di động.
             </p>
           </div>
           <div className="dev-badge-row">
@@ -1304,7 +1304,7 @@ export function DashboardWorkbench({
                   ? 'dev-badge-warn'
                   : 'dev-badge-neutral'
             }`}>
-              WS: {realtimeSyncReady ? 'ready' : wsStatus}
+              {realtimeSyncReady ? 'WS: ready' : `WS: ${wsStatus}`}
             </span>
             {activeDashboardId && wsStatus === 'disconnected' && (
               <button
@@ -1317,7 +1317,7 @@ export function DashboardWorkbench({
                 Kết nối lại WS
               </button>
             )}
-            <label className="op-field">
+            <label className="op-field db-tz-inline">
               <span>Múi giờ</span>
               <select value={timeZone} onChange={(e) => setTimeZone(e.target.value)}>
                 <option value="Asia/Bangkok">Asia/Bangkok</option>
@@ -1383,7 +1383,7 @@ export function DashboardWorkbench({
       <div className="db-split-layout">
         <aside className="db-panel" aria-label="Danh sách Dashboard của bạn">
           <div className="op-panel-header">
-            <h4>Danh sách Owner ({items.length})</h4>
+            <h4>Danh sách Dashboard ({items.length})</h4>
             {loadingList && <span className="op-hint-line">Đang tải...</span>}
           </div>
 
@@ -1400,7 +1400,7 @@ export function DashboardWorkbench({
                 onClick={() => setSelectedId(item.id)}
               >
                 <strong>{item.name}</strong>
-                <span className="op-hint-line">rev {item.revision}</span>
+                <span className="op-hint-line">Phiên bản {item.revision}</span>
               </button>
             ))}
           </div>
@@ -1462,8 +1462,7 @@ export function DashboardWorkbench({
                 <div>
                   <h3>{savedDashboard.name}</h3>
                   <p className="op-hint-line">
-                    ID: <code>{savedDashboard.id}</code> | Revision đang lưu: <strong>{savedDashboard.revision}</strong> |{' '}
-                    {savedDashboard.widgets.length} widget đã lưu
+                    {savedDashboard.widgets.length} widget đã lưu · Phiên bản {savedDashboard.revision}
                     {draftDirty ? ' · (Có thay đổi nháp chưa lưu)' : ''}
                   </p>
                 </div>
@@ -1480,7 +1479,7 @@ export function DashboardWorkbench({
                     className={`dev-btn ${previewMode === 'mobile' ? 'dev-btn-primary' : ''}`}
                     onClick={() => setPreviewMode('mobile')}
                   >
-                    App 1 cột (`mobileOrder`)
+                    App 1 cột
                   </button>
                   <button
                     type="button"
@@ -1798,7 +1797,7 @@ export function DashboardWorkbench({
               <section aria-label="Runtime Dashboard">
                 {runtimeWidgets.length === 0 ? (
                   <div className="dev-notice" role="status">
-                    Dashboard hiện chưa có widget nào được lưu (revision {savedDashboard.revision}). Mở Builder để thiết kế widget.
+                    Dashboard hiện chưa có widget nào. Mở Builder để bắt đầu thiết kế.
                   </div>
                 ) : (
                   <div className={previewMode === 'mobile' ? 'db-canvas-mobile' : 'db-canvas-grid'}>

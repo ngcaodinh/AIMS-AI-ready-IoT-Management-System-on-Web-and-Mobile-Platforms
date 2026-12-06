@@ -37,7 +37,15 @@
 .op-filter-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  align-items: end;
   gap: 12px;
+}
+
+/* Căn bộ chọn múi giờ cùng hàng với huy hiệu trạng thái ở phần đầu Dashboard. */
+.op-field.db-tz-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .op-field {

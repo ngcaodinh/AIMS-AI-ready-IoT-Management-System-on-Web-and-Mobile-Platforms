@@ -33,6 +33,23 @@
     "occurredAt": "2026-12-04T02:00:02Z",
     "data": {"schemaVersion": 1, "notificationId": "10000000-0000-4000-8000-000000000007", "eventId": null,
       "kind": "PUSH_TEST", "readAt": "2026-12-04T02:00:02Z", "revision": 2, "updatedAt": "2026-12-04T02:00:02Z"}
+  }, {
+    "eventId": "10000000-0000-4000-8000-000000000008",
+    "type": "notification.created",
+    "workspaceId": "10000000-0000-4000-8000-000000000004",
+    "resourceId": "10000000-0000-4000-8000-000000000009",
+    "revision": 1,
+    "occurredAt": "2026-12-04T02:00:03Z",
+    "data": {"schemaVersion": 1, "notificationId": "10000000-0000-4000-8000-000000000009",
+      "eventId": "10000000-0000-4000-8000-000000000005", "kind": "EVENT"}
+  }, {
+    "eventId": "10000000-0000-4000-8000-000000000010",
+    "type": "execution.updated",
+    "workspaceId": "10000000-0000-4000-8000-000000000004",
+    "resourceId": "10000000-0000-4000-8000-000000000001",
+    "revision": 1,
+    "occurredAt": "2026-12-04T02:00:04Z",
+    "data": {"ruleId": "10000000-0000-4000-8000-000000000011"}
   }],
   "notifyPolicy": [
     {"source": "RULE_NOTIFY", "severity": "WARNING", "eventType": "RULE_NOTIFICATION"},

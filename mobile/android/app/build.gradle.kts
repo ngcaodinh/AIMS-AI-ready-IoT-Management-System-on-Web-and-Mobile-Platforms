@@ -44,6 +44,10 @@ dependencies {
     // Pin Firebase BoM 35.2.0 -> firebase-messaging 26.0.2 theo PoC đã kiểm chứng từ session 502.
     implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
     implementation("com.google.firebase:firebase-messaging")
+    // Đưa GoogleApiAvailability vào classpath biên dịch và giữ các phụ thuộc bắc cầu do Firebase Messaging quản lý.
+    implementation("com.google.android.gms:play-services-base:18.9.0") {
+        isTransitive = false
+    }
 }
 
 // Chỉ kích hoạt Google Services plugin khi môi trường ngoài cung cấp google-services.json khớp variant.

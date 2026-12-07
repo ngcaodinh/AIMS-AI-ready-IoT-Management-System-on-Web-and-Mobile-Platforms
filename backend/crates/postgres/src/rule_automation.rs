@@ -46,8 +46,15 @@ impl PgIdentityStore {
               AND least(j.due_at,e.deadline_at)<=clock_timestamp()
               AND coalesce(j.lease_until,'-infinity')<=clock_timestamp()
               AND d.action_type='SET_VALUE'
+              AND (e.deadline_at<=clock_timestamp() OR NOT EXISTS (
+                SELECT FROM public.commands pending_auto
+                WHERE (pending_auto.workspace_id,pending_auto.device_id,pending_auto.stream_key)
+                    =(e.workspace_id,d.target_device_id,d.target_stream_key)
+                  AND pending_auto.origin_type='AUTOMATION'
+                  AND pending_auto.state IN ('ADMITTED','DISPATCHING','DISPATCHED','ACCEPTED')
+              ))
             ORDER BY CASE v.priority WHEN 'HIGH' THEN 0 WHEN 'NORMAL' THEN 1 ELSE 2 END,
-              e.admitted_at,e.rule_execution_id LIMIT 1")
+              j.due_at,a.action_execution_id LIMIT 1")
             .bind(workspace).fetch_optional(&self.pool).await.map_err(storage_error)?;
         let Some(row) = row else {
             return Ok(AutomationProgress::Idle);
@@ -196,8 +203,9 @@ impl PgUnitOfWork {
         let epoch: i64 = action
             .try_get("manual_epoch_at_start")
             .map_err(storage_error)?;
-        let (actual_epoch, occupied): (i64, bool) = sqlx::query_as("SELECT a.manual_epoch,
-                a.unresolved_command_id IS NOT NULL OR EXISTS (SELECT FROM public.commands c
+        // Đọc lại slot dưới khóa actuator; command auto có thể vừa thắng sau khi worker đọc locator.
+        let (actual_epoch, unresolved, occupied): (i64, bool, Option<String>) = sqlx::query_as("SELECT a.manual_epoch,
+                a.unresolved_command_id IS NOT NULL, (SELECT c.origin_type FROM public.commands c
                     WHERE (c.workspace_id,c.device_id,c.stream_key)=(a.workspace_id,a.device_id,a.stream_key)
                       AND c.state IN ('ADMITTED','DISPATCHING','DISPATCHED','ACCEPTED'))
              FROM public.actuator_states a WHERE (a.workspace_id,a.device_id,a.stream_key)=($1,$2,$3) FOR UPDATE")
@@ -284,7 +292,10 @@ impl PgUnitOfWork {
                 )
                 .await;
         }
-        if occupied {
+        if !unresolved && occupied.as_deref() == Some("AUTOMATION") {
+            return Ok(AutomationProgress::Deferred);
+        }
+        if unresolved || occupied.is_some() {
             return self
                 .finish_automation_guard(locator, authz, ActionResult::KnownFailure("DEVICE_BUSY"))
                 .await;

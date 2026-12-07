@@ -7,13 +7,17 @@ GRANT SELECT ON public.rule_runtime,public.rule_execution_snapshots,public.rule_
     public.execution_actuator_snapshots,public.workspace_runtime_quotas,public.event_episode_clears
 TO iot_runtime;
 GRANT SELECT(workspace_id,rule_version_id,rule_id,schema_version,trigger_type,trigger_config,condition_ast,
-    priority,cooldown_seconds,on_failure,calendar_policy_version,tzdb_version,tzdb_artifact_sha256)
+    priority,cooldown_seconds,on_failure,name_snapshot,calendar_policy_version,tzdb_version,tzdb_artifact_sha256)
 ON public.rule_versions TO iot_runtime;
+GRANT SELECT ON public.execution_history_late_evidence TO iot_runtime;
+GRANT SELECT(workspace_id,command_id,evidence_type,command_evidence_id,received_at)
+ON public.command_evidence TO iot_runtime;
 GRANT INSERT ON public.rule_runtime,public.rule_execution_snapshots,public.rule_executions,public.action_executions,
     public.action_jobs,public.events,public.notifications,public.event_occurrences,public.event_webhook_targets,
     public.rule_rate_admissions,public.execution_actuator_snapshots,public.workspace_runtime_quotas,
-    public.outbox_consumptions,public.push_deliveries
+    public.outbox_consumptions,public.push_deliveries,public.execution_history_late_evidence,public.event_episode_clears
 TO iot_runtime;
+GRANT UPDATE(definition_snapshot,trigger_snapshot), DELETE ON public.rule_execution_snapshots TO iot_runtime;
 GRANT UPDATE(active_generation,current_rule_version_id,cooldown_until,runtime_revision,cooldown_rule_version_id,
     cooldown_trigger_key,cooldown_generation,error_disabled_reason) ON public.rule_runtime TO iot_runtime;
 GRANT UPDATE(revision,active_rule_version_id,lifecycle_status) ON public.rules TO iot_runtime;
@@ -34,7 +38,9 @@ GRANT INSERT(workspace_id,idempotency_record_id,user_id,route_key,key_digest,req
     UPDATE(request_digest,admitted_at,expires_at,state,response_status,sanitized_result)
 ON public.workspace_idempotency_records TO iot_runtime;
 GRANT SELECT(outbox_event_id) ON public.outbox_events TO iot_runtime;
-GRANT SELECT(push_delivery_id,state) ON public.push_deliveries TO iot_runtime;
+GRANT SELECT(workspace_id,push_delivery_id,notification_id,recipient_user_id,state,diagnostic_revision,
+    diagnostic_updated_at,diagnostic_reason_code) ON public.push_deliveries TO iot_runtime;
+GRANT SELECT(workspace_id,push_delivery_id) ON public.push_delivery_attempts TO iot_runtime;
 GRANT SELECT(installation_id,binding_generation,active_session_id,active_user_id,permission_state,
     enabled,token_digest,token_invalidated_at) ON public.push_installations TO iot_runtime;
 GRANT SELECT(workspace_id,user_id,enabled,minimum_severity) ON public.workspace_notification_preferences TO iot_runtime;

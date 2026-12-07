@@ -715,6 +715,8 @@ def verify_rule_lifecycle(binary, input_data):
 
 def verify_batch2b(binary, input_data):
     """Kiểm RunNow/WAIT/NOTIFY/ACK/read qua HTTP và đối chiếu side effects trong cluster disposable."""
+    # Fixture legacy được seal trong seed trước khi cài publication guard 0045.
+    verifier.run_migration(verifier.MIGRATIONS / verifier.RULE_PUBLICATION_MIGRATION_NAME)
     setup = source("rule_batch2b_fixture.sql").replace("TO iot_runtime", f"TO {launcher.ROLE}")
     verifier.sql(setup)
     result = subprocess.run([str(binary), "--ignored", "--exact",

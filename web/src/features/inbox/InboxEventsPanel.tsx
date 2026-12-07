@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { SessionMetadata } from '../auth/api';
 import { formatUtcLabel } from '../preferences/timezoneFormatter';
+import { useCommittedRealtime } from '../workspace/useCommittedRealtime';
 import { WorkspaceApiError } from '../workspace/workspaceApi';
 import {
   ackEventApi,
@@ -11,8 +12,10 @@ import {
 } from './inboxApi';
 import {
   EVENT_RESOLVE_REASON_MAX_CODE_POINTS,
+  describeRuleRateLimit,
   WB11_BLOCKED_CAPABILITIES,
   type EventDto,
+  type EventMutationDto,
   type NotificationDto,
 } from './inboxContract';
 import './inbox.css';
@@ -39,6 +42,45 @@ type EventsLoadState =
   | { kind: 'error'; message: string }
   | { kind: 'ready'; items: EventDto[]; nextCursor: string | null };
 
+/** Cập nhật lifecycle theo revision để phản hồi ACK đến muộn không ghi đè Resolve đã commit. */
+function mergeEventMutation(event: EventDto, update: EventMutationDto): EventDto {
+  if (event.eventId !== update.eventId || event.revision >= update.revision) return event;
+  return {
+    ...event,
+    state: update.state,
+    acknowledgedAt: update.acknowledgedAt,
+    acknowledgedBy: update.acknowledgedBy,
+    resolvedAt: update.resolvedAt,
+    resolvedBy: update.resolvedBy,
+    resolutionReason: update.resolutionReason,
+    revision: update.revision,
+    updatedAt: update.updatedAt,
+  };
+}
+
+/** Điều hướng hai chiều bằng cursor opaque của một danh sách Inbox. */
+function InboxPagination({ cursors, next, offline, onChange }: {
+  cursors: readonly (string | null)[];
+  next: string | null;
+  offline: boolean;
+  onChange: (cursors: readonly (string | null)[]) => void;
+}) {
+  return <div className="inbox-actions">
+    {cursors.length > 1 && (
+      <button type="button" className="inbox-btn inbox-btn-ghost" disabled={offline} onClick={
+        /** Quay về cursor trước đó trong cùng danh sách. */
+        () => onChange(cursors.slice(0, -1))
+      }>Trang trước</button>
+    )}
+    {next && (
+      <button type="button" className="inbox-btn inbox-btn-ghost" disabled={offline} onClick={
+        /** Chuyển bằng cursor do server cấp cho trang đang hiển thị. */
+        () => onChange([...cursors, next])
+      }>Trang tiếp</button>
+    )}
+  </div>;
+}
+
 /**
  * Màn hình Hộp thư cá nhân & Sự kiện (WB-11 / FEAT-TN-037, 038, 046, 047, 048 parity).
  * Tách bạch trạng thái `Notification.readAt` (chỉ chính chủ đọc, độc lập push status) khỏi `Event.state` (`OPEN|ACKNOWLEDGED|RESOLVED`),
@@ -62,27 +104,104 @@ export function InboxEventsPanel({
   const [actionNotice, setActionNotice] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
   const [busyId, setBusyId] = useState<string>('');
   const [resolveReasons, setResolveReasons] = useState<Record<string, string>>({});
+  const [notificationCursors, setNotificationCursors] = useState<readonly (string | null)[]>([null]);
+  const [eventCursors, setEventCursors] = useState<readonly (string | null)[]>([null]);
+  const notificationCursor = notificationCursors[notificationCursors.length - 1];
+  const eventCursor = eventCursors[eventCursors.length - 1];
 
   const headingId = useId();
   const generationRef = useRef(0);
+  const readRequestRef = useRef<AbortController | null>(null);
   const scopeKey = `${session.contextId}:${workspaceId}:${currentUserId}`;
 
-  /** Tải song song hộp thư cá nhân và danh sách sự kiện của workspace hiện hành, hủy sạch khi đổi scope/account. */
+  /** Hủy hiệu lực các mutation cũ khi đổi phạm vi hoặc unmount. */
   useEffect(() => {
-    generationRef.current += 1;
-    const activeGen = generationRef.current;
-    const controller = new AbortController();
-
     setNotifState({ kind: 'loading' });
     setEventState({ kind: 'loading' });
     setActionNotice(null);
     setBusyId('');
+    setResolveReasons({});
+    /** Ngăn phản hồi của phiên/workspace cũ cập nhật dữ liệu. */
+    return () => { generationRef.current += 1; };
+  }, [scopeKey]);
+
+  /** Đọc lại từng danh sách sau commit, sau ACK và khi phát hiện mục mới. */
+  function refresh(): void {
+    readRequestRef.current?.abort();
+    setReloadNonce(
+      /** Đánh dấu snapshot đang đọc đã cũ và lên lịch đọc lại. */
+      (previous) => previous + 1,
+    );
+  }
+
+  /** Xóa bản ghi đã xem khi quyền trên socket thay đổi rồi đọc lại scope từ server. */
+  function recheck(): void {
+    generationRef.current += 1;
+    setNotifState({ kind: 'loading' });
+    setEventState({ kind: 'loading' });
+    setBusyId('');
+    setResolveReasons({});
+    setActionNotice(null);
+    refresh();
+  }
+
+  /** Xử lý lỗi quyền khi mutation thất bại để xóa dữ liệu không còn được phép xem. */
+  function handleMutationBoundary(error: unknown): boolean {
+    if (!(error instanceof WorkspaceApiError)) return false;
+    if (error.status === 401 || error.code === 'AUTH_CONTEXT_MISMATCH' || error.code === 'CSRF_INVALID') {
+      recheck();
+      onAuthError(error.code);
+      return true;
+    }
+    if (error.status === 403 || error.status === 404) {
+      recheck();
+      return false;
+    }
+    return false;
+  }
+
+  useCommittedRealtime({
+    workspaceId, session, offline, refresh, recheck,
+    resources: [
+      ...(notifState.kind === 'ready' ? [{ resourceType: 'NOTIFICATION_FEED' as const, resourceId: currentUserId }] : []),
+      ...(eventState.kind === 'ready' ? eventState.items.map(
+        /** Đăng ký theo UUID sự kiện đã đọc được trong workspace hiện tại. */
+        (item) => ({ resourceType: 'EVENT' as const, resourceId: item.eventId }),
+      ) : []),
+    ],
+    /** Dùng event riêng tư để tải lại qua HTTP, bỏ qua revision cũ hoặc trùng. */
+    onEvent: (invalidation) => {
+      if (invalidation.kind !== 'batch2b') return;
+      const event = invalidation.event;
+      if (event.resourceType === 'EVENT' && eventState.kind === 'ready'
+        && eventState.items.some(
+          /** Chỉ tải lại khi Event đang hiển thị có revision mới. */
+          (item) => item.eventId === event.resourceId && item.revision < event.revision,
+        )) refresh();
+      if (event.resourceType === 'NOTIFICATION' && notifState.kind === 'ready'
+      ) {
+        const current = notifState.items.find(
+          /** Đối chiếu ID thông báo, không dùng ID occurrence hoặc Event. */
+          (item) => item.notificationId === event.resourceId,
+        );
+        // Feed nhận cả thông báo chưa có trong snapshot, gồm trường hợp hộp thư đang trống.
+        if (!current || current.revision < event.revision) refresh();
+      }
+    },
+  });
+
+  /** Tải song song hai trang; dừng request đang bay khi cursor hoặc scope thay đổi. */
+  useEffect(() => {
+    if (offline) return;
+    const activeGen = generationRef.current;
+    const controller = new AbortController();
+    readRequestRef.current = controller;
 
     /** Đọc đồng thời `GET /notifications` và `GET /events` nhưng xử lý lỗi độc lập từng khối. */
     async function loadInboxAndEvents(): Promise<void> {
       const [notifRes, eventRes] = await Promise.allSettled([
-        listNotificationsApi({ workspaceId, session, currentUserId, signal: controller.signal }),
-        listEventsApi({ workspaceId, session, signal: controller.signal }),
+        listNotificationsApi({ workspaceId, session, currentUserId, cursor: notificationCursor ?? undefined, limit: 20, signal: controller.signal }),
+        listEventsApi({ workspaceId, session, cursor: eventCursor ?? undefined, limit: 20, signal: controller.signal }),
       ]);
       if (controller.signal.aborted || activeGen !== generationRef.current) return;
 
@@ -93,6 +212,8 @@ export function InboxEventsPanel({
           && [401, 409].includes(res.reason.status)
           && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'PASSWORD_CHANGE_REQUIRED', 'CSRF_INVALID', 'AUTH_CONTEXT_MISMATCH'].includes(res.reason.code)
         ) {
+          setNotifState({ kind: 'loading' });
+          setEventState({ kind: 'loading' });
           onAuthError(res.reason.code);
           return;
         }
@@ -124,10 +245,11 @@ export function InboxEventsPanel({
     }
 
     void loadInboxAndEvents();
+    /** Hủy kết quả đọc khi đã có yêu cầu mới hơn hoặc unmount. */
     return () => {
       controller.abort();
     };
-  }, [scopeKey, reloadNonce, workspaceId, currentUserId, session, onAuthError]);
+  }, [scopeKey, reloadNonce, workspaceId, currentUserId, session, onAuthError, notificationCursor, eventCursor, offline]);
 
   /**
    * Đánh dấu đã đọc một thông báo cá nhân (`POST /notifications/{id}/read`), giữ nguyên `Event.state`.
@@ -147,11 +269,15 @@ export function InboxEventsPanel({
         currentUserId,
       });
       if (activeGen !== generationRef.current) return;
+      refresh();
       setNotifState((prev) => {
         if (prev.kind !== 'ready') return prev;
         return {
           ...prev,
-          items: prev.items.map((item) => (item.notificationId === updated.notificationId ? updated : item)),
+          items: prev.items.map(
+            /** Giữ revision mới hơn nếu vừa nhận snapshot từ một phiên khác. */
+            (item) => (item.notificationId === updated.notificationId && item.revision < updated.revision ? updated : item),
+          ),
         };
       });
       setActionNotice({
@@ -160,6 +286,7 @@ export function InboxEventsPanel({
       });
     } catch (error) {
       if (activeGen !== generationRef.current) return;
+      if (handleMutationBoundary(error)) return;
       const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
       setActionNotice({ kind: 'error', message: `Không thể đánh dấu đã đọc (${code}).` });
     } finally {
@@ -180,20 +307,15 @@ export function InboxEventsPanel({
     try {
       const updated = await ackEventApi({ workspaceId, session, eventId });
       if (activeGen !== generationRef.current) return;
+      refresh();
       setEventState((prev) => {
         if (prev.kind !== 'ready') return prev;
         return {
           ...prev,
-          items: prev.items.map((ev) => (ev.eventId === updated.eventId
-            ? {
-              ...ev,
-              state: updated.state,
-              acknowledgedAt: updated.acknowledgedAt,
-              acknowledgedBy: updated.acknowledgedBy,
-              revision: updated.revision,
-              updatedAt: updated.updatedAt,
-            }
-            : ev)),
+          items: prev.items.map(
+            /** Giữ đầy đủ lifecycle khi ACK idempotent trả về Event đã Resolve. */
+            (event) => mergeEventMutation(event, updated),
+          ),
         };
       });
       setActionNotice({
@@ -204,6 +326,7 @@ export function InboxEventsPanel({
       });
     } catch (error) {
       if (activeGen !== generationRef.current) return;
+      if (handleMutationBoundary(error)) return;
       const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
       setActionNotice({ kind: 'error', message: `Không thể ACK sự kiện (${code}).` });
     } finally {
@@ -229,23 +352,15 @@ export function InboxEventsPanel({
         reason: resolveReasons[eventId] ?? '',
       });
       if (activeGen !== generationRef.current) return;
+      refresh();
       setEventState((prev) => {
         if (prev.kind !== 'ready') return prev;
         return {
           ...prev,
-          items: prev.items.map((ev) => (ev.eventId === updated.eventId
-            ? {
-              ...ev,
-              state: updated.state,
-              acknowledgedAt: updated.acknowledgedAt,
-              acknowledgedBy: updated.acknowledgedBy,
-              resolvedAt: updated.resolvedAt,
-              resolvedBy: updated.resolvedBy,
-              resolutionReason: updated.resolutionReason,
-              revision: updated.revision,
-              updatedAt: updated.updatedAt,
-            }
-            : ev)),
+          items: prev.items.map(
+            /** Chỉ áp dụng dữ liệu Resolve có revision mới hơn hàng đang hiển thị. */
+            (event) => mergeEventMutation(event, updated),
+          ),
         };
       });
       setActionNotice({
@@ -256,6 +371,7 @@ export function InboxEventsPanel({
       });
     } catch (error) {
       if (activeGen !== generationRef.current) return;
+      if (handleMutationBoundary(error)) return;
       const code = error instanceof WorkspaceApiError ? error.code : 'NETWORK_ERROR';
       setActionNotice({
         kind: 'error',
@@ -280,14 +396,13 @@ export function InboxEventsPanel({
             type="button"
             className="inbox-btn inbox-btn-ghost"
             disabled={notifState.kind === 'loading' || eventState.kind === 'loading' || offline}
-            onClick={
-              /** Tải lại trạng thái authoritative của Inbox và Events từ backend. */
-              () => setReloadNonce((prev) => prev + 1)
-            }
+            onClick={refresh}
           >
             Làm mới hộp thư &amp; sự kiện
           </button>
         </div>
+
+        {offline && <p className="inbox-hint" role="status">Đang ngoại tuyến. Hộp thư và sự kiện đã tải có thể đã thay đổi.</p>}
 
         <div className="inbox-notice inbox-notice-info" role="note">
           <strong>Nguồn sự thật Inbox &amp; tách biệt trạng thái:</strong> Hộp thư cá nhân lưu mọi thông báo hợp lệ ngay cả khi push đang tắt, bị suppress hoặc Android từ chối quyền OS.
@@ -357,6 +472,15 @@ export function InboxEventsPanel({
               </ul>
             )
           ) : null}
+          <InboxPagination cursors={notificationCursors} next={notifState.kind === 'ready' ? notifState.nextCursor : null}
+            offline={offline} onChange={
+              /** Đổi trang của riêng hộp thư, giữ nguyên cursor Event. */
+              (cursors) => {
+                readRequestRef.current?.abort();
+                setNotifState({ kind: 'loading' });
+                setNotificationCursors(cursors);
+              }
+            } />
         </div>
 
         <div className="inbox-subsection">
@@ -386,6 +510,12 @@ export function InboxEventsPanel({
                       <span className="inbox-badge inbox-badge-info">{ev.state}</span>
                       <span className="inbox-mono inbox-hint">rev {ev.revision}</span>
                     </div>
+                    {ev.eventType === 'RULE_RATE_LIMITED' && (
+                      <p className="inbox-item-text">
+                        <strong>RULE_RATE_LIMITED</strong> · {describeRuleRateLimit(ev)} Các bước chưa gửi bị chặn.
+                        Chủ Rule cần kiểm tra trước khi bật lại.
+                      </p>
+                    )}
                     <p className="inbox-hint">
                       Tạo lúc: {formatUtcLabel(ev.createdAt, displayTimezone)}
                       {ev.acknowledgedAt ? ` · ACK: ${formatUtcLabel(ev.acknowledgedAt, displayTimezone)}` : ''}
@@ -438,6 +568,15 @@ export function InboxEventsPanel({
               </ul>
             )
           ) : null}
+          <InboxPagination cursors={eventCursors} next={eventState.kind === 'ready' ? eventState.nextCursor : null}
+            offline={offline} onChange={
+              /** Đổi trang của riêng sự kiện, giữ nguyên cursor thông báo. */
+              (cursors) => {
+                readRequestRef.current?.abort();
+                setEventState({ kind: 'loading' });
+                setEventCursors(cursors);
+              }
+            } />
         </div>
       </section>
     </div>

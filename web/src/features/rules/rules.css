@@ -319,3 +319,33 @@
   gap: 12px;
   padding-top: 6px;
 }
+.rule-history {
+  margin-block: 0.75rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rule-history-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  align-items: end;
+  gap: 0.75rem;
+}
+
+.rule-history-filters label {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.rule-history-list,
+.rule-history-detail ol {
+  display: grid;
+  gap: 0.65rem;
+  padding-inline-start: 1.25rem;
+}
+
+.rule-history-detail pre {
+  max-height: 20rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}

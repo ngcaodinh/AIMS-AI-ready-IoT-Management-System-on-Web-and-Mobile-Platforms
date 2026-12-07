@@ -62,6 +62,8 @@ import { RuleActionEditor } from './RuleActionEditor.tsx';
 import { RuleConditionEditor } from './RuleConditionEditor.tsx';
 import { RuleConflictPanel } from './RuleConflictPanel.tsx';
 import { RuleDryRunPanel } from './RuleDryRunPanel.tsx';
+import { RuleExecutionHistory } from './RuleExecutionHistory.tsx';
+import { RuleRateDiagnostic } from './RuleRateDiagnostic.tsx';
 import { RuleTriggerEditor } from './RuleTriggerEditor.tsx';
 import './rules.css';
 
@@ -70,6 +72,7 @@ interface RuleWorkbenchProps {
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
   displayTimezone?: string;
+  offline?: boolean;
   onSessionExpired?: () => void;
 }
 
@@ -122,6 +125,7 @@ export function RuleWorkbench({
   workspaceRole,
   session,
   displayTimezone = 'UTC',
+  offline = false,
   onSessionExpired,
 }: RuleWorkbenchProps) {
   const [items, setItems] = useState<RuleSummaryDto[]>([]);
@@ -155,6 +159,7 @@ export function RuleWorkbench({
   const [wsSyncEnabled, setWsSyncEnabled] = useState<boolean>(false);
   const [wsRuleStatus, setWsRuleStatus] = useState<WorkspaceRealtimeStatus>('disconnected');
   const [wsRuleNotice, setWsRuleNotice] = useState<string | null>(null);
+  const [historyRuleId, setHistoryRuleId] = useState<string | null>(null);
 
   const contextGenRef = useRef<number>(0);
   const listAbortRef = useRef<AbortController | null>(null);
@@ -296,6 +301,7 @@ export function RuleWorkbench({
     setWsRuleStatus('disconnected');
     setWsRuleNotice(null);
     seenWsEventIdsRef.current.clear();
+    setHistoryRuleId(null);
     setEditor(purgeRuleEditorState());
     setDeviceCatalog({});
     setCatalogNotice(null);
@@ -1173,6 +1179,36 @@ export function RuleWorkbench({
                     Rule đã <strong>ARCHIVED</strong>: trình soạn thảo đang ở chế độ chỉ đọc (PATCH hợp lệ với revision hiện tại sẽ trả 409 RULE_STATE_CONFLICT).
                   </p>
                 ) : null}
+                {editor.base.status === 'ERROR_DISABLED' && (
+                  <RuleRateDiagnostic
+                    key={`${activeContextId}:${workspaceId}:${editor.base.id}`}
+                    workspaceId={workspaceId}
+                    ruleId={editor.base.id}
+                    revision={editor.base.revision}
+                    session={session}
+                    displayTimezone={displayTimezone}
+                    offline={offline}
+                  />
+                )}
+                <button type="button" className="dev-btn dev-btn-ghost"
+                  aria-expanded={historyRuleId === editor.base.id}
+                  onClick={
+                    /** Mở lịch sử riêng của Rule đã lưu, không thay đổi bản nháp làm việc. */
+                    () => setHistoryRuleId(historyRuleId === editor.base?.id ? null : editor.base?.id ?? null)
+                  }>
+                  {historyRuleId === editor.base.id ? 'Ẩn lịch sử thực thi' : 'Xem lịch sử thực thi'}
+                </button>
+                {historyRuleId === editor.base.id && (
+                  <RuleExecutionHistory
+                    key={`${activeContextId}:${workspaceId}:${editor.base.id}`}
+                    workspaceId={workspaceId}
+                    ruleId={editor.base.id}
+                    session={session}
+                    displayTimezone={displayTimezone}
+                    offline={offline}
+                    onSessionExpired={onSessionExpired}
+                  />
+                )}
 
                 <div className="rule-section-head" aria-label="Phát hành phiên bản và vòng đời Rule (FEAT-TN-030)">
                   <div className="rule-inline-actions">

@@ -122,7 +122,7 @@ function formatCommandApiError(error: unknown): string {
     case 'DEVICE_MAINTENANCE':
       return '409 DEVICE_MAINTENANCE: Thiết bị đang ở chế độ bảo trì OTA.';
     case 'DEVICE_BUSY':
-      return '409 DEVICE_BUSY: Thiết bị đang xử lý một lệnh khác chưa xong.';
+      return '409 DEVICE_BUSY: Thiết bị đang xử lý một lệnh khác. Lệnh thủ công chưa được tiếp nhận và chưa thay thế lệnh tự động.';
     case 'CLOCK_UNSYNCED':
       return '409 CLOCK_UNSYNCED: Đồng hồ thiết bị chưa đồng bộ.';
     case 'COMMAND_INVALID':

@@ -13,6 +13,7 @@ const RULE_ID = '77777777-7777-4777-8777-777777777777';
 const PUB_VER_ID = '88888888-8888-4888-8888-888888888888';
 const ACT_VER_ID = '99999999-9999-4999-8999-999999999999';
 const CONTEXT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const RESTORED_CSRF_TOKEN = 'synthetic-csrf-token';
 
 /** Tạo bản ghi chi tiết thiết bị chuẩn `device-detail.v1.json` cho catalog RuleDraft. */
 function makeDeviceDetail(workspaceId) {
@@ -84,6 +85,7 @@ async function setupRuleRoutes(page, options = {}) {
             requestId: frame.requestId,
             resources: frame.resources,
           }));
+          options.onSubscribe?.(frame.resources);
         }
       } catch {
         // Bỏ qua frame không phải JSON.
@@ -138,7 +140,7 @@ async function setupRuleRoutes(page, options = {}) {
         headers: {
           'Cache-Control': 'no-store',
           'X-Auth-Context-Id': CONTEXT_ID,
-          'X-CSRF-Token': 'synthetic-csrf-token',
+          'X-CSRF-Token': RESTORED_CSRF_TOKEN,
         },
         body: JSON.stringify({
           id: USER_ID,
@@ -504,6 +506,182 @@ test('023-B..F Web RuleDraft create, threshold+AST+actions edit, no-op, 412 comp
 
   expect(harness.getWsRuleAttempts()).toBe(0);
   expect(consoleErrors).toEqual([]);
+});
+
+/** Kiểm tra WB-10 và WB-11 trong ứng dụng thật bằng route HTTP/WS hợp đồng Batch 2B. */
+test('Batch 2B history and inbox reconcile committed changes without rewriting outcomes', async ({ page }) => {
+  const timestamp = '2026-12-04T02:00:00Z';
+  const executionId = '10000000-0000-4000-8000-000000000001';
+  const eventId = '10000000-0000-4000-8000-000000000002';
+  const notificationId = '10000000-0000-4000-8000-000000000003';
+  const occurrenceId = '10000000-0000-4000-8000-000000000004';
+  const newNotificationId = '10000000-0000-4000-8000-000000000005';
+  const creationOccurrenceId = '10000000-0000-4000-8000-000000000006';
+  const newEventId = '10000000-0000-4000-8000-000000000007';
+  const summary = {
+    schemaVersion: 1, executionId, ruleVersionId: PUB_VER_ID, triggerId: 'test-trigger',
+    createdAt: timestamp, startedAt: timestamp, completedAt: timestamp, updatedAt: timestamp,
+    status: 'NEEDS_ATTENTION', terminalReason: 'UNKNOWN', summary: { terminalActionIndex: 0 }, revision: 1,
+  };
+  let detail = {
+    ...summary, deadline: timestamp, ruleVersion: { ruleVersionId: PUB_VER_ID, policy: { onFailure: 'CONTINUE' } },
+    trigger: { type: 'MANUAL' }, inputSnapshot: {}, conditionTrace: {
+      rootTruth: 'TRUE', nodes: [{ path: '/0', kind: 'VALUE', truth: 'TRUE', reasonCode: 'VALUE_MATCHED' }],
+    },
+    actionTimeline: [{
+      index: 0, stableActionId: 'a'.repeat(64), type: 'SET_VALUE', status: 'NEEDS_ATTENTION',
+      startedAt: timestamp, completedAt: timestamp, dueAt: null, commandId: null, resultCode: 'UNKNOWN',
+      reason: null, lateEvidence: [],
+    }],
+  };
+  let event = {
+    schemaVersion: 1, eventType: 'RULE_RATE_LIMITED', workspaceId: WS_A_ID, eventId,
+    episodeKey: `DIAGNOSTIC:${WS_A_ID}:${RULE_ID}:RULE_RATE_LIMITED:EXECUTION:1`,
+    payloadHash: 'a'.repeat(64), severity: 'WARNING', state: 'OPEN', ruleId: RULE_ID, deviceId: null,
+    createdAt: timestamp, updatedAt: timestamp, revision: 1,
+    acknowledgedAt: null, acknowledgedBy: null, resolvedAt: null, resolvedBy: null, resolutionReason: null,
+  };
+  let notification = {
+    schemaVersion: 1, kind: 'EVENT', eventId, notificationId, workspaceId: WS_A_ID, recipientId: USER_ID,
+    text: 'Thông báo chẩn đoán', target: { type: 'EVENT', id: eventId },
+    createdAt: timestamp, updatedAt: timestamp, readAt: null, revision: 1,
+  };
+  let newNotification = null;
+  let requestedStatus = null;
+  let inboxRevoked = false;
+  const subscribedTypes = new Set();
+
+  const harness = await setupRuleRoutes(page, {
+    initialStatus: 'ERROR_DISABLED',
+    enableWsProtocol: true,
+    /** Theo dõi ACK của cả ba loại đăng ký do Web mở. */
+    onSubscribe: (resources) => {
+      for (const resource of resources) {
+        if (resource.resourceType === 'NOTIFICATION_FEED') expect(resource.resourceId).toBe(USER_ID);
+        subscribedTypes.add(resource.resourceType);
+      }
+    },
+    /** Mô phỏng các projection đã commit và kiểm tra scope của request. */
+    customHandler: async (route, request, url, { workspaceId }) => {
+      const path = url.pathname;
+      for (const [endpoint, projection] of [
+        [`/api/v1/rules/${RULE_ID}/executions`, { items: [{ ...summary, revision: detail.revision }], nextCursor: null }],
+        [`/api/v1/executions/${executionId}`, detail],
+        ['/api/v1/notifications', { items: newNotification ? [newNotification, notification] : [notification], nextCursor: null }],
+        ['/api/v1/events', { items: newNotification ? [
+          { ...event, eventType: 'RULE_NOTIFICATION', eventId: newEventId, episodeKey: `RULE:${WS_A_ID}:${PUB_VER_ID}:second` },
+          event,
+        ] : [event], nextCursor: null }],
+      ]) {
+        if (path !== endpoint) continue;
+        expect(workspaceId).toBe(WS_A_ID);
+        if (endpoint.endsWith('/executions')) requestedStatus = url.searchParams.get('status');
+        if (inboxRevoked && (endpoint.endsWith('/events') || endpoint.endsWith('/notifications'))) {
+          await route.fulfill({ status: 403, json: { error: { code: 'ACCESS_DENIED', message: 'denied' } } });
+        } else {
+          await route.fulfill({ json: projection });
+        }
+        return true;
+      }
+      if (path === `/api/v1/notifications/${newNotificationId}/read` && newNotification) {
+        expect(request.method()).toBe('POST');
+        expect(request.headers()['x-csrf-token']).toBe(RESTORED_CSRF_TOKEN);
+        newNotification = { ...newNotification, readAt: timestamp, revision: 2 };
+        await route.fulfill({ json: newNotification });
+        return true;
+      }
+      if (path !== `/api/v1/events/${eventId}/ack` && path !== `/api/v1/events/${eventId}/resolve`) return false;
+      expect(request.method()).toBe('POST');
+      expect(request.headers()['x-csrf-token']).toBe(RESTORED_CSRF_TOKEN);
+      const resolve = path.endsWith('/resolve');
+      event = {
+        ...event, revision: event.revision + 1, state: resolve ? 'RESOLVED' : 'ACKNOWLEDGED',
+        acknowledgedAt: timestamp, acknowledgedBy: USER_ID,
+        resolvedAt: resolve ? timestamp : null, resolvedBy: resolve ? USER_ID : null,
+        resolutionReason: resolve ? request.postDataJSON().reason : null,
+      };
+      const { state, revision, updatedAt, acknowledgedAt, acknowledgedBy, resolvedAt, resolvedBy, resolutionReason } = event;
+      await route.fulfill({ json: {
+        schemaVersion: 1, eventId, state, revision, updatedAt, acknowledgedAt, acknowledgedBy, resolvedAt, resolvedBy,
+        resolutionReason, correlationId: occurrenceId, idempotent: false,
+      } });
+      return true;
+    },
+  });
+
+  await page.goto('/login');
+  await page.getByRole('textbox', { name: 'Email' }).fill('owner@nexa.local');
+  await page.getByRole('textbox', { name: 'Mật khẩu' }).fill('ValidPass!2026');
+  await page.getByRole('button', { name: 'Đăng nhập' }).click();
+  await page.getByRole('button', { name: 'Chọn workspace Nhà kính A' }).click();
+  await page.getByRole('button', { name: 'Luật tự động (WB-09)' }).click();
+  await page.getByLabel('Tên Rule').fill('Rule lịch sử');
+  await page.getByRole('button', { name: 'Tạo Rule mới (POST)' }).click();
+  await expect(page.getByText(/Giới hạn 5 lần chạy trong 60 giây/)).toBeVisible();
+  await page.getByRole('button', { name: 'Xem lịch sử thực thi' }).click();
+  const history = page.getByRole('region', { name: 'Lịch sử thực thi' });
+  await history.getByLabel('Trạng thái').selectOption('NEEDS_ATTENTION');
+  await history.getByRole('button', { name: 'Áp dụng bộ lọc' }).click();
+  await expect.poll(() => requestedStatus).toBe('NEEDS_ATTENTION');
+  await history.getByRole('button', { name: /NEEDS_ATTENTION/ }).click();
+  await expect(history.getByText('CONTINUE', { exact: true })).toBeVisible();
+  await expect(history.getByRole('listitem').filter({ hasText: 'VALUE_MATCHED' })).toBeVisible();
+  await expect.poll(() => subscribedTypes.has('EXECUTION')).toBe(true);
+  await expect(history.getByText(/Lần chạy đã dừng/)).toBeVisible();
+
+  detail = { ...detail, revision: 2, actionTimeline: [{
+    ...detail.actionTimeline[0], lateEvidence: [{ evidenceId: occurrenceId, receivedAt: timestamp }],
+  }] };
+  harness.getActiveSockets().at(-1).send(JSON.stringify({
+    eventId: occurrenceId, type: 'execution.updated', workspaceId: WS_A_ID,
+    resourceId: executionId, revision: 2, occurredAt: timestamp, data: { ruleId: RULE_ID },
+  }));
+  await expect(history.getByText(/Bằng chứng đến muộn ·/)).toBeVisible();
+  await expect(history.getByText(/Lần chạy đã dừng/)).toBeVisible();
+
+  await page.getByRole('button', { name: 'Hộp thư & Sự kiện (WB-11)' }).click();
+  const notificationCard = page.getByRole('listitem').filter({ hasText: 'Thông báo chẩn đoán' });
+  const eventCard = page.getByRole('listitem').filter({ hasText: 'RULE_RATE_LIMITED' });
+  await expect(notificationCard).toContainText('Chưa đọc');
+  await expect(eventCard.getByText('OPEN', { exact: true })).toBeVisible();
+  await expect.poll(() => subscribedTypes.has('NOTIFICATION_FEED') && subscribedTypes.has('EVENT')).toBe(true);
+  notification = { ...notification, readAt: timestamp, revision: 2 };
+  const frame = JSON.stringify({
+    eventId: occurrenceId, type: 'notification.updated', workspaceId: WS_A_ID, resourceId: notificationId,
+    revision: 2, occurredAt: timestamp,
+    data: { schemaVersion: 1, notificationId, eventId, kind: 'EVENT', readAt: timestamp, revision: 2, updatedAt: timestamp },
+  });
+  harness.getActiveSockets().at(-1).send(frame);
+  harness.getActiveSockets().at(-1).send(frame);
+  await expect(notificationCard).toContainText('Đã đọc');
+  await expect(notificationCard).toHaveCount(1);
+  newNotification = {
+    ...notification, notificationId: newNotificationId, eventId: newEventId,
+    target: { type: 'EVENT', id: newEventId }, text: 'Thông báo mới từ feed', readAt: null, revision: 1,
+  };
+  const creationFrame = JSON.stringify({
+    eventId: creationOccurrenceId, type: 'notification.created', workspaceId: WS_A_ID, resourceId: newNotificationId,
+    revision: 1, occurredAt: timestamp,
+    data: { schemaVersion: 1, notificationId: newNotificationId, eventId: newEventId, kind: 'EVENT' },
+  });
+  harness.getActiveSockets().at(-1).send(creationFrame);
+  harness.getActiveSockets().at(-1).send(creationFrame);
+  const newCard = page.getByRole('listitem').filter({ hasText: 'Thông báo mới từ feed' });
+  await expect(newCard).toHaveCount(1);
+  await newCard.getByRole('button', { name: 'Đánh dấu đã đọc' }).click();
+  await expect(newCard).toContainText('Đã đọc');
+  await expect(eventCard.getByText('OPEN', { exact: true })).toBeVisible();
+  await eventCard.getByRole('button', { name: 'Xác nhận (ACK)' }).click();
+  await expect(eventCard).toContainText('ACKNOWLEDGED');
+  await eventCard.getByLabel(/Lý do đóng sự kiện/).fill('Đã kiểm tra giới hạn.');
+  await eventCard.getByRole('button', { name: 'Đóng sự kiện (Resolve)' }).click();
+  await expect(eventCard).toContainText('RESOLVED');
+  await expect(eventCard).toContainText('Đã kiểm tra giới hạn.');
+  inboxRevoked = true;
+  await harness.getActiveSockets().at(-1).close({ code: 1008, reason: 'POLICY_VIOLATION' });
+  await expect(notificationCard).toHaveCount(0);
+  await expect(newCard).toHaveCount(0);
+  await expect(eventCard).toHaveCount(0);
 });
 
 test('023-E/F SCHEDULE/CONNECTIVITY, nested OR group, 422 invalid binding, 409 ARCHIVED read-only, and dark theme in Chrome', async ({ page }) => {

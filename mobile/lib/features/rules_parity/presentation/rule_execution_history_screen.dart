@@ -162,36 +162,41 @@ class _RuleExecutionHistoryScreenState
     super.dispose();
   }
 
-  /// Lấy UUID Rule hiệu lực ưu tiên từ kết quả vòng đời mới nhất, `ruleDraft`, rồi `sampleRuleId`.
-  String? _resolveRuleId() =>
-      widget.controller.lastLifecycleSummary?.id ??
-      widget.ruleDraft?.id ??
-      widget.sampleRuleId;
+  /// Lấy UUID từ mục đang mở, vì controller được dùng lại giữa các Rule.
+  String? _resolveRuleId() => widget.ruleDraft?.id ?? widget.sampleRuleId;
+
+  /// Chỉ dùng tóm tắt từ mutation nếu khớp Rule và mới bằng bản đọc hiện tại.
+  RuleLifecycleSummaryDto? get _currentLifecycle {
+    final summary = widget.controller.lastLifecycleSummary;
+    return summary != null &&
+            summary.id == _resolveRuleId() &&
+            summary.revision >= (widget.ruleDraft?.revision ?? 0)
+        ? summary
+        : null;
+  }
 
   /// Lấy trạng thái vòng đời Rule mới nhất đang đồng bộ.
   RuleStatus? _resolveStatus() =>
-      widget.controller.lastLifecycleSummary?.status ??
-      widget.ruleDraft?.status;
+      _currentLifecycle?.status ?? widget.ruleDraft?.status;
 
-  /// Lấy aggregate revision mới nhất phục vụ kiểm tra `If-Match`.
+  /// Lấy aggregate revision mới nhất phục vụ kiểm tra If-Match.
   int? _resolveRevision() =>
-      widget.controller.lastLifecycleSummary?.revision ??
-      widget.ruleDraft?.revision;
+      _currentLifecycle?.revision ?? widget.ruleDraft?.revision;
 
-  /// Lấy `publishedVersionId` hiện tại của Rule nếu đã xuất bản.
-  String? _resolvePublishedVersionId() =>
-      widget.controller.lastLifecycleSummary?.publishedVersionId ??
-      widget.ruleDraft?.publishedVersionId;
+  /// Lấy ID phiên bản đã xuất bản từ cùng snapshot vòng đời.
+  String? _resolvePublishedVersionId() => _currentLifecycle == null
+      ? widget.ruleDraft?.publishedVersionId
+      : _currentLifecycle!.publishedVersionId;
 
-  /// Lấy `activeVersionId` hiện tại của Rule nếu đang kích hoạt.
-  String? _resolveActiveVersionId() =>
-      widget.controller.lastLifecycleSummary?.activeVersionId ??
-      widget.ruleDraft?.activeVersionId;
+  /// Lấy ID phiên bản đang chạy; null xác nhận Rule không còn kích hoạt.
+  String? _resolveActiveVersionId() => _currentLifecycle == null
+      ? widget.ruleDraft?.activeVersionId
+      : _currentLifecycle!.activeVersionId;
 
-  /// Lấy mốc `nextRunAt` UTC gần nhất (nếu Rule dùng lịch `SCHEDULE`).
-  String? _resolveNextRunAt() =>
-      widget.controller.lastLifecycleSummary?.nextRunAtUtc ??
-      widget.ruleDraft?.nextRunAt;
+  /// Lấy mốc UTC chạy tiếp theo nếu scheduler còn một lần chạy đã lập lịch.
+  String? _resolveNextRunAt() => _currentLifecycle == null
+      ? widget.ruleDraft?.nextRunAt
+      : _currentLifecycle!.nextRunAtUtc;
 
   /// Phân tích giá trị mẫu thô người dùng nhập thành `bool`, `num` hữu hạn hoặc `String`.
   Object? _parseSampleScalar(String raw) {
@@ -888,7 +893,8 @@ class _RuleExecutionHistoryScreenState
                               : () => _loadHistory(effectiveRuleId),
                           child: const Text('Tải lịch sử thực thi'),
                         ),
-                        if (controller.hasMoreExecutions)
+                        if (controller.historyRuleId == effectiveRuleId &&
+                            controller.hasMoreExecutions)
                           OutlinedButton(
                             key: const ValueKey('rule-history-more-btn'),
                             onPressed:
@@ -910,7 +916,9 @@ class _RuleExecutionHistoryScreenState
                       key: const ValueKey('rule-history-status'),
                     ),
                   ],
-                  for (final exec in controller.executions)
+                  for (final exec in controller.executions.where(
+                    (item) => item.ruleId == effectiveRuleId,
+                  ))
                     ListTile(
                       key: ValueKey('rule-execution-item-${exec.id}'),
                       contentPadding: EdgeInsets.zero,
@@ -926,7 +934,8 @@ class _RuleExecutionHistoryScreenState
                         '${exec.actionTimeline.any((s) => s.isCancelledByManualOverride) ? '\nCó bước bị hủy do điều khiển thủ công (CANCELLED_MANUAL_OVERRIDE)' : ''}',
                       ),
                     ),
-                  if (controller.selectedExecution case final detail?) ...[
+                  if (controller.selectedExecution case final detail?
+                      when controller.historyRuleId == effectiveRuleId) ...[
                     const Divider(),
                     Text(
                       'Chi tiết thực thi ${detail.id} (pinned version ${detail.ruleVersionId})',

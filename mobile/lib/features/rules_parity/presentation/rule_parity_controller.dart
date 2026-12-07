@@ -130,6 +130,9 @@ final class RuleParityController extends ChangeNotifier {
   /// Output: danh sách lịch sử thực thi (`MB-08`).
   List<ExecutionDetailDto> get executions => _executions;
 
+  /// Rule gắn với lịch sử hiện tại; màn hình khác không được dùng snapshot này.
+  String? get historyRuleId => _historyRuleId;
+
   /// Output: còn trang lịch sử tiếp theo hay không.
   bool get hasMoreExecutions => _executionsNextCursor != null;
 

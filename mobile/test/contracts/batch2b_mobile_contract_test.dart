@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../lib/features/batch3/data/batch3_capability_gates.dart';
@@ -9,6 +10,9 @@ import '../../lib/features/batch3/data/batch3_http_transport.dart';
 import '../../lib/features/devices/data/device_realtime_client.dart';
 import '../../lib/features/rules_parity/data/http_rule_parity_repository.dart';
 import '../../lib/features/rules_parity/data/rule_parity_models.dart';
+
+import '../../lib/features/rules_parity/presentation/rule_execution_history_screen.dart';
+import '../../lib/features/rules_parity/presentation/rule_parity_controller.dart';
 
 const workspace = '10000000-0000-4000-8000-000000000004';
 const rule = '10000000-0000-4000-8000-000000000010';
@@ -22,6 +26,85 @@ void main() {
         .readAsStringSync(),
   ) as Map<String, dynamic>;
   final page = fixture['historyPage'] as Map<String, dynamic>;
+
+  testWidgets('ERROR_DISABLED requires a committed disable before enabling', (
+    tester,
+  ) async {
+    final operations = <String>[];
+    final repository = HttpRuleParityRepository(
+      capabilities: Batch3CapabilityRegistry.batch2bLab,
+      transport: (request, {isCurrent}) async {
+        final operation = request.pathSegments.last;
+        operations.add(operation);
+        final status = switch (operation) {
+          'publish' => 'ERROR_DISABLED',
+          'disable' => 'DISABLED',
+          'enable' => 'ENABLED',
+          _ => throw StateError(operation),
+        };
+        return Batch3HttpResponse(
+          status: 200,
+          bytes: Uint8List.fromList(
+            utf8.encode(
+              jsonEncode({
+                'id': rule,
+                'workspaceId': workspace,
+                'ownerId': workspace,
+                'name': 'Luật kiểm thử',
+                'status': status,
+                'publishedVersionId': version,
+                'activeVersionId': status == 'ENABLED' ? version : null,
+                'nextRunAt': null,
+                'revision': operations.length + 1,
+                'draftRevision': 1,
+                'createdAt': '2026-12-04T02:00:00Z',
+                'updatedAt': '2026-12-04T02:00:00Z',
+              }),
+            ),
+          ),
+        );
+      },
+    );
+    final controller = RuleParityController(
+      repository: repository,
+      accountId: workspace,
+      workspaceId: workspace,
+    );
+    addTearDown(controller.dispose);
+    await controller.publishRule(
+      ruleId: rule,
+      ifMatchRevision: 1,
+      activate: false,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RuleExecutionHistoryScreen(
+            controller: controller,
+            displayTimezone: 'UTC',
+            sampleRuleId: rule,
+          ),
+        ),
+      ),
+    );
+    expect(
+      find.byKey(const ValueKey('rule-error-disabled-diagnostic')),
+      findsOneWidget,
+    );
+    final toggle = find.byKey(const ValueKey('rule-toggle-enable-btn'));
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(operations, ['publish', 'disable']);
+    expect(
+      find.byKey(const ValueKey('rule-error-disabled-diagnostic')),
+      findsNothing,
+    );
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(operations, ['publish', 'disable', 'enable']);
+  });
 
   test('reads the two provider RunNow receipts without interpreting device success', () {
     final skipped = RuleRunNowAdmissionDto.fromJson({

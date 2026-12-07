@@ -43,6 +43,10 @@ enum ResourceType {
     Device,
     Command,
     Rule,
+    Event,
+    Notification,
+    NotificationFeed,
+    Execution,
 }
 
 impl ResourceType {
@@ -53,7 +57,19 @@ impl ResourceType {
             Self::Device => "DEVICE",
             Self::Command => "COMMAND",
             Self::Rule => "RULE",
+            Self::Event => "EVENT",
+            Self::Notification => "NOTIFICATION",
+            Self::NotificationFeed => "NOTIFICATION_FEED",
+            Self::Execution => "EXECUTION",
         }
+    }
+
+    /// Các resource của projection Batch 2B cần capability riêng khi subscribe.
+    const fn is_batch2b(self) -> bool {
+        matches!(
+            self,
+            Self::Event | Self::Notification | Self::NotificationFeed | Self::Execution
+        )
     }
 }
 
@@ -96,6 +112,7 @@ pub(in crate::http) struct SubscriptionSource {
     started: OnceCell<watch::Sender<()>>,
     rule_projection_enabled: bool,
     rule_publication_enabled: bool,
+    batch2b_projection_enabled: bool,
 }
 
 impl SubscriptionSource {
@@ -110,6 +127,7 @@ impl SubscriptionSource {
             started: OnceCell::new(),
             rule_projection_enabled: false,
             rule_publication_enabled: false,
+            batch2b_projection_enabled: false,
         }
     }
 
@@ -135,6 +153,25 @@ impl SubscriptionSource {
         let mut source = Self::new(self.pool.clone());
         source.rule_projection_enabled = true;
         source.rule_publication_enabled = publication;
+        source.batch2b_projection_enabled = self.batch2b_projection_enabled;
+        Ok(source)
+    }
+
+    /// Kiểm projection của composition mới mà không mở thêm quyền đối với socket legacy.
+    #[cfg(feature = "integrated-lab")]
+    pub(in crate::http) async fn with_batch2b_projection(&self) -> Result<Self, sqlx::Error> {
+        sqlx::query("SELECT event_id FROM public.read_batch2b_realtime_outbox_v1($1,$1)")
+            .bind(Uuid::nil())
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("SELECT public.can_read_batch2b_realtime_v1($1,$1,'USER','EXECUTION',$1)")
+            .bind(Uuid::nil())
+            .execute(&self.pool)
+            .await?;
+        let mut source = Self::new(self.pool.clone());
+        source.rule_projection_enabled = self.rule_projection_enabled;
+        source.rule_publication_enabled = self.rule_publication_enabled;
+        source.batch2b_projection_enabled = true;
         Ok(source)
     }
 
@@ -304,6 +341,14 @@ impl Subscriptions {
         {
             return Some(error(None, "INVALID_SUBSCRIPTION"));
         }
+        if !source.batch2b_projection_enabled
+            && request
+                .resources
+                .iter()
+                .any(|resource| resource.resource_type.is_batch2b())
+        {
+            return Some(error(None, "INVALID_SUBSCRIPTION"));
+        }
         let request_id = request.request_id.as_str();
         let id_valid = !request_id.is_empty()
             && request_id.len() <= MAX_REQUEST_ID_BYTES
@@ -424,10 +469,35 @@ impl Subscriptions {
                     "resourceId":row.rule_id,"revision":row.revision,"occurredAt":row.occurred_at,
                     "data":{"resourceType":"RULE","changeKind":"UPDATED"}})));
         }
+        if frame.is_none()
+            && source.batch2b_projection_enabled
+            && self
+                .resources
+                .iter()
+                .any(|resource| resource.resource_type.is_batch2b())
+        {
+            frame = time::timeout(
+                STORAGE_TIMEOUT,
+                source
+                    .store
+                    .batch2b_realtime_outbox_event(binding.workspace_id, id),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?
+            .and_then(|row| event_frame(binding.workspace_id, row));
+        }
         let Some((resource, event)) = frame else {
             return Ok(None);
         };
-        if !self.resources.contains(&resource) {
+        let direct = self.resources.contains(&resource);
+        // Feed chỉ dùng actor của ticket. Resource phát ra vẫn là Notification thật để client dedupe/refetch.
+        let inbox = resource.resource_type == ResourceType::Notification
+            && self.resources.contains(&Resource {
+                resource_type: ResourceType::NotificationFeed,
+                resource_id: binding.user_id,
+            });
+        if !direct && !inbox {
             return Ok(None);
         }
         let deleted_dashboard = resource.resource_type == ResourceType::Dashboard
@@ -437,6 +507,8 @@ impl Subscriptions {
             .await
         {
             Some(true) => Ok(Some(event)),
+            // Một occurrence của recipient khác là bình thường trên channel nội bộ; không ngắt feed.
+            Some(false) if inbox && !direct => Ok(None),
             Some(false) | None => Err(()),
         }
     }
@@ -509,6 +581,55 @@ fn event_frame(workspace_id: Uuid, row: RealtimeOutboxRow) -> Option<(Resource, 
                 json!({"deviceId": device_id}),
                 timestamp(row.occurred_at.as_deref()?)?,
             )
+        }
+        "event.updated" => {
+            revision?;
+            let state = data["state"].as_str()?;
+            if !matches!(state, "OPEN" | "ACKNOWLEDGED" | "RESOLVED") {
+                return None;
+            }
+            (
+                ResourceType::Event,
+                json!({"state":state}),
+                timestamp(row.occurred_at.as_deref()?)?,
+            )
+        }
+        "execution.updated" => {
+            revision?;
+            let rule_id: Uuid = data["ruleId"].as_str()?.parse().ok()?;
+            (
+                ResourceType::Execution,
+                json!({"ruleId":rule_id}),
+                timestamp(row.occurred_at.as_deref()?)?,
+            )
+        }
+        "notification.created" | "notification.updated" => {
+            let occurred_at = timestamp(row.occurred_at.as_deref()?)?;
+            let kind = data["kind"].as_str()?;
+            let event: Option<Uuid> = serde_json::from_value(data["eventId"].clone()).ok()?;
+            if data["schemaVersion"] != 1
+                || data["notificationId"].as_str()?.parse::<Uuid>().ok()? != resource_id
+                || !matches!((kind, event), ("EVENT", Some(_)) | ("PUSH_TEST", None))
+            {
+                return None;
+            }
+            let mut metadata =
+                json!({"schemaVersion":1,"notificationId":resource_id,"eventId":event,"kind":kind});
+            match row.event_type.as_str() {
+                "notification.created" if revision?.get() == 1 && kind == "EVENT" => {}
+                "notification.updated" if revision?.get() == 2 && data["revision"] == 2 => {
+                    let read_at = timestamp(data["readAt"].as_str()?)?;
+                    let updated_at = timestamp(data["updatedAt"].as_str()?)?;
+                    if read_at != occurred_at || updated_at != read_at {
+                        return None;
+                    }
+                    metadata["readAt"] = json!(read_at);
+                    metadata["updatedAt"] = json!(updated_at);
+                    metadata["revision"] = json!(2);
+                }
+                _ => return None,
+            }
+            (ResourceType::Notification, metadata, occurred_at)
         }
         "device.presence.changed" => {
             let transition = CommittedPresenceTransition {

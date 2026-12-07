@@ -56,6 +56,7 @@ struct MeasurementControl {
  * # Input
  * Param: state — state auth và các dịch vụ lab đã được dựng từ pool/origin của launcher.
  * Param: rule_publication — launcher đã kiểm quyền ghi version và projection 0045.
+ * Param: batch2b — launcher provision riêng writer và workspace worker của runtime 2B.
  *
  * # Output
  * Router auth hiện hành; chỉ feature integrated-lab ghép thêm template, device và poll metadata.
@@ -63,10 +64,13 @@ struct MeasurementControl {
  * # Side effects
  * Router ở cả hai chế độ dùng reconciler bounded hiện hành thông qua auth_router.
  */
-fn auth_lab_router(state: HttpState, rule_publication: bool) -> Router {
+fn auth_lab_router(state: HttpState, rule_publication: bool, batch2b: bool) -> Router {
     #[cfg(feature = "integrated-lab")]
     {
         let state = state.with_verified_rule_audit();
+        if batch2b {
+            return iot_platform_backend::http::integrated_lab_batch2b_router(state);
+        }
         if rule_publication {
             return iot_platform_backend::http::integrated_lab_rule_publication_router(state);
         }
@@ -74,7 +78,7 @@ fn auth_lab_router(state: HttpState, rule_publication: bool) -> Router {
     }
     #[cfg(not(feature = "integrated-lab"))]
     {
-        let _ = rule_publication;
+        let _ = (rule_publication, batch2b);
         auth_router(state)
     }
 }
@@ -93,6 +97,37 @@ fn integrated_lab_state(state: HttpState) -> Result<HttpState, ApplicationError>
     let models = ApprovedDeviceModels::new(vec!["G1_TEST_MODEL".to_owned()])
         .map_err(|_| ApplicationError::Unavailable)?;
     Ok(state.with_approved_device_models(models))
+}
+
+/**
+ * Poll runtime của một workspace synthetic do launcher cấp, cùng vòng đời với server lab.
+ * Param: pool — adapter đã provision writer 2B và Command clock authority của fixture.
+ * Param: workspace — tenant duy nhất được worker xử lý trong process này.
+ * Side effects: fail DB dừng composition, để lần restart đọc lại worker state đã commit.
+ */
+#[cfg(feature = "integrated-lab")]
+async fn run_batch2b_workspace(pool: PgPool, workspace: Uuid) -> Result<(), ApplicationError> {
+    let store = iot_platform_backend::postgres::PgIdentityStore::new(pool);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reconcile = tokio::time::interval(Duration::from_secs(30));
+    reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = reconcile.tick() => { store.reconcile_rule_capacity(workspace).await?; }
+            _ = tick.tick() => {
+                store.advance_rule_schedule(
+                    workspace,
+                    iot_platform_backend::adapters::command_action_key::rule_execution_action_keys,
+                ).await?;
+                store.advance_rule_sources(
+                    workspace,
+                    iot_platform_backend::adapters::command_action_key::rule_execution_action_keys,
+                ).await?;
+                store.advance_rule_runtime(workspace).await?;
+            }
+        }
+    }
 }
 
 /**
@@ -553,6 +588,9 @@ struct Config {
     // Chỉ mở publish inactive sau khi launcher đã kiểm grant cột và projection v2 của 0045.
     #[serde(default)]
     rule_publication: bool,
+    // Launcher chỉ cấp tenant synthetic sau khi writer, DB bundle và final claim đã provision.
+    #[serde(default)]
+    batch2b_workspace: Option<Uuid>,
 }
 
 /** Seed đúng UUID mới của launcher; Input: pool probe, config không secret log. Errors: SQL/crypto đã lọc. */
@@ -662,6 +700,11 @@ async fn run() -> Result<(), ApplicationError> {
     if config.denial_smoke && (config.enable_measurements || config.skip_fixture_seed) {
         return Err(ApplicationError::InvalidInput);
     }
+    if config.batch2b_workspace.is_some()
+        && (!config.rule_publication || !config.skip_fixture_seed || config.enable_measurements)
+    {
+        return Err(ApplicationError::InvalidInput);
+    }
     if special && !config.enable_measurements {
         return Err(ApplicationError::InvalidInput);
     }
@@ -723,6 +766,15 @@ async fn run() -> Result<(), ApplicationError> {
     } else {
         state
     };
+    #[cfg(feature = "integrated-lab")]
+    let state = if config.batch2b_workspace.is_some() {
+        state
+            .with_command_admission_fixture()
+            .with_batch2b_realtime_projection()
+            .await?
+    } else {
+        state
+    };
     #[cfg(not(feature = "integrated-lab"))]
     if config.rule_realtime || config.rule_publication {
         return Err(ApplicationError::InvalidInput);
@@ -731,7 +783,22 @@ async fn run() -> Result<(), ApplicationError> {
         seed_workspaces(&pool, &config).await?;
     }
     println!("AUTH_LAB_READY");
-    let router = attach_measurements(auth_lab_router(state, config.rule_publication), control);
+    let router = attach_measurements(
+        auth_lab_router(
+            state,
+            config.rule_publication,
+            config.batch2b_workspace.is_some(),
+        ),
+        control,
+    );
+    #[cfg(feature = "integrated-lab")]
+    if let Some(workspace) = config.batch2b_workspace {
+        let server = axum::serve(listener, router);
+        return tokio::select! {
+            result = server => result.map_err(|_| ApplicationError::Unavailable),
+            result = run_batch2b_workspace(pool, workspace) => result,
+        };
+    }
     if let Some(input) = pool_input {
         return pool_budget::serve(listener, router, pool, input).await;
     }
@@ -776,7 +843,7 @@ mod lab_router_tests {
         let state = HttpState::new(pool, [17; 32], "http://localhost:5173")
             .await
             .expect("synthetic router state");
-        let app = attach_measurements(auth_lab_router(state, false), None);
+        let app = attach_measurements(auth_lab_router(state, false, false), None);
 
         for path in [
             "/api/v1/templates?limit=1",

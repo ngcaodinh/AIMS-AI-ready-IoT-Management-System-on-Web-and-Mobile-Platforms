@@ -59,6 +59,11 @@ SOURCE_NAMES = (
     RULE_PUBLICATION_MIGRATION_NAME,
     "0046_rule_calendar_profile.sql",
     DEVICE_SUSPEND_MIGRATION_NAME,
+    "0053_rule_execution_history.sql",
+    "0054_event_commit_targets.sql",
+    "0055_rule_runtime_admission.sql",
+    "0056_automation_command_lease.sql",
+    "0057_batch2b_private_realtime.sql",
 )
 # Các view/check dùng cùng search_path để regclass/regprocedure không drift do pg_dump reset.
 FINGERPRINT = "SET search_path=public,pg_catalog;\n" + (
@@ -357,6 +362,10 @@ def schema_manifest():
             "ingress_device_authority": "một fence hiện hành của thiết bị trong workspace",
             "ingress_issuer_bindings": "một credential generation đã readback theo workspace và thiết bị",
             "command_final_attempts": "một final claim theo workspace và Command",
+            "execution_history_late_evidence": "một evidence đến trễ thuộc action trong execution history",
+            "event_episode_clears": "một lần clear của episode theo tenant",
+            "event_webhook_targets": "một đích webhook đóng băng trong occurrence",
+            "rule_rate_admissions": "một lần admission của trigger hoặc command phải đếm",
         }.get(table["name"], "")).strip()
         nonnull = {column["name"] for column in table["columns"] if column["nullable"] == "NO"}
         keys = []

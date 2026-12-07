@@ -33,7 +33,18 @@ const SESSION_INVALID_CODES = new Set<string>([
   'CSRF_INVALID',
 ]);
 
-export type RealtimeResourceType = 'DASHBOARD' | 'DEVICE' | 'COMMAND' | 'RULE';
+const REALTIME_RESOURCE_TYPES = [
+  'DASHBOARD', 'DEVICE', 'COMMAND', 'RULE', 'EXECUTION', 'EVENT', 'NOTIFICATION', 'NOTIFICATION_FEED',
+] as const;
+export type RealtimeResourceType = typeof REALTIME_RESOURCE_TYPES[number];
+
+/** Kiểm tra loại tài nguyên theo allowlist chung cho frame gửi đi và ACK nhận về. */
+function isRealtimeResourceType(value: unknown): value is RealtimeResourceType {
+  return REALTIME_RESOURCE_TYPES.some(
+    /** So khớp một loại trên giao thức mà không ép kiểu dữ liệu nhận được. */
+    (resourceType) => resourceType === value,
+  );
+}
 
 export interface RealtimeResourceRef {
   resourceType: RealtimeResourceType;
@@ -106,7 +117,57 @@ export type RealtimeInvalidationEvent =
   | { kind: 'command'; event: CommandUpdatedEventDto }
   | { kind: 'dashboard'; event: DashboardConfigUpdatedEventDto }
   | { kind: 'rule'; event: RuleConfigUpdatedEventDto }
-  | { kind: 'telemetry'; event: TelemetryStoredEventDto };
+  | { kind: 'telemetry'; event: TelemetryStoredEventDto }
+  | { kind: 'batch2b'; event: Batch2bInvalidation };
+
+interface Batch2bInvalidation {
+  eventId: string;
+  workspaceId: string;
+  resourceId: string;
+  revision: number;
+  resourceType: 'EXECUTION' | 'EVENT' | 'NOTIFICATION';
+  ruleId?: string;
+}
+
+/**
+ * Đọc metadata invalidation đã commit để tải lại HTTP trong đúng scope.
+ * Input
+ * Param: raw — frame JSON đã so khớp workspace.
+ * Output: định danh tài nguyên và revision hợp lệ, hoặc null.
+ */
+function parseBatch2bInvalidation(raw: Record<string, unknown>): RealtimeInvalidationEvent | null {
+  if (!isContractUuid(raw.eventId) || !isContractUuid(raw.resourceId) || !isContractUuid(raw.workspaceId)
+    || !isPositiveInt(raw.revision) || !isUtcTimestamp(raw.occurredAt) || !isJsonRecord(raw.data)) return null;
+
+  const event = {
+    eventId: raw.eventId.toLowerCase(),
+    workspaceId: raw.workspaceId.toLowerCase(),
+    resourceId: raw.resourceId.toLowerCase(),
+    revision: raw.revision,
+  };
+  const data = raw.data;
+  if (raw.type === 'execution.updated') {
+    return isContractUuid(data.ruleId)
+      ? { kind: 'batch2b', event: { ...event, resourceType: 'EXECUTION', ruleId: data.ruleId.toLowerCase() } }
+      : null;
+  }
+  if (raw.type === 'event.updated') {
+    return data.state === 'OPEN' || data.state === 'ACKNOWLEDGED' || data.state === 'RESOLVED'
+      ? { kind: 'batch2b', event: { ...event, resourceType: 'EVENT' } }
+      : null;
+  }
+  if (data.schemaVersion !== 1 || data.notificationId !== raw.resourceId
+    || !((data.kind === 'EVENT' && isContractUuid(data.eventId)) || (data.kind === 'PUSH_TEST' && data.eventId === null))) return null;
+  if (raw.type === 'notification.created') {
+    if (raw.revision !== 1 || data.kind !== 'EVENT') return null;
+  } else if (raw.revision !== 2 || data.revision !== raw.revision
+    || !isUtcTimestamp(data.readAt) || !isUtcTimestamp(data.updatedAt)
+    || Date.parse(data.readAt) !== Date.parse(raw.occurredAt)
+    || Date.parse(data.updatedAt) !== Date.parse(raw.occurredAt)) {
+    return null;
+  }
+  return { kind: 'batch2b', event: { ...event, resourceType: 'NOTIFICATION' } };
+}
 
 export type RealtimeControlErrorCode = 'RESOURCE_NOT_FOUND' | 'INVALID_SUBSCRIPTION' | string;
 
@@ -172,12 +233,7 @@ export function dedupeRealtimeResources(
   const seen = new Set<string>();
   const result: RealtimeResourceRef[] = [];
   for (const item of resources) {
-    if (
-      item.resourceType !== 'DASHBOARD'
-      && item.resourceType !== 'DEVICE'
-      && item.resourceType !== 'COMMAND'
-      && item.resourceType !== 'RULE'
-    ) {
+    if (!isRealtimeResourceType(item.resourceType)) {
       continue;
     }
     const normalizedId = item.resourceId.trim().toLowerCase();
@@ -362,10 +418,7 @@ export function parseRealtimeControlFrame(rawText: string): RealtimeControlFrame
         return null;
       }
       if (
-        (item.resourceType !== 'DASHBOARD'
-          && item.resourceType !== 'DEVICE'
-          && item.resourceType !== 'COMMAND'
-          && item.resourceType !== 'RULE')
+        !isRealtimeResourceType(item.resourceType)
         || !isContractUuid(item.resourceId)
       ) {
         return null;
@@ -435,6 +488,9 @@ export function parseRealtimeInvalidationFrame(
   }
 
   try {
+    if (['execution.updated', 'event.updated', 'notification.created', 'notification.updated'].includes(parsed.type)) {
+      return parseBatch2bInvalidation(parsed);
+    }
     if (parsed.type === 'device.presence.changed') {
       return { kind: 'presence', event: parseDevicePresenceChangedFrameJsonText(rawText) };
     }
@@ -1010,6 +1066,16 @@ export function createWorkspaceRealtimeController(
       const invalidation = parseRealtimeInvalidationFrame(rawText, params.workspaceId);
       if (!invalidation) {
         return;
+      }
+      // Feed đã ACK nhận Notification mới theo quyền recipient; các loại khác cần đúng UUID đã đăng ký.
+      if (invalidation.kind === 'batch2b') {
+        const directlySubscribed = activeResources.has(getRealtimeResourceKey(invalidation.event));
+        const viaFeed = invalidation.event.resourceType === 'NOTIFICATION'
+          && [...activeResources.values()].some(
+            /** Server kiểm UUID của chính actor trước khi ACK feed cho workspace này. */
+            (resource) => resource.resourceType === 'NOTIFICATION_FEED',
+          );
+        if (!directlySubscribed && !viaFeed) return;
       }
       // Chống trùng event theo canonical `eventId` (đặc biệt bắt buộc cho `telemetry.stored` revision=null).
       if (!dedupeEventId(invalidation.event.eventId)) {

@@ -43,6 +43,10 @@ enum RuleRunNowStatus {
 
 /// Trạng thái tổng thể của một lượt thực thi Rule (`FEAT-TN-035` / `044` §8.4).
 enum RuleExecutionStatus {
+  evaluating('EVALUATING'),
+  noMatch('NO_MATCH'),
+  partial('PARTIAL'),
+  cancelled('CANCELLED'),
   running('RUNNING'),
   waiting('WAITING'),
   succeeded('SUCCEEDED'),
@@ -1047,11 +1051,20 @@ final class RuleRunNowAdmissionDto {
   final String? reasonCode;
 
   /// Giải mã phản hồi RunNow `202`.
-  factory RuleRunNowAdmissionDto.fromJson(Object? value) {
+  factory RuleRunNowAdmissionDto.fromJson(
+    Object? value, {
+    String? requestedVersionId,
+  }) {
     final map = requireClosedJsonObject(
       value,
-      requiredKeys: const {'status', 'versionId'},
-      optionalKeys: const {'executionId', 'triggerId', 'reasonCode'},
+      requiredKeys: const {'status'},
+      optionalKeys: const {
+        'executionId',
+        'triggerId',
+        'versionId',
+        'reasonCode',
+        'correlationId',
+      },
     );
     final status = RuleRunNowStatus.fromWire(map['status']);
     final rawExecId = map['executionId'];
@@ -1064,11 +1077,20 @@ final class RuleRunNowAdmissionDto {
     if (rawReason != null && rawReason is! String) {
       throw const FormatException('INVALID_RUN_NOW_REASON');
     }
+    if (map['correlationId'] != null) requireWireUuid(map['correlationId']);
+    final version = requireWireUuid(
+      map['versionId'] ??
+          (status == RuleRunNowStatus.skipped ? requestedVersionId : null),
+    );
+    if (requestedVersionId != null &&
+        version != requestedVersionId.toLowerCase()) {
+      throw const FormatException('INVALID_RUN_NOW_VERSION');
+    }
     return RuleRunNowAdmissionDto(
       status: status,
-      versionId: requireWireUuid(map['versionId']),
+      versionId: version,
       executionId: executionId,
-      triggerId: rawTrigger == null ? null : requireWireUuid(rawTrigger),
+      triggerId: rawTrigger == null ? null : _executionText(rawTrigger),
       reasonCode: rawReason as String?,
     );
   }
@@ -1085,6 +1107,10 @@ final class ExecutionActionStepDto {
     this.dueAtUtc,
     this.terminalReason,
     this.lateEvidence,
+    this.commandId,
+    this.resultCode,
+    this.startedAtUtc,
+    this.completedAtUtc,
   });
 
   final int stepIndex;
@@ -1094,9 +1120,15 @@ final class ExecutionActionStepDto {
   final String? dueAtUtc;
   final String? terminalReason;
   final String? lateEvidence;
+  final String? commandId;
+  final String? resultCode;
+  final String? startedAtUtc;
+  final String? completedAtUtc;
 
   /// Output: true khi bước bị hủy do điều khiển thủ công ưu tiên (`FEAT-TN-033` / `044` §8.4).
-  bool get isCancelledByManualOverride => status == 'CANCELLED_MANUAL_OVERRIDE';
+  bool get isCancelledByManualOverride =>
+      status == 'CANCELLED_MANUAL_OVERRIDE' ||
+      terminalReason == 'CANCELLED_MANUAL_OVERRIDE';
 
   /// Giải mã một bước thực thi từ JSON.
   factory ExecutionActionStepDto.fromJson(Object? value) {
@@ -1136,6 +1168,76 @@ final class ExecutionActionStepDto {
       lateEvidence: rawLate as String?,
     );
   }
+
+  /// Giải mã bước đã commit, giữ tách biệt trạng thái, nguyên nhân và kết quả lệnh.
+  factory ExecutionActionStepDto.fromHistoryWire(Object? value) {
+    final map = requireClosedJsonObject(
+      value,
+      requiredKeys: const {
+        'index',
+        'stableActionId',
+        'type',
+        'status',
+        'startedAt',
+        'completedAt',
+        'dueAt',
+        'commandId',
+        'resultCode',
+        'reason',
+        'lateEvidence',
+      },
+    );
+    final rawEvidence = map['lateEvidence'];
+    if (rawEvidence is! List<Object?>) {
+      throw const FormatException('INVALID_EXECUTION_EVIDENCE');
+    }
+    final evidence = <String>[];
+    for (final item in rawEvidence) {
+      final row = requireClosedJsonObject(
+        item,
+        requiredKeys: const {'evidenceId', 'receivedAt'},
+      );
+      evidence.add(
+        '${requireWireUuid(row['evidenceId'])} · ${_executionInstant(row['receivedAt'])}',
+      );
+    }
+    return ExecutionActionStepDto(
+      stepIndex: requireWireInt(map['index'], min: 0, max: 4),
+      actionType: _executionToken(map['type'], const {
+        'SET_VALUE',
+        'WAIT',
+        'NOTIFY',
+      }),
+      status: _executionToken(map['status'], const {
+        'BLOCKED',
+        'READY',
+        'WAITING',
+        'DISPATCHING',
+        'AWAITING_RESULT',
+        'SUCCEEDED',
+        'FAILED',
+        'CANCELLED',
+        'NEEDS_ATTENTION',
+      }),
+      dueAtUtc: _optionalExecutionInstant(map['dueAt']),
+      startedAtUtc: _optionalExecutionInstant(map['startedAt']),
+      completedAtUtc: _optionalExecutionInstant(map['completedAt']),
+      commandId: map['commandId'] == null
+          ? null
+          : requireWireUuid(map['commandId']),
+      terminalReason: _optionalExecutionText(map['reason']),
+      resultCode: map['resultCode'] == null
+          ? null
+          : _executionToken(map['resultCode'], const {
+              'SUCCEEDED',
+              'FAILED_KNOWN',
+              'CANCELLED_GUARD',
+              'CANCELLED_DEADLINE',
+              'UNKNOWN',
+            }),
+      lateEvidence: evidence.isEmpty ? null : evidence.join('\n'),
+    );
+  }
 }
 
 /// Chi tiết một lượt thực thi bất biến gắn đúng `ruleVersionId` lịch sử (`FEAT-TN-035` / `044` `MB-08`).
@@ -1155,6 +1257,11 @@ final class ExecutionDetailDto {
     required this.updatedAtUtc,
     this.inputSnapshotSummary,
     this.reason,
+    this.revision,
+    this.failurePolicy,
+    this.startedAtUtc,
+    this.completedAtUtc,
+    this.terminalActionIndex,
   });
 
   final String id;
@@ -1163,13 +1270,18 @@ final class ExecutionDetailDto {
   final String ruleVersionId;
   final String triggerType;
   final RuleExecutionStatus status;
-  final String deadlineUtc;
+  final String? deadlineUtc;
   final List<String> conditionTrace;
   final List<ExecutionActionStepDto> actionTimeline;
   final String createdAtUtc;
   final String updatedAtUtc;
   final Map<String, Object?>? inputSnapshotSummary;
   final String? reason;
+  final int? revision;
+  final String? failurePolicy;
+  final String? startedAtUtc;
+  final String? completedAtUtc;
+  final int? terminalActionIndex;
 
   /// Giải mã `ExecutionDetailDTO` từ API lịch sử.
   factory ExecutionDetailDto.fromJson(Object? value) {
@@ -1219,10 +1331,98 @@ final class ExecutionDetailDto {
       actionTimeline: List<ExecutionActionStepDto>.unmodifiable(
         rawTimeline.map(ExecutionActionStepDto.fromJson),
       ),
-      createdAtUtc: requireWireUtc(map['createdAt']),
-      updatedAtUtc: requireWireUtc(map['updatedAt']),
+      createdAtUtc: _executionInstant(map['createdAt']),
+      updatedAtUtc: _executionInstant(map['updatedAt']),
       inputSnapshotSummary: rawSnapshot as Map<String, Object?>?,
       reason: rawReason as String?,
+    );
+  }
+
+  /// Giải mã bằng chứng v1 trong scope mà HTTP đã xác thực; chỉ trang tóm tắt có ruleId từ URL.
+  factory ExecutionDetailDto.fromHistoryWire(
+    Object? value, {
+    required String workspaceId,
+    String? ruleId,
+  }) {
+    final isDetail = ruleId == null;
+    final map = requireClosedJsonObject(
+      value,
+      requiredKeys: {
+        'schemaVersion',
+        'executionId',
+        'ruleVersionId',
+        'triggerId',
+        'createdAt',
+        'startedAt',
+        'completedAt',
+        'status',
+        'terminalReason',
+        'summary',
+        'revision',
+        'updatedAt',
+        if (isDetail) ...{
+          'ruleVersion',
+          'trigger',
+          'inputSnapshot',
+          'conditionTrace',
+          'actionTimeline',
+          'deadline',
+        },
+      },
+    );
+    if (map['schemaVersion'] != 1) {
+      throw const FormatException('INVALID_EXECUTION_SCHEMA');
+    }
+    final version = isDetail ? _executionObject(map['ruleVersion']) : null;
+    final trace = isDetail ? _executionObject(map['conditionTrace']) : null;
+    final trigger = isDetail ? _executionObject(map['trigger']) : null;
+    final timeline = isDetail ? map['actionTimeline'] : const <Object?>[];
+    if (timeline is! List<Object?> || timeline.length > 5) {
+      throw const FormatException('INVALID_EXECUTION_TIMELINE');
+    }
+    final summary = requireClosedJsonObject(
+      map['summary'],
+      requiredKeys: const {'terminalActionIndex'},
+    );
+    final terminal = summary['terminalActionIndex'];
+    final versionId = requireWireUuid(map['ruleVersionId']);
+    final versionRuleId = version?['ruleId'];
+    final policy = version?['policy'];
+    if (version != null &&
+        requireWireUuid(version['ruleVersionId']) != versionId) {
+      throw const FormatException('INVALID_EXECUTION_VERSION');
+    }
+    return ExecutionDetailDto(
+      id: requireWireUuid(map['executionId']),
+      workspaceId: requireWireUuid(workspaceId),
+      ruleId:
+          ruleId ??
+          (versionRuleId == null ? '' : requireWireUuid(versionRuleId)),
+      ruleVersionId: versionId,
+      triggerType: trigger == null
+          ? _executionText(map['triggerId'])
+          : jsonEncode(trigger),
+      status: RuleExecutionStatus.fromWire(map['status']),
+      deadlineUtc: _optionalExecutionInstant(map['deadline']),
+      conditionTrace: trace == null ? const [] : [jsonEncode(trace)],
+      actionTimeline: List.unmodifiable(
+        timeline.map(ExecutionActionStepDto.fromHistoryWire),
+      ),
+      createdAtUtc: _executionInstant(map['createdAt']),
+      updatedAtUtc: _executionInstant(map['updatedAt']),
+      startedAtUtc: _optionalExecutionInstant(map['startedAt']),
+      completedAtUtc: _optionalExecutionInstant(map['completedAt']),
+      inputSnapshotSummary: isDetail
+          ? _executionObject(map['inputSnapshot'])
+          : null,
+      reason: _optionalExecutionText(map['terminalReason']),
+      revision: requireWireInt(map['revision'], min: 1),
+      failurePolicy: policy == null
+          ? null
+          : _executionText(_executionObject(policy)['onFailure']),
+      terminalActionIndex: terminal == null
+          ? null
+          : requireWireInt(terminal, min: 0, max: 4),
     );
   }
 }
@@ -1236,7 +1436,11 @@ final class RuleExecutionsPageDto {
   final String? nextCursor;
 
   /// Giải mã JSON trang `RuleExecutionsPageDto`.
-  factory RuleExecutionsPageDto.fromJson(Object? value) {
+  factory RuleExecutionsPageDto.fromJson(
+    Object? value, {
+    String? workspaceId,
+    String? ruleId,
+  }) {
     final map = requireClosedJsonObject(
       value,
       requiredKeys: const {'items', 'nextCursor'},
@@ -1251,11 +1455,63 @@ final class RuleExecutionsPageDto {
     }
     return RuleExecutionsPageDto(
       items: List<ExecutionDetailDto>.unmodifiable(
-        rawItems.map(ExecutionDetailDto.fromJson),
+        rawItems.map((item) {
+          if (workspaceId != null &&
+              ruleId != null &&
+              item is Map<String, Object?> &&
+              item.containsKey('schemaVersion')) {
+            return ExecutionDetailDto.fromHistoryWire(
+              item,
+              workspaceId: workspaceId,
+              ruleId: ruleId,
+            );
+          }
+          return ExecutionDetailDto.fromJson(item);
+        }),
       ),
       nextCursor: nextCursor as String?,
     );
   }
+}
+
+/// Kiểm tra object snapshot đã được server giới hạn theo quyền đọc.
+Map<String, Object?> _executionObject(Object? value) {
+  if (value is! Map<String, Object?>) {
+    throw const FormatException('INVALID_EXECUTION_OBJECT');
+  }
+  return Map.unmodifiable(value);
+}
+
+/// Đọc chuỗi bằng chứng bắt buộc từ history v1.
+String _executionText(Object? value) {
+  if (value is! String || value.isEmpty) {
+    throw const FormatException('INVALID_EXECUTION_TEXT');
+  }
+  return value;
+}
+
+/// Đọc chuỗi bằng chứng tùy chọn từ history v1.
+String? _optionalExecutionText(Object? value) =>
+    value == null ? null : _executionText(value);
+
+/// Đọc thời điểm UTC khi server đã ghi mốc thời gian.
+String? _optionalExecutionInstant(Object? value) =>
+    value == null ? null : _executionInstant(value);
+
+/// PostgreSQL chiếu timestamptz UTC với +00:00; chuẩn hóa trước khi kiểm tra lịch.
+String _executionInstant(Object? value) {
+  final utc = value is String && value.endsWith('+00:00')
+      ? '${value.substring(0, value.length - 6)}Z'
+      : value;
+  return requireWireUtc(utc);
+}
+
+/// Chặn mã trạng thái hoặc loại hành động ngoài bảng v1.
+String _executionToken(Object? value, Set<String> allowed) {
+  if (!allowed.contains(value)) {
+    throw const FormatException('INVALID_EXECUTION_TOKEN');
+  }
+  return value as String;
 }
 
 /// Kiểm tra tính tương thích schemaVersion=1 giữa Android `RuleDraft` (`dcb36b72`) và Web (`FEAT-TN-044` §8.2).

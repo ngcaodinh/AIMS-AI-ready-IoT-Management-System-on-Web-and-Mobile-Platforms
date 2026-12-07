@@ -188,8 +188,8 @@ async fn integrated_lab_policy_supports_authenticated_create_and_pinned_registra
     let state = HttpState::new(pool.clone(), key, "http://localhost:5173")
         .await
         .unwrap();
-    let no_policy_router = auth_lab_router(state.clone(), false);
-    let lab_router = auth_lab_router(integrated_lab_state(state).unwrap(), false);
+    let no_policy_router = auth_lab_router(state.clone(), false, false);
+    let lab_router = auth_lab_router(integrated_lab_state(state).unwrap(), false, false);
 
     let draft_body = room_draft("G1_TEST_MODEL");
     let fail_closed_create = call(

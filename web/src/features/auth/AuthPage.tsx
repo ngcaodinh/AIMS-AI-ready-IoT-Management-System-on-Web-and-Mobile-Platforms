@@ -1173,6 +1173,7 @@ export function AuthPage() {
                 />
               ) : workspaceTab === 'inbox' ? (
                 <LazyInboxEventsPanel
+                  key={`${activeSession.contextId}:${state.selected.id}:${state.profile?.id ?? ''}`}
                   workspaceId={state.selected.id}
                   workspaceName={state.selected.name}
                   currentUserId={state.profile?.id ?? ''}
@@ -1193,6 +1194,7 @@ export function AuthPage() {
                   workspaceRole={state.selected.role}
                   session={activeSession}
                   displayTimezone={activeDisplayTimezone}
+                  offline={offline}
                   onSessionExpired={
                     /** Hủy quyền điều phối cũ và đối soát lại phiên khi gặp lỗi 401/409 từ API RuleDraft. */
                     () => {

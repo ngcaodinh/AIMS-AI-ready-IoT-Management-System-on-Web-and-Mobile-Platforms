@@ -3492,6 +3492,166 @@ final class AppSessionRepository {
       rethrow;
     }
   }
+
+  /// Cập nhật `displayTimezone`/`preferencesRevision` vào state hiện tại khi `PATCH /me/preferences` thành công,
+  /// không tăng `_generation` để giữ nguyên màn hình cài đặt đang mở (`FEAT-TN-041`).
+  /// Input
+  /// Param: displayTimezone — tên múi giờ IANA canonical đã lưu lên server.
+  /// Param: preferencesRevision — revision mới từ phản hồi server.
+  void updateLocalProfilePreference({
+    required String displayTimezone,
+    required int preferencesRevision,
+  }) {
+    final current = _state;
+    final profile = current.profile;
+    if (!_canUseCapabilities ||
+        current.phase != AppSessionPhase.full ||
+        profile == null ||
+        preferencesRevision < profile.preferencesRevision) {
+      return;
+    }
+    _state = AppSessionState(
+      phase: current.phase,
+      generation: current.generation,
+      sessionGeneration: current.sessionGeneration,
+      contextGeneration: current.contextGeneration,
+      profile: profile.withUpdatedPreferences(
+        displayTimezone: displayTimezone,
+        preferencesRevision: preferencesRevision,
+      ),
+      failure: current.failure,
+      workspaces: current.workspaces,
+      nextWorkspaceCursor: current.nextWorkspaceCursor,
+      workspacesLoaded: current.workspacesLoaded,
+      selectedWorkspace: current.selectedWorkspace,
+    );
+    _events.add(_state);
+  }
+
+  /// Kiểm tra user hiện tại còn ACTIVE Membership cho `workspaceId` qua toàn bộ các trang `GET /workspaces` (`RC-RESUME-001`, `RC-DEEPLINK-005`).
+  /// Input
+  /// Param: workspaceId — UUID workspace đích cần kiểm tra.
+  /// Output: `true` nếu tìm thấy workspace ACTIVE trong bất kỳ trang nào của cùng sessionGeneration.
+  /// Errors: ném `AppAuthFailure` nếu phiên hết hạn (401/403) hoặc mạng/503; không hạ state nếu chỉ là lỗi tạm thời của Batch 3.
+  Future<bool> hasActiveWorkspaceAcrossPages(String workspaceId) async {
+    final token = _token;
+    final startSessionGen = _sessionGeneration;
+    if (!_canUseCapabilities ||
+        token == null ||
+        _state.phase != AppSessionPhase.full) {
+      throw const AppAuthFailure(AppAuthFailureKind.sessionExpired);
+    }
+    final target = workspaceId.toLowerCase();
+    final workspaceApi = _workspaceApi;
+    if (workspaceApi == null) {
+      return _state.workspaces.any(
+        (w) => w.id.toLowerCase() == target && w.status == 'ACTIVE',
+      );
+    }
+    String? cursor;
+    final seenCursors = <String>{};
+    for (var pageIndex = 0; pageIndex < 100; pageIndex++) {
+      final page = await workspaceApi.listWorkspaces(token, cursor: cursor);
+      if (_disposed ||
+          _sessionGeneration != startSessionGen ||
+          !_canUseCapabilities) {
+        return false;
+      }
+      if (page.items.any(
+        (w) => w.id.toLowerCase() == target && w.status == 'ACTIVE',
+      )) {
+        return true;
+      }
+      final next = page.nextCursor;
+      if (next == null || next.isEmpty || !seenCursors.add(next)) {
+        return false;
+      }
+      cursor = next;
+    }
+    return false;
+  }
+
+  /// Xác thực lại `GET /me` và kiểm tra quyền truy cập workspace across pages khi App resume (`FEAT-TN-042` §8.2).
+  /// Input
+  /// Param: workspaceId — UUID workspace đang mở (null nếu người dùng chỉ mở tùy chọn cá nhân).
+  /// Output: `FullSessionProfile` mới nhất khi hợp lệ, hoặc `null` nếu workspace không còn ACTIVE.
+  /// Errors: ném `AppAuthFailure` khi 401/403/503 để coordinator đồng bộ ánh xạ sang `authRequired`/`noWorkspace`/`offline`.
+  Future<FullSessionProfile?> verifyBatch3SessionAndWorkspace({
+    String? workspaceId,
+  }) async {
+    final token = _token;
+    final startSessionGen = _sessionGeneration;
+    if (!_canUseCapabilities ||
+        token == null ||
+        _state.phase != AppSessionPhase.full) {
+      throw const AppAuthFailure(AppAuthFailureKind.sessionExpired);
+    }
+    final me = await _api.getProfile(token);
+    if (_disposed ||
+        _sessionGeneration != startSessionGen ||
+        !_canUseCapabilities ||
+        _state.profile?.userId.toLowerCase() != me.userId.toLowerCase()) {
+      throw const AppAuthFailure(AppAuthFailureKind.sessionExpired);
+    }
+    updateLocalProfilePreference(
+      displayTimezone: me.displayTimezone,
+      preferencesRevision: me.preferencesRevision,
+    );
+    if (workspaceId == null) {
+      return me;
+    }
+    final hasMembership = await hasActiveWorkspaceAcrossPages(workspaceId);
+    if (!hasMembership) {
+      return null;
+    }
+    return me;
+  }
+
+  /// Chuyển workspace đích theo UUID (kể cả từ trang 2+ hoặc từ deep link B khi đang ở A) và kiểm operational status từ server.
+  /// Input
+  /// Param: workspaceId — UUID workspace đích đã được xác minh ACTIVE.
+  /// Output: `true` nếu chuyển thành công sang workspace đích ở cùng sessionGeneration.
+  Future<bool> selectWorkspaceAcrossPages(String workspaceId) async {
+    if (!_canUseCapabilities || _state.phase != AppSessionPhase.full) {
+      return false;
+    }
+    final previous = _state;
+    final token = _token!;
+    _advanceContextAndPurgeDeviceState();
+    final targetContextGeneration = _contextGeneration;
+    final targetSessionGeneration = _sessionGeneration;
+    await _start(AppSessionPhase.checking, (generation) async {
+      try {
+        if (_workspaceApi == null) throw _protocolFailure;
+        final selected = await _workspaceApi.getWorkspace(token, workspaceId);
+        if (!_isCurrent(generation) ||
+            targetContextGeneration != _contextGeneration ||
+            targetSessionGeneration != _sessionGeneration ||
+            _pendingPasswordChangeSessionGeneration == _sessionGeneration) {
+          return;
+        }
+        if (selected.id.toLowerCase() != workspaceId.toLowerCase()) {
+          throw _protocolFailure;
+        }
+        if (!selected.isOperational) {
+          throw const AppAuthFailure(AppAuthFailureKind.permissionDenied);
+        }
+        _publish(
+          generation,
+          AppSessionPhase.full,
+          profile: previous.profile,
+          workspaces: previous.workspaces,
+          nextWorkspaceCursor: previous.nextWorkspaceCursor,
+          workspacesLoaded: previous.workspacesLoaded,
+          selectedWorkspace: selected,
+        );
+      } on AppAuthFailure catch (failure) {
+        await _workspaceFailure(generation, failure, previous.profile);
+      }
+    });
+    return _state.phase == AppSessionPhase.full &&
+        _state.selectedWorkspace?.id.toLowerCase() == workspaceId.toLowerCase();
+  }
 }
 
 /// Mục lưu trữ tạm trong RAM cho snapshot chi tiết thiết bị kèm mốc thời gian hết hạn 15 phút.

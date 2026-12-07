@@ -9,7 +9,7 @@ Không chứng nhận mọi bảng đạt BCNF/4NF: namespace, pin, binding, fix
 
 Grain: một action trong execution.
 Khóa tối thiểu theo constraints: (workspace_id, rule_execution_id, action_position); (workspace_id, action_execution_id).
-Thuộc tính: workspace_id, rule_execution_id, action_position, action_execution_id, rule_version_id, state, started_at, ended_at, command_id, reason_code.
+Thuộc tính: workspace_id, rule_execution_id, action_position, action_execution_id, rule_version_id, state, started_at, ended_at, command_id, reason_code, stable_action_id, wait_due_at, result_code, result_scope, command_job_generation.
 FD/ngoại lệ: execution→version trong cùng workspace; version copy phục vụ FK action/version.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -245,6 +245,14 @@ Thuộc tính: workspace_id, enrollment_session_id, device_id, actor_user_id, ac
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant; expires_at là deadline lưu bền vững theo policy của aggregate; TTL cố định được CHECK, expiry theo clock vẫn phải kiểm tại admission.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
+## event_episode_clears
+
+Grain: một lần clear của episode theo tenant.
+Khóa tối thiểu theo constraints: (workspace_id, episode_key).
+Thuộc tính: workspace_id, episode_key, cleared_at.
+FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
 ## event_occurrences
 
 Grain: một transition được commit của nguồn typed.
@@ -253,11 +261,19 @@ Thuộc tính: workspace_id, occurrence_id, source_kind, event_id, event_revisio
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
+## event_webhook_targets
+
+Grain: một đích webhook đóng băng trong occurrence.
+Khóa tối thiểu theo constraints: (workspace_id, occurrence_id, webhook_subscription_id).
+Thuộc tính: workspace_id, occurrence_id, webhook_subscription_id, subscription_revision, endpoint_revision, secret_version, owner_grant_generation, owner_authorization_version.
+FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
 ## events
 
 Grain: một domain event/episode.
 Khóa tối thiểu theo constraints: (workspace_id, event_id).
-Thuộc tính: workspace_id, event_id, source_kind, source_device_id, source_rule_id, source_identity, episode_key, severity, status, title, safe_message, revision, created_at, acknowledged_by_user_id, acknowledged_at, resolved_at, wire_event_type, wire_payload_digest, wire_updated_at, resolved_by_user_id, resolution_reason.
+Thuộc tính: workspace_id, event_id, source_kind, source_device_id, source_rule_id, source_identity, episode_key, severity, status, title, safe_message, revision, created_at, acknowledged_by_user_id, acknowledged_at, resolved_at, wire_event_type, wire_payload_digest, wire_updated_at, resolved_by_user_id, resolution_reason, recipient_decision, notify_execution_id, notify_action_id.
 FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -267,6 +283,14 @@ Grain: một actuator tại start.
 Khóa tối thiểu theo constraints: (workspace_id, rule_execution_id, device_id, stream_key).
 Thuộc tính: workspace_id, rule_execution_id, device_id, stream_key, manual_epoch_at_start.
 FD/ngoại lệ: device_id→workspace_id theo global device registry; workspace lặp có chủ đích để composite FK bảo vệ tenant; snapshot immutable ghi sự thật tại admission, không đồng bộ theo current mutable resource; authority/runtime fence không thay history.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## execution_history_late_evidence
+
+Grain: một evidence đến trễ thuộc action trong execution history.
+Khóa tối thiểu theo constraints: (workspace_id, rule_execution_id, action_position, command_evidence_id).
+Thuộc tính: workspace_id, rule_execution_id, action_position, command_evidence_id, received_at.
+FD/ngoại lệ: các candidate key→thuộc tính còn lại; business FD bổ sung phải review trước đổi schema.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
 ## firmware_package_templates
@@ -505,7 +529,7 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: history payload của execution.
 Khóa tối thiểu theo constraints: (workspace_id, rule_execution_id).
-Thuộc tính: workspace_id, rule_execution_id, input_snapshot, condition_trace, definition_snapshot.
+Thuộc tính: workspace_id, rule_execution_id, input_snapshot, condition_trace, definition_snapshot, trigger_snapshot.
 FD/ngoại lệ: snapshot immutable ghi sự thật tại admission, không đồng bộ theo current mutable resource; authority/runtime fence không thay history.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 
@@ -513,7 +537,15 @@ Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE v�
 
 Grain: một lần quyết định/chạy.
 Khóa tối thiểu theo constraints: (workspace_id, rule_execution_id); (workspace_id, rule_version_id, trigger_key).
-Thuộc tính: workspace_id, rule_execution_id, rule_id, rule_version_id, trigger_key, state, admitted_at, deadline_at, ended_at, next_action_position, owner_user_id_snapshot, failure_reason.
+Thuộc tính: workspace_id, rule_execution_id, rule_id, rule_version_id, trigger_key, state, admitted_at, deadline_at, ended_at, next_action_position, owner_user_id_snapshot, failure_reason, history_revision, history_updated_at, terminal_action_position, rule_generation_snapshot, owner_grant_generation_snapshot, owner_authorization_version.
+FD/ngoại lệ: (workspace_id,rule_version_id)→rule_id; bản sao rule binding được composite FK kiểm.
+Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
+
+## rule_rate_admissions
+
+Grain: một lần admission của trigger hoặc command phải đếm.
+Khóa tối thiểu theo constraints: (workspace_id, rule_id, kind, stable_intent_id).
+Thuộc tính: workspace_id, rule_id, rule_version_id, kind, stable_intent_id, episode_generation, admitted_at.
 FD/ngoại lệ: (workspace_id,rule_version_id)→rule_id; bản sao rule binding được composite FK kiểm.
 Delete/NULL: mặc định NO ACTION/RESTRICT; optional FK dùng MATCH SIMPLE và CHECK shape khi cần, chi tiết từng constraint ở manifest. Không cascade lifecycle thành xóa lịch sử.
 

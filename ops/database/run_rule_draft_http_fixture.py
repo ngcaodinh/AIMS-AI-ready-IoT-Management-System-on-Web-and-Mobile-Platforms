@@ -57,7 +57,7 @@ def fixture_id(number):
     return f"00000000-0000-0000-0000-{number:012}"
 
 
-def provision(write, password, tokens, run_id, evaluation=False, threshold_schema=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False):
+def provision(write, password, tokens, run_id, evaluation=False, threshold_schema=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False, batch2b=False):
     """Áp bundle có 0035, reuse IAM role tạm và cấp đúng ACL Rule của fixture đã chọn."""
     lab.bootstrap_database(DATABASE)
     if connectivity:
@@ -107,7 +107,8 @@ def provision(write, password, tokens, run_id, evaluation=False, threshold_schem
         files.append("rule_draft_write_acl.sql")
     if rule_realtime or publication:
         files.append("rule_realtime_projection_fixture.sql")
-    if evaluation:
+    # Batch 2B cần quyền đọc snapshot, nhưng giữ version WAIT/NOTIFY riêng thay vì seed FEAT024.
+    if evaluation or batch2b:
         files.append("rule_evaluation_acl.sql")
     for file in files:
         acl = source(file).replace("TO iot_runtime", f"TO {launcher.ROLE}").replace("FROM iot_runtime", f"FROM {launcher.ROLE}")
@@ -124,6 +125,8 @@ def provision(write, password, tokens, run_id, evaluation=False, threshold_schem
             AND has_column_privilege('{launcher.ROLE}','audit_events','correlation_id','SELECT');""",
                   "RULE_AUDIT_PROJECTION_ACL")
     seed = source("platform/fixture.sql") + source("rule_draft_http_seed.sql")
+    if batch2b:
+        seed += source("rule_batch2b_action_seed.sql")
     if write or evaluation or archive or rule_realtime or publication or suspend:
         seed += source("rule_draft_http_write_seed.sql")
     if suspend:
@@ -147,7 +150,9 @@ def provision(write, password, tokens, run_id, evaluation=False, threshold_schem
         verifier.sql("\\set VERBOSITY terse\n" + seed + "COMMIT;")
         seed = "BEGIN;\n"
     # Token entropy cao chỉ vào stdin của child; fixture SQL chỉ lưu digest.
-    for index, (user, token) in enumerate(zip((3, 1, 2), tokens, strict=True)):
+    # Batch 2B có thêm phiên của cùng recipient để quan sát commit từ phiên thao tác.
+    users = (3, 1, 2, 3) if batch2b else (3, 1, 2)
+    for index, (user, token) in enumerate(zip(users, tokens, strict=True)):
         digest = hashlib.sha256(token.encode()).hexdigest()
         seed += f"""INSERT INTO sessions(session_id,user_id,token_digest,auth_context_id,limited,client_type,issued_at,expires_at)
             VALUES ('{fixture_id(411 + index)}','{fixture_id(user)}',decode('{digest}','hex'),'{fixture_id(421 + index)}',
@@ -354,7 +359,7 @@ def publication_snapshot():
     return snapshot(), versions
 
 
-def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False, source_decision=False, rule_lifecycle=False):
+def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=False, archive=False, rule_realtime=False, publication=False, threshold_provenance=False, suspend=False, source_decision=False, rule_lifecycle=False, batch2b=False):
     """Mở loopback ngẫu nhiên cho đúng transient role và đóng bridge sau khi pool đã đóng."""
     bridge = launcher.bridge
     with bridge.InspectionServer(("127.0.0.1", 0), bridge.InspectionHandler) as server:
@@ -364,7 +369,10 @@ def use_bridge(binary, password, tokens, write, evaluation=False, connectivity=F
         thread.start()
         try:
             input_data = dict(port=server.server_address[1], password=password)
-            if connectivity:
+            if batch2b:
+                input_data.update(owner=tokens[0], admin=tokens[1], foreign=tokens[2], observer=tokens[3])
+                verify_batch2b(binary, input_data)
+            elif connectivity:
                 verify_connectivity_source(binary, input_data)
             elif threshold_provenance:
                 verify_threshold_provenance(binary, input_data)
@@ -704,6 +712,43 @@ def verify_rule_lifecycle(binary, input_data):
     print("PASS:030_rule_disable_archive_owner_cas_generation_wait_audit", flush=True)
 
 
+def verify_batch2b(binary, input_data):
+    """Kiểm RunNow/WAIT/NOTIFY/ACK/read qua HTTP và đối chiếu side effects trong cluster disposable."""
+    # Fixture legacy được seal trong seed trước khi cài publication guard 0045.
+    verifier.run_migration(verifier.MIGRATIONS / verifier.RULE_PUBLICATION_MIGRATION_NAME)
+    setup = source("rule_batch2b_fixture.sql").replace("TO iot_runtime", f"TO {launcher.ROLE}")
+    verifier.sql(setup)
+    result = subprocess.run([str(binary), "--ignored", "--exact",
+                             "batch2b_run_wait_notify_and_private_mutations", "--nocapture"],
+                            input=json.dumps(input_data) + "\n", encoding="utf-8", capture_output=True, timeout=35)
+    if result.returncode or "1 passed" not in result.stdout:
+        raise RuntimeError(result.stdout + result.stderr)
+    check_sql("""SELECT (SELECT count(*)=21 FROM public.rule_executions WHERE history_revision IS NOT NULL)
+        AND (SELECT count(*)=20 FROM public.rule_executions WHERE state='SKIPPED' AND failure_reason='SKIPPED_BUSY')
+        AND (SELECT count(*)=2 FROM public.action_executions)
+        AND (SELECT count(*)=2 FROM public.action_jobs)
+        AND (SELECT count(*)=1 FROM public.rule_rate_admissions WHERE kind='EXECUTION')
+        AND (SELECT count(*)=1 FROM public.events WHERE status='RESOLVED' AND revision=3)
+        AND (SELECT count(*)=1 FROM public.notifications WHERE read_at IS NOT NULL)
+        AND (SELECT count(*)=1 FROM public.outbox_events WHERE event_type='NOTIFICATION_READ')
+        AND (SELECT count(*)=1 FROM public.outbox_events WHERE event_type='notification.created')
+        AND (SELECT count(*)=0 FROM public.push_deliveries)
+        AND NOT EXISTS(SELECT FROM public.workspace_runtime_quotas WHERE active_execution_count<>0);""",
+              "RULE_BATCH2B_EFFECTS")
+    # Kiểm projection từ các outbox vừa commit, giữ ID occurrence riêng với ID resource.
+    check_sql("""WITH frames AS (
+        SELECT projected.* FROM public.outbox_events o
+        CROSS JOIN LATERAL public.read_batch2b_realtime_outbox_v1(o.workspace_id,o.outbox_event_id) projected
+        WHERE o.event_type IN ('execution.updated','event.updated','notification.created','NOTIFICATION_READ')
+    ) SELECT (SELECT count(*)=1 FROM frames WHERE event_type='notification.created' AND revision='1')
+        AND (SELECT count(*)=1 FROM frames WHERE event_type='notification.updated' AND revision='2')
+        AND EXISTS(SELECT FROM frames WHERE event_type='event.updated' AND data->>'state'='ACKNOWLEDGED')
+        AND EXISTS(SELECT FROM frames WHERE event_type='event.updated' AND data->>'state'='RESOLVED')
+        AND EXISTS(SELECT FROM frames WHERE event_type='execution.updated' AND revision='1')
+        AND NOT EXISTS(SELECT FROM frames WHERE event_id::text=resource_id);""", "RULE_BATCH2B_COMMITTED_PROJECTIONS")
+    print("PASS:031_038_run_wait_notify_history_inbox_mutations", flush=True)
+
+
 def provision_publication_guard():
     """Cài guard sau seed để kiểm dữ liệu lịch sử, ghi inventory ACL builtin trước rollout."""
     inventory = verifier.sql(f"""SELECT jsonb_build_object(
@@ -916,6 +961,7 @@ def main():
     mode.add_argument("--rule-realtime-v2", action="store_true")
     mode.add_argument("--publication", action="store_true")
     mode.add_argument("--rule-lifecycle", action="store_true")
+    mode.add_argument("--batch2b", action="store_true")
     args = parser.parse_args()
     if args.binary is None and not args.threshold_schema:
         parser.error("binary is required outside --threshold-schema")
@@ -923,17 +969,17 @@ def main():
     run_id = uuid4()
     lab.PURPOSE = "iot-rule-draft-023-http-test"
     password = secrets.token_hex(32)
-    tokens = [secrets.token_hex(32) for _ in range(3)]
+    tokens = [secrets.token_hex(32) for _ in range(4 if args.batch2b else 3)]
     with TemporaryDirectory(prefix="ao-rule-http-") as docker_config:
         lab.DOCKER_CLI_CONFIG = Path(docker_config)
         with owned_rule_cluster():
             rule_socket = args.rule_realtime or args.rule_realtime_v2
             publication = args.publication or args.rule_realtime_v2 or args.rule_lifecycle
-            provision(args.write, password, tokens, run_id, args.evaluation or args.source_decision, args.threshold_schema, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend)
+            provision(args.write or args.batch2b, password, tokens, run_id, args.evaluation or args.source_decision, args.threshold_schema, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend, args.batch2b)
             if args.source_decision:
                 provision_source_decision()
             if not args.threshold_schema:
-                use_bridge(binary, password, tokens, args.write, args.evaluation, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend, args.source_decision, args.rule_lifecycle)
+                use_bridge(binary, password, tokens, args.write, args.evaluation, args.connectivity, args.archive, rule_socket, publication, args.threshold_provenance, args.device_suspend, args.source_decision, args.rule_lifecycle, args.batch2b)
             if args.publication:
                 verify_publication_cross_cluster_restore()
 

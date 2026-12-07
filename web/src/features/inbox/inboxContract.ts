@@ -84,6 +84,14 @@ export interface EventsPageDto {
   nextCursor: string | null;
 }
 
+/** Diễn giải ngưỡng tần suất từ episode DIAGNOSTIC do Rule runtime ghi. */
+export function describeRuleRateLimit(event: EventDto): string {
+  const kind = event.episodeKey.split(':')[4];
+  if (kind === 'EXECUTION') return 'Giới hạn 5 lần chạy trong 60 giây.';
+  if (kind === 'COMMAND') return 'Giới hạn 20 lệnh tự động trong 60 giây.';
+  return 'Rule đã đạt giới hạn tần suất.';
+}
+
 /** Kết quả mutation `POST /events/{id}/ack` hoặc `POST /events/{id}/resolve` (FEAT-TN-038 mục 8.2). */
 export interface EventMutationDto {
   schemaVersion: 1;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -355,6 +356,55 @@ void main() {
     });
   });
 
+  test(
+    'discards late push diagnostics after a filter change or Admin removal',
+    /// Điều khiển thứ tự phản hồi để xác nhận chỉ bộ lọc và quyền hiện tại được dùng.
+    () async {
+      final responses = <Completer<Batch3HttpResponse>>[];
+      final coordinator = PushInstallationCoordinator(
+        repository: HttpPushRepository(
+          capabilities: Batch3CapabilityRegistry.batch3ProviderDefaults,
+          /// Tạm giữ phản hồi chẩn đoán để mô phỏng máy chủ trả về sai thứ tự.
+          transport: (_, {isCurrent}) {
+            final response = Completer<Batch3HttpResponse>();
+            responses.add(response);
+            return response.future;
+          },
+        ),
+        store: _MemoryPushStore(),
+        platform: _FakePushPlatform(),
+        accountId: accountA,
+        sessionGeneration: 1,
+        workspaceId: workspaceA,
+        isWorkspaceAdmin: true,
+        contextGeneration: 1,
+      );
+      addTearDown(coordinator.dispose);
+      final previous = coordinator.loadAdminDiagnostics();
+      final filtered = coordinator.loadAdminDiagnostics(
+        status: PushDeliveryStatus.suppressed,
+        updateFilter: true,
+      );
+      responses.first.completeError(StateError('previous filter failed'));
+      await previous;
+      expect(coordinator.diagnosticsLoading, isTrue);
+      expect(coordinator.diagnosticsMessage, 'Đang tải nhật ký chẩn đoán push...');
+
+      coordinator.updateContext(
+        accountId: accountA,
+        sessionGeneration: 1,
+        workspaceId: workspaceA,
+        isWorkspaceAdmin: false,
+        contextGeneration: 1,
+      );
+      responses.last.completeError(StateError('superseded Admin read failed'));
+      await filtered;
+      expect(coordinator.diagnostics, isEmpty);
+      expect(coordinator.diagnosticsLoading, isFalse);
+      expect(coordinator.diagnosticsMessage, isNull);
+    },
+  );
+
   group('FEAT-TN-046/047/038 PushDeepLinkCoordinator & Inbox', () {
     test('strictly rejects forged FCM payload and receipt never navigates or marks read', () async {
       final repo = HttpNotificationsRepository(
@@ -362,6 +412,7 @@ void main() {
           readyCapabilities: {
             Batch3CapabilityId.notificationsInbox,
             Batch3CapabilityId.workspaceEvents,
+            Batch3CapabilityId.workspaceEventMutations,
           },
         ),
         transport: (_, {isCurrent}) async =>
@@ -415,6 +466,7 @@ void main() {
           readyCapabilities: {
             Batch3CapabilityId.notificationsInbox,
             Batch3CapabilityId.workspaceEvents,
+            Batch3CapabilityId.workspaceEventMutations,
           },
         ),
         transport: (request, {isCurrent}) async {
@@ -546,12 +598,81 @@ void main() {
       expect(requests.where((r) => r.pathSegments.last == 'read').length, 1);
     });
 
+    test('keeps inbox and event loading state scoped to the latest request',
+        /// Giả lập phản hồi cũ đến sau chuyển workspace và sau khi tải lại.
+        () async {
+      final responses = <Completer<Batch3HttpResponse>>[];
+      final repo = HttpNotificationsRepository(
+        capabilities: Batch3CapabilityRegistry.batch3ProviderDefaults,
+        /// Giữ từng phản hồi để kiểm tra thứ tự hoàn tất độc lập với thứ tự gửi.
+        transport: (_, {isCurrent}) {
+          final response = Completer<Batch3HttpResponse>();
+          responses.add(response);
+          return response.future;
+        },
+      );
+      final inbox = NotificationsInboxController(
+        repository: repo,
+        accountId: accountA,
+        workspaceId: workspaceA,
+      );
+      addTearDown(inbox.dispose);
+      final emptyPage = Batch3HttpResponse(
+        status: 200,
+        bytes: Uint8List.fromList(utf8.encode('{"items":[],"nextCursor":null}')),
+      );
+
+      final oldInbox = inbox.loadNotifications();
+      final oldEvents = inbox.loadEvents();
+      inbox.updateScope(
+        accountId: accountA,
+        workspaceId: workspaceB,
+        sessionGeneration: 0,
+        contextGeneration: 1,
+      );
+      final newInbox = inbox.loadNotifications();
+      final newEvents = inbox.loadEvents();
+      responses[0].completeError(StateError('old inbox transport failed'));
+      responses[1].complete(emptyPage);
+      await oldInbox;
+      await oldEvents;
+      expect(inbox.loadingNotifications, isTrue);
+      expect(inbox.loadingEvents, isTrue);
+      expect(inbox.notificationsMessage, 'Đang tải hộp thư thông báo...');
+      expect(inbox.eventsMessage, 'Đang tải danh sách sự kiện...');
+
+      final refreshedInbox = inbox.loadNotifications();
+      responses[4].complete(emptyPage);
+      await refreshedInbox;
+      responses[2].completeError(StateError('superseded inbox transport failed'));
+      responses[3].complete(emptyPage);
+      await newInbox;
+      await newEvents;
+      expect(inbox.loadingNotifications, isFalse);
+      expect(inbox.loadingEvents, isFalse);
+      expect(inbox.notificationsMessage, 'Chưa có thông báo nào trong workspace này.');
+      expect(inbox.eventsMessage, 'Chưa có sự kiện nào trong workspace này.');
+
+      final resumeRead = inbox.loadNotifications(reportFailure: true);
+      const failure = Batch3ApiException(
+        code: 'SERVICE_UNAVAILABLE',
+        message: 'Hộp thư tạm thời không khả dụng.',
+        status: 503,
+      );
+      final expectedFailure = expectLater(resumeRead, throwsA(same(failure)));
+      responses.last.completeError(failure);
+      await expectedFailure;
+      expect(inbox.loadingNotifications, isFalse);
+      expect(inbox.notificationsMessage, failure.message);
+    });
+
     test('resolveEvent rejects >500 Unicode code points locally and accepts valid ACK/Resolve', () async {
       final repo = HttpNotificationsRepository(
         capabilities: const Batch3CapabilityRegistry(
           readyCapabilities: {
             Batch3CapabilityId.notificationsInbox,
             Batch3CapabilityId.workspaceEvents,
+            Batch3CapabilityId.workspaceEventMutations,
           },
         ),
         transport: (request, {isCurrent}) async => Batch3HttpResponse(

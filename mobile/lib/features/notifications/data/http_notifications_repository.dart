@@ -98,7 +98,13 @@ final class HttpNotificationsRepository implements NotificationsRepository {
       ),
       isCurrent: isCurrent,
     );
-    return NotificationsPageDto.fromJson(res.json);
+    final page = NotificationsPageDto.fromJson(res.json);
+    if (page.items.any(
+      (item) => item.workspaceId.toLowerCase() != workspaceId.toLowerCase(),
+    )) {
+      throw const FormatException('INVALID_WORKSPACE_SCOPE');
+    }
+    return page;
   }
 
   /// Đọc chi tiết notification bằng `X-Workspace-Id` tường minh và đối khớp ID/workspace.
@@ -179,7 +185,13 @@ final class HttpNotificationsRepository implements NotificationsRepository {
       ),
       isCurrent: isCurrent,
     );
-    return EventsPageDto.fromJson(res.json);
+    final page = EventsPageDto.fromJson(res.json);
+    if (page.items.any(
+      (item) => item.workspaceId.toLowerCase() != workspaceId.toLowerCase(),
+    )) {
+      throw const FormatException('INVALID_WORKSPACE_SCOPE');
+    }
+    return page;
   }
 
   /// Đọc chi tiết sự kiện (`GET /api/v1/events/{id}`).
@@ -217,7 +229,7 @@ final class HttpNotificationsRepository implements NotificationsRepository {
     String eventId, {
     bool Function()? isCurrent,
   }) async {
-    _ensureReady(Batch3CapabilityId.workspaceEvents);
+    _ensureReady(Batch3CapabilityId.workspaceEventMutations);
     final res = await _transport(
       Batch3HttpRequest(
         method: 'POST',
@@ -228,7 +240,14 @@ final class HttpNotificationsRepository implements NotificationsRepository {
       ),
       isCurrent: isCurrent,
     );
-    return EventMutationDto.fromJson(res.json);
+    final result = EventMutationDto.fromJson(res.json);
+    if (result.eventId.toLowerCase() != eventId.toLowerCase()) {
+      throw const Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message: 'Phản hồi cập nhật không khớp sự kiện.',
+      );
+    }
+    return result;
   }
 
   /// Gửi Resolve sự kiện với `reason` đã trim và kiểm độ dài 1..500 Unicode code points.
@@ -239,7 +258,6 @@ final class HttpNotificationsRepository implements NotificationsRepository {
     String reason, {
     bool Function()? isCurrent,
   }) async {
-    _ensureReady(Batch3CapabilityId.workspaceEvents);
     final trimmed = reason.trim();
     final length = countUnicodeCodePoints(trimmed);
     if (trimmed.isEmpty || length > maxResolveReasonCodePoints) {
@@ -249,6 +267,7 @@ final class HttpNotificationsRepository implements NotificationsRepository {
         status: 422,
       );
     }
+    _ensureReady(Batch3CapabilityId.workspaceEventMutations);
     final res = await _transport(
       Batch3HttpRequest(
         method: 'POST',
@@ -259,7 +278,14 @@ final class HttpNotificationsRepository implements NotificationsRepository {
       ),
       isCurrent: isCurrent,
     );
-    return EventMutationDto.fromJson(res.json);
+    final result = EventMutationDto.fromJson(res.json);
+    if (result.eventId.toLowerCase() != eventId.toLowerCase()) {
+      throw const Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message: 'Phản hồi cập nhật không khớp sự kiện.',
+      );
+    }
+    return result;
   }
 
   /// Kiểm tra cổng backend trước khi gọi route; ném `BLOCKED_DEPENDENCY` nếu chưa sẵn sàng.

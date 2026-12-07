@@ -603,6 +603,48 @@ END $$;
 
 
 --
+-- Name: can_read_batch2b_realtime_v1(uuid, uuid, text, text, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.can_read_batch2b_realtime_v1(w uuid, actor uuid, role text, kind text, resource uuid) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+    SELECT CASE kind
+      WHEN 'EXECUTION' THEN EXISTS (
+        SELECT FROM public.rule_executions e JOIN public.rules r USING(workspace_id,rule_id)
+        JOIN public.rule_execution_snapshots s USING(workspace_id,rule_execution_id)
+        WHERE e.workspace_id=w AND e.rule_execution_id=resource AND r.owner_user_id=actor
+          AND e.history_revision IS NOT NULL AND s.trigger_snapshot IS NOT NULL
+          AND e.admitted_at>=clock_timestamp()-interval '30 days')
+      WHEN 'EVENT' THEN EXISTS (
+        SELECT FROM public.events e LEFT JOIN public.devices d ON (d.workspace_id,d.device_id)=(e.workspace_id,e.source_device_id)
+        LEFT JOIN public.rules r ON (r.workspace_id,r.rule_id)=(e.workspace_id,e.source_rule_id)
+        WHERE e.workspace_id=w AND e.event_id=resource AND e.wire_event_type IS NOT NULL
+          AND e.wire_payload_digest IS NOT NULL AND CASE WHEN e.source_device_id IS NOT NULL
+            THEN d.device_id IS NOT NULL AND (role='ADMIN' OR d.owner_user_id=actor)
+            ELSE r.owner_user_id=actor END)
+      WHEN 'NOTIFICATION' THEN EXISTS (
+        SELECT FROM public.notifications n
+        LEFT JOIN public.events e ON (e.workspace_id,e.event_id)=(n.workspace_id,n.event_id)
+        LEFT JOIN public.devices d ON (d.workspace_id,d.device_id)=(e.workspace_id,e.source_device_id)
+        LEFT JOIN public.rules r ON (r.workspace_id,r.rule_id)=(e.workspace_id,e.source_rule_id)
+        LEFT JOIN public.devices target_device ON (target_device.workspace_id,target_device.device_id)=(n.workspace_id,n.target_device_id)
+        LEFT JOIN public.rule_executions target_run ON (target_run.workspace_id,target_run.rule_execution_id)
+            =(n.workspace_id,n.target_rule_execution_id)
+        LEFT JOIN public.rules target_rule ON (target_rule.workspace_id,target_rule.rule_id)=(target_run.workspace_id,target_run.rule_id)
+        WHERE n.workspace_id=w AND n.notification_id=resource AND n.recipient_user_id=actor
+          AND (n.kind='PUSH_TEST' OR (n.kind='EVENT' AND e.wire_payload_digest IS NOT NULL
+            AND CASE WHEN e.source_device_id IS NOT NULL THEN d.device_id IS NOT NULL AND (role='ADMIN' OR d.owner_user_id=actor)
+              ELSE r.owner_user_id=actor END
+            AND CASE n.target_type WHEN 'EVENT' THEN true
+              WHEN 'DEVICE' THEN target_device.device_id IS NOT NULL AND (role='ADMIN' OR target_device.owner_user_id=actor)
+              WHEN 'EXECUTION' THEN target_rule.owner_user_id=actor ELSE false END)))
+      ELSE false END
+$$;
+
+
+--
 -- Name: claim_outbox(text, integer, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1351,6 +1393,50 @@ CREATE FUNCTION public.purge_expired_telemetry(batch_limit integer) RETURNS inte
  END LOOP;
  RETURN removed_count;
 END $$;
+
+
+--
+-- Name: read_batch2b_realtime_outbox_v1(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.read_batch2b_realtime_outbox_v1(w uuid, occurrence uuid) RETURNS TABLE(event_id uuid, event_type text, resource_id text, revision text, created_at timestamp with time zone, occurred_at text, data jsonb)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+    WITH entry AS (
+      SELECT o.*,CASE WHEN o.event_type='NOTIFICATION_READ' THEN o.payload->>'notificationId'
+                 ELSE o.payload->>'resourceId' END AS resource_key
+      FROM public.outbox_events o WHERE o.workspace_id=w AND o.outbox_event_id=occurrence
+        AND o.payload_schema_version=1 AND o.payload->>'workspaceId'=w::text
+    )
+    SELECT o.outbox_event_id,o.event_type,e.event_id::text,o.payload->>'revision',o.created_at,
+      o.payload->>'occurredAt',jsonb_build_object('state',o.payload->'data'->'state')
+    FROM entry o JOIN public.events e ON e.workspace_id=w AND e.event_id::text=o.resource_key
+    WHERE o.event_type='event.updated' AND o.payload->>'eventId'=occurrence::text
+      AND o.event_key='event:'||e.event_id||':'||(o.payload->>'revision')
+    UNION ALL
+    SELECT o.outbox_event_id,o.event_type,e.rule_execution_id::text,o.payload->>'revision',o.created_at,
+      o.payload->>'occurredAt',jsonb_build_object('ruleId',e.rule_id)
+    FROM entry o JOIN public.rule_executions e ON e.workspace_id=w AND e.rule_execution_id::text=o.resource_key
+    WHERE o.event_type='execution.updated' AND o.payload->>'eventId'=occurrence::text
+      AND o.event_key='execution:'||e.rule_execution_id||':'||(o.payload->>'revision')
+    UNION ALL
+    SELECT o.outbox_event_id,'notification.created',n.notification_id::text,'1',o.created_at,
+      o.payload->>'occurredAt',jsonb_build_object('schemaVersion',1,'notificationId',n.notification_id,
+        'eventId',n.event_id,'kind',n.kind)
+    FROM entry o JOIN public.notifications n ON n.workspace_id=w AND n.notification_id::text=o.resource_key
+    WHERE o.event_type='notification.created' AND n.kind='EVENT' AND n.event_id IS NOT NULL
+      AND o.payload->>'eventId'=occurrence::text AND o.event_key='notification-created:'||n.notification_id
+      AND o.payload->'data'->>'recipientId'=n.recipient_user_id::text
+    UNION ALL
+    SELECT o.outbox_event_id,'notification.updated',n.notification_id::text,'2',o.created_at,
+      o.payload->>'readAt',jsonb_build_object('schemaVersion',1,'notificationId',n.notification_id,
+        'eventId',n.event_id,'kind',n.kind,'readAt',o.payload->'readAt','revision',2,'updatedAt',o.payload->'updatedAt')
+    FROM entry o JOIN public.notifications n ON n.workspace_id=w AND n.notification_id::text=o.resource_key
+    WHERE o.event_type='NOTIFICATION_READ' AND o.event_key='notification-read:'||n.notification_id
+      AND o.payload->>'recipientId'=n.recipient_user_id::text AND n.read_at IS NOT NULL
+      AND o.payload->>'readAt'=to_char(n.read_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+$$;
 
 
 --
@@ -2181,6 +2267,9 @@ CREATE TABLE public.action_executions (
     -- đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, command_id, action_execution_id) REFERENCES commands(workspace_id, command_id,
     -- action_execution_id) DEFERRABLE INITIALLY DEFERRED
+    -- Ràng buộc hiện hành uq_action_execution_stable_id: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có
+    -- thể lặp khi khóa có nhiều cột.
+    -- UNIQUE (workspace_id, stable_action_id)
     workspace_id uuid NOT NULL,
 
     -- Identity một lần quyết định/chạy rule version, dùng quota, history, action chain và notification target.
@@ -2269,6 +2358,9 @@ CREATE TABLE public.action_executions (
     -- được nêu; các cột riêng lẻ vẫn có thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là
     -- trùng nhau.
     -- UNIQUE (workspace_id, action_execution_id, command_id)
+    -- Ràng buộc hiện hành ck_action_command_lease_has_intent: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((command_job_generation IS NULL) OR (command_id IS NOT NULL)))
     -- Ràng buộc hiện hành fk_action_command: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ quan hệ trong
     -- đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành phần NULL; CHECK
     -- shape riêng vẫn phải đạt.
@@ -2282,8 +2374,72 @@ CREATE TABLE public.action_executions (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     reason_code text,
 
+    -- SHA-256 identity theo action-runtime v1, dùng chung khi chạy lại hoặc khôi phục.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành action_executions_stable_action_id_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((stable_action_id ~ '^[0-9a-f]{64}$'::text))
+    -- Ràng buộc hiện hành uq_action_execution_stable_id: không trùng tổ hợp giá trị được nêu; các cột riêng lẻ vẫn có
+    -- thể lặp khi khóa có nhiều cột. UNIQUE mặc định không coi các giá trị NULL là trùng nhau.
+    -- UNIQUE (workspace_id, stable_action_id)
+    stable_action_id text,
+
+    -- Thời điểm WAIT đã ghi lúc bắt đầu, tồn tại cả sau khi job kết thúc.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    wait_due_at timestamp with time zone,
+
+    -- Nhóm kết quả action FEAT034, không thay trạng thái Command hay ActionExecution.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành action_executions_result_code_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((result_code = ANY (ARRAY['SUCCEEDED'::text, 'FAILED_KNOWN'::text, 'CANCELLED_GUARD'::text,
+    -- 'CANCELLED_DEADLINE'::text, 'UNKNOWN'::text])))
+    result_code text,
+
+    -- Phạm vi chặn successor theo FEAT034; tách từ result_code và trạng thái hiển thị.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành action_executions_result_scope_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
+    -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((result_scope = ANY (ARRAY['NONE'::text, 'TARGET'::text, 'ACTION'::text, 'EXECUTION'::text,
+    -- 'POLICY_PROPAGATION'::text])))
+    result_scope text,
+
+    -- Generation của ActionJob khi commit Command intent; final claim chỉ nhận backlink và generation giống hệt.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành action_executions_command_job_generation_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((command_job_generation > 0))
+    -- Ràng buộc hiện hành ck_action_command_lease_has_intent: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((command_job_generation IS NULL) OR (command_id IS NOT NULL)))
+    command_job_generation bigint,
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
-    CONSTRAINT action_executions_state_check CHECK ((state = ANY (ARRAY['BLOCKED'::text, 'READY'::text, 'WAITING'::text, 'DISPATCHING'::text, 'AWAITING_RESULT'::text, 'SUCCEEDED'::text, 'FAILED'::text, 'CANCELLED'::text, 'NEEDS_ATTENTION'::text])))
+    CONSTRAINT action_executions_command_job_generation_check CHECK ((command_job_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT action_executions_result_code_check CHECK ((result_code = ANY (ARRAY['SUCCEEDED'::text, 'FAILED_KNOWN'::text, 'CANCELLED_GUARD'::text, 'CANCELLED_DEADLINE'::text, 'UNKNOWN'::text]))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT action_executions_result_scope_check CHECK ((result_scope = ANY (ARRAY['NONE'::text, 'TARGET'::text, 'ACTION'::text, 'EXECUTION'::text, 'POLICY_PROPAGATION'::text]))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT action_executions_stable_action_id_check CHECK ((stable_action_id ~ '^[0-9a-f]{64}$'::text)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT action_executions_state_check CHECK ((state = ANY (ARRAY['BLOCKED'::text, 'READY'::text, 'WAITING'::text, 'DISPATCHING'::text, 'AWAITING_RESULT'::text, 'SUCCEEDED'::text, 'FAILED'::text, 'CANCELLED'::text, 'NEEDS_ATTENTION'::text]))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_action_command_lease_has_intent CHECK (((command_job_generation IS NULL) OR (command_id IS NOT NULL)))
 );
 
 
@@ -2362,6 +2518,41 @@ COMMENT ON COLUMN public.action_executions.command_id IS 'Identity command ổn 
 --
 
 COMMENT ON COLUMN public.action_executions.reason_code IS 'Mã nguyên nhân ổn định để giải thích kết quả/transition; phải là nội dung an toàn, không chứa raw lỗi/secret.';
+
+
+--
+-- Name: COLUMN action_executions.stable_action_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.action_executions.stable_action_id IS 'SHA-256 identity theo action-runtime v1, dùng chung khi chạy lại hoặc khôi phục.';
+
+
+--
+-- Name: COLUMN action_executions.wait_due_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.action_executions.wait_due_at IS 'Thời điểm WAIT đã ghi lúc bắt đầu, tồn tại cả sau khi job kết thúc.';
+
+
+--
+-- Name: COLUMN action_executions.result_code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.action_executions.result_code IS 'Nhóm kết quả action FEAT034, không thay trạng thái Command hay ActionExecution.';
+
+
+--
+-- Name: COLUMN action_executions.result_scope; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.action_executions.result_scope IS 'Phạm vi chặn successor theo FEAT034; tách từ result_code và trạng thái hiển thị.';
+
+
+--
+-- Name: COLUMN action_executions.command_job_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.action_executions.command_job_generation IS 'Generation của ActionJob khi commit Command intent; final claim chỉ nhận backlink và generation giống hệt.';
 
 
 --
@@ -8371,6 +8562,80 @@ COMMENT ON COLUMN public.enrollment_sessions.revision IS 'Phiên bản chỉnh s
 
 
 --
+-- Name: event_episode_clears; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.event_episode_clears
+ * Quyết định clear từ nguồn đã xác minh; ACK, read và resolve thủ công không được ghi bảng này.
+ */
+-- Bảng event_episode_clears: Quyết định clear từ nguồn đã xác minh; ACK, read và resolve thủ công không được ghi
+-- bảng này.
+CREATE TABLE public.event_episode_clears (
+    -- Tenant sở hữu episode đã clear.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_episode_clears_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, episode_key)
+    -- Ràng buộc hiện hành event_episode_clears_workspace_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ hợp có
+    -- workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id)
+    workspace_id uuid NOT NULL,
+
+    -- Khóa nguồn bất biến dùng lại khi NOTIFY chạy sau clear.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_episode_clears_episode_key_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
+    -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((btrim(episode_key) <> ''::text))
+    -- Ràng buộc hiện hành event_episode_clears_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, episode_key)
+    episode_key text NOT NULL,
+
+    -- Mốc clear ghi lần đầu từ nguồn đã xác minh.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    cleared_at timestamp with time zone NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT event_episode_clears_episode_key_check CHECK ((btrim(episode_key) <> ''::text))
+);
+
+
+--
+-- Name: TABLE event_episode_clears; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.event_episode_clears IS 'Quyết định clear từ nguồn đã xác minh; ACK, read và resolve thủ công không được ghi bảng này.';
+
+
+--
+-- Name: COLUMN event_episode_clears.workspace_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_episode_clears.workspace_id IS 'Tenant sở hữu episode đã clear.';
+
+
+--
+-- Name: COLUMN event_episode_clears.episode_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_episode_clears.episode_key IS 'Khóa nguồn bất biến dùng lại khi NOTIFY chạy sau clear.';
+
+
+--
+-- Name: COLUMN event_episode_clears.cleared_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_episode_clears.cleared_at IS 'Mốc clear ghi lần đầu từ nguồn đã xác minh.';
+
+
+--
 -- Name: event_occurrences; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -8699,6 +8964,191 @@ COMMENT ON COLUMN public.event_occurrences.immutable_payload IS 'Snapshot payloa
 
 
 --
+-- Name: event_webhook_targets; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.event_webhook_targets
+ * Đích webhook đóng băng lúc commit occurrence; worker chỉ được thu hẹp quyền của snapshot này.
+ */
+-- Bảng event_webhook_targets: Đích webhook đóng băng lúc commit occurrence; worker chỉ được thu hẹp quyền của
+-- snapshot này.
+CREATE TABLE public.event_webhook_targets (
+    -- Tenant chung của occurrence và đích nhận.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_webhook_targets_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, occurrence_id, webhook_subscription_id)
+    -- Ràng buộc hiện hành event_webhook_targets_workspace_id_occurrence_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ
+    -- hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, occurrence_id) REFERENCES event_occurrences(workspace_id, occurrence_id)
+    -- Ràng buộc hiện hành event_webhook_targets_workspace_id_webhook_subscription_id_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, webhook_subscription_id, secret_version) REFERENCES
+    -- webhook_secret_versions(workspace_id, webhook_subscription_id, secret_version)
+    workspace_id uuid NOT NULL,
+
+    -- Occurrence đã commit làm nguồn của đích nhận.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_webhook_targets_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, occurrence_id, webhook_subscription_id)
+    -- Ràng buộc hiện hành event_webhook_targets_workspace_id_occurrence_id_fkey: khóa ngoại giữ đúng bản ghi cha; tổ
+    -- hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, occurrence_id) REFERENCES event_occurrences(workspace_id, occurrence_id)
+    occurrence_id uuid NOT NULL,
+
+    -- Subscription đủ điều kiện tại thời điểm commit.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_webhook_targets_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, occurrence_id, webhook_subscription_id)
+    -- Ràng buộc hiện hành event_webhook_targets_workspace_id_webhook_subscription_id_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, webhook_subscription_id, secret_version) REFERENCES
+    -- webhook_secret_versions(workspace_id, webhook_subscription_id, secret_version)
+    webhook_subscription_id uuid NOT NULL,
+
+    -- Revision subscription đã kiểm lúc khóa đích.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_webhook_targets_subscription_revision_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((subscription_revision > 0))
+    subscription_revision bigint NOT NULL,
+
+    -- Revision endpoint đã xác minh để worker giữ đúng authority.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_webhook_targets_endpoint_revision_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((endpoint_revision > 0))
+    endpoint_revision bigint NOT NULL,
+
+    -- Version ký đã chọn, chỉ giữ tham chiếu ở bảng này.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_webhook_targets_secret_version_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((secret_version > 0))
+    -- Ràng buộc hiện hành event_webhook_targets_workspace_id_webhook_subscription_id_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, webhook_subscription_id, secret_version) REFERENCES
+    -- webhook_secret_versions(workspace_id, webhook_subscription_id, secret_version)
+    secret_version bigint NOT NULL,
+
+    -- Generation quyền của chủ subscription lúc tạo đích.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_webhook_targets_owner_grant_generation_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((owner_grant_generation > 0))
+    owner_grant_generation bigint NOT NULL,
+
+    -- Revision quyền của chủ subscription khi khóa đích nhận.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành event_webhook_targets_owner_authorization_version_check: CHECK chỉ chặn khi biểu thức là
+    -- FALSE; NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((owner_authorization_version > 0))
+    owner_authorization_version bigint NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT event_webhook_targets_endpoint_revision_check CHECK ((endpoint_revision > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT event_webhook_targets_owner_authorization_version_check CHECK ((owner_authorization_version > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT event_webhook_targets_owner_grant_generation_check CHECK ((owner_grant_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT event_webhook_targets_secret_version_check CHECK ((secret_version > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT event_webhook_targets_subscription_revision_check CHECK ((subscription_revision > 0))
+);
+
+
+--
+-- Name: TABLE event_webhook_targets; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.event_webhook_targets IS 'Đích webhook đóng băng lúc commit occurrence; worker chỉ được thu hẹp quyền của snapshot này.';
+
+
+--
+-- Name: COLUMN event_webhook_targets.workspace_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_webhook_targets.workspace_id IS 'Tenant chung của occurrence và đích nhận.';
+
+
+--
+-- Name: COLUMN event_webhook_targets.occurrence_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_webhook_targets.occurrence_id IS 'Occurrence đã commit làm nguồn của đích nhận.';
+
+
+--
+-- Name: COLUMN event_webhook_targets.webhook_subscription_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_webhook_targets.webhook_subscription_id IS 'Subscription đủ điều kiện tại thời điểm commit.';
+
+
+--
+-- Name: COLUMN event_webhook_targets.subscription_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_webhook_targets.subscription_revision IS 'Revision subscription đã kiểm lúc khóa đích.';
+
+
+--
+-- Name: COLUMN event_webhook_targets.endpoint_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_webhook_targets.endpoint_revision IS 'Revision endpoint đã xác minh để worker giữ đúng authority.';
+
+
+--
+-- Name: COLUMN event_webhook_targets.secret_version; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_webhook_targets.secret_version IS 'Version ký đã chọn, chỉ giữ tham chiếu ở bảng này.';
+
+
+--
+-- Name: COLUMN event_webhook_targets.owner_grant_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_webhook_targets.owner_grant_generation IS 'Generation quyền của chủ subscription lúc tạo đích.';
+
+
+--
+-- Name: COLUMN event_webhook_targets.owner_authorization_version; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_webhook_targets.owner_authorization_version IS 'Revision quyền của chủ subscription khi khóa đích nhận.';
+
+
+--
 -- Name: events; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -8945,6 +9395,34 @@ CREATE TABLE public.events (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     resolution_reason text,
 
+    -- Quyết định recipient đóng băng lần đầu, NULL chỉ cho Event không có provenance từ writer 037.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành events_recipient_decision_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((recipient_decision = ANY (ARRAY['INBOX_COMMITTED'::text, 'SUPPRESSED_PERMISSION'::text])))
+    recipient_decision text,
+
+    -- Execution ID của receipt NOTIFY, tách biệt episode key và vẫn giữ khi history hết hạn.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_event_notify_action_pair: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((notify_execution_id IS NULL) = (notify_action_id IS NULL)))
+    notify_execution_id uuid,
+
+    -- Action ID của receipt NOTIFY; không được dùng thay trigger episode của producer.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_event_notify_action_pair: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
+    -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((notify_execution_id IS NULL) = (notify_action_id IS NULL)))
+    notify_action_id uuid,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_event_notify_action_pair CHECK (((notify_execution_id IS NULL) = (notify_action_id IS NULL))),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT ck_events_wire_provenance CHECK (((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 0) OR ((num_nonnulls(wire_event_type, wire_payload_digest, wire_updated_at) = 3) AND (btrim(wire_event_type) <> ''::text) AND (octet_length(wire_payload_digest) = 32)))),
 
@@ -8959,6 +9437,9 @@ CREATE TABLE public.events (
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT events_episode_key_check CHECK ((btrim(episode_key) <> ''::text)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT events_recipient_decision_check CHECK ((recipient_decision = ANY (ARRAY['INBOX_COMMITTED'::text, 'SUPPRESSED_PERMISSION'::text]))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT events_revision_check CHECK ((revision > 0)),
@@ -9129,6 +9610,27 @@ COMMENT ON COLUMN public.events.resolution_reason IS 'Lý do resolve đã valida
 
 
 --
+-- Name: COLUMN events.recipient_decision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.events.recipient_decision IS 'Quyết định recipient đóng băng lần đầu, NULL chỉ cho Event không có provenance từ writer 037.';
+
+
+--
+-- Name: COLUMN events.notify_execution_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.events.notify_execution_id IS 'Execution ID của receipt NOTIFY, tách biệt episode key và vẫn giữ khi history hết hạn.';
+
+
+--
+-- Name: COLUMN events.notify_action_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.events.notify_action_id IS 'Action ID của receipt NOTIFY; không được dùng thay trigger episode của producer.';
+
+
+--
 -- Name: execution_actuator_snapshots; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -9270,6 +9772,10 @@ CREATE TABLE public.rule_executions (
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành fk_rule_execution_owner_grant: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, owner_user_id_snapshot, owner_grant_generation_snapshot) REFERENCES
+    -- membership_grants(workspace_id, user_id, grant_generation)
     -- Ràng buộc hiện hành rule_executions_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì uniqueness áp
     -- dụng cho cả tổ hợp.
     -- PRIMARY KEY (workspace_id, rule_execution_id)
@@ -9346,13 +9852,17 @@ CREATE TABLE public.rule_executions (
     -- Ràng buộc hiện hành rule_executions_state_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua,
     -- nên phải phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((state = ANY (ARRAY['RUNNING'::text, 'WAITING'::text, 'SUCCEEDED'::text, 'PARTIAL'::text, 'FAILED'::text,
-    -- 'CANCELLED'::text, 'NEEDS_ATTENTION'::text, 'NO_MATCH'::text])))
+    -- 'CANCELLED'::text, 'NEEDS_ATTENTION'::text, 'NO_MATCH'::text, 'SKIPPED'::text])))
     state text NOT NULL,
 
     -- Thời điểm yêu cầu được backend nhận vào ledger sau kiểm điều kiện; không chứng minh side effect đã thực hiện.
     -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành ck_rule_execution_history_revision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((history_revision IS NULL) AND (history_updated_at IS NULL)) OR ((history_revision IS NOT NULL) AND
+    -- (history_updated_at IS NOT NULL) AND (history_updated_at >= admitted_at))))
     -- Ràng buộc hiện hành rule_executions_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn qua, nên phải
     -- phối hợp NOT NULL và CHECK shape khi cần.
     -- CHECK ((deadline_at = (admitted_at + '00:15:00'::interval)))
@@ -9388,6 +9898,10 @@ CREATE TABLE public.rule_executions (
     -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
     -- NOT NULL: bắt buộc có giá trị.
     -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành fk_rule_execution_owner_grant: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, owner_user_id_snapshot, owner_grant_generation_snapshot) REFERENCES
+    -- membership_grants(workspace_id, user_id, grant_generation)
     -- Ràng buộc hiện hành rule_executions_workspace_id_owner_user_id_snapshot_fkey: khóa ngoại giữ đúng bản ghi cha;
     -- tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
     -- FOREIGN KEY (workspace_id, owner_user_id_snapshot) REFERENCES memberships(workspace_id, user_id)
@@ -9399,14 +9913,109 @@ CREATE TABLE public.rule_executions (
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
     failure_reason text,
 
+    -- Revision projection từ writer có provenance; NULL không đủ dữ liệu để công bố history v1.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_execution_history_revision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((history_revision IS NULL) AND (history_updated_at IS NULL)) OR ((history_revision IS NOT NULL) AND
+    -- (history_updated_at IS NOT NULL) AND (history_updated_at >= admitted_at))))
+    -- Ràng buộc hiện hành rule_executions_history_revision_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN
+    -- vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((history_revision > 0))
+    history_revision bigint,
+
+    -- Giờ cập nhật snapshot/timeline cùng commit với revision, không suy ra từ giờ HTTP.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_execution_history_revision: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((((history_revision IS NULL) AND (history_updated_at IS NULL)) OR ((history_revision IS NOT NULL) AND
+    -- (history_updated_at IS NOT NULL) AND (history_updated_at >= admitted_at))))
+    history_updated_at timestamp with time zone,
+
+    -- Vị trí action gây kết quả terminal theo thứ tự ưu tiên FEAT034, bắt đầu từ 0.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành rule_executions_terminal_action_position_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK (((terminal_action_position >= 0) AND (terminal_action_position <= 4)))
+    terminal_action_position integer,
+
+    -- Runtime generation pin khi admission, không cấp quyền cho draft hoặc version đã thay.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_execution_guard_provenance: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((num_nonnulls(rule_generation_snapshot, owner_grant_generation_snapshot, owner_authorization_version) =
+    -- ANY (ARRAY[0, 3])))
+    -- Ràng buộc hiện hành rule_executions_rule_generation_snapshot_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((rule_generation_snapshot > 0))
+    rule_generation_snapshot bigint,
+
+    -- Grant owner lúc admission để tránh dùng job cũ sau remove và cấp lại quyền.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_execution_guard_provenance: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((num_nonnulls(rule_generation_snapshot, owner_grant_generation_snapshot, owner_authorization_version) =
+    -- ANY (ARRAY[0, 3])))
+    -- Ràng buộc hiện hành fk_rule_execution_owner_grant: khóa ngoại giữ đúng bản ghi cha; tổ hợp có workspace_id giữ
+    -- quan hệ trong đúng tenant, không thay kiểm quyền hiện hành. FK MATCH SIMPLE mặc định bỏ kiểm khi có thành phần
+    -- NULL; CHECK shape riêng vẫn phải đạt.
+    -- FOREIGN KEY (workspace_id, owner_user_id_snapshot, owner_grant_generation_snapshot) REFERENCES
+    -- membership_grants(workspace_id, user_id, grant_generation)
+    -- Ràng buộc hiện hành rule_executions_owner_grant_generation_snapshot_check: CHECK chỉ chặn khi biểu thức là
+    -- FALSE; NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((owner_grant_generation_snapshot > 0))
+    owner_grant_generation_snapshot bigint,
+
+    -- Mốc quyền đã re-evaluate, chỉ cập nhật dưới live lease bằng current DB policy.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành ck_rule_execution_guard_provenance: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((num_nonnulls(rule_generation_snapshot, owner_grant_generation_snapshot, owner_authorization_version) =
+    -- ANY (ARRAY[0, 3])))
+    -- Ràng buộc hiện hành rule_executions_owner_authorization_version_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((owner_authorization_version > 0))
+    owner_authorization_version bigint,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_execution_guard_provenance CHECK ((num_nonnulls(rule_generation_snapshot, owner_grant_generation_snapshot, owner_authorization_version) = ANY (ARRAY[0, 3]))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT ck_rule_execution_history_revision CHECK ((((history_revision IS NULL) AND (history_updated_at IS NULL)) OR ((history_revision IS NOT NULL) AND (history_updated_at IS NOT NULL) AND (history_updated_at >= admitted_at)))),
+
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT rule_executions_check CHECK ((deadline_at = (admitted_at + '00:15:00'::interval))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_executions_history_revision_check CHECK ((history_revision > 0)),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
     CONSTRAINT rule_executions_next_action_position_check CHECK (((next_action_position >= 0) AND (next_action_position <= 5))),
 
     -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
-    CONSTRAINT rule_executions_state_check CHECK ((state = ANY (ARRAY['RUNNING'::text, 'WAITING'::text, 'SUCCEEDED'::text, 'PARTIAL'::text, 'FAILED'::text, 'CANCELLED'::text, 'NEEDS_ATTENTION'::text, 'NO_MATCH'::text])))
+    CONSTRAINT rule_executions_owner_authorization_version_check CHECK ((owner_authorization_version > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_executions_owner_grant_generation_snapshot_check CHECK ((owner_grant_generation_snapshot > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_executions_rule_generation_snapshot_check CHECK ((rule_generation_snapshot > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_executions_state_check CHECK ((state = ANY (ARRAY['RUNNING'::text, 'WAITING'::text, 'SUCCEEDED'::text, 'PARTIAL'::text, 'FAILED'::text, 'CANCELLED'::text, 'NEEDS_ATTENTION'::text, 'NO_MATCH'::text, 'SKIPPED'::text]))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_executions_terminal_action_position_check CHECK (((terminal_action_position >= 0) AND (terminal_action_position <= 4)))
 );
 
 
@@ -9499,6 +10108,48 @@ COMMENT ON COLUMN public.rule_executions.owner_user_id_snapshot IS 'Owner đư�
 --
 
 COMMENT ON COLUMN public.rule_executions.failure_reason IS 'Nguyên nhân thất bại đã chuẩn hóa/redact cho vận hành và lịch sử; không lưu response bí mật của dịch vụ ngoài.';
+
+
+--
+-- Name: COLUMN rule_executions.history_revision; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_executions.history_revision IS 'Revision projection từ writer có provenance; NULL không đủ dữ liệu để công bố history v1.';
+
+
+--
+-- Name: COLUMN rule_executions.history_updated_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_executions.history_updated_at IS 'Giờ cập nhật snapshot/timeline cùng commit với revision, không suy ra từ giờ HTTP.';
+
+
+--
+-- Name: COLUMN rule_executions.terminal_action_position; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_executions.terminal_action_position IS 'Vị trí action gây kết quả terminal theo thứ tự ưu tiên FEAT034, bắt đầu từ 0.';
+
+
+--
+-- Name: COLUMN rule_executions.rule_generation_snapshot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_executions.rule_generation_snapshot IS 'Runtime generation pin khi admission, không cấp quyền cho draft hoặc version đã thay.';
+
+
+--
+-- Name: COLUMN rule_executions.owner_grant_generation_snapshot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_executions.owner_grant_generation_snapshot IS 'Grant owner lúc admission để tránh dùng job cũ sau remove và cấp lại quyền.';
+
+
+--
+-- Name: COLUMN rule_executions.owner_authorization_version; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_executions.owner_authorization_version IS 'Mốc quyền đã re-evaluate, chỉ cập nhật dưới live lease bằng current DB policy.';
 
 
 --
@@ -9614,6 +10265,122 @@ COMMENT ON COLUMN public.execution_history.owner_user_id_snapshot IS 'Owner đư
 --
 
 COMMENT ON COLUMN public.execution_history.failure_reason IS 'Nguyên nhân thất bại đã chuẩn hóa/redact cho vận hành và lịch sử; không lưu response bí mật của dịch vụ ngoài.';
+
+
+--
+-- Name: execution_history_late_evidence; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.execution_history_late_evidence
+ * Chiếu ID và mốc evidence an toàn cùng revision history; purge snapshot không đụng Command ledger.
+ */
+-- Bảng execution_history_late_evidence: Chiếu ID và mốc evidence an toàn cùng revision history; purge snapshot
+-- không đụng Command ledger.
+CREATE TABLE public.execution_history_late_evidence (
+    -- Workspace giữ phạm vi của action và evidence khi đọc lịch sử.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành execution_history_late_evide_workspace_id_rule_execution__fkey1: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_execution_id) REFERENCES rule_execution_snapshots(workspace_id,
+    -- rule_execution_id) ON DELETE CASCADE
+    -- Ràng buộc hiện hành execution_history_late_eviden_workspace_id_rule_execution__fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_execution_id, action_position) REFERENCES action_executions(workspace_id,
+    -- rule_execution_id, action_position)
+    -- Ràng buộc hiện hành execution_history_late_evidence_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột
+    -- thì uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, rule_execution_id, action_position, command_evidence_id)
+    workspace_id uuid NOT NULL,
+
+    -- Execution sở hữu action và snapshot lịch sử đang giữ.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành execution_history_late_evide_workspace_id_rule_execution__fkey1: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_execution_id) REFERENCES rule_execution_snapshots(workspace_id,
+    -- rule_execution_id) ON DELETE CASCADE
+    -- Ràng buộc hiện hành execution_history_late_eviden_workspace_id_rule_execution__fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_execution_id, action_position) REFERENCES action_executions(workspace_id,
+    -- rule_execution_id, action_position)
+    -- Ràng buộc hiện hành execution_history_late_evidence_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột
+    -- thì uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, rule_execution_id, action_position, command_evidence_id)
+    rule_execution_id uuid NOT NULL,
+
+    -- Vị trí từ 0 của action có Command nhận bằng chứng đến trễ.
+    -- integer: số nguyên có dấu 32 bit; CHECK giới hạn miền nghiệp vụ thay vì chỉ dựa phạm vi kiểu.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành execution_history_late_eviden_workspace_id_rule_execution__fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_execution_id, action_position) REFERENCES action_executions(workspace_id,
+    -- rule_execution_id, action_position)
+    -- Ràng buộc hiện hành execution_history_late_evidence_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột
+    -- thì uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, rule_execution_id, action_position, command_evidence_id)
+    action_position integer NOT NULL,
+
+    -- Định danh từ Command ledger để replay không chiếu trùng bằng chứng.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành execution_history_late_evidence_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột
+    -- thì uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, rule_execution_id, action_position, command_evidence_id)
+    command_evidence_id uuid NOT NULL,
+
+    -- Thời điểm backend nhận bằng chứng, dùng sắp lịch sử của action.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    received_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: TABLE execution_history_late_evidence; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.execution_history_late_evidence IS 'Chiếu ID và mốc evidence an toàn cùng revision history; purge snapshot không đụng Command ledger.';
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.workspace_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.execution_history_late_evidence.workspace_id IS 'Workspace giữ phạm vi của action và evidence khi đọc lịch sử.';
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.rule_execution_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.execution_history_late_evidence.rule_execution_id IS 'Execution sở hữu action và snapshot lịch sử đang giữ.';
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.action_position; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.execution_history_late_evidence.action_position IS 'Vị trí từ 0 của action có Command nhận bằng chứng đến trễ.';
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.command_evidence_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.execution_history_late_evidence.command_evidence_id IS 'Định danh từ Command ledger để replay không chiếu trùng bằng chứng.';
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.received_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.execution_history_late_evidence.received_at IS 'Thời điểm backend nhận bằng chứng, dùng sắp lịch sử của action.';
 
 
 --
@@ -15787,7 +16554,19 @@ CREATE TABLE public.rule_execution_snapshots (
     -- jsonb: tài liệu JSON lưu dạng nhị phân; kiểm object/scalar không thay validation đầy đủ cấu trúc và tham chiếu
     -- nghiệp vụ.
     -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
-    definition_snapshot jsonb
+    definition_snapshot jsonb,
+
+    -- Intake đã xác minh và đóng băng khi quyết định, không đọc latest trigger config.
+    -- jsonb: tài liệu JSON lưu dạng nhị phân; kiểm object/scalar không thay validation đầy đủ cấu trúc và tham chiếu
+    -- nghiệp vụ.
+    -- Cho phép NULL: chưa có/không áp dụng giá trị theo nghiệp vụ; không đồng nghĩa chuỗi rỗng hoặc số 0.
+    -- Ràng buộc hiện hành rule_execution_snapshots_trigger_snapshot_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((jsonb_typeof(trigger_snapshot) = 'object'::text))
+    trigger_snapshot jsonb,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_execution_snapshots_trigger_snapshot_check CHECK ((jsonb_typeof(trigger_snapshot) = 'object'::text))
 );
 
 
@@ -15831,6 +16610,168 @@ COMMENT ON COLUMN public.rule_execution_snapshots.condition_trace IS 'Trace kế
 --
 
 COMMENT ON COLUMN public.rule_execution_snapshots.definition_snapshot IS 'Bản sao định nghĩa cần giữ cho lịch sử khi policy cho phép; không live-join draft mutable để diễn giải execution cũ.';
+
+
+--
+-- Name: COLUMN rule_execution_snapshots.trigger_snapshot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_execution_snapshots.trigger_snapshot IS 'Intake đã xác minh và đóng băng khi quyết định, không đọc latest trigger config.';
+
+
+--
+-- Name: rule_rate_admissions; Type: TABLE; Schema: public; Owner: -
+--
+
+/* public.rule_rate_admissions
+ * Admission ổn định theo rule và loại trong cửa sổ trượt; DB clock được giữ không lùi theo ledger.
+ */
+-- Bảng rule_rate_admissions: Admission ổn định theo rule và loại trong cửa sổ trượt; DB clock được giữ không lùi
+-- theo ledger.
+CREATE TABLE public.rule_rate_admissions (
+    -- Tenant của Rule và ngân sách rate.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành rule_rate_admissions_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, rule_id, kind, stable_intent_id)
+    -- Ràng buộc hiện hành rule_rate_admissions_workspace_id_rule_id_rule_version_id_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id)
+    workspace_id uuid NOT NULL,
+
+    -- Rule được đếm qua mọi phiên bản trong cùng cửa sổ.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành rule_rate_admissions_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, rule_id, kind, stable_intent_id)
+    -- Ràng buộc hiện hành rule_rate_admissions_workspace_id_rule_id_rule_version_id_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id)
+    rule_id uuid NOT NULL,
+
+    -- Version bất biến đã tạo admission.
+    -- UUID: định danh 128 bit; kiểu dữ liệu không tự sinh ID và không tự bảo đảm khó đoán, cần cách sinh UUID phù hợp.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành rule_rate_admissions_workspace_id_rule_id_rule_version_id_fkey: khóa ngoại giữ đúng bản ghi
+    -- cha; tổ hợp có workspace_id giữ quan hệ trong đúng tenant, không thay kiểm quyền hiện hành.
+    -- FOREIGN KEY (workspace_id, rule_id, rule_version_id) REFERENCES rule_versions(workspace_id, rule_id,
+    -- rule_version_id)
+    rule_version_id uuid NOT NULL,
+
+    -- Loại EXECUTION hoặc COMMAND chọn cap riêng.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành rule_rate_admissions_kind_check: CHECK chỉ chặn khi biểu thức là FALSE; NULL/UNKNOWN vẫn
+    -- qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((kind = ANY (ARRAY['EXECUTION'::text, 'COMMAND'::text])))
+    -- Ràng buộc hiện hành rule_rate_admissions_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, rule_id, kind, stable_intent_id)
+    kind text NOT NULL,
+
+    -- Identity ổn định của trigger hoặc action để replay không tốn thêm rate.
+    -- text: chuỗi Unicode có độ dài biến đổi; kiểu này không tự trim, đổi chữ thường hoặc xác minh định dạng nghiệp
+    -- vụ.
+    -- NOT NULL: bắt buộc có giá trị. Chuỗi rỗng vẫn cần CHECK riêng.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành rule_rate_admissions_pkey: khóa chính duy nhất và không NULL; nếu gồm nhiều cột thì
+    -- uniqueness áp dụng cho cả tổ hợp.
+    -- PRIMARY KEY (workspace_id, rule_id, kind, stable_intent_id)
+    -- Ràng buộc hiện hành rule_rate_admissions_stable_intent_id_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((btrim(stable_intent_id) <> ''::text))
+    stable_intent_id text NOT NULL,
+
+    -- Generation runtime tạo admission và liên kết chẩn đoán.
+    -- bigint: số nguyên có dấu 64 bit, phù hợp bộ đếm/generation tăng lâu dài; không tự tăng nếu chưa có cơ chế cấp
+    -- giá trị.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    -- Ràng buộc hiện hành rule_rate_admissions_episode_generation_check: CHECK chỉ chặn khi biểu thức là FALSE;
+    -- NULL/UNKNOWN vẫn qua, nên phải phối hợp NOT NULL và CHECK shape khi cần.
+    -- CHECK ((episode_generation > 0))
+    episode_generation bigint NOT NULL,
+
+    -- Clock DB sau lock và clamp, dùng cửa sổ trượt 60 giây.
+    -- timestamptz: lưu thời điểm tuyệt đối theo UTC, hiển thị theo TimeZone của phiên; không lưu tên múi giờ gốc.
+    -- NOT NULL: bắt buộc có giá trị.
+    -- Không có DEFAULT: đường ghi phải cung cấp giá trị, trừ khi trigger được chỉ định gán trước INSERT.
+    admitted_at timestamp with time zone NOT NULL,
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_rate_admissions_episode_generation_check CHECK ((episode_generation > 0)),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_rate_admissions_kind_check CHECK ((kind = ANY (ARRAY['EXECUTION'::text, 'COMMAND'::text]))),
+
+    -- Ràng buộc cấp bảng: kiểm quan hệ giữa các thuộc tính; mô tả ở từng cột dùng metadata hiện hành.
+    CONSTRAINT rule_rate_admissions_stable_intent_id_check CHECK ((btrim(stable_intent_id) <> ''::text))
+);
+
+
+--
+-- Name: TABLE rule_rate_admissions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.rule_rate_admissions IS 'Admission ổn định theo rule và loại trong cửa sổ trượt; DB clock được giữ không lùi theo ledger.';
+
+
+--
+-- Name: COLUMN rule_rate_admissions.workspace_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_rate_admissions.workspace_id IS 'Tenant của Rule và ngân sách rate.';
+
+
+--
+-- Name: COLUMN rule_rate_admissions.rule_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_rate_admissions.rule_id IS 'Rule được đếm qua mọi phiên bản trong cùng cửa sổ.';
+
+
+--
+-- Name: COLUMN rule_rate_admissions.rule_version_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_rate_admissions.rule_version_id IS 'Version bất biến đã tạo admission.';
+
+
+--
+-- Name: COLUMN rule_rate_admissions.kind; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_rate_admissions.kind IS 'Loại EXECUTION hoặc COMMAND chọn cap riêng.';
+
+
+--
+-- Name: COLUMN rule_rate_admissions.stable_intent_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_rate_admissions.stable_intent_id IS 'Identity ổn định của trigger hoặc action để replay không tốn thêm rate.';
+
+
+--
+-- Name: COLUMN rule_rate_admissions.episode_generation; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_rate_admissions.episode_generation IS 'Generation runtime tạo admission và liên kết chẩn đoán.';
+
+
+--
+-- Name: COLUMN rule_rate_admissions.admitted_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rule_rate_admissions.admitted_at IS 'Clock DB sau lock và clamp, dùng cửa sổ trượt 60 giây.';
 
 
 --
@@ -23838,11 +24779,27 @@ ALTER TABLE ONLY public.enrollment_sessions
 
 
 --
+-- Name: event_episode_clears event_episode_clears_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_episode_clears
+    ADD CONSTRAINT event_episode_clears_pkey PRIMARY KEY (workspace_id, episode_key);
+
+
+--
 -- Name: event_occurrences event_occurrences_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.event_occurrences
     ADD CONSTRAINT event_occurrences_pkey PRIMARY KEY (workspace_id, occurrence_id);
+
+
+--
+-- Name: event_webhook_targets event_webhook_targets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_webhook_targets
+    ADD CONSTRAINT event_webhook_targets_pkey PRIMARY KEY (workspace_id, occurrence_id, webhook_subscription_id);
 
 
 --
@@ -23867,6 +24824,14 @@ ALTER TABLE ONLY public.events
 
 ALTER TABLE ONLY public.execution_actuator_snapshots
     ADD CONSTRAINT execution_actuator_snapshots_pkey PRIMARY KEY (workspace_id, rule_execution_id, device_id, stream_key);
+
+
+--
+-- Name: execution_history_late_evidence execution_history_late_evidence_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.execution_history_late_evidence
+    ADD CONSTRAINT execution_history_late_evidence_pkey PRIMARY KEY (workspace_id, rule_execution_id, action_position, command_evidence_id);
 
 
 --
@@ -24270,6 +25235,14 @@ ALTER TABLE ONLY public.rule_executions
 
 
 --
+-- Name: rule_rate_admissions rule_rate_admissions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_rate_admissions
+    ADD CONSTRAINT rule_rate_admissions_pkey PRIMARY KEY (workspace_id, rule_id, kind, stable_intent_id);
+
+
+--
 -- Name: rule_runtime rule_runtime_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -24475,6 +25448,14 @@ ALTER TABLE ONLY public.template_versions
 
 ALTER TABLE ONLY public.templates
     ADD CONSTRAINT templates_pkey PRIMARY KEY (workspace_id, template_id);
+
+
+--
+-- Name: action_executions uq_action_execution_stable_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.action_executions
+    ADD CONSTRAINT uq_action_execution_stable_id UNIQUE (workspace_id, stable_action_id);
 
 
 --
@@ -24768,6 +25749,13 @@ CREATE INDEX ix_devices_owner ON public.devices USING btree (workspace_id, owner
 --
 
 CREATE INDEX ix_events_history ON public.events USING btree (workspace_id, created_at DESC, event_id);
+
+
+--
+-- Name: ix_execution_history_keyset; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_execution_history_keyset ON public.rule_executions USING btree (workspace_id, rule_id, admitted_at DESC, rule_execution_id DESC) WHERE (history_revision IS NOT NULL);
 
 
 --
@@ -25534,6 +26522,20 @@ CREATE INDEX ix_rule_executions_history ON public.rule_executions USING btree (w
 
 
 --
+-- Name: ix_rule_rate_admissions_clock; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_rule_rate_admissions_clock ON public.rule_rate_admissions USING btree (workspace_id, rule_id, admitted_at DESC);
+
+
+--
+-- Name: ix_rule_rate_admissions_window; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_rule_rate_admissions_window ON public.rule_rate_admissions USING btree (workspace_id, rule_id, kind, admitted_at);
+
+
+--
 -- Name: ix_schedule_due; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -25657,6 +26659,20 @@ CREATE UNIQUE INDEX uq_event_occurrences_connectivity_transition ON public.event
 --
 
 CREATE UNIQUE INDEX uq_event_occurrences_event_revision ON public.event_occurrences USING btree (workspace_id, event_id, event_revision) WHERE (source_kind = 'EVENT'::text);
+
+
+--
+-- Name: uq_events_notify_action; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_events_notify_action ON public.events USING btree (workspace_id, notify_execution_id, notify_action_id) WHERE (notify_action_id IS NOT NULL);
+
+
+--
+-- Name: uq_events_workspace_episode; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_events_workspace_episode ON public.events USING btree (workspace_id, episode_key) WHERE (wire_payload_digest IS NOT NULL);
 
 
 --
@@ -25868,6 +26884,13 @@ CREATE CONSTRAINT TRIGGER ct_user_admin AFTER UPDATE ON public.users DEFERRABLE 
 --
 
 CREATE CONSTRAINT TRIGGER ct_workspace_admin AFTER INSERT OR UPDATE ON public.workspaces DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.validate_capable_administrators();
+
+
+--
+-- Name: outbox_events notify_batch2b_realtime_outbox; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER notify_batch2b_realtime_outbox AFTER INSERT ON public.outbox_events FOR EACH ROW WHEN (((new.workspace_id IS NOT NULL) AND (new.payload_schema_version = 1) AND (new.event_type = ANY (ARRAY['event.updated'::text, 'notification.created'::text, 'NOTIFICATION_READ'::text, 'execution.updated'::text])))) EXECUTE FUNCTION public.notify_realtime_outbox();
 
 
 --
@@ -28150,6 +29173,14 @@ ALTER TABLE ONLY public.enrollment_sessions
 
 
 --
+-- Name: event_episode_clears event_episode_clears_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_episode_clears
+    ADD CONSTRAINT event_episode_clears_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES public.workspaces(workspace_id);
+
+
+--
 -- Name: event_occurrences event_occurrences_workspace_id_command_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -28179,6 +29210,22 @@ ALTER TABLE ONLY public.event_occurrences
 
 ALTER TABLE ONLY public.event_occurrences
     ADD CONSTRAINT event_occurrences_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES public.workspaces(workspace_id);
+
+
+--
+-- Name: event_webhook_targets event_webhook_targets_workspace_id_occurrence_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_webhook_targets
+    ADD CONSTRAINT event_webhook_targets_workspace_id_occurrence_id_fkey FOREIGN KEY (workspace_id, occurrence_id) REFERENCES public.event_occurrences(workspace_id, occurrence_id);
+
+
+--
+-- Name: event_webhook_targets event_webhook_targets_workspace_id_webhook_subscription_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_webhook_targets
+    ADD CONSTRAINT event_webhook_targets_workspace_id_webhook_subscription_id_fkey FOREIGN KEY (workspace_id, webhook_subscription_id, secret_version) REFERENCES public.webhook_secret_versions(workspace_id, webhook_subscription_id, secret_version);
 
 
 --
@@ -28235,6 +29282,22 @@ ALTER TABLE ONLY public.execution_actuator_snapshots
 
 ALTER TABLE ONLY public.execution_actuator_snapshots
     ADD CONSTRAINT execution_actuator_snapshots_workspace_id_rule_execution_i_fkey FOREIGN KEY (workspace_id, rule_execution_id) REFERENCES public.rule_executions(workspace_id, rule_execution_id);
+
+
+--
+-- Name: execution_history_late_evidence execution_history_late_evide_workspace_id_rule_execution__fkey1; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.execution_history_late_evidence
+    ADD CONSTRAINT execution_history_late_evide_workspace_id_rule_execution__fkey1 FOREIGN KEY (workspace_id, rule_execution_id) REFERENCES public.rule_execution_snapshots(workspace_id, rule_execution_id) ON DELETE CASCADE;
+
+
+--
+-- Name: execution_history_late_evidence execution_history_late_eviden_workspace_id_rule_execution__fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.execution_history_late_evidence
+    ADD CONSTRAINT execution_history_late_eviden_workspace_id_rule_execution__fkey FOREIGN KEY (workspace_id, rule_execution_id, action_position) REFERENCES public.action_executions(workspace_id, rule_execution_id, action_position);
 
 
 --
@@ -28347,6 +29410,14 @@ ALTER TABLE ONLY public.memberships
 
 ALTER TABLE ONLY public.rate_limit_admissions
     ADD CONSTRAINT fk_rate_limit_api_key FOREIGN KEY (workspace_id, api_key_id) REFERENCES public.api_keys(workspace_id, api_key_id);
+
+
+--
+-- Name: rule_executions fk_rule_execution_owner_grant; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_executions
+    ADD CONSTRAINT fk_rule_execution_owner_grant FOREIGN KEY (workspace_id, owner_user_id_snapshot, owner_grant_generation_snapshot) REFERENCES public.membership_grants(workspace_id, user_id, grant_generation);
 
 
 --
@@ -28747,6 +29818,14 @@ ALTER TABLE ONLY public.rule_executions
 
 ALTER TABLE ONLY public.rule_executions
     ADD CONSTRAINT rule_executions_workspace_id_rule_id_rule_version_id_fkey FOREIGN KEY (workspace_id, rule_id, rule_version_id) REFERENCES public.rule_versions(workspace_id, rule_id, rule_version_id);
+
+
+--
+-- Name: rule_rate_admissions rule_rate_admissions_workspace_id_rule_id_rule_version_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rule_rate_admissions
+    ADD CONSTRAINT rule_rate_admissions_workspace_id_rule_id_rule_version_id_fkey FOREIGN KEY (workspace_id, rule_id, rule_version_id) REFERENCES public.rule_versions(workspace_id, rule_id, rule_version_id);
 
 
 --
@@ -29290,6 +30369,14 @@ REVOKE ALL ON FUNCTION public.assert_workspace_capable_admin(target_workspace_id
 
 
 --
+-- Name: FUNCTION can_read_batch2b_realtime_v1(w uuid, actor uuid, role text, kind text, resource uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.can_read_batch2b_realtime_v1(w uuid, actor uuid, role text, kind text, resource uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.can_read_batch2b_realtime_v1(w uuid, actor uuid, role text, kind text, resource uuid) TO iot_runtime;
+
+
+--
 -- Name: FUNCTION claim_outbox(target_consumer text, lease_seconds integer, batch_limit integer); Type: ACL; Schema: public; Owner: -
 --
 
@@ -29483,6 +30570,14 @@ REVOKE ALL ON FUNCTION public.notify_rule_publication_v2() FROM PUBLIC;
 --
 
 REVOKE ALL ON FUNCTION public.purge_expired_telemetry(batch_limit integer) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION read_batch2b_realtime_outbox_v1(w uuid, occurrence uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.read_batch2b_realtime_outbox_v1(w uuid, occurrence uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.read_batch2b_realtime_outbox_v1(w uuid, occurrence uuid) TO iot_runtime;
 
 
 --
@@ -29745,6 +30840,41 @@ GRANT SELECT(command_id) ON TABLE public.action_executions TO iot_dbeaver_reader
 --
 
 GRANT SELECT(reason_code) ON TABLE public.action_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN action_executions.stable_action_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(stable_action_id) ON TABLE public.action_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN action_executions.wait_due_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(wait_due_at) ON TABLE public.action_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN action_executions.result_code; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(result_code) ON TABLE public.action_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN action_executions.result_scope; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(result_scope) ON TABLE public.action_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN action_executions.command_job_generation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(command_job_generation) ON TABLE public.action_executions TO iot_dbeaver_reader;
 
 
 --
@@ -31592,6 +32722,27 @@ GRANT SELECT(revision) ON TABLE public.enrollment_sessions TO iot_dbeaver_reader
 
 
 --
+-- Name: COLUMN event_episode_clears.workspace_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(workspace_id) ON TABLE public.event_episode_clears TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_episode_clears.episode_key; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(episode_key) ON TABLE public.event_episode_clears TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_episode_clears.cleared_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(cleared_at) ON TABLE public.event_episode_clears TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN event_occurrences.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -31680,6 +32831,62 @@ GRANT SELECT(committed_at) ON TABLE public.event_occurrences TO iot_dbeaver_read
 --
 
 GRANT SELECT(immutable_payload) ON TABLE public.event_occurrences TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_webhook_targets.workspace_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(workspace_id) ON TABLE public.event_webhook_targets TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_webhook_targets.occurrence_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(occurrence_id) ON TABLE public.event_webhook_targets TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_webhook_targets.webhook_subscription_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(webhook_subscription_id) ON TABLE public.event_webhook_targets TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_webhook_targets.subscription_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(subscription_revision) ON TABLE public.event_webhook_targets TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_webhook_targets.endpoint_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(endpoint_revision) ON TABLE public.event_webhook_targets TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_webhook_targets.secret_version; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(secret_version) ON TABLE public.event_webhook_targets TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_webhook_targets.owner_grant_generation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(owner_grant_generation) ON TABLE public.event_webhook_targets TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN event_webhook_targets.owner_authorization_version; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(owner_authorization_version) ON TABLE public.event_webhook_targets TO iot_dbeaver_reader;
 
 
 --
@@ -31830,6 +33037,27 @@ GRANT SELECT(resolution_reason) ON TABLE public.events TO iot_dbeaver_reader;
 
 
 --
+-- Name: COLUMN events.recipient_decision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(recipient_decision) ON TABLE public.events TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN events.notify_execution_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(notify_execution_id) ON TABLE public.events TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN events.notify_action_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(notify_action_id) ON TABLE public.events TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN execution_actuator_snapshots.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -31949,6 +33177,48 @@ GRANT SELECT(failure_reason) ON TABLE public.rule_executions TO iot_dbeaver_read
 
 
 --
+-- Name: COLUMN rule_executions.history_revision; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(history_revision) ON TABLE public.rule_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_executions.history_updated_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(history_updated_at) ON TABLE public.rule_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_executions.terminal_action_position; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(terminal_action_position) ON TABLE public.rule_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_executions.rule_generation_snapshot; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(rule_generation_snapshot) ON TABLE public.rule_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_executions.owner_grant_generation_snapshot; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(owner_grant_generation_snapshot) ON TABLE public.rule_executions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_executions.owner_authorization_version; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(owner_authorization_version) ON TABLE public.rule_executions TO iot_dbeaver_reader;
+
+
+--
 -- Name: COLUMN execution_history.workspace_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -32030,6 +33300,41 @@ GRANT SELECT(owner_user_id_snapshot) ON TABLE public.execution_history TO iot_db
 --
 
 GRANT SELECT(failure_reason) ON TABLE public.execution_history TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.workspace_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(workspace_id) ON TABLE public.execution_history_late_evidence TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.rule_execution_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(rule_execution_id) ON TABLE public.execution_history_late_evidence TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.action_position; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(action_position) ON TABLE public.execution_history_late_evidence TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.command_evidence_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(command_evidence_id) ON TABLE public.execution_history_late_evidence TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN execution_history_late_evidence.received_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(received_at) ON TABLE public.execution_history_late_evidence TO iot_dbeaver_reader;
 
 
 --
@@ -34060,6 +35365,62 @@ GRANT SELECT(condition_trace) ON TABLE public.rule_execution_snapshots TO iot_db
 --
 
 GRANT SELECT(definition_snapshot) ON TABLE public.rule_execution_snapshots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_execution_snapshots.trigger_snapshot; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(trigger_snapshot) ON TABLE public.rule_execution_snapshots TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_rate_admissions.workspace_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(workspace_id) ON TABLE public.rule_rate_admissions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_rate_admissions.rule_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(rule_id) ON TABLE public.rule_rate_admissions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_rate_admissions.rule_version_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(rule_version_id) ON TABLE public.rule_rate_admissions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_rate_admissions.kind; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(kind) ON TABLE public.rule_rate_admissions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_rate_admissions.stable_intent_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(stable_intent_id) ON TABLE public.rule_rate_admissions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_rate_admissions.episode_generation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(episode_generation) ON TABLE public.rule_rate_admissions TO iot_dbeaver_reader;
+
+
+--
+-- Name: COLUMN rule_rate_admissions.admitted_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(admitted_at) ON TABLE public.rule_rate_admissions TO iot_dbeaver_reader;
 
 
 --

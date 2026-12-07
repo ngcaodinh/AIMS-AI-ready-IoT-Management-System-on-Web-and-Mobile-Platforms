@@ -16,22 +16,35 @@ use iot_domain::{
 use sqlx::{Row, types::Json};
 use uuid::Uuid;
 
-use crate::{ConditionTraceDocument, PgUnitOfWork, storage_error};
+use crate::{
+    ConditionTraceDocument, PgUnitOfWork, rule_runtime::PendingExecutionCapacity, storage_error,
+};
 
 pub(crate) mod dry_run;
 mod snapshot;
 pub use snapshot::compile_predicate;
-pub(crate) use snapshot::parse_value;
-use snapshot::{Evidence, read_frame};
+use snapshot::read_frame;
+pub(crate) use snapshot::{Evidence, parse_value};
 
-impl RuleEvaluationTransaction for PgUnitOfWork {
-    type Evidence = Evidence;
-
-    /// Dẫn owner từ rule đã lưu; khóa User → workspace/current membership → rule/runtime và kiểm lại owner.
-    async fn lock_evaluation_rule(
+impl PgUnitOfWork {
+    /// Giữ User/Workspace/Membership trước quota, rồi mới giữ Rule/RuleRuntime cho admission.
+    pub(crate) async fn lock_rule_admission(
         &mut self,
         intake: &RuleTriggerIntake,
-    ) -> Result<RuleEvaluationFence, ApplicationError> {
+    ) -> Result<(RuleEvaluationFence, PendingExecutionCapacity), ApplicationError> {
+        let (owner, role) = self.lock_evaluation_owner(intake).await?;
+        let quota = self.lock_execution_capacity(intake.workspace_id).await?;
+        let fence = self
+            .read_locked_evaluation_rule(intake, owner, role)
+            .await?;
+        Ok((fence, quota))
+    }
+
+    /// Tìm owner từ Rule đã lưu, giữ account và quyền workspace hiện hành trước mọi receipt.
+    async fn lock_evaluation_owner(
+        &mut self,
+        intake: &RuleTriggerIntake,
+    ) -> Result<(Uuid, WorkspaceRole), ApplicationError> {
         // Resolve owner trước lock chỉ để biết User nào phải khóa; không dùng kết quả làm authority.
         let owner: Uuid = sqlx::query_scalar(
             "SELECT owner_user_id FROM rules WHERE workspace_id=$1 AND rule_id=$2",
@@ -57,6 +70,16 @@ impl RuleEvaluationTransaction for PgUnitOfWork {
         if !authority.workspace_active || !authority.membership_active || !authority.grant_active {
             return Err(ApplicationError::Forbidden);
         }
+        Ok((owner, authority.role))
+    }
+
+    /// Kiểm Rule và runtime dưới Workspace đang giữ, sau quota nếu caller admission.
+    pub(crate) async fn read_locked_evaluation_rule(
+        &mut self,
+        intake: &RuleTriggerIntake,
+        owner: Uuid,
+        role: WorkspaceRole,
+    ) -> Result<RuleEvaluationFence, ApplicationError> {
         // Khóa runtime trước aggregate để cùng thứ tự với fence của enable/disable.
         let runtime: Option<(i64, Option<Uuid>)> = sqlx::query_as(
             "SELECT active_generation,current_rule_version_id FROM rule_runtime
@@ -83,13 +106,25 @@ impl RuleEvaluationTransaction for PgUnitOfWork {
         };
         Ok(RuleEvaluationFence {
             owner,
-            is_admin: authority.role == WorkspaceRole::Admin,
+            is_admin: role == WorkspaceRole::Admin,
             current: enabled
                 && version == Some(intake.rule_version_id)
                 && runtime == Some((intake.generation, Some(intake.rule_version_id))),
         })
     }
+}
 
+impl RuleEvaluationTransaction for PgUnitOfWork {
+    type Evidence = Evidence;
+
+    /// Dẫn owner từ rule đã lưu; khóa User → workspace/current membership → rule/runtime và kiểm lại owner.
+    async fn lock_evaluation_rule(
+        &mut self,
+        intake: &RuleTriggerIntake,
+    ) -> Result<RuleEvaluationFence, ApplicationError> {
+        let (owner, role) = self.lock_evaluation_owner(intake).await?;
+        self.read_locked_evaluation_rule(intake, owner, role).await
+    }
     /// Chỉ replay receipt của cùng workspace/rule/version và opaque trigger key, không đọc snapshot mới.
     async fn evaluation_receipt(
         &mut self,

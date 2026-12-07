@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../../../core/validation/batch_wire.dart';
 import '../../batch3/data/batch3_capability_gates.dart';
 import '../../batch3/data/batch3_http_transport.dart';
+import '../../devices/data/device_realtime_client.dart';
 import '../../sync/data/ambiguous_intent_tracker.dart';
 import '../data/http_rule_parity_repository.dart';
 import '../data/rule_parity_models.dart';
@@ -60,6 +61,11 @@ final class RuleParityController extends ChangeNotifier {
   String? _runNowMessage;
 
   bool _executionsLoading = false;
+  int _historyReadGeneration = 0;
+  String? _historyRuleId;
+  RuleExecutionStatus? _historyStatus;
+  DateTime? _historyFrom;
+  DateTime? _historyTo;
   List<ExecutionDetailDto> _executions = const [];
   String? _executionsNextCursor;
   ExecutionDetailDto? _selectedExecution;
@@ -124,6 +130,9 @@ final class RuleParityController extends ChangeNotifier {
   /// Output: danh sách lịch sử thực thi (`MB-08`).
   List<ExecutionDetailDto> get executions => _executions;
 
+  /// Rule gắn với lịch sử hiện tại; màn hình khác không được dùng snapshot này.
+  String? get historyRuleId => _historyRuleId;
+
   /// Output: còn trang lịch sử tiếp theo hay không.
   bool get hasMoreExecutions => _executionsNextCursor != null;
 
@@ -166,6 +175,9 @@ final class RuleParityController extends ChangeNotifier {
     _lastRunNowAdmission = null;
     _runNowSubmissionUncertain = false;
     _runNowMessage = null;
+    _historyReadGeneration++;
+    _historyRuleId = null;
+    _executionsLoading = false;
     _executions = const [];
     _executionsNextCursor = null;
     _selectedExecution = null;
@@ -601,88 +613,161 @@ final class RuleParityController extends ChangeNotifier {
     }
   }
 
-  /// Tải danh sách lịch sử thực thi của rule (`MB-08`).
-  Future<void> loadExecutions(String ruleId, {bool loadMore = false}) async {
-    if (_disposed) return;
-    if (!capabilities.isReady(Batch3CapabilityId.ruleExecutions)) {
-      _executionsMessage = capabilities
-          .describe(Batch3CapabilityId.ruleExecutions)
-          .reason;
-      notifyListeners();
+  /// Tải lịch sử theo bộ lọc; cursor chỉ được dùng lại với cùng rule và bộ lọc.
+  Future<void> loadExecutions(
+    String ruleId, {
+    bool loadMore = false,
+    RuleExecutionStatus? status,
+    DateTime? from,
+    DateTime? to,
+    bool refresh = false,
+  }) async {
+    if (_disposed || !capabilities.isReady(Batch3CapabilityId.ruleExecutions))
       return;
+    if (loadMore && (_historyRuleId != ruleId || _executionsNextCursor == null))
+      return;
+
+    if (!loadMore && !refresh) {
+      _historyRuleId = ruleId;
+      _historyStatus = status;
+      _historyFrom = from;
+      _historyTo = to;
+      _executions = const [];
+      _executionsNextCursor = null;
+      _selectedExecution = null;
     }
     final cursor = loadMore ? _executionsNextCursor : null;
-    if (loadMore && cursor == null) return;
+    final workspace = _workspaceId;
+    final generation = ++_historyReadGeneration;
 
-    final capturedWorkspace = _workspaceId;
-    final capturedContext = _contextGeneration;
+    /// Chặn kết quả đọc cũ khi bộ lọc, lựa chọn hoặc scope thay đổi.
+    bool isCurrent() => !_disposed && generation == _historyReadGeneration;
     _executionsLoading = true;
     _executionsMessage = 'Đang tải lịch sử thực thi...';
     notifyListeners();
-
     try {
       final page = await _repository.listRuleExecutions(
-        capturedWorkspace,
+        workspace,
         ruleId,
         cursor: cursor,
-        isCurrent: () =>
-            !_disposed &&
-            _workspaceId == capturedWorkspace &&
-            _contextGeneration == capturedContext,
+        status: _historyStatus,
+        from: _historyFrom,
+        to: _historyTo,
+        isCurrent: isCurrent,
       );
-      if (_disposed || _contextGeneration != capturedContext) return;
-      _executions = loadMore
-          ? List<ExecutionDetailDto>.unmodifiable([
-              ..._executions,
-              ...page.items,
-            ])
-          : page.items;
+      if (!isCurrent()) return;
+      final items = <String, ExecutionDetailDto>{
+        if (loadMore)
+          for (final item in _executions) item.id: item,
+        for (final item in page.items) item.id: item,
+      };
+      _executions = List.unmodifiable(items.values);
       _executionsNextCursor = page.nextCursor;
       _executionsMessage = _executions.isEmpty
-          ? 'Chưa có lượt thực thi nào cho rule này.'
+          ? 'Chưa có lượt thực thi phù hợp.'
           : null;
     } on Batch3ApiException catch (e) {
-      if (_disposed || _contextGeneration != capturedContext) return;
+      if (!isCurrent()) return;
+      if (const {401, 403, 404}.contains(e.status)) _clearHistory();
       _executionsMessage = e.message;
+    } on FormatException {
+      if (isCurrent()) _executionsMessage = 'Dữ liệu lịch sử không hợp lệ.';
     } finally {
-      if (!_disposed) {
+      if (isCurrent()) {
         _executionsLoading = false;
         notifyListeners();
       }
     }
   }
 
-  /// Tải chi tiết một lượt thực thi theo `executionId` (bảo toàn đúng `ruleVersionId`).
-  Future<void> loadExecutionDetail(String executionId) async {
-    if (_disposed) return;
-    if (!capabilities.isReady(Batch3CapabilityId.ruleExecutions)) {
-      _executionsMessage = capabilities
-          .describe(Batch3CapabilityId.ruleExecutions)
-          .reason;
-      notifyListeners();
-      return;
-    }
-    final capturedWorkspace = _workspaceId;
-    final capturedContext = _contextGeneration;
-    _executionsLoading = true;
-    notifyListeners();
+  /// Đăng ký riêng từng execution, ưu tiên chi tiết đang mở.
+  List<RealtimeResourceRef> executionRealtimeResources() => [
+    if (_selectedExecution case final detail?)
+      RealtimeResourceRef(
+        resourceType: RealtimeResourceType.execution,
+        resourceId: detail.id,
+      ),
+    for (final item in _executions)
+      if (item.id != _selectedExecution?.id)
+        RealtimeResourceRef(
+          resourceType: RealtimeResourceType.execution,
+          resourceId: item.id,
+        ),
+  ];
 
+  /// Đọc lại lịch sử và chi tiết đang mở sau ACK hoặc invalidation của socket.
+  Future<void> refreshHistory() async {
+    final rule = _historyRuleId;
+    if (rule == null || _disposed) return;
+    final selection = _selectedExecution?.id;
+    final pending = loadExecutions(rule, refresh: true);
+    final generation = _historyReadGeneration;
+    await pending;
+    if (!_disposed &&
+        generation == _historyReadGeneration &&
+        selection != null &&
+        _executionsMessage == null) {
+      await loadExecutionDetail(selection, refresh: true);
+    }
+  }
+
+  /// Xóa bằng chứng lịch sử ngay khi mất quyền hoặc socket bị từ chối.
+  void clearHistoryAccess() {
+    if (_disposed) return;
+    _historyReadGeneration++;
+    _executionsLoading = false;
+    _clearHistory();
+    _executionsMessage = 'Cần tải lại lịch sử để xác minh quyền truy cập.';
+    notifyListeners();
+  }
+
+  /// Bỏ dữ liệu, cursor và lựa chọn cùng lúc để không hiển thị sai scope.
+  void _clearHistory() {
+    _executions = const [];
+    _executionsNextCursor = null;
+    _selectedExecution = null;
+  }
+
+  /// Tải chi tiết một lượt thực thi theo định danh riêng được API kiểm quyền lại.
+  Future<void> loadExecutionDetail(
+    String executionId, {
+    bool refresh = false,
+  }) async {
+    if (_disposed || !capabilities.isReady(Batch3CapabilityId.ruleExecutions))
+      return;
+    final workspace = _workspaceId;
+    final generation = ++_historyReadGeneration;
+
+    /// Fence chung cho danh sách và chi tiết tránh ghép hai lựa chọn khác nhau.
+    bool isCurrent() => !_disposed && generation == _historyReadGeneration;
+    if (!refresh) _selectedExecution = null;
+    _executionsLoading = true;
+    _executionsMessage = null;
+    notifyListeners();
     try {
       final detail = await _repository.getExecutionDetail(
-        capturedWorkspace,
+        workspace,
         executionId,
-        isCurrent: () =>
-            !_disposed &&
-            _workspaceId == capturedWorkspace &&
-            _contextGeneration == capturedContext,
+        isCurrent: isCurrent,
       );
-      if (_disposed || _contextGeneration != capturedContext) return;
+      if (!isCurrent()) return;
+      final pinnedVersion = _executions
+          .where((item) => item.id == executionId)
+          .firstOrNull
+          ?.ruleVersionId;
+      if (pinnedVersion != null && pinnedVersion != detail.ruleVersionId) {
+        throw const FormatException('INVALID_EXECUTION_VERSION');
+      }
       _selectedExecution = detail;
     } on Batch3ApiException catch (e) {
-      if (_disposed || _contextGeneration != capturedContext) return;
+      if (!isCurrent()) return;
+      if (const {401, 403, 404}.contains(e.status)) _clearHistory();
       _executionsMessage = e.message;
+    } on FormatException {
+      if (isCurrent())
+        _executionsMessage = 'Dữ liệu chi tiết thực thi không hợp lệ.';
     } finally {
-      if (!_disposed) {
+      if (isCurrent()) {
         _executionsLoading = false;
         notifyListeners();
       }

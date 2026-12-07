@@ -336,6 +336,22 @@ impl PgIdentityStore {
         } else {
             std::borrow::Cow::Borrowed(query)
         };
+        // Composition cũ giữ nguyên query nếu socket chưa subscribe loại resource Batch 2B.
+        let query = if kinds.iter().any(|kind| {
+            matches!(
+                *kind,
+                "EXECUTION" | "EVENT" | "NOTIFICATION" | "NOTIFICATION_FEED"
+            )
+        }) {
+            std::borrow::Cow::Owned(query.replace("ELSE FALSE END", "WHEN 'EXECUTION' THEN
+                public.can_read_batch2b_realtime_v1($3,$2,authority.role,requested.kind,requested.id)
+              WHEN 'EVENT' THEN public.can_read_batch2b_realtime_v1($3,$2,authority.role,requested.kind,requested.id)
+              WHEN 'NOTIFICATION' THEN public.can_read_batch2b_realtime_v1($3,$2,authority.role,requested.kind,requested.id)
+              WHEN 'NOTIFICATION_FEED' THEN requested.id=$2
+              ELSE FALSE END"))
+        } else {
+            query
+        };
         sqlx::query_scalar(&query)
             .bind(binding.session_id)
             .bind(binding.user_id)
@@ -413,16 +429,41 @@ impl PgIdentityStore {
         workspace_id: Uuid,
         event_id: Uuid,
     ) -> Result<Option<RealtimeOutboxRow>, ApplicationError> {
+        self.read_realtime_projection(workspace_id, event_id, false)
+            .await
+    }
+
+    /// Đọc feed Batch 2B chỉ chứa metadata đã allowlist; caller kiểm object policy trước khi gửi.
+    pub async fn batch2b_realtime_outbox_event(
+        &self,
+        workspace_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<RealtimeOutboxRow>, ApplicationError> {
+        self.read_realtime_projection(workspace_id, event_id, true)
+            .await
+    }
+
+    /// Chọn projection cố định của composition theo workspace và event ID đã bind.
+    async fn read_realtime_projection(
+        &self,
+        workspace_id: Uuid,
+        event_id: Uuid,
+        batch2b: bool,
+    ) -> Result<Option<RealtimeOutboxRow>, ApplicationError> {
         // Truy vấn theo PK và workspace bind; projection không đọc payload gốc.
-        let row = sqlx::query(
+        let statement = if batch2b {
             "SELECT event_id,event_type,resource_id,revision,created_at,occurred_at,data::text
-             FROM public.read_realtime_outbox_v1($1,$2)",
-        )
-        .bind(workspace_id)
-        .bind(event_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage_error)?;
+             FROM public.read_batch2b_realtime_outbox_v1($1,$2)"
+        } else {
+            "SELECT event_id,event_type,resource_id,revision,created_at,occurred_at,data::text
+             FROM public.read_realtime_outbox_v1($1,$2)"
+        };
+        let row = sqlx::query(statement)
+            .bind(workspace_id)
+            .bind(event_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage_error)?;
         row.map(|row| {
             Ok(RealtimeOutboxRow {
                 event_id: row.try_get("event_id")?,

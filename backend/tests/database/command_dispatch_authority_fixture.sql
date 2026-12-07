@@ -103,6 +103,14 @@ BEGIN
 END
 $$;
 
+/* Hook automation chỉ mở khi fixture 2B thay các implementation fail-closed này. */
+CREATE FUNCTION command_lab.automation_action_owner(w uuid,c uuid) RETURNS uuid
+LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$ SELECT NULL::uuid $$;
+CREATE FUNCTION command_lab.automation_delivery_current(w uuid,c uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$ SELECT false $$;
+CREATE FUNCTION command_lab.lock_automation_action(w uuid,c uuid,owner uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$ SELECT false $$;
+
 /* One atomic Command lease/final claim. The returned grant is usable only after COMMIT. */
 CREATE FUNCTION command_lab.claim_final(event_id uuid) RETURNS TABLE(
     attempt uuid, workspace uuid, device uuid, command uuid, stream text,
@@ -141,21 +149,28 @@ BEGIN
     IF NOT FOUND THEN RETURN; END IF;
     SELECT * INTO ledger FROM public.commands
     WHERE workspace_id=profile.workspace_id AND device_id=profile.device_id
-      AND command_id=(job.payload->>'commandId')::uuid AND origin_type='MANUAL';
+      AND command_id=(job.payload->>'commandId')::uuid AND origin_type IN ('MANUAL','AUTOMATION');
     IF NOT FOUND THEN RETURN; END IF;
-    actor_id := ledger.actor_user_id;
+    IF ledger.origin_type='AUTOMATION' THEN
+        -- Hook do fixture 2B cài; đường manual vẫn chạy độc lập với schema automation.
+        SELECT command_lab.automation_action_owner(ledger.workspace_id,ledger.command_id) INTO actor_id;
+    ELSE
+        actor_id := ledger.actor_user_id;
+    END IF;
     SELECT * INTO STRICT slot FROM public.ingress_slots WHERE broker_slot=profile.broker_slot FOR UPDATE;
     PERFORM 1 FROM public.users WHERE user_id=actor_id AND account_status='ACTIVE'
         AND NOT must_change_password FOR UPDATE;
     IF NOT FOUND THEN RETURN; END IF;
-    SELECT audit.session_id INTO actor_session FROM public.audit_events audit
+    IF ledger.origin_type='MANUAL' THEN
+      SELECT audit.session_id INTO actor_session FROM public.audit_events audit
     WHERE audit.workspace_id=profile.workspace_id AND audit.actor_user_id=actor_id
       AND audit.resource_type='COMMAND' AND audit.resource_id=ledger.command_id::text
       AND audit.event_type='COMMAND_ADMITTED' AND audit.outcome='SUCCESS'
       AND audit.correlation_id=(job.payload->>'correlationId')::uuid;
     PERFORM 1 FROM public.sessions WHERE session_id=actor_session AND user_id=actor_id
         AND NOT limited AND revoked_at IS NULL FOR SHARE;
-    IF NOT FOUND THEN RETURN; END IF;
+      IF NOT FOUND THEN RETURN; END IF;
+    END IF;
     PERFORM 1 FROM public.workspaces WHERE workspace_id=profile.workspace_id AND status='ACTIVE' FOR UPDATE;
     IF NOT FOUND THEN RETURN; END IF;
     SELECT m.role INTO member_role FROM public.memberships m JOIN public.membership_grants g
@@ -163,6 +178,9 @@ BEGIN
     WHERE m.workspace_id=profile.workspace_id AND m.user_id=actor_id
       AND m.status='ACTIVE' AND g.revoked_at IS NULL FOR SHARE OF m,g;
     IF NOT FOUND THEN RETURN; END IF;
+    -- Lock quota/Rule/Execution trước Device/Actuator; hook chỉ dùng nguồn Command đã scope của claim.
+    IF ledger.origin_type='AUTOMATION' AND NOT command_lab.lock_automation_action(ledger.workspace_id,ledger.command_id,actor_id)
+    THEN RETURN; END IF;
     SELECT owner_user_id INTO target_owner FROM public.devices WHERE workspace_id=profile.workspace_id
       AND device_id=profile.device_id AND lifecycle_status='ACTIVE' FOR UPDATE;
     IF NOT FOUND OR (member_role<>'ADMIN' AND target_owner<>actor_id) THEN RETURN; END IF;
@@ -185,7 +203,8 @@ BEGIN
     IF NOT FOUND OR actuator.unresolved_command_id IS NOT NULL THEN RETURN; END IF;
     SELECT * INTO ledger FROM public.commands c WHERE c.workspace_id=profile.workspace_id
       AND c.device_id=profile.device_id AND c.command_id=(job.payload->>'commandId')::uuid
-      AND c.state='ADMITTED' AND c.dispatch_intent_at IS NULL AND c.origin_type='MANUAL' AND c.actor_user_id=actor_id
+      AND c.state='ADMITTED' AND c.dispatch_intent_at IS NULL AND c.origin_type IN ('MANUAL','AUTOMATION')
+      AND (c.origin_type='AUTOMATION' OR c.actor_user_id=actor_id)
       AND c.manual_epoch_snapshot=actuator.manual_epoch AND c.admission_order=actuator.last_admission_order
       AND c.revision<9007199254740991 FOR UPDATE;
     IF NOT FOUND THEN RETURN; END IF;
@@ -200,7 +219,7 @@ BEGIN
     utc_ms := floor(extract(epoch FROM db_now)*1000)::bigint;
     deadline_ms := floor(extract(epoch FROM ledger.deadline_at)*1000)::bigint;
     IF slot.lease_until<=db_now OR ledger.deadline_at<=db_now
-      OR NOT EXISTS (SELECT FROM public.sessions s WHERE s.session_id=actor_session AND s.expires_at>db_now)
+      OR (ledger.origin_type='MANUAL' AND NOT EXISTS (SELECT FROM public.sessions s WHERE s.session_id=actor_session AND s.expires_at>db_now))
       OR evidence.observed_ms>utc_ms OR utc_ms::numeric-evidence.observed_ms>=profile.max_age_ms
       OR evidence.uncertainty_ms>profile.max_uncertainty_ms
       OR utc_ms::numeric-evidence.observed_ms+evidence.device_utc_ms+evidence.uncertainty_ms>=deadline_ms
@@ -274,7 +293,9 @@ BEGIN
               < floor(extract(epoch FROM c.deadline_at)*1000)
           AND w.status='ACTIVE' AND d.lifecycle_status='ACTIVE' AND r.maintenance='NONE'
           AND r.presence_state='ONLINE' AND r.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
-          AND EXISTS (
+          AND (CASE WHEN c.origin_type='AUTOMATION' THEN
+              command_lab.automation_delivery_current(c.workspace_id,c.command_id)
+          ELSE EXISTS (
               SELECT FROM public.audit_events audit
               JOIN public.users actor ON actor.user_id=audit.actor_user_id
               JOIN public.sessions sess ON (sess.session_id,sess.user_id)=(audit.session_id,actor.user_id)
@@ -288,7 +309,7 @@ BEGIN
                 AND NOT sess.limited AND sess.revoked_at IS NULL AND sess.expires_at>clock_timestamp()
                 AND m.status='ACTIVE' AND g.revoked_at IS NULL
                 AND (m.role='ADMIN' OR d.owner_user_id=actor.user_id)
-          )
+          ) END)
           AND slot.lease_until>clock_timestamp() AND c.deadline_at>clock_timestamp() AND c.state='DISPATCHING'
     );
 END

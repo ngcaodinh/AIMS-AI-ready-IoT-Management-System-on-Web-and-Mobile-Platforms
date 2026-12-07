@@ -508,11 +508,12 @@ test('014/015 mock regression: distinguishes 0 vs null vs gap buckets, keeps UTC
   },
 );
 
-test('016–019 mock regression: lost 202 recovery via GET lookup/manual retry, TIMED_OUT/UNKNOWN late evidence & acknowledge-unknown',
+test('016–019 and 033 mock regression: DEVICE_BUSY, lost 202 recovery, and TIMED_OUT/UNKNOWN reconciliation',
   async ({ page }) => {
     let postAttempts = 0;
     let firstIdemKey = null;
     let currentCommandState = null;
+    let actuatorBusy = true;
 
     await setupAuthRoutes(page, async (route, req, url) => {
       const p = url.pathname;
@@ -541,6 +542,10 @@ test('016–019 mock regression: lost 202 recovery via GET lookup/manual retry, 
         return true;
       }
       if (p === `/api/v1/devices/${DEVICE_A_ID}/commands` && req.method() === 'POST') {
+        if (actuatorBusy) {
+          await route.fulfill({ status: 409, json: { error: { code: 'DEVICE_BUSY', message: 'in flight' } } });
+          return true;
+        }
         postAttempts += 1;
         const idemKey = await req.headerValue('idempotency-key');
         if (postAttempts === 1) {
@@ -621,6 +626,11 @@ test('016–019 mock regression: lost 202 recovery via GET lookup/manual retry, 
     await page.getByPlaceholder('Nhập UUID thiết bị').fill(DEVICE_A_ID);
     await page.getByRole('button', { name: 'Mở thiết bị' }).click();
 
+    await page.getByRole('button', { name: 'Gửi SET_VALUE (fan)' }).click();
+    await expect(page.getByText(/Lệnh thủ công chưa được tiếp nhận và chưa thay thế lệnh tự động/)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Đối soát GET /lookup' })).toHaveCount(0);
+    expect(currentCommandState).toBeNull();
+    actuatorBusy = false;
     await page.getByRole('button', { name: 'Gửi SET_VALUE (fan)' }).click();
     await expect(page.getByRole('button', { name: 'Đối soát GET /lookup' })).toBeVisible();
     // Bảo đảm không tự gửi lại POST trong nền khi vừa gặp 503.

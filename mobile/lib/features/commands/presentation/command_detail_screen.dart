@@ -336,6 +336,11 @@ class _CommandDetailScreenState extends State<CommandDetailScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (cmd.source == CommandSource.manual && cmd.isPending)
+            const Text(
+              'Lệnh thủ công đã được tiếp nhận. Đang chờ kết quả từ thiết bị.',
+              key: ValueKey('manual-command-pending'),
+            ),
           Wrap(
             spacing: 8,
             runSpacing: 8,

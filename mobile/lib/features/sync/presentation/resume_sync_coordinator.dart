@@ -22,7 +22,7 @@ final class ResumeSyncCoordinator extends ChangeNotifier {
     Duration Function()? elapsed,
     DateTime Function()? nowUtc,
   }) : _readCache = readCache,
-       _waitDelay = waitDelay ?? Future<void>.delayed,
+       _customWaitDelay = waitDelay,
        _elapsed = elapsed ?? _createMonotonicClock(),
        _nowUtc = nowUtc ?? (() => DateTime.now().toUtc());
 
@@ -35,9 +35,37 @@ final class ResumeSyncCoordinator extends ChangeNotifier {
   static const Duration maxCycleBudget = Duration(seconds: 30);
 
   final ScopedReadOnlyCache _readCache;
-  final Future<void> Function(Duration delay) _waitDelay;
+  final Future<void> Function(Duration delay)? _customWaitDelay;
   final Duration Function() _elapsed;
   final DateTime Function() _nowUtc;
+  final List<({Timer timer, Completer<void> completer})> _pendingDelays = [];
+
+  /// Chờ backoff có thể hủy ngay khi coordinator bị `enterBackground` hoặc `dispose`.
+  Future<void> _waitDelay(Duration delay) {
+    final custom = _customWaitDelay;
+    if (custom != null) return custom(delay);
+    if (_disposed || delay <= Duration.zero) return Future<void>.value();
+    final completer = Completer<void>();
+    late final ({Timer timer, Completer<void> completer}) entry;
+    final timer = Timer(delay, () {
+      _pendingDelays.remove(entry);
+      if (!completer.isCompleted) completer.complete();
+    });
+    entry = (timer: timer, completer: completer);
+    _pendingDelays.add(entry);
+    return completer.future;
+  }
+
+  /// Hủy mọi Timer backoff đang chờ khi chuyển trạng thái nền hoặc hủy coordinator.
+  void _cancelPendingDelays() {
+    for (final entry in List.of(_pendingDelays)) {
+      entry.timer.cancel();
+      if (!entry.completer.isCompleted) {
+        entry.completer.complete();
+      }
+    }
+    _pendingDelays.clear();
+  }
 
   static Duration Function() _createMonotonicClock() {
     final watch = Stopwatch()..start();
@@ -68,8 +96,14 @@ final class ResumeSyncCoordinator extends ChangeNotifier {
   /// Output: số epoch đồng bộ đơn điệu hiện tại.
   int get syncEpoch => _syncEpoch;
 
-  /// Output: `true` nếu có thể cho phép người dùng thực hiện mutation lên server.
+  /// Output: `true` nếu có thể cho phép người dùng thực hiện mutation theo workspace lên server.
   bool get canMutate => !_snapshot.mutationsLocked;
+
+  /// Output: `true` nếu phiên full đã xác thực và trực tuyến cho mutation toàn cục `/me/preferences` (dùng được cả khi `noWorkspace`, `RC-PREF-001`).
+  bool get canMutateGlobalProfile =>
+      _snapshot.phase == AppSyncPhase.ready ||
+      _snapshot.phase == AppSyncPhase.partialSync ||
+      _snapshot.phase == AppSyncPhase.noWorkspace;
 
   /// Khóa control và che dữ liệu nhạy cảm ngay khi App rời foreground (`AT-WF-042-02`).
   void enterBackground() {
@@ -77,6 +111,7 @@ final class ResumeSyncCoordinator extends ChangeNotifier {
     _syncEpoch++;
     _inFlightSync = null;
     _inFlightEpoch = null;
+    _cancelPendingDelays();
     _readCache.concealForBackground();
     _publish(
       SyncEpochSnapshot(
@@ -449,8 +484,9 @@ final class ResumeSyncCoordinator extends ChangeNotifier {
           }
           await _waitDelay(Duration(seconds: e.retryAfterSeconds!));
         }
-      } catch (e) {
-        lastError = e;
+      } catch (_) {
+        // Không tự retry lỗi lập trình hoặc lỗi protocol không thuộc danh mục tạm thời.
+        rethrow;
       }
     }
     if (lastError != null) {
@@ -485,6 +521,7 @@ final class ResumeSyncCoordinator extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _inFlightSync = null;
+    _cancelPendingDelays();
     super.dispose();
   }
 }

@@ -11,6 +11,7 @@ enum Batch3CapabilityId {
   pushTest,
   notificationsInbox,
   workspaceEvents,
+  workspaceEventMutations,
   workspaceSettingsPatch,
   ruleDryRun,
   rulePublish,
@@ -57,6 +58,44 @@ final class Batch3CapabilityRegistry {
       Batch3CapabilityId.adminAuditLogs,
     },
   });
+
+  /// Bảng cổng mặc định khớp chính xác các route Batch 3 đã mount trên `auth_router(state)` của `origin/dev`:
+  /// - Sẵn sàng: `getProfile`, `patchProfilePreferences`, `workspacePushPreference`, `notificationsInbox`, `workspaceEvents` (reads), `adminPushDiagnostics`, `pushInstallations`, `pushTest` (nếu thiếu vault/fixture phía deployment sẽ trả `503 PUSH_UNAVAILABLE` trung thực).
+  /// - Vẫn chặn (`blockedDependency`): `workspaceEventMutations` (038 ACK/Resolve), `workspaceSettingsPatch` (065), `ruleDryRun` (029), `ruleLifecycle` (030), `ruleExecutions` (035).
+  static const Batch3CapabilityRegistry batch3ProviderDefaults =
+      Batch3CapabilityRegistry(
+        readyCapabilities: {
+          Batch3CapabilityId.getProfile,
+          Batch3CapabilityId.patchProfilePreferences,
+          Batch3CapabilityId.workspacePushPreference,
+          Batch3CapabilityId.adminPushDiagnostics,
+          Batch3CapabilityId.pushInstallations,
+          Batch3CapabilityId.pushTest,
+          Batch3CapabilityId.notificationsInbox,
+          Batch3CapabilityId.workspaceEvents,
+          Batch3CapabilityId.adminAuditLogs,
+        },
+      );
+
+  /// Profile tích hợp lab Batch 2B; deployment thường giữ nguyên các cổng trước.
+  static const batch2bLab = Batch3CapabilityRegistry(
+    readyCapabilities: {
+      Batch3CapabilityId.getProfile,
+      Batch3CapabilityId.patchProfilePreferences,
+      Batch3CapabilityId.workspacePushPreference,
+      Batch3CapabilityId.adminPushDiagnostics,
+      Batch3CapabilityId.pushInstallations,
+      Batch3CapabilityId.pushTest,
+      Batch3CapabilityId.notificationsInbox,
+      Batch3CapabilityId.workspaceEvents,
+      Batch3CapabilityId.workspaceEventMutations,
+      Batch3CapabilityId.ruleDryRun,
+      Batch3CapabilityId.rulePublish,
+      Batch3CapabilityId.ruleLifecycle,
+      Batch3CapabilityId.ruleExecutions,
+      Batch3CapabilityId.adminAuditLogs,
+    },
+  );
 
   final Set<Batch3CapabilityId> readyCapabilities;
 
@@ -137,10 +176,19 @@ final class Batch3CapabilityRegistry {
     Batch3CapabilityId.workspaceEvents: Batch3BlockedCapability(
       capability: Batch3CapabilityId.workspaceEvents,
       status: Batch3CapabilityStatus.blockedDependency,
-      endpoint: 'GET/POST /api/v1/events',
+      endpoint: 'GET /api/v1/events',
       dependencyRef:
-          'FEAT-TN-037/038/047 backend workspace events & ACK/resolve (503)',
-      reason: 'Máy chủ chưa mở /api/v1/events; chưa thể tải sự kiện hoặc gửi ACK/Resolve.',
+          'FEAT-TN-037/038/047 backend workspace events read projection',
+      reason:
+          'Máy chủ chưa mở GET /api/v1/events; chưa thể tải danh sách sự kiện.',
+    ),
+    Batch3CapabilityId.workspaceEventMutations: Batch3BlockedCapability(
+      capability: Batch3CapabilityId.workspaceEventMutations,
+      status: Batch3CapabilityStatus.blockedDependency,
+      endpoint: 'POST /api/v1/events/{id}/ack|resolve',
+      dependencyRef:
+          'FEAT-TN-038 backend workspace events ACK/resolve mutations',
+      reason: 'Máy chủ chưa mở POST /api/v1/events/{id}/ack|resolve; hiện chỉ xem sự kiện ở chế độ đọc.',
     ),
     Batch3CapabilityId.workspaceSettingsPatch: Batch3BlockedCapability(
       capability: Batch3CapabilityId.workspaceSettingsPatch,

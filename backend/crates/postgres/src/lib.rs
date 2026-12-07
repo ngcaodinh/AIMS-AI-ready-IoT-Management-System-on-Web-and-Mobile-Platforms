@@ -14,10 +14,15 @@ mod dashboard_document;
 mod device;
 mod device_archive;
 mod device_suspend;
+mod event_mutation;
+mod event_producer;
 mod idempotency;
 mod identity;
 mod ingress_journal;
+mod rule_automation;
 pub mod rule_calendar;
+mod rule_cancellation;
+mod rule_command;
 mod rule_condition_trace;
 mod rule_connectivity;
 mod rule_draft;
@@ -46,6 +51,11 @@ mod push_installations;
 mod push_test;
 mod realtime;
 pub use realtime::{RealtimeOutboxRow, RuleRealtimeOutboxRow};
+mod rule_history;
+mod rule_run_now;
+mod rule_runtime;
+mod rule_schedule_intake;
+mod rule_wait;
 mod session;
 mod subjects;
 mod telemetry_history;
@@ -64,6 +74,7 @@ use iot_application::{
     error::ApplicationError,
 };
 pub use observability::AuditFailureCounts;
+pub use rule_automation::AutomationProgress;
 pub use rule_condition_trace::ConditionTraceDocument;
 pub use rule_connectivity::{CommittedConnectivitySource, ConnectivitySourceReason};
 pub use rule_draft::RuleDraftDefinition;
@@ -71,8 +82,12 @@ pub use rule_evaluation::compile_predicate;
 pub use rule_evaluation::dry_run::{
     DryRunFrame, FrozenDevice, FrozenMeasurement, PreviewAction, PreviewTrigger,
 };
-pub use rule_source_decision::{RuleSourceDecision, RuleSourceKind, RuleSourceLease};
+pub use rule_run_now::{RunNowError, RunNowIntent};
+pub use rule_source_decision::{
+    RuleActionKeys, RuleSourceDecision, RuleSourceKind, RuleSourceLease,
+};
 pub use rule_threshold_producer::ThresholdProduction;
+pub use rule_wait::WaitProgress;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 pub use workspace_reads::PgProjectionPayload;

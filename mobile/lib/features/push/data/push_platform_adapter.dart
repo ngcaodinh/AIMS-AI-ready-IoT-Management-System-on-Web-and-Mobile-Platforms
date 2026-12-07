@@ -19,6 +19,11 @@ final class PushPlatformStatusSnapshot {
   final PushPermissionStatus permissionStatus;
   final bool channelEnabled;
   final String? fcmToken;
+
+  /// Bảo vệ bí mật token: không bao giờ in giá trị `fcmToken` qua `toString()`.
+  @override
+  String toString() =>
+      'PushPlatformStatusSnapshot(sdk=$sdkAvailable, permission=${permissionStatus.wireValue}, channel=$channelEnabled, hasToken=${fcmToken != null})';
 }
 
 /// Giao diện trừu tượng hóa OS permission và FCM SDK trên Android (`FEAT-TN-045` §8.5).
@@ -37,6 +42,25 @@ abstract interface class PushPlatformAdapter {
 
   /// Mở trang cài đặt thông báo của ứng dụng trong OS Settings khi quyền đang `DENIED` hoặc channel bị tắt.
   Future<bool> openAppNotificationSettings();
+}
+
+/// Cổng mở rộng cho bridge native Android đẩy sự kiện token refresh, thông điệp foreground, tap và thu hồi phiên.
+abstract interface class PushPlatformMessagingPort
+    implements PushPlatformAdapter {
+  /// Luồng token FCM mới đã qua cổng phiên/cấu hình tại lớp nền tảng.
+  Stream<String> get tokenRefreshes;
+
+  /// Luồng data map từ FCM nhận khi ứng dụng đang foreground để dedupe banner.
+  Stream<Map<Object?, Object?>> get foregroundMessages;
+
+  /// Luồng data map khi người dùng chạm thông báo ở warm/foreground.
+  Stream<Map<Object?, Object?>> get notificationTaps;
+
+  /// Lấy và xóa dữ liệu tap thông báo khởi động nguội (tối đa 1 lần trong RAM).
+  Future<Map<Object?, Object?>?> consumePendingNotificationTap();
+
+  /// Tắt FCM auto-init và xóa pending tap trong RAM khi logout hoặc thu hồi phiên.
+  Future<void> revokeSessionPushState();
 }
 
 /// Adapter mặc định khi build chưa tích hợp Firebase FCM SDK/Google Services (`sdkAvailable=false`).

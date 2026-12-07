@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rule execution history v1",
+  "$defs": {
+    "Status": {"enum": ["EVALUATING", "RUNNING", "WAITING", "NO_MATCH", "SKIPPED", "SUCCEEDED", "PARTIAL", "FAILED", "NEEDS_ATTENTION", "CANCELLED"]},
+    "Instant": {"type": "string", "format": "date-time"},
+    "NullableInstant": {"anyOf": [{"$ref": "#/$defs/Instant"}, {"type": "null"}]},
+    "Id": {"type": "string", "format": "uuid"},
+    "NullableId": {"anyOf": [{"$ref": "#/$defs/Id"}, {"type": "null"}]},
+    "Summary": {
+      "type": "object",
+      "required": ["terminalActionIndex"],
+      "additionalProperties": false,
+      "properties": {"terminalActionIndex": {"type": ["integer", "null"], "minimum": 0, "maximum": 4}}
+    },
+    "Common": {
+      "type": "object",
+      "required": ["schemaVersion", "executionId", "ruleVersionId", "triggerId", "createdAt", "startedAt", "completedAt", "status", "terminalReason", "summary", "revision", "updatedAt"],
+      "properties": {
+        "schemaVersion": {"const": 1},
+        "executionId": {"$ref": "#/$defs/Id"},
+        "ruleVersionId": {"$ref": "#/$defs/Id"},
+        "triggerId": {"type": "string", "minLength": 1},
+        "createdAt": {"$ref": "#/$defs/Instant"},
+        "startedAt": {"$ref": "#/$defs/NullableInstant"},
+        "completedAt": {"$ref": "#/$defs/NullableInstant"},
+        "status": {"$ref": "#/$defs/Status"},
+        "terminalReason": {"type": ["string", "null"]},
+        "summary": {"$ref": "#/$defs/Summary"},
+        "revision": {"type": "integer", "minimum": 1},
+        "updatedAt": {"$ref": "#/$defs/Instant"}
+      },
+      "if": {"properties": {"status": {"enum": ["NO_MATCH", "SKIPPED"]}}},
+      "then": {"properties": {"startedAt": {"type": "null"}}}
+    },
+    "ListItem": {"$ref": "#/$defs/Common", "unevaluatedProperties": false},
+    "Page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "nextCursor"],
+      "properties": {
+        "items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/ListItem"}},
+        "nextCursor": {"type": ["string", "null"], "minLength": 1}
+      }
+    },
+    "Action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "stableActionId", "type", "status", "startedAt", "completedAt", "dueAt", "commandId", "resultCode", "reason", "lateEvidence"],
+      "properties": {
+        "index": {"type": "integer", "minimum": 0, "maximum": 4},
+        "stableActionId": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "type": {"enum": ["SET_VALUE", "WAIT", "NOTIFY"]},
+        "status": {"enum": ["BLOCKED", "READY", "WAITING", "DISPATCHING", "AWAITING_RESULT", "SUCCEEDED", "FAILED", "CANCELLED", "NEEDS_ATTENTION"]},
+        "startedAt": {"$ref": "#/$defs/NullableInstant"},
+        "completedAt": {"$ref": "#/$defs/NullableInstant"},
+        "dueAt": {"$ref": "#/$defs/NullableInstant"},
+        "commandId": {"$ref": "#/$defs/NullableId"},
+        "resultCode": {"enum": [null, "SUCCEEDED", "FAILED_KNOWN", "CANCELLED_GUARD", "CANCELLED_DEADLINE", "UNKNOWN"]},
+        "reason": {"type": ["string", "null"]},
+        "lateEvidence": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["evidenceId", "receivedAt"], "properties": {"evidenceId": {"$ref": "#/$defs/Id"}, "receivedAt": {"$ref": "#/$defs/Instant"}}}}
+      }
+    },
+    "Detail": {
+      "$ref": "#/$defs/Common",
+      "unevaluatedProperties": false,
+      "required": ["ruleVersion", "trigger", "inputSnapshot", "conditionTrace", "actionTimeline", "deadline"],
+      "properties": {
+        "ruleVersion": {"type": "object"},
+        "trigger": {"type": "object"},
+        "inputSnapshot": {"type": "object"},
+        "conditionTrace": {"type": "object"},
+        "actionTimeline": {"type": "array", "maxItems": 5, "items": {"$ref": "#/$defs/Action"}},
+        "deadline": {"$ref": "#/$defs/NullableInstant"}
+      },
+      "if": {"properties": {"status": {"enum": ["NO_MATCH", "SKIPPED"]}}},
+      "then": {"properties": {"deadline": {"type": "null"}, "actionTimeline": {"maxItems": 0}}}
+    }
+  }
+}

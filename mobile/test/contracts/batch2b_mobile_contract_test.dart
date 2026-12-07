@@ -232,18 +232,31 @@ void main() {
   test(
     'decodes private notification and event identities from committed frames',
     () {
-      final frames = (fixture['realtime'] as List).cast<Map<String, dynamic>>();
-      final event = RealtimeInvalidationMessage.tryParseOther(
-        frames.first,
-      ) as RealtimePrivateInvalidationMessage;
-      final notification = RealtimeInvalidationMessage.tryParseOther(
-        frames.last,
-      ) as RealtimePrivateInvalidationMessage;
-      expect(event.resourceType, RealtimeResourceType.event);
-      expect(event.resourceId, isNot(event.eventId));
-      expect(notification.resourceType, RealtimeResourceType.notification);
-      expect(notification.revision, 2);
-      final invalid = {...frames.last, 'resourceId': execution};
+      final frames = {
+        for (final frame
+            in (fixture['realtime'] as List).cast<Map<String, dynamic>>())
+          frame['type']: frame,
+      };
+      final types = {
+        'event.updated': RealtimeResourceType.event,
+        'notification.updated': RealtimeResourceType.notification,
+        'notification.created': RealtimeResourceType.notification,
+        'execution.updated': RealtimeResourceType.execution,
+      };
+      for (final entry in types.entries) {
+        final frame = frames[entry.key]!;
+        final message = RealtimeInvalidationMessage.tryParseOther(
+          frame,
+        ) as RealtimePrivateInvalidationMessage;
+        expect(message.resourceType, entry.value);
+        expect(message.resourceId, frame['resourceId']);
+        expect(message.resourceId, isNot(message.eventId));
+        expect(message.revision, frame['revision']);
+      }
+      final invalid = {
+        ...frames['notification.updated']!,
+        'resourceId': execution,
+      };
       expect(
         () => RealtimeInvalidationMessage.tryParseOther(invalid),
         throwsFormatException,

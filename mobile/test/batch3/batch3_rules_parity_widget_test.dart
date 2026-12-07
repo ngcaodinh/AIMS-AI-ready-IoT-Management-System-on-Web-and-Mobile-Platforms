@@ -279,6 +279,14 @@ void main() {
         final syncCoord = ResumeSyncCoordinator(
           readCache: ScopedReadOnlyCache(),
         );
+        await syncCoord.synchronize(
+          accountId: accountId,
+          workspaceId: workspaceId,
+          sessionGeneration: 1,
+          contextGeneration: 1,
+          /// Xác nhận workspace của fixture để kiểm tra các tab sau khi đồng bộ.
+          verifySessionAndMembership: (_) async => true,
+        );
         final prefCtrl = PreferencesController(
           repository: HttpPreferencesRepository(transport: blockedTransport),
           accountId: accountId,

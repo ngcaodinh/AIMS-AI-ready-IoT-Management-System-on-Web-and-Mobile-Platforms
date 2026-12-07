@@ -234,7 +234,11 @@ final class AppRealtimeFrameEvent extends AppRealtimeSocketEvent {
 enum RealtimeResourceType {
   dashboard('DASHBOARD'),
   device('DEVICE'),
-  command('COMMAND');
+  command('COMMAND'),
+  execution('EXECUTION'),
+  event('EVENT'),
+  notification('NOTIFICATION'),
+  notificationFeed('NOTIFICATION_FEED');
 
   /// Gắn tên wire chữ hoa bắt buộc theo hợp đồng `do_an_3-473`.
   const RealtimeResourceType(this.wireValue);
@@ -249,6 +253,10 @@ enum RealtimeResourceType {
     'DASHBOARD' => RealtimeResourceType.dashboard,
     'DEVICE' => RealtimeResourceType.device,
     'COMMAND' => RealtimeResourceType.command,
+    'EXECUTION' => RealtimeResourceType.execution,
+    'EVENT' => RealtimeResourceType.event,
+    'NOTIFICATION' => RealtimeResourceType.notification,
+    'NOTIFICATION_FEED' => RealtimeResourceType.notificationFeed,
     _ => null,
   };
 }
@@ -283,8 +291,7 @@ final class RealtimeResourceRef {
       other.resourceId.toLowerCase() == resourceId.toLowerCase();
 
   @override
-  int get hashCode =>
-      Object.hash(resourceType, resourceId.toLowerCase());
+  int get hashCode => Object.hash(resourceType, resourceId.toLowerCase());
 }
 
 const int realtimeMaxResourcesPerSocket = 64;
@@ -446,8 +453,8 @@ final class AppRealtimeControlEvent extends AppRealtimeSocketEvent {
     if (type == 'error') {
       final rawReqId = raw['requestId'];
       final code = raw['code'];
-      final String? requestId = rawReqId is String &&
-              _requestIdAsciiPattern.hasMatch(rawReqId)
+      final String? requestId =
+          rawReqId is String && _requestIdAsciiPattern.hasMatch(rawReqId)
           ? rawReqId
           : null;
       if ((rawReqId != null && requestId == null) ||
@@ -489,7 +496,15 @@ sealed class RealtimeInvalidationMessage {
   /// Errors: `FormatException('PROTOCOL_ERROR')` khi cùng type nhưng sai schema wire.
   static RealtimeInvalidationMessage? tryParseOther(Map<String, dynamic> raw) {
     final type = raw['type'];
-    if (type != 'config.updated' &&
+    final privateResource = switch (type) {
+      'execution.updated' => RealtimeResourceType.execution,
+      'event.updated' => RealtimeResourceType.event,
+      'notification.created' ||
+      'notification.updated' => RealtimeResourceType.notification,
+      _ => null,
+    };
+    if (privateResource == null &&
+        type != 'config.updated' &&
         type != 'device.updated' &&
         type != 'command.updated' &&
         type != 'telemetry.stored') {
@@ -526,6 +541,51 @@ sealed class RealtimeInvalidationMessage {
     final revision = raw['revision'];
     if (revision is! int || revision < 1) {
       throw const FormatException('PROTOCOL_ERROR');
+    }
+
+    if (privateResource != null) {
+      // Payload chỉ dùng để kiểm tra frame; GET scoped mới cung cấp dữ liệu cho UI.
+      final valid = switch (type) {
+        'execution.updated' => data.length == 1 && _strictUuid(data['ruleId']),
+        'event.updated' =>
+          data.length == 1 &&
+              const {
+                'OPEN',
+                'ACKNOWLEDGED',
+                'RESOLVED',
+              }.contains(data['state']),
+        'notification.created' =>
+          revision == 1 &&
+              data.length == 4 &&
+              data['schemaVersion'] == 1 &&
+              data['kind'] == 'EVENT' &&
+              data['notificationId'] == resId &&
+              _strictUuid(data['eventId']),
+        'notification.updated' =>
+          revision == 2 &&
+              data.length == 7 &&
+              data['schemaVersion'] == 1 &&
+              data['revision'] == 2 &&
+              data['notificationId'] == resId &&
+              (data['kind'] == 'EVENT' && _strictUuid(data['eventId']) ||
+                  data['kind'] == 'PUSH_TEST' &&
+                      data.containsKey('eventId') &&
+                      data['eventId'] == null),
+        _ => false,
+      };
+      if (!valid) throw const FormatException('PROTOCOL_ERROR');
+      if (type == 'notification.updated') {
+        _parseStrictUtc(data['readAt']);
+        _parseStrictUtc(data['updatedAt']);
+      }
+      return RealtimePrivateInvalidationMessage(
+        eventId: evId,
+        workspaceId: wsId,
+        resourceId: resId,
+        occurredAt: occurredAt,
+        resourceType: privateResource,
+        revision: revision,
+      );
     }
 
     if (type == 'config.updated') {
@@ -581,6 +641,23 @@ sealed class RealtimeInvalidationMessage {
       rawPayload: Map<String, Object?>.unmodifiable(raw),
     );
   }
+}
+
+/// Tín hiệu thay đổi đã commit cho tài nguyên riêng của Batch 2B.
+final class RealtimePrivateInvalidationMessage
+    extends RealtimeInvalidationMessage {
+  /// Giữ định danh và revision cần cho việc làm mới GET theo scope.
+  const RealtimePrivateInvalidationMessage({
+    required super.eventId,
+    required super.workspaceId,
+    required super.resourceId,
+    required super.occurredAt,
+    required this.resourceType,
+    required this.revision,
+  });
+
+  final RealtimeResourceType resourceType;
+  final int revision;
 }
 
 /// Sự kiện `config.updated` của dashboard (`UPDATED` hoặc `DELETED` kèm revision dương).
@@ -687,7 +764,8 @@ abstract interface class AppRealtimeHandle {
 }
 
 /// Mở rộng `AppRealtimeHandle` cho phép gửi TEXT frame (`subscribe` / `unsubscribe`) sau `"AUTHENTICATED"`.
-abstract interface class SubscribableRealtimeHandle implements AppRealtimeHandle {
+abstract interface class SubscribableRealtimeHandle
+    implements AppRealtimeHandle {
   /// Gửi một frame TEXT (JSON subscribe/unsubscribe) qua kết nối WebSocket hiện đang mở.
   /// Input
   /// Param: textFrame — chuỗi JSON đã đóng gói qua `buildRealtimeSubscriptionFrame`.

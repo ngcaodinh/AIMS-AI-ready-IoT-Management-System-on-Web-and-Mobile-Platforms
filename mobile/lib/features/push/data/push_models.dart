@@ -86,6 +86,7 @@ final class PushInstallationRecord {
     this.boundAccountId,
     this.hasAskedPermission = false,
     this.recoveryRequired = false,
+    this.lastRegisteredPermission,
   });
 
   final String installationId;
@@ -97,6 +98,7 @@ final class PushInstallationRecord {
   final String? boundAccountId;
   final bool hasAskedPermission;
   final bool recoveryRequired;
+  final PushPermissionStatus? lastRegisteredPermission;
 
   /// Tạo bản sao cập nhật một phần trường giữ nguyên bất biến các thông tin còn lại.
   PushInstallationRecord copyWith({
@@ -113,6 +115,7 @@ final class PushInstallationRecord {
     bool clearBoundAccount = false,
     bool? hasAskedPermission,
     bool? recoveryRequired,
+    PushPermissionStatus? lastRegisteredPermission,
   }) => PushInstallationRecord(
     installationId: installationId ?? this.installationId,
     installationSequence: installationSequence ?? this.installationSequence,
@@ -129,6 +132,8 @@ final class PushInstallationRecord {
         : (boundAccountId ?? this.boundAccountId),
     hasAskedPermission: hasAskedPermission ?? this.hasAskedPermission,
     recoveryRequired: recoveryRequired ?? this.recoveryRequired,
+    lastRegisteredPermission:
+        lastRegisteredPermission ?? this.lastRegisteredPermission,
   );
 
   /// Chuyển sang JSON để ghi vào `FlutterSecureStorage` namespace riêng (không dùng cho cache DTO).
@@ -143,11 +148,13 @@ final class PushInstallationRecord {
     'boundAccountId': boundAccountId,
     'hasAskedPermission': hasAskedPermission,
     'recoveryRequired': recoveryRequired,
+    if (lastRegisteredPermission != null)
+      'lastRegisteredPermission': lastRegisteredPermission!.wireValue,
   };
 
   /// Giải mã từ JSON trong secure storage, kiểm tra kiểu chặt chẽ.
   factory PushInstallationRecord.fromJson(Object? value) {
-    if (value is! Map<String, Object?> || value['version'] != 1) {
+    if (value is! Map<Object?, Object?> || value['version'] != 1) {
       throw const FormatException('INVALID_PUSH_INSTALLATION_RECORD');
     }
     final installationId = requireWireUuid(value['installationId']);
@@ -156,6 +163,7 @@ final class PushInstallationRecord {
     final serverId = rawServerId == null ? null : requireWireUuid(rawServerId);
     final rawBound = value['boundAccountId'];
     final boundAccountId = rawBound == null ? null : requireWireUuid(rawBound);
+    final rawPermission = value['lastRegisteredPermission'];
     return PushInstallationRecord(
       installationId: installationId,
       installationSequence: sequence,
@@ -169,6 +177,9 @@ final class PushInstallationRecord {
       boundAccountId: boundAccountId,
       hasAskedPermission: (value['hasAskedPermission'] as bool?) ?? false,
       recoveryRequired: (value['recoveryRequired'] as bool?) ?? false,
+      lastRegisteredPermission: rawPermission == null
+          ? null
+          : PushPermissionStatus.fromWire(rawPermission),
     );
   }
 

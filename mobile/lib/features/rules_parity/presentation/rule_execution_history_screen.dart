@@ -4,6 +4,7 @@ import '../../../ui/nexa_auth_theme.dart';
 import '../../../ui/nexa_status_badge.dart';
 import '../../batch3/data/batch3_capability_gates.dart';
 import '../../preferences/data/timezone_formatter.dart';
+import '../../sync/data/ambiguous_intent_tracker.dart';
 import '../../rules/data/rule_draft_models.dart';
 import '../../rules/data/rule_draft_validator.dart';
 import '../data/rule_parity_models.dart';
@@ -21,6 +22,10 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
   /// Param: workingDraftContent — nội dung nháp hiện hành (bao gồm thay đổi chưa lưu) để dry-run `DRAFT`.
   /// Param: draftEditGeneration — bộ đếm sửa đổi draft để đánh dấu kết quả dry-run cũ khi sửa tiếp.
   /// Param: onRuleLifecycleChanged — callback đồng bộ lại `RuleEditorController` sau publish/enable/disable/archive.
+  /// Param: ambiguousIntents — danh sách descriptor lệnh/RunNow chưa rõ kết quả thuộc workspace hiện tại.
+  /// Param: onReconcileIntent — callback đối soát chỉ đọc (`GET`) cho một descriptor cụ thể (không tự replay POST).
+  /// Param: onDismissReconciledIntent — callback xóa descriptor sau khi đã về trạng thái terminal.
+  /// Param: onOpenRuleEditor — callback mở màn hình soạn thảo `RuleDraft` 5 bước khi host hỗ trợ.
   const RuleExecutionHistoryScreen({
     super.key,
     required this.controller,
@@ -30,6 +35,10 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
     this.workingDraftContent,
     this.draftEditGeneration = 0,
     this.onRuleLifecycleChanged,
+    this.ambiguousIntents = const [],
+    this.onReconcileIntent,
+    this.onDismissReconciledIntent,
+    this.onOpenRuleEditor,
   });
 
   final RuleParityController controller;
@@ -39,6 +48,12 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
   final RuleDraftContent? workingDraftContent;
   final int draftEditGeneration;
   final ValueChanged<RuleLifecycleSummaryDto>? onRuleLifecycleChanged;
+  final List<AmbiguousIntentDescriptor> ambiguousIntents;
+  final Future<void> Function(AmbiguousIntentDescriptor descriptor)?
+  onReconcileIntent;
+  final Future<void> Function(AmbiguousIntentDescriptor descriptor)?
+  onDismissReconciledIntent;
+  final VoidCallback? onOpenRuleEditor;
 
   /// Tạo state giữ bộ điều khiển nhập liệu và cấu hình mô phỏng Dry-run cục bộ.
   @override
@@ -48,6 +63,50 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
 
 class _RuleExecutionHistoryScreenState
     extends State<RuleExecutionHistoryScreen> {
+  String? _reconcilingKey;
+  RuleExecutionStatus? _historyStatus;
+  DateTimeRange? _historyRange;
+
+  /// Chọn tối đa 30 ngày UTC; cận trên là đầu ngày liền sau ngày cuối.
+  Future<void> _chooseHistoryRange() async {
+    final now = DateTime.now().toUtc();
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: now.subtract(const Duration(days: 29)),
+      lastDate: now,
+      initialDateRange: _historyRange,
+      helpText: 'Khoảng ngày thực thi (UTC)',
+    );
+    if (mounted && range != null) setState(() => _historyRange = range);
+  }
+
+  /// Nạp trang đầu theo trạng thái và cửa sổ UTC mà người dùng đã chọn.
+  Future<void> _loadHistory(String ruleId) {
+    final range = _historyRange;
+    return widget.controller.loadExecutions(
+      ruleId,
+      status: _historyStatus,
+      from: range == null
+          ? null
+          : DateTime.utc(range.start.year, range.start.month, range.start.day),
+      to: range == null
+          ? null
+          : DateTime.utc(range.end.year, range.end.month, range.end.day + 1),
+    );
+  }
+
+  /// Đối soát intent qua GET và khóa thao tác đến khi hoàn tất.
+  Future<void> _handleReconcileIntent(AmbiguousIntentDescriptor item) async {
+    final reconcile = widget.onReconcileIntent;
+    if (reconcile == null) return;
+    setState(() => _reconcilingKey = item.idempotencyKey);
+    try {
+      await reconcile(item);
+    } finally {
+      if (mounted) setState(() => _reconcilingKey = null);
+    }
+  }
+
   String _dryRunSourceKind = 'DRAFT';
   String _dryRunInputMode = 'LIVE_SNAPSHOT';
   DryRunSampleQuality _sampleQuality = DryRunSampleQuality.good;
@@ -103,36 +162,41 @@ class _RuleExecutionHistoryScreenState
     super.dispose();
   }
 
-  /// Lấy UUID Rule hiệu lực ưu tiên từ kết quả vòng đời mới nhất, `ruleDraft`, rồi `sampleRuleId`.
-  String? _resolveRuleId() =>
-      widget.controller.lastLifecycleSummary?.id ??
-      widget.ruleDraft?.id ??
-      widget.sampleRuleId;
+  /// Lấy UUID từ mục đang mở, vì controller được dùng lại giữa các Rule.
+  String? _resolveRuleId() => widget.ruleDraft?.id ?? widget.sampleRuleId;
+
+  /// Chỉ dùng tóm tắt từ mutation nếu khớp Rule và mới bằng bản đọc hiện tại.
+  RuleLifecycleSummaryDto? get _currentLifecycle {
+    final summary = widget.controller.lastLifecycleSummary;
+    return summary != null &&
+            summary.id == _resolveRuleId() &&
+            summary.revision >= (widget.ruleDraft?.revision ?? 0)
+        ? summary
+        : null;
+  }
 
   /// Lấy trạng thái vòng đời Rule mới nhất đang đồng bộ.
   RuleStatus? _resolveStatus() =>
-      widget.controller.lastLifecycleSummary?.status ??
-      widget.ruleDraft?.status;
+      _currentLifecycle?.status ?? widget.ruleDraft?.status;
 
-  /// Lấy aggregate revision mới nhất phục vụ kiểm tra `If-Match`.
+  /// Lấy aggregate revision mới nhất phục vụ kiểm tra If-Match.
   int? _resolveRevision() =>
-      widget.controller.lastLifecycleSummary?.revision ??
-      widget.ruleDraft?.revision;
+      _currentLifecycle?.revision ?? widget.ruleDraft?.revision;
 
-  /// Lấy `publishedVersionId` hiện tại của Rule nếu đã xuất bản.
-  String? _resolvePublishedVersionId() =>
-      widget.controller.lastLifecycleSummary?.publishedVersionId ??
-      widget.ruleDraft?.publishedVersionId;
+  /// Lấy ID phiên bản đã xuất bản từ cùng snapshot vòng đời.
+  String? _resolvePublishedVersionId() => _currentLifecycle == null
+      ? widget.ruleDraft?.publishedVersionId
+      : _currentLifecycle!.publishedVersionId;
 
-  /// Lấy `activeVersionId` hiện tại của Rule nếu đang kích hoạt.
-  String? _resolveActiveVersionId() =>
-      widget.controller.lastLifecycleSummary?.activeVersionId ??
-      widget.ruleDraft?.activeVersionId;
+  /// Lấy ID phiên bản đang chạy; null xác nhận Rule không còn kích hoạt.
+  String? _resolveActiveVersionId() => _currentLifecycle == null
+      ? widget.ruleDraft?.activeVersionId
+      : _currentLifecycle!.activeVersionId;
 
-  /// Lấy mốc `nextRunAt` UTC gần nhất (nếu Rule dùng lịch `SCHEDULE`).
-  String? _resolveNextRunAt() =>
-      widget.controller.lastLifecycleSummary?.nextRunAtUtc ??
-      widget.ruleDraft?.nextRunAt;
+  /// Lấy mốc UTC chạy tiếp theo nếu scheduler còn một lần chạy đã lập lịch.
+  String? _resolveNextRunAt() => _currentLifecycle == null
+      ? widget.ruleDraft?.nextRunAt
+      : _currentLifecycle!.nextRunAtUtc;
 
   /// Phân tích giá trị mẫu thô người dùng nhập thành `bool`, `num` hữu hạn hoặc `String`.
   Object? _parseSampleScalar(String raw) {
@@ -315,6 +379,7 @@ class _RuleExecutionHistoryScreenState
         final activeVersionId = _resolveActiveVersionId();
         final nextRunAt = _resolveNextRunAt();
         final isArchived = effectiveStatus == RuleStatus.archived;
+        final needsReview = effectiveStatus == RuleStatus.errorDisabled;
 
         return ListView(
           padding: const EdgeInsets.all(16),
@@ -377,6 +442,23 @@ class _RuleExecutionHistoryScreenState
                   const Text(
                     'Trình mô phỏng đánh giá điều kiện/timeline (`dry-run.v1.json`, luôn gắn `simulation: true`, không phát lệnh thật).',
                   ),
+                  if (needsReview)
+                    const Text(
+                      'Luật đã dừng do cơ chế bảo vệ. Kiểm tra lịch sử và sự kiện chẩn đoán, sau đó xác nhận để chuyển sang DISABLED trước khi bật lại.',
+                      key: ValueKey('rule-error-disabled-diagnostic'),
+                    ),
+                  if (widget.onOpenRuleEditor != null) ...[
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: OutlinedButton.icon(
+                        key: const ValueKey('rule-parity-open-editor-btn'),
+                        onPressed: widget.onOpenRuleEditor,
+                        icon: const Icon(Icons.edit_note_outlined),
+                        label: const Text('Mở trình soạn thảo Rule 5 bước'),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   if (!dryRunGate.isReady)
                     _RuleGateBox(
@@ -593,7 +675,8 @@ class _RuleExecutionHistoryScreenState
                               (!publishGate.isReady ||
                                   !lifecycleGate.isReady ||
                                   controller.lifecycleBusy ||
-                                  isArchived)
+                                  isArchived ||
+                                  needsReview)
                               ? null
                               : () async {
                                   final updated = await controller.publishRule(
@@ -615,10 +698,12 @@ class _RuleExecutionHistoryScreenState
                               (!lifecycleGate.isReady ||
                                   controller.lifecycleBusy ||
                                   isArchived ||
-                                  publishedVersionId == null)
+                                  (!needsReview && publishedVersionId == null))
                               ? null
                               : () async {
+                                  // Máy chủ chỉ cho phép khôi phục qua DISABLED trước khi bật lại.
                                   final nextEnable =
+                                      !needsReview &&
                                       effectiveStatus != RuleStatus.enabled;
                                   final updated = await controller
                                       .setRuleEnabled(
@@ -633,7 +718,9 @@ class _RuleExecutionHistoryScreenState
                                   }
                                 },
                           child: Text(
-                            effectiveStatus == RuleStatus.enabled
+                            needsReview
+                                ? 'Đã kiểm tra · Chuyển sang DISABLED'
+                                : effectiveStatus == RuleStatus.enabled
                                 ? 'Tắt Rule (Disable)'
                                 : 'Bật Rule (Enable)',
                           ),
@@ -656,7 +743,7 @@ class _RuleExecutionHistoryScreenState
                           onPressed:
                               (!lifecycleGate.isReady ||
                                   controller.runNowBusy ||
-                                  isArchived ||
+                                  effectiveStatus != RuleStatus.enabled ||
                                   activeVersionId == null)
                               ? null
                               : () => _confirmAndRunNow(
@@ -685,6 +772,57 @@ class _RuleExecutionHistoryScreenState
                 ],
               ),
             ),
+            if (widget.ambiguousIntents.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              _RuleCard(
+                title: 'Đối soát thao tác chưa rõ kết quả (FEAT-TN-043 / 044)',
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      'Các lệnh hoặc RunNow mất phản hồi chỉ được tra cứu chỉ đọc (`GET`), tuyệt đối không tự động gửi lại `POST`.',
+                    ),
+                    const SizedBox(height: 8),
+                    for (final item in widget.ambiguousIntents)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '${item.kind.name} · Trạng thái: ${item.uiState.name}${item.serverState != null ? ' (${item.serverState})' : ''}',
+                        ),
+                        subtitle: Text(
+                          'Thời điểm gửi: ${TimezoneDisplayFormatter.formatUtcInstant(item.submittedAtUtc, widget.displayTimezone).label}\n'
+                          'Target: ${item.targetId}'
+                          '${item.clockUntrusted ? '\nCảnh báo: phát hiện đồng hồ thiết bị bị lùi sau khi khởi động lại.' : ''}',
+                        ),
+                        trailing: Wrap(
+                          spacing: 6,
+                          children: [
+                            if (widget.onReconcileIntent != null)
+                              OutlinedButton(
+                                key: ValueKey(
+                                  'intent-reconcile-${item.idempotencyKey}',
+                                ),
+                                onPressed:
+                                    _reconcilingKey == item.idempotencyKey
+                                    ? null
+                                    : () => _handleReconcileIntent(item),
+                                child: const Text('Đối soát GET'),
+                              ),
+                            if (item.uiState ==
+                                    AmbiguousIntentState.reconciledTerminal &&
+                                widget.onDismissReconciledIntent != null)
+                              TextButton(
+                                onPressed: () =>
+                                    widget.onDismissReconciledIntent!(item),
+                                child: const Text('Đóng'),
+                              ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
             _RuleCard(
               title: 'Lịch sử thực thi Rule (MB-08 · FEAT-TN-035/044)',
@@ -697,6 +835,50 @@ class _RuleExecutionHistoryScreenState
                       text:
                           'BLOCKED_DEPENDENCY (${historyGate.endpoint}): ${historyGate.reason}',
                     ),
+                  if (effectiveRuleId != null && historyGate.isReady) ...[
+                    DropdownButtonFormField<RuleExecutionStatus?>(
+                      initialValue: _historyStatus,
+                      decoration: const InputDecoration(
+                        labelText: 'Trạng thái thực thi',
+                      ),
+                      items: [
+                        const DropdownMenuItem(
+                          value: null,
+                          child: Text('Tất cả'),
+                        ),
+                        for (final status in RuleExecutionStatus.values)
+                          if (status !=
+                                  RuleExecutionStatus.cancelledManualOverride &&
+                              status != RuleExecutionStatus.timedOutUnknown)
+                            DropdownMenuItem(
+                              value: status,
+                              child: Text(status.wireValue),
+                            ),
+                      ],
+                      onChanged: (status) =>
+                          setState(() => _historyStatus = status),
+                    ),
+                    Wrap(
+                      children: [
+                        TextButton(
+                          onPressed: _chooseHistoryRange,
+                          child: Text(
+                            _historyRange == null
+                                ? 'Chọn ngày (UTC)'
+                                : '${_historyRange!.start.toIso8601String().split('T').first} – '
+                                      '${_historyRange!.end.toIso8601String().split('T').first} UTC',
+                          ),
+                        ),
+                        if (_historyRange != null)
+                          IconButton(
+                            tooltip: 'Bỏ lọc theo ngày',
+                            onPressed: () =>
+                                setState(() => _historyRange = null),
+                            icon: const Icon(Icons.clear),
+                          ),
+                      ],
+                    ),
+                  ],
                   if (effectiveRuleId != null)
                     Wrap(
                       spacing: 8,
@@ -708,11 +890,11 @@ class _RuleExecutionHistoryScreenState
                               (controller.executionsLoading ||
                                   !historyGate.isReady)
                               ? null
-                              : () =>
-                                    controller.loadExecutions(effectiveRuleId),
+                              : () => _loadHistory(effectiveRuleId),
                           child: const Text('Tải lịch sử thực thi'),
                         ),
-                        if (controller.hasMoreExecutions)
+                        if (controller.historyRuleId == effectiveRuleId &&
+                            controller.hasMoreExecutions)
                           OutlinedButton(
                             key: const ValueKey('rule-history-more-btn'),
                             onPressed:
@@ -734,7 +916,9 @@ class _RuleExecutionHistoryScreenState
                       key: const ValueKey('rule-history-status'),
                     ),
                   ],
-                  for (final exec in controller.executions)
+                  for (final exec in controller.executions.where(
+                    (item) => item.ruleId == effectiveRuleId,
+                  ))
                     ListTile(
                       key: ValueKey('rule-execution-item-${exec.id}'),
                       contentPadding: EdgeInsets.zero,
@@ -746,18 +930,32 @@ class _RuleExecutionHistoryScreenState
                       ),
                       subtitle: Text(
                         'Trigger: ${exec.triggerType} · Tạo: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.createdAtUtc), widget.displayTimezone).label}\n'
-                        'Deadline: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.deadlineUtc), widget.displayTimezone).label}'
+                        '${exec.reason != null ? '\nLý do: ${exec.reason}' : ''}'
                         '${exec.actionTimeline.any((s) => s.isCancelledByManualOverride) ? '\nCó bước bị hủy do điều khiển thủ công (CANCELLED_MANUAL_OVERRIDE)' : ''}',
                       ),
                     ),
-                  if (controller.selectedExecution case final detail?) ...[
+                  if (controller.selectedExecution case final detail?
+                      when controller.historyRuleId == effectiveRuleId) ...[
                     const Divider(),
                     Text(
                       'Chi tiết thực thi ${detail.id} (pinned version ${detail.ruleVersionId})',
                       key: const ValueKey('rule-execution-detail-panel'),
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
+                    Text(
+                      '${detail.status.wireValue} · Trigger ${detail.triggerType}',
+                    ),
                     if (detail.reason != null) Text('Lý do: ${detail.reason}'),
+                    if (detail.failurePolicy != null)
+                      Text('Chính sách lỗi: ${detail.failurePolicy}'),
+                    if (detail.deadlineUtc case final deadline?)
+                      Text(
+                        'Hạn: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(deadline), widget.displayTimezone).label}',
+                      ),
+                    if (detail.inputSnapshotSummary case final snapshot?)
+                      Text(
+                        'Dữ liệu lúc quyết định: ${snapshot.isEmpty ? 'Trống' : snapshot}',
+                      ),
                     Text(
                       'Condition trace: ${detail.conditionTrace.join(' → ')}',
                       style: Theme.of(context).textTheme.bodySmall,
@@ -766,7 +964,10 @@ class _RuleExecutionHistoryScreenState
                       Text(
                         'Bước ${step.stepIndex + 1} · ${step.actionType}: ${step.status}'
                         '${step.dueAtUtc != null ? ' (dueAt: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(step.dueAtUtc!), widget.displayTimezone).label})' : ''}'
-                        '${step.lateEvidence != null ? ' [lateEvidence: ${step.lateEvidence}]' : ''}',
+                        '${step.resultCode != null ? ' · ${step.resultCode}' : ''}'
+                        '${step.terminalReason != null ? '\nLý do: ${step.terminalReason}' : ''}'
+                        '${step.commandId != null ? '\nCommand: ${step.commandId}' : ''}'
+                        '${step.lateEvidence != null ? '\nBằng chứng đến muộn: ${step.lateEvidence}' : ''}',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                   ],
@@ -887,13 +1088,16 @@ class _RuleCard extends StatelessWidget {
         border: Border.all(color: tokens.line),
         boxShadow: tokens.shadow,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(title, style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 10),
-          child,
-        ],
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 10),
+            child,
+          ],
+        ),
       ),
     );
   }

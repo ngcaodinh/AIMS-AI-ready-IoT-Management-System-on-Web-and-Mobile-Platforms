@@ -30,12 +30,32 @@ class MainActivity : FlutterActivity() {
     private var documentSave: DocumentSave? = null
     private val documentSaveRequest = 1515
 
-    /** Đăng ký các thao tác native do Mobile Batch 1 sử dụng. */
+    /** Đăng ký các thao tác native cho cả Batch 1 CSV export và cầu nối FCM push Android. */
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         cleanupAbandonedCsv()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.nexa.nexa_iot/batch1")
             .setMethodCallHandler(::handleBatchCall)
+        NexaPushBridge.attach(this, flutterEngine.dartExecutor.binaryMessenger)
+    }
+
+    /** Chuyển tiếp Intent mới (ví dụ chạm notification khi app đang chạy nền) cho `NexaPushBridge`. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        NexaPushBridge.onNewIntent(intent)
+    }
+
+    /** Chuyển kết quả hộp thoại xin quyền OS Android 13+ về `NexaPushBridge`. */
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (NexaPushBridge.onRequestPermissionsResult(requestCode, grantResults)) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     /** Dọn tệp tạm từ tiến trình trước, chỉ một lần để không đụng export đang hoạt động. */
@@ -193,8 +213,9 @@ class MainActivity : FlutterActivity() {
         }.start()
     }
 
-    /** Dọn descriptor private nếu Activity kết thúc trước kết quả picker. */
+    /** Dọn descriptor private và gỡ tham chiếu Activity khỏi `NexaPushBridge` khi Activity bị hủy. */
     override fun onDestroy() {
+        NexaPushBridge.detach(this)
         val pending = documentSave
         documentSave = null
         if (pending != null) {

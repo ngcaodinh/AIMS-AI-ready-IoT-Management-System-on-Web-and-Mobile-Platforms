@@ -103,6 +103,7 @@ final class PushDeepLinkCoordinator extends ChangeNotifier {
   String? _statusMessage;
   bool _readSyncInFlight = false;
   bool _readSyncUncertain = false;
+  PushNotificationDataHint? _foregroundBannerHint;
 
   /// Output: pha điều hướng bảo vệ hiện tại (`MB-15`).
   DeepLinkPhase get phase => _phase;
@@ -125,6 +126,31 @@ final class PushDeepLinkCoordinator extends ChangeNotifier {
   /// Output: true khi thao tác `POST /read` sau render bị mất phản hồi cần GET đối soát.
   bool get readSyncUncertain => _readSyncUncertain;
 
+  /// Output: banner thông báo foreground tối giản đã khử trùng theo `notificationId` (không đổi `readAt`).
+  PushNotificationDataHint? get foregroundBannerHint => _foregroundBannerHint;
+
+  /// Chuyển `foregroundBannerHint` sang dạng map 4 trường an toàn để đưa vào pipeline khi user chạm `Xem`.
+  /// Output: map data hoặc `null` nếu không có banner foreground đang hiển thị.
+  Map<String, String>? consumeForegroundBannerData() {
+    final hint = _foregroundBannerHint;
+    if (hint == null) return null;
+    _foregroundBannerHint = null;
+    notifyListeners();
+    return {
+      'schemaVersion': hint.schemaVersion,
+      'notificationId': hint.notificationId,
+      'workspaceId': hint.workspaceId,
+      'routeType': hint.routeType.wireValue,
+    };
+  }
+
+  /// Đóng banner foreground mà không đánh dấu `readAt` hoặc gọi điều hướng.
+  void dismissForegroundBanner() {
+    if (_disposed || _foregroundBannerHint == null) return;
+    _foregroundBannerHint = null;
+    notifyListeners();
+  }
+
   /// Xử lý khi nhận message push ở foreground/background mà KHÔNG có thao tác chạm (`RC-DEEPLINK-001`).
   /// Tuyệt đối không chuyển workspace, không điều hướng, không đánh dấu đã đọc hoặc phát lệnh.
   /// Input
@@ -133,7 +159,12 @@ final class PushDeepLinkCoordinator extends ChangeNotifier {
   bool onMessageReceived(Map<Object?, Object?> rawData) {
     final hint = PushNotificationDataHint.tryParseFcmDataMap(rawData);
     if (hint == null) return false;
-    return _bannerDeduper.claimBannerDisplay(hint.notificationId);
+    final accepted = _bannerDeduper.claimBannerDisplay(hint.notificationId);
+    if (accepted && !_disposed && _isForeground) {
+      _foregroundBannerHint = hint;
+      notifyListeners();
+    }
+    return accepted;
   }
 
   /// Cập nhật trạng thái foreground/background từ lifecycle App (dùng chặn read-on-view khi ở nền).
@@ -166,12 +197,14 @@ final class PushDeepLinkCoordinator extends ChangeNotifier {
         _openedNotification = null;
         _openedAtTelemetryUtc = null;
         _readSyncUncertain = false;
+        _foregroundBannerHint = null;
         _phase = DeepLinkPhase.idle;
         _bannerDeduper.clear();
       } else {
         // Login mới (ví dụ cold-start tap rồi login): nếu đang có hint `authPending`, xóa chi tiết cũ giữ hint để kiểm recipient!
         _openedNotification = null;
         _readSyncUncertain = false;
+        _foregroundBannerHint = null;
         if (_pendingHint == null) {
           _navigationGeneration++;
           _phase = DeepLinkPhase.idle;
@@ -488,6 +521,7 @@ final class PushDeepLinkCoordinator extends ChangeNotifier {
     _disposed = true;
     _pendingHint = null;
     _openedNotification = null;
+    _foregroundBannerHint = null;
     super.dispose();
   }
 }

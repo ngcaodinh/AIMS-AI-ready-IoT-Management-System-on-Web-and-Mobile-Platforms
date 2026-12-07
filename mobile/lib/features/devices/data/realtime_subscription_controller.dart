@@ -127,9 +127,10 @@ final class CoalescedPostAckSync {
       return;
     }
 
-    final delay = retryDelays[_overflowCount < retryDelays.length
-        ? _overflowCount
-        : retryDelays.length - 1];
+    final delay =
+        retryDelays[_overflowCount < retryDelays.length
+            ? _overflowCount
+            : retryDelays.length - 1];
     _overflowCount += 1;
     _retryTimer = Timer(delay, () {
       _retryTimer = null;
@@ -330,6 +331,9 @@ final class RealtimeSubscriptionController {
               _onInvalidation(event);
             }
           case AppRealtimeInvalidationEvent(:final message):
+            if (message is RealtimePrivateInvalidationMessage &&
+                !_acceptPrivateResource(message))
+              return;
             if (_deduper.accept(message.eventId)) {
               _onInvalidation(event);
             }
@@ -338,6 +342,18 @@ final class RealtimeSubscriptionController {
         }
       },
     );
+  }
+
+  /// Chỉ nhận resource đã ACK và còn được yêu cầu; feed cá nhân cấp quyền khám phá Notification mới.
+  bool _acceptPrivateResource(RealtimePrivateInvalidationMessage message) {
+    return _desiredResources.any((ref) {
+      if (!_activeResources.containsKey(ref.key)) return false;
+      if (message.resourceType == RealtimeResourceType.notification &&
+          ref.resourceType == RealtimeResourceType.notificationFeed)
+        return true;
+      return ref.resourceType == message.resourceType &&
+          ref.resourceId.toLowerCase() == message.resourceId;
+    });
   }
 
   void _handleControl(AppRealtimeControlEvent control) {
@@ -374,11 +390,7 @@ final class RealtimeSubscriptionController {
       _socketHasAckedInitial = true;
       _everAcked = true;
       _reconnectAttempt = 0;
-      _onSubscribed(
-        control.resources,
-        pending.isInitialForSocket,
-        isReconnect,
-      );
+      _onSubscribed(control.resources, pending.isInitialForSocket, isReconnect);
     } else {
       for (final item in control.resources) {
         _activeResources.remove(item.key);

@@ -42,6 +42,7 @@ final class PreferencesController extends ChangeNotifier {
     String? workspaceRole,
     int contextGeneration = 0,
     bool Function()? isOnline,
+    bool Function()? isProfileOnline,
     void Function(String displayTimezone, int revision)? onProfileApplied,
   }) : _repository = repository,
        _accountId = accountId,
@@ -53,12 +54,14 @@ final class PreferencesController extends ChangeNotifier {
        _workspaceRole = workspaceRole,
        _contextGeneration = contextGeneration,
        _isOnline = isOnline ?? _alwaysOnline,
+       _isProfileOnline = isProfileOnline ?? (isOnline ?? _alwaysOnline),
        _onProfileApplied = onProfileApplied;
 
   static bool _alwaysOnline() => true;
 
   final PreferencesRepository _repository;
   final bool Function() _isOnline;
+  final bool Function() _isProfileOnline;
   final void Function(String displayTimezone, int revision)? _onProfileApplied;
 
   String _accountId;
@@ -356,7 +359,7 @@ final class PreferencesController extends ChangeNotifier {
   /// Side effects: không queue khi offline; nếu mất phản hồi sẽ đọc lại `GET /me` để đối soát.
   Future<void> saveProfileTimezone() async {
     if (_disposed) return;
-    if (!_isOnline()) {
+    if (!_isProfileOnline()) {
       _profilePhase = PreferenceMutationPhase.error;
       _profileMessage =
           'Đang ngoại tuyến hoặc chưa đồng bộ; không xếp hàng lưu múi giờ.';
@@ -549,7 +552,9 @@ final class PreferencesController extends ChangeNotifier {
   }
 
   /// Đọc tùy chọn push cho workspace đang chọn; bỏ qua nếu contextGeneration đổi giữa chừng.
-  Future<void> loadWorkspacePushPreference() async {
+  /// Input
+  /// Param: reportFailure — chuyển lỗi cho bộ điều phối resume để retry hoặc báo đồng bộ một phần.
+  Future<void> loadWorkspacePushPreference({bool reportFailure = false}) async {
     final targetWorkspace = _workspaceId;
     if (_disposed || targetWorkspace == null) return;
     if (!capabilities.isReady(Batch3CapabilityId.workspacePushPreference)) {
@@ -563,6 +568,14 @@ final class PreferencesController extends ChangeNotifier {
     final capturedAccount = _accountId;
     final capturedSession = _sessionGeneration;
     final capturedContext = _contextGeneration;
+
+    /// Kiểm tra phiên và workspace trước khi áp dụng dữ liệu hoặc lỗi.
+    bool isCurrent() =>
+        !_disposed &&
+        _accountId == capturedAccount &&
+        _sessionGeneration == capturedSession &&
+        _workspaceId == targetWorkspace &&
+        _contextGeneration == capturedContext;
     _workspacePushPhase = PreferenceMutationPhase.loading;
     _workspacePushMessage = 'Đang tải tùy chọn thông báo workspace...';
     notifyListeners();
@@ -570,20 +583,9 @@ final class PreferencesController extends ChangeNotifier {
     try {
       final dto = await _repository.getWorkspacePushPreference(
         targetWorkspace,
-        isCurrent: () =>
-            !_disposed &&
-            _accountId == capturedAccount &&
-            _sessionGeneration == capturedSession &&
-            _workspaceId == targetWorkspace &&
-            _contextGeneration == capturedContext,
+        isCurrent: isCurrent,
       );
-      if (_disposed ||
-          _accountId != capturedAccount ||
-          _sessionGeneration != capturedSession ||
-          _workspaceId != targetWorkspace ||
-          _contextGeneration != capturedContext) {
-        return;
-      }
+      if (!isCurrent()) return;
       _workspacePushById[targetWorkspace] = dto;
       _workingPushEnabled = dto.pushEnabled;
       _workingMinSeverity = dto.minSeverity;
@@ -592,21 +594,20 @@ final class PreferencesController extends ChangeNotifier {
       _workspacePushPhase = PreferenceMutationPhase.idle;
       _workspacePushMessage = null;
     } on Batch3ApiException catch (e) {
-      if (_disposed ||
-          _workspaceId != targetWorkspace ||
-          _contextGeneration != capturedContext) {
-        return;
-      }
+      if (!isCurrent()) return;
       _workspacePushPhase = e.code == 'BLOCKED_DEPENDENCY'
           ? PreferenceMutationPhase.blockedDependency
           : PreferenceMutationPhase.error;
       _workspacePushMessage = e.message;
+      if (reportFailure) rethrow;
     } catch (_) {
-      if (_disposed) return;
+      if (!isCurrent()) return;
       _workspacePushPhase = PreferenceMutationPhase.error;
       _workspacePushMessage = 'Không thể tải tùy chọn push của workspace.';
+      if (reportFailure) rethrow;
+    } finally {
+      if (isCurrent()) notifyListeners();
     }
-    notifyListeners();
   }
 
   /// Lưu tùy chọn push của workspace hiện tại qua `PATCH` + `If-Match` (chỉ tác động đúng workspace này).

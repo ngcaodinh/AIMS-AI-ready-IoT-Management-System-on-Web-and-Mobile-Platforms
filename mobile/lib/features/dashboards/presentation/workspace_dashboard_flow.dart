@@ -332,10 +332,7 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow> {
   >
   _fetchDashboardBundle(DashboardListItem item, int generation) async {
     final key = _cacheKey(('dashboard', item.id.toLowerCase()));
-    final result = await _dashboards.getDashboard(
-      widget.workspaceId,
-      item.id,
-    );
+    final result = await _dashboards.getDashboard(widget.workspaceId, item.id);
     if (!_current(generation)) return null;
     widget.cache.put(key, result);
     if (result is! DashboardDetail) {
@@ -529,7 +526,8 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow> {
       createTicket: ticketCreator,
       realtimeClient: client,
       initialResources: _desiredResources(initialDetail),
-      backoffDelays: widget.realtimeBackoffDelays ??
+      backoffDelays:
+          widget.realtimeBackoffDelays ??
           const [
             Duration(milliseconds: 250),
             Duration(milliseconds: 500),
@@ -561,9 +559,10 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow> {
             unawaited(_refreshDeviceOnly(item, devId, generation));
           case AppRealtimeInvalidationEvent(:final message):
             switch (message) {
+              case RealtimePrivateInvalidationMessage():
+                break;
               case RealtimeDashboardConfigUpdatedMessage():
-                if (message.resourceId.toLowerCase() !=
-                    item.id.toLowerCase()) {
+                if (message.resourceId.toLowerCase() != item.id.toLowerCase()) {
                   return;
                 }
                 if (message.changeKind == 'DELETED') {
@@ -573,7 +572,9 @@ final class _WorkspaceDashboardFlowState extends State<WorkspaceDashboardFlow> {
                   );
                   setState(() {
                     _items = _items
-                        .where((d) => d.id.toLowerCase() != item.id.toLowerCase())
+                        .where(
+                          (d) => d.id.toLowerCase() != item.id.toLowerCase(),
+                        )
                         .toList();
                     _detail = _view(
                       item,

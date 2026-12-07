@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../devices/data/device_realtime_client.dart';
+import 'private_realtime_scope.dart';
+
 import '../../audit/data/http_audit_repository.dart';
 import '../../audit/presentation/audit_log_controller.dart';
 import '../../auth/data/app_session_state.dart';
@@ -52,6 +55,8 @@ class Batch3HostScope extends StatefulWidget {
     required this.transport,
     required this.onClose,
     this.capabilities = const Batch3CapabilityRegistry(),
+    this.realtimeClient,
+    this.createRealtimeTicket,
     this.pushPlatform,
     this.verifySessionAndWorkspace,
     this.hasActiveMembership,
@@ -68,6 +73,8 @@ class Batch3HostScope extends StatefulWidget {
   final AppSessionState sessionState;
   final Batch3Transport transport;
   final Batch3CapabilityRegistry capabilities;
+  final AppDeviceRealtimeClient? realtimeClient;
+  final Future<RealtimeTicketResponse> Function(String)? createRealtimeTicket;
   final PushPlatformAdapter? pushPlatform;
   final Future<FullSessionProfile?> Function(String? workspaceId)?
   verifySessionAndWorkspace;
@@ -610,7 +617,7 @@ class _Batch3HostScopeState extends State<Batch3HostScope>
         ? _intentTracker.itemsForScope(profile.userId, workspace.id)
         : const <AmbiguousIntentDescriptor>[];
 
-    return Batch3WorkspaceHub(
+    final hub = Batch3WorkspaceHub(
       workspaceName: workspace?.name,
       syncCoordinator: _syncCoordinator,
       preferencesController: _preferencesController,
@@ -633,6 +640,47 @@ class _Batch3HostScopeState extends State<Batch3HostScope>
           : 0,
       onClose: widget.onClose,
       onToggleTheme: widget.onToggleTheme,
+    );
+    final client = widget.realtimeClient;
+    final createTicket = widget.createRealtimeTicket;
+    final inbox = _inboxController;
+    final history = _ruleParityController;
+    if (client == null ||
+        createTicket == null ||
+        workspace == null ||
+        inbox == null ||
+        history == null)
+      return hub;
+    return ListenableBuilder(
+      listenable: _syncCoordinator,
+      builder: (context, child) {
+        final phase = _syncCoordinator.snapshot.phase;
+        final ready =
+            phase == AppSyncPhase.ready || phase == AppSyncPhase.partialSync;
+        return PrivateRealtimeScope(
+          workspaceId: workspace.id,
+          enabled: ready,
+          contextGeneration: widget.sessionState.contextGeneration,
+          client: client,
+          createTicket: createTicket,
+          changes: inbox,
+          resources: inbox.realtimeResources,
+          refresh: inbox.refreshRealtime,
+          clearAccess: inbox.clearRealtimeAccess,
+          child: PrivateRealtimeScope(
+            workspaceId: workspace.id,
+            enabled: ready,
+            contextGeneration: widget.sessionState.contextGeneration,
+            client: client,
+            createTicket: createTicket,
+            changes: history,
+            resources: history.executionRealtimeResources,
+            refresh: history.refreshHistory,
+            clearAccess: history.clearHistoryAccess,
+            child: hub,
+          ),
+        );
+      },
     );
   }
 }

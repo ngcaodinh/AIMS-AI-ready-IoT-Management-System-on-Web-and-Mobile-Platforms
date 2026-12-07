@@ -76,6 +76,26 @@ final class Batch3CapabilityRegistry {
         },
       );
 
+  /// Profile tích hợp lab Batch 2B; deployment thường giữ nguyên các cổng trước.
+  static const batch2bLab = Batch3CapabilityRegistry(
+    readyCapabilities: {
+      Batch3CapabilityId.getProfile,
+      Batch3CapabilityId.patchProfilePreferences,
+      Batch3CapabilityId.workspacePushPreference,
+      Batch3CapabilityId.adminPushDiagnostics,
+      Batch3CapabilityId.pushInstallations,
+      Batch3CapabilityId.pushTest,
+      Batch3CapabilityId.notificationsInbox,
+      Batch3CapabilityId.workspaceEvents,
+      Batch3CapabilityId.workspaceEventMutations,
+      Batch3CapabilityId.ruleDryRun,
+      Batch3CapabilityId.rulePublish,
+      Batch3CapabilityId.ruleLifecycle,
+      Batch3CapabilityId.ruleExecutions,
+      Batch3CapabilityId.adminAuditLogs,
+    },
+  );
+
   final Set<Batch3CapabilityId> readyCapabilities;
 
   /// Tạo bản sao registry cập nhật trạng thái sẵn sàng cho một năng lực sau khi đối soát runtime.

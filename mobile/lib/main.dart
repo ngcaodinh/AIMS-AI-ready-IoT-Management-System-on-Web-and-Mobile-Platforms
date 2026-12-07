@@ -13,6 +13,7 @@ import 'features/auth/presentation/app_auth_application.dart';
 import 'features/auth/presentation/app_auth_coordinator.dart';
 import 'features/batch3/data/batch3_capability_gates.dart';
 import 'features/batch3/data/batch3_http_transport.dart';
+import 'features/batch3/presentation/private_realtime_scope.dart';
 import 'features/batch3/presentation/batch3_host_scope.dart';
 import 'core/workspace_read_cache.dart';
 import 'features/dashboards/presentation/workspace_dashboard_flow.dart';
@@ -42,9 +43,11 @@ class MainApp extends StatefulWidget {
     super.key,
     this.apiOrigin = const String.fromEnvironment('AUTH_API_BASE_URL'),
     this.labCertificate = const String.fromEnvironment('AUTH_LAB_CA_CERT'),
+    this.batch2bLab = const bool.fromEnvironment('BATCH2B_LAB'),
   });
   final String apiOrigin;
   final String labCertificate;
+  final bool batch2bLab;
 
   /// Output: composition giữ một repository/store suốt lifetime.
   @override
@@ -214,7 +217,11 @@ class _MainAppState extends State<MainApp> {
       ),
       sessionState: state,
       transport: _buildBatch3Transport(),
-      capabilities: Batch3CapabilityRegistry.batch3ProviderDefaults,
+      capabilities: widget.batch2bLab
+          ? Batch3CapabilityRegistry.batch2bLab
+          : Batch3CapabilityRegistry.batch3ProviderDefaults,
+      realtimeClient: widget.batch2bLab ? _realtimeClient : null,
+      createRealtimeTicket: _session!.createScopedRealtimeTicket,
       pushPlatform: _pushPlatformAdapter,
       verifySessionAndWorkspace: (workspaceId) =>
           coordinator.verifyBatch3SessionAndWorkspace(workspaceId: workspaceId),
@@ -243,7 +250,11 @@ class _MainAppState extends State<MainApp> {
         key: ValueKey('batch3:${state.generation}'),
         sessionState: state,
         transport: _buildBatch3Transport(),
-        capabilities: Batch3CapabilityRegistry.batch3ProviderDefaults,
+        capabilities: widget.batch2bLab
+            ? Batch3CapabilityRegistry.batch2bLab
+            : Batch3CapabilityRegistry.batch3ProviderDefaults,
+        realtimeClient: widget.batch2bLab ? _realtimeClient : null,
+        createRealtimeTicket: _session!.createScopedRealtimeTicket,
         pushPlatform: _pushPlatformAdapter,
         onClose: close,
       );
@@ -272,6 +283,8 @@ class _MainAppState extends State<MainApp> {
         isCurrent: isCurrent,
       ),
       isWorkspaceAdmin: workspace.role == 'ADMIN',
+      realtimeClient: widget.batch2bLab ? _realtimeClient : null,
+      createRealtimeTicket: session.createScopedRealtimeTicket,
       onClose: close,
     );
   }
@@ -315,12 +328,16 @@ final class _ScopedRulesParityHost extends StatefulWidget {
     required this.transport,
     required this.batch3Transport,
     required this.isWorkspaceAdmin,
+    required this.realtimeClient,
+    required this.createRealtimeTicket,
     required this.onClose,
   });
 
   final AppSessionState sessionState;
   final WorkspaceTransport transport;
   final Batch3Transport batch3Transport;
+  final AppDeviceRealtimeClient? realtimeClient;
+  final Future<RealtimeTicketResponse> Function(String) createRealtimeTicket;
   final bool isWorkspaceAdmin;
   final VoidCallback onClose;
 
@@ -339,7 +356,12 @@ final class _ScopedRulesParityHostState extends State<_ScopedRulesParityHost> {
     final profile = widget.sessionState.profile!;
     final workspace = widget.sessionState.selectedWorkspace!;
     _parityController = RuleParityController(
-      repository: HttpRuleParityRepository(transport: widget.batch3Transport),
+      repository: HttpRuleParityRepository(
+        transport: widget.batch3Transport,
+        capabilities: widget.realtimeClient == null
+            ? const Batch3CapabilityRegistry()
+            : Batch3CapabilityRegistry.batch2bLab,
+      ),
       accountId: profile.userId,
       workspaceId: workspace.id,
       sessionGeneration: widget.sessionState.sessionGeneration,
@@ -378,7 +400,7 @@ final class _ScopedRulesParityHostState extends State<_ScopedRulesParityHost> {
   Widget build(BuildContext context) {
     final profile = widget.sessionState.profile!;
     final workspace = widget.sessionState.selectedWorkspace!;
-    return WorkspaceRulesFlow(
+    final child = WorkspaceRulesFlow(
       transport: widget.transport,
       accountId: profile.userId,
       workspaceId: workspace.id,
@@ -387,6 +409,19 @@ final class _ScopedRulesParityHostState extends State<_ScopedRulesParityHost> {
       isWorkspaceAdmin: widget.isWorkspaceAdmin,
       parityController: _parityController,
       onClose: widget.onClose,
+    );
+    final client = widget.realtimeClient;
+    if (client == null) return child;
+    return PrivateRealtimeScope(
+      workspaceId: workspace.id,
+      contextGeneration: widget.sessionState.contextGeneration,
+      client: client,
+      createTicket: widget.createRealtimeTicket,
+      changes: _parityController,
+      resources: _parityController.executionRealtimeResources,
+      refresh: _parityController.refreshHistory,
+      clearAccess: _parityController.clearHistoryAccess,
+      child: child,
     );
   }
 }

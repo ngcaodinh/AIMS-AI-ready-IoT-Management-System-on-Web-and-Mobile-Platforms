@@ -59,6 +59,9 @@ abstract interface class RuleParityRepository {
     String workspaceId,
     String ruleId, {
     String? cursor,
+    RuleExecutionStatus? status,
+    DateTime? from,
+    DateTime? to,
     int limit = 20,
     bool Function()? isCurrent,
   });
@@ -322,23 +325,41 @@ final class HttpRuleParityRepository implements RuleParityRepository {
     String workspaceId,
     String ruleId, {
     String? cursor,
+    RuleExecutionStatus? status,
+    DateTime? from,
+    DateTime? to,
     int limit = 20,
     bool Function()? isCurrent,
   }) async {
     _ensureReady(Batch3CapabilityId.ruleExecutions);
     final query = <String, String>{'limit': '$limit'};
     if (cursor != null) query['cursor'] = cursor;
+    if (status != null) query['status'] = status.wireValue;
+    if (from != null) query['from'] = from.toUtc().toIso8601String();
+    if (to != null) query['to'] = to.toUtc().toIso8601String();
     final res = await _transport(
       Batch3HttpRequest(
         method: 'GET',
-        pathSegments: ['rules', ruleId, 'executions'],
+        pathSegments: ['rules', requireWireUuid(ruleId), 'executions'],
         queryParameters: query,
         workspaceId: workspaceId,
         expectedStatuses: const {200},
       ),
       isCurrent: isCurrent,
     );
-    return RuleExecutionsPageDto.fromJson(res.json);
+    final page = RuleExecutionsPageDto.fromJson(
+      res.json,
+      workspaceId: workspaceId,
+      ruleId: ruleId,
+    );
+    if (page.items.any(
+      (item) =>
+          item.ruleId != ruleId.toLowerCase() ||
+          item.workspaceId != workspaceId.toLowerCase(),
+    )) {
+      throw const FormatException('INVALID_EXECUTION_SCOPE');
+    }
+    return page;
   }
 
   /// Đọc chi tiết một lượt thực thi lịch sử (`GET /api/v1/executions/{id}`).
@@ -352,13 +373,17 @@ final class HttpRuleParityRepository implements RuleParityRepository {
     final res = await _transport(
       Batch3HttpRequest(
         method: 'GET',
-        pathSegments: ['executions', executionId],
+        pathSegments: ['executions', requireWireUuid(executionId)],
         workspaceId: workspaceId,
         expectedStatuses: const {200},
       ),
       isCurrent: isCurrent,
     );
-    final dto = ExecutionDetailDto.fromJson(res.json);
+    final json = res.json;
+    final dto =
+        json is Map<String, Object?> && json.containsKey('schemaVersion')
+        ? ExecutionDetailDto.fromHistoryWire(json, workspaceId: workspaceId)
+        : ExecutionDetailDto.fromJson(json);
     if (dto.id.toLowerCase() != executionId.toLowerCase() ||
         dto.workspaceId.toLowerCase() != workspaceId.toLowerCase()) {
       throw const Batch3ApiException(

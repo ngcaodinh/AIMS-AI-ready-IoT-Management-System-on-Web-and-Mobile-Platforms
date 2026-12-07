@@ -120,7 +120,7 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
                       trailing: n.isRead
                           ? const Icon(Icons.mark_email_read_outlined)
                           : TextButton(
-                              onPressed: inbox.mutatingId == n.notificationId
+                              onPressed: !inbox.canMutate
                                   ? null
                                   : () => inbox.markRead(n.notificationId),
                               child: const Text('Đánh dấu đã đọc'),
@@ -197,7 +197,9 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
                       contentPadding: EdgeInsets.zero,
                       title: Text('${ev.eventType} · ${ev.severity.wireValue}'),
                       subtitle: Text(
-                        'Trạng thái: ${ev.state.wireValue} · Tạo: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(ev.createdAt), widget.displayTimezone).label}',
+                        'Trạng thái: ${ev.state.wireValue} · Tạo: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(ev.createdAt), widget.displayTimezone).label}'
+                        '${ev.eventType == 'RULE_RATE_LIMITED' ? '\nRule ${ev.ruleId ?? '—'} đã bị tắt do giới hạn tần suất.' : ''}'
+                        '${ev.resolutionReason == null ? '' : '\nLý do đóng: ${ev.resolutionReason}'}',
                       ),
                       trailing: Wrap(
                         spacing: 6,
@@ -206,7 +208,7 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
                             OutlinedButton(
                               onPressed:
                                   (!eventMutationGate.isReady ||
-                                      inbox.mutatingId == ev.eventId)
+                                      !inbox.canMutate)
                                   ? null
                                   : () => inbox.ackEvent(ev.eventId),
                               child: const Text('ACK'),
@@ -215,7 +217,7 @@ class _NotificationsInboxScreenState extends State<NotificationsInboxScreen> {
                             FilledButton.tonal(
                               onPressed:
                                   (!eventMutationGate.isReady ||
-                                      inbox.mutatingId == ev.eventId)
+                                      !inbox.canMutate)
                                   ? null
                                   : () => inbox.resolveEvent(
                                       ev.eventId,

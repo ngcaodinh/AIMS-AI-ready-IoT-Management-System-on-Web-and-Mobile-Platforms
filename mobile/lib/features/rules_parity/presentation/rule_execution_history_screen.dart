@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-import '../../../core/validation/uuid_validation.dart';
 import '../../../ui/nexa_auth_theme.dart';
 import '../../../ui/nexa_status_badge.dart';
 import '../../batch3/data/batch3_capability_gates.dart';
@@ -56,7 +55,6 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
   onDismissReconciledIntent;
   final VoidCallback? onOpenRuleEditor;
 
-
   /// Tạo state giữ bộ điều khiển nhập liệu và cấu hình mô phỏng Dry-run cục bộ.
   @override
   State<RuleExecutionHistoryScreen> createState() =>
@@ -66,8 +64,38 @@ class RuleExecutionHistoryScreen extends StatefulWidget {
 class _RuleExecutionHistoryScreenState
     extends State<RuleExecutionHistoryScreen> {
   String? _reconcilingKey;
+  RuleExecutionStatus? _historyStatus;
+  DateTimeRange? _historyRange;
 
-  /// ??i so?t intent qua GET v? kh?a thao t?c ??n khi ho?n t?t.
+  /// Chọn tối đa 30 ngày UTC; cận trên là đầu ngày liền sau ngày cuối.
+  Future<void> _chooseHistoryRange() async {
+    final now = DateTime.now().toUtc();
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: now.subtract(const Duration(days: 29)),
+      lastDate: now,
+      initialDateRange: _historyRange,
+      helpText: 'Khoảng ngày thực thi (UTC)',
+    );
+    if (mounted && range != null) setState(() => _historyRange = range);
+  }
+
+  /// Nạp trang đầu theo trạng thái và cửa sổ UTC mà người dùng đã chọn.
+  Future<void> _loadHistory(String ruleId) {
+    final range = _historyRange;
+    return widget.controller.loadExecutions(
+      ruleId,
+      status: _historyStatus,
+      from: range == null
+          ? null
+          : DateTime.utc(range.start.year, range.start.month, range.start.day),
+      to: range == null
+          ? null
+          : DateTime.utc(range.end.year, range.end.month, range.end.day + 1),
+    );
+  }
+
+  /// Đối soát intent qua GET và khóa thao tác đến khi hoàn tất.
   Future<void> _handleReconcileIntent(AmbiguousIntentDescriptor item) async {
     final reconcile = widget.onReconcileIntent;
     if (reconcile == null) return;
@@ -408,6 +436,11 @@ class _RuleExecutionHistoryScreenState
                   const Text(
                     'Trình mô phỏng đánh giá điều kiện/timeline (`dry-run.v1.json`, luôn gắn `simulation: true`, không phát lệnh thật).',
                   ),
+                  if (effectiveStatus == RuleStatus.errorDisabled)
+                    const Text(
+                      'Luật đã dừng do cơ chế bảo vệ. Kiểm tra lý do trong lịch sử và sự kiện chẩn đoán trước khi bật lại.',
+                      key: ValueKey('rule-error-disabled-diagnostic'),
+                    ),
                   if (widget.onOpenRuleEditor != null) ...[
                     const SizedBox(height: 8),
                     Align(
@@ -791,6 +824,50 @@ class _RuleExecutionHistoryScreenState
                       text:
                           'BLOCKED_DEPENDENCY (${historyGate.endpoint}): ${historyGate.reason}',
                     ),
+                  if (effectiveRuleId != null && historyGate.isReady) ...[
+                    DropdownButtonFormField<RuleExecutionStatus?>(
+                      initialValue: _historyStatus,
+                      decoration: const InputDecoration(
+                        labelText: 'Trạng thái thực thi',
+                      ),
+                      items: [
+                        const DropdownMenuItem(
+                          value: null,
+                          child: Text('Tất cả'),
+                        ),
+                        for (final status in RuleExecutionStatus.values)
+                          if (status !=
+                                  RuleExecutionStatus.cancelledManualOverride &&
+                              status != RuleExecutionStatus.timedOutUnknown)
+                            DropdownMenuItem(
+                              value: status,
+                              child: Text(status.wireValue),
+                            ),
+                      ],
+                      onChanged: (status) =>
+                          setState(() => _historyStatus = status),
+                    ),
+                    Wrap(
+                      children: [
+                        TextButton(
+                          onPressed: _chooseHistoryRange,
+                          child: Text(
+                            _historyRange == null
+                                ? 'Chọn ngày (UTC)'
+                                : '${_historyRange!.start.toIso8601String().split('T').first} – '
+                                      '${_historyRange!.end.toIso8601String().split('T').first} UTC',
+                          ),
+                        ),
+                        if (_historyRange != null)
+                          IconButton(
+                            tooltip: 'Bỏ lọc theo ngày',
+                            onPressed: () =>
+                                setState(() => _historyRange = null),
+                            icon: const Icon(Icons.clear),
+                          ),
+                      ],
+                    ),
+                  ],
                   if (effectiveRuleId != null)
                     Wrap(
                       spacing: 8,
@@ -802,8 +879,7 @@ class _RuleExecutionHistoryScreenState
                               (controller.executionsLoading ||
                                   !historyGate.isReady)
                               ? null
-                              : () =>
-                                    controller.loadExecutions(effectiveRuleId),
+                              : () => _loadHistory(effectiveRuleId),
                           child: const Text('Tải lịch sử thực thi'),
                         ),
                         if (controller.hasMoreExecutions)
@@ -840,8 +916,7 @@ class _RuleExecutionHistoryScreenState
                       ),
                       subtitle: Text(
                         'Trigger: ${exec.triggerType} · Tạo: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.createdAtUtc), widget.displayTimezone).label}\n'
-                        'Deadline: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(exec.deadlineUtc), widget.displayTimezone).label}'
-                        '${exec.reason != null ? '\nL? do: ${exec.reason}' : ''}'
+                        '${exec.reason != null ? '\nLý do: ${exec.reason}' : ''}'
                         '${exec.actionTimeline.any((s) => s.isCancelledByManualOverride) ? '\nCó bước bị hủy do điều khiển thủ công (CANCELLED_MANUAL_OVERRIDE)' : ''}',
                       ),
                     ),
@@ -852,7 +927,20 @@ class _RuleExecutionHistoryScreenState
                       key: const ValueKey('rule-execution-detail-panel'),
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
+                    Text(
+                      '${detail.status.wireValue} · Trigger ${detail.triggerType}',
+                    ),
                     if (detail.reason != null) Text('Lý do: ${detail.reason}'),
+                    if (detail.failurePolicy != null)
+                      Text('Chính sách lỗi: ${detail.failurePolicy}'),
+                    if (detail.deadlineUtc case final deadline?)
+                      Text(
+                        'Hạn: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(deadline), widget.displayTimezone).label}',
+                      ),
+                    if (detail.inputSnapshotSummary case final snapshot?)
+                      Text(
+                        'Dữ liệu lúc quyết định: ${snapshot.isEmpty ? 'Trống' : snapshot}',
+                      ),
                     Text(
                       'Condition trace: ${detail.conditionTrace.join(' → ')}',
                       style: Theme.of(context).textTheme.bodySmall,
@@ -861,7 +949,10 @@ class _RuleExecutionHistoryScreenState
                       Text(
                         'Bước ${step.stepIndex + 1} · ${step.actionType}: ${step.status}'
                         '${step.dueAtUtc != null ? ' (dueAt: ${TimezoneDisplayFormatter.formatUtcInstant(DateTime.parse(step.dueAtUtc!), widget.displayTimezone).label})' : ''}'
-                        '${step.lateEvidence != null ? ' [lateEvidence: ${step.lateEvidence}]' : ''}',
+                        '${step.resultCode != null ? ' · ${step.resultCode}' : ''}'
+                        '${step.terminalReason != null ? '\nLý do: ${step.terminalReason}' : ''}'
+                        '${step.commandId != null ? '\nCommand: ${step.commandId}' : ''}'
+                        '${step.lateEvidence != null ? '\nBằng chứng đến muộn: ${step.lateEvidence}' : ''}',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                   ],

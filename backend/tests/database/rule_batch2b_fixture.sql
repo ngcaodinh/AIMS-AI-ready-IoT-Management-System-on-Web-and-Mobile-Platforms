@@ -51,6 +51,11 @@ GRANT SELECT(workspace_id,webhook_subscription_id,device_id) ON public.webhook_s
 GRANT EXECUTE ON FUNCTION public.can_read_batch2b_realtime_v1(uuid,uuid,text,text,uuid),
     public.read_batch2b_realtime_outbox_v1(uuid,uuid) TO iot_runtime;
 
+/* Socket Batch 2B dùng chung listener và truy vấn quyền với resource legacy. */
+GRANT EXECUTE ON FUNCTION public.read_realtime_outbox_v1(uuid,uuid) TO iot_runtime;
+GRANT SELECT(workspace_id,dashboard_id,owner_user_id,lifecycle_status) ON public.dashboards TO iot_runtime;
+GRANT SELECT(workspace_id,command_id,device_id) ON public.commands TO iot_runtime;
+
 /* Khởi tạo runtime cho version synthetic đã publish. Giữ nguyên immutable action chain. */
 INSERT INTO public.rule_runtime(workspace_id,rule_id,active_generation,current_rule_version_id)
 SELECT workspace_id,rule_id,4,active_rule_version_id FROM public.rules

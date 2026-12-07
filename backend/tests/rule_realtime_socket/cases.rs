@@ -59,7 +59,7 @@ async fn receive(socket: &mut TcpStream) -> (u8, Vec<u8>) {
 }
 
 /// Dùng ticket thật từ normal route và consume qua first frame, không ghi secret ra log.
-async fn socket(
+pub(super) async fn socket(
     router: &axum::Router,
     address: SocketAddr,
     token: &str,
@@ -94,14 +94,14 @@ async fn socket(
 }
 
 /// Kiểm ACK/lỗi JSON từ normal socket, không in toàn frame nếu opcode sai.
-async fn response(stream: &mut TcpStream) -> Value {
+pub(super) async fn response(stream: &mut TcpStream) -> Value {
     let (opcode, bytes) = receive(stream).await;
     assert_eq!(opcode, 1);
     serde_json::from_slice(&bytes).unwrap()
 }
 
 /// Gửi batch resource nguyên tử và giữ requestId cố định để kiểm mã lỗi.
-async fn subscribe(stream: &mut TcpStream, resources: Value) -> Value {
+pub(super) async fn subscribe(stream: &mut TcpStream, resources: Value) -> Value {
     send(
         stream,
         &json!({"type":"subscribe","requestId":"fixture","resources":resources}).to_string(),
@@ -120,7 +120,7 @@ async fn quiet(stream: &TcpStream) {
 }
 
 /// Dựng một router loopback của test, trả handle để owner dừng sau assertions.
-async fn serve(router: &axum::Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+pub(super) async fn serve(router: &axum::Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = router.clone();

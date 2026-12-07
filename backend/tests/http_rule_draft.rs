@@ -51,6 +51,7 @@ struct FixtureInput {
     owner: String,
     admin: String,
     foreign: String,
+    observer: Option<String>,
     #[serde(default)]
     publication_socket: bool,
 }
@@ -1054,16 +1055,26 @@ async fn rule_lifecycle_cas_cancels_wait_without_removing_history() {
 #[ignore = "requires the owned Batch 2B PostgreSQL fixture"]
 async fn batch2b_run_wait_notify_and_private_mutations() {
     use iot_platform_backend::postgres::WaitProgress;
+    use rule_realtime_socket::{response, serve, socket, subscribe};
 
     let (fixture, pool) = fixture_connection(&mut std::io::stdin().lock()).await;
     let workspace = Uuid::parse_str(&id(101)).unwrap();
-    let state = HttpState::new(pool.clone(), [31; 32], "https://rule-fixture.invalid")
+    let state = HttpState::new(pool.clone(), [31; 32], "http://localhost:5173")
         .await
         .expect("batch2b fixture state")
         .with_batch2b_realtime_projection()
         .await
         .expect("batch2b projection");
     let router = integrated_lab_batch2b_router(state);
+    // Phiên độc lập cùng recipient nhận mục mới qua feed trước khi biết ID Notification.
+    let (address, server) = serve(&router).await;
+    let observer = fixture.observer.as_deref().expect("recipient observer");
+    let mut feed = socket(&router, address, observer, 101).await;
+    let feed_resource = json!({"resourceType":"NOTIFICATION_FEED","resourceId":id(3)});
+    assert_eq!(
+        subscribe(&mut feed, json!([feed_resource])).await["type"],
+        "subscribe.ack"
+    );
     let run = format!("/api/v1/rules/{}/run", id(701));
     // Kiểm hai HTTP receipt đồng thời dùng cùng idempotency key qua đúng router.
     let original_key = "batch2b-fixture-key-v1";
@@ -1074,6 +1085,7 @@ async fn batch2b_run_wait_notify_and_private_mutations() {
     assert_eq!(first.0, StatusCode::ACCEPTED, "{:?}", first.1);
     assert_eq!(first, replay);
     assert_eq!(first.1["status"], "ADMITTED");
+    assert_eq!(first.1["versionId"], id(803));
     assert_eq!(
         batch2b_run(
             &router,
@@ -1142,10 +1154,30 @@ async fn batch2b_run_wait_notify_and_private_mutations() {
     assert_eq!(finished["actionTimeline"][0]["dueAt"], due_at);
     assert_eq!(finished["actionTimeline"][1]["type"], "NOTIFY");
 
+    // 20 quyết định busy mới hơn execution gốc, nên cursor phải giữ execution đã hoàn tất ở trang sau.
+    let history = format!("/api/v1/rules/{}/executions?limit=20", id(701));
+    let (status, _, page) = get(&router, &fixture.owner, 101, &history).await;
+    assert_eq!(status, StatusCode::OK, "{page:?}");
+    let skips = page["items"].as_array().expect("history items");
+    assert_eq!(skips.len(), 20);
+    assert!(skips.iter().all(|item| item["status"] == "SKIPPED"));
+    let cursor = page["nextCursor"].as_str().expect("history cursor");
+    let next_page = format!("{history}&cursor={cursor}");
+    let (status, _, page) = get(&router, &fixture.owner, 101, &next_page).await;
+    assert_eq!(status, StatusCode::OK, "{page:?}");
+    let final_page = page["items"].as_array().expect("history items");
+    assert_eq!(final_page.len(), 1);
+    assert_eq!(final_page[0]["executionId"], execution);
+    assert_eq!(final_page[0]["status"], "SUCCEEDED");
+    assert!(page["nextCursor"].is_null());
+
     let (_, _, inbox) = get(&router, &fixture.owner, 101, "/api/v1/notifications").await;
     let items = inbox["items"].as_array().expect("inbox items");
     assert_eq!(items.len(), 1, "{inbox:?}");
     let notice = &items[0];
+    let created = response(&mut feed).await;
+    assert_eq!(created["type"], "notification.created");
+    assert_eq!(created["resourceId"], notice["notificationId"]);
     let event_id = notice["eventId"].as_str().unwrap();
     let read = format!(
         "/api/v1/notifications/{}/read",
@@ -1179,19 +1211,32 @@ async fn batch2b_run_wait_notify_and_private_mutations() {
     .await;
     assert_eq!(status, StatusCode::OK, "{read_back:?}");
     assert!(read_back["readAt"].is_string());
+    let updated = response(&mut feed).await;
+    assert_eq!(updated["type"], "notification.updated");
+    assert_eq!(updated["resourceId"], notice["notificationId"]);
     let (status, _, event) = get(
         &router,
-        &fixture.owner,
+        observer,
         101,
         &format!("/api/v1/events/{event_id}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{event:?}");
     assert_eq!(event["state"], "OPEN");
+    // Event và Inbox dùng quyền riêng, nên đăng ký Event sau khi xác nhận mark-read giữ OPEN.
+    let event_resource = json!({"resourceType":"EVENT","resourceId":event_id});
+    assert_eq!(
+        subscribe(&mut feed, json!([event_resource])).await["type"],
+        "subscribe.ack"
+    );
     let (status, _, acknowledged) =
         call(&router, &fixture.owner, 101, &ack, Method::POST, None, None).await;
     assert_eq!(status, StatusCode::OK, "{acknowledged:?}");
     assert_eq!(acknowledged["state"], "ACKNOWLEDGED");
+    let frame = response(&mut feed).await;
+    assert_eq!(frame["type"], "event.updated");
+    assert_eq!(frame["resourceId"], event_id);
+    assert_eq!(frame["data"]["state"], "ACKNOWLEDGED");
     let (status, _, resolved) = call(
         &router,
         &fixture.owner,
@@ -1204,6 +1249,10 @@ async fn batch2b_run_wait_notify_and_private_mutations() {
     .await;
     assert_eq!(status, StatusCode::OK, "{resolved:?}");
     assert_eq!(resolved["state"], "RESOLVED");
+    let frame = response(&mut feed).await;
+    assert_eq!(frame["type"], "event.updated");
+    assert_eq!(frame["resourceId"], event_id);
+    assert_eq!(frame["data"]["state"], "RESOLVED");
     let (_, _, repeated) = call(
         &router,
         &fixture.owner,
@@ -1217,6 +1266,9 @@ async fn batch2b_run_wait_notify_and_private_mutations() {
     assert_eq!(repeated["resolutionReason"], "Fixture confirmed");
     assert_eq!(repeated["revision"], resolved["revision"]);
     assert_eq!(repeated["idempotent"], true);
+    drop(feed);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 /// Gửi RunNow với key synthetic ổn định qua HTTP và trả đúng receipt đã decode.

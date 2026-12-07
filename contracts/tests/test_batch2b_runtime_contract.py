@@ -44,12 +44,12 @@ class Batch2bRuntimeContract(unittest.TestCase):
                 if matches_schema(envelope, branch["if"], path):
                     self.assertTrue(matches_schema(envelope, branch["then"], path))
             self.assertNotEqual(envelope["eventId"], envelope["resourceId"])
-        created = expected[2]
+        created = next(frame for frame in expected if frame["type"] == "notification.created")
         self.assertEqual(created["resourceId"], created["data"]["notificationId"])
         self.assertEqual(created["revision"], 1)
         self.assertNotIn("recipientId", created["data"])
         updated = schema["$defs"]["NotificationUpdated"]
-        data = expected[1]["data"]
+        data = next(frame["data"] for frame in expected if frame["type"] == "notification.updated")
         self.assertTrue(matches_schema(data, updated["if"], path))
         self.assertTrue(matches_schema(data, updated["then"], path))
         self.assertFalse(matches_schema({**data, "kind": "EVENT"}, updated["else"], path))

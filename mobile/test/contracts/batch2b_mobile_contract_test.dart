@@ -92,7 +92,11 @@ void main() {
       findsOneWidget,
     );
     final toggle = find.byKey(const ValueKey('rule-toggle-enable-btn'));
-    await tester.ensureVisible(toggle);
+    await tester.scrollUntilVisible(
+      toggle,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.tap(toggle);
     await tester.pumpAndSettle();
     expect(operations, ['publish', 'disable']);
@@ -147,7 +151,7 @@ void main() {
         'policy': {'onFailure': 'CONTINUE'},
       },
       'trigger': {'type': 'MANUAL'},
-      'inputSnapshot': {'inputs': []},
+      'inputSnapshot': {'inputs': <Object?>[]},
       'conditionTrace': {'decision': 'TRUE'},
       'deadline': '2026-12-04T02:15:00+00:00',
       'actionTimeline': [
@@ -177,12 +181,13 @@ void main() {
           'commandId': null,
           'resultCode': 'CANCELLED_GUARD',
           'reason': 'CANCELLED_MANUAL_OVERRIDE',
-          'lateEvidence': [],
+          'lateEvidence': <Object?>[],
         },
       ],
     }, workspaceId: workspace);
     expect(detail.ruleVersionId, version);
     expect(detail.failurePolicy, 'CONTINUE');
+    expect(detail.deadlineUtc, '2026-12-04T02:15:00Z');
     expect(detail.status, RuleExecutionStatus.needsAttention);
     expect(detail.actionTimeline.first.resultCode, 'UNKNOWN');
     expect(detail.actionTimeline.first.lateEvidence, contains(execution));

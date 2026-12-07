@@ -722,7 +722,10 @@ def verify_batch2b(binary, input_data):
                             input=json.dumps(input_data) + "\n", encoding="utf-8", capture_output=True, timeout=35)
     if result.returncode or "1 passed" not in result.stdout:
         raise RuntimeError(result.stdout + result.stderr)
-    check_sql("""SELECT (SELECT count(*)=1 FROM public.rule_executions WHERE history_revision IS NOT NULL)
+    check_sql("""SELECT (SELECT count(*)=21 FROM public.rule_executions WHERE history_revision IS NOT NULL)
+        AND (SELECT count(*)=20 FROM public.rule_executions WHERE state='SKIPPED' AND failure_reason='SKIPPED_BUSY')
+        AND (SELECT count(*)=2 FROM public.action_executions)
+        AND (SELECT count(*)=2 FROM public.action_jobs)
         AND (SELECT count(*)=1 FROM public.rule_rate_admissions WHERE kind='EXECUTION')
         AND (SELECT count(*)=1 FROM public.events WHERE status='RESOLVED' AND revision=3)
         AND (SELECT count(*)=1 FROM public.notifications WHERE read_at IS NOT NULL)

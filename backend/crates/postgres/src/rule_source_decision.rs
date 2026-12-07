@@ -435,7 +435,7 @@ impl PgUnitOfWork {
             }
         };
         if action_keys.is_some() {
-            self.stage_no_match_history(&intake, id).await?;
+            self.stage_no_match_history(&intake, id, None).await?;
         }
         self.finish_terminal_source(lease, Some(id)).await
     }
@@ -445,17 +445,19 @@ impl PgUnitOfWork {
         &mut self,
         intake: &RuleTriggerIntake,
         execution: Uuid,
+        trigger: Option<&JsonValue>,
     ) -> Result<(), ApplicationError> {
         let definition = self
             .execution_definition(intake.workspace_id, intake.rule_id, intake.rule_version_id)
             .await?;
         let now: DateTime<Utc> = sqlx::query_scalar("WITH snapshot AS (
-            UPDATE public.rule_execution_snapshots SET definition_snapshot=$3,trigger_snapshot=$3::jsonb->'trigger'
+            UPDATE public.rule_execution_snapshots SET definition_snapshot=$3,
+                trigger_snapshot=coalesce($4::jsonb,$3::jsonb->'trigger')
             WHERE workspace_id=$1 AND rule_execution_id=$2 RETURNING workspace_id,rule_execution_id
           ) UPDATE public.rule_executions e SET history_revision=1,history_updated_at=e.admitted_at
             FROM snapshot s WHERE (e.workspace_id,e.rule_execution_id)=(s.workspace_id,s.rule_execution_id)
               AND e.state='NO_MATCH' AND e.history_revision IS NULL RETURNING e.history_updated_at")
-            .bind(intake.workspace_id).bind(execution).bind(definition)
+            .bind(intake.workspace_id).bind(execution).bind(definition).bind(trigger)
             .fetch_one(&mut *self.transaction).await.map_err(storage_error)?;
         self.stage_execution_wake(intake.workspace_id, execution, now)
             .await

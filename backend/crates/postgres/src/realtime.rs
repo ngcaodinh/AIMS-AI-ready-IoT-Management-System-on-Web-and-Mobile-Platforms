@@ -337,14 +337,17 @@ impl PgIdentityStore {
             std::borrow::Cow::Borrowed(query)
         };
         // Composition cũ giữ nguyên query nếu socket chưa subscribe loại resource Batch 2B.
-        let query = if kinds
-            .iter()
-            .any(|kind| matches!(*kind, "EXECUTION" | "EVENT" | "NOTIFICATION"))
-        {
+        let query = if kinds.iter().any(|kind| {
+            matches!(
+                *kind,
+                "EXECUTION" | "EVENT" | "NOTIFICATION" | "NOTIFICATION_FEED"
+            )
+        }) {
             std::borrow::Cow::Owned(query.replace("ELSE FALSE END", "WHEN 'EXECUTION' THEN
                 public.can_read_batch2b_realtime_v1($3,$2,authority.role,requested.kind,requested.id)
               WHEN 'EVENT' THEN public.can_read_batch2b_realtime_v1($3,$2,authority.role,requested.kind,requested.id)
               WHEN 'NOTIFICATION' THEN public.can_read_batch2b_realtime_v1($3,$2,authority.role,requested.kind,requested.id)
+              WHEN 'NOTIFICATION_FEED' THEN requested.id=$2
               ELSE FALSE END"))
         } else {
             query

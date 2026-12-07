@@ -17,6 +17,7 @@ mod lifecycle;
 mod publication;
 pub(crate) mod validation;
 mod write;
+pub(crate) use write::append_rule_invalidation;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

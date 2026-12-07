@@ -54,6 +54,7 @@ pub use realtime::{RealtimeOutboxRow, RuleRealtimeOutboxRow};
 mod rule_history;
 mod rule_run_now;
 mod rule_runtime;
+mod rule_schedule_intake;
 mod rule_wait;
 mod session;
 mod subjects;

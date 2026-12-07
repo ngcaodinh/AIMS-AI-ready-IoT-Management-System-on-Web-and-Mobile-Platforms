@@ -254,7 +254,7 @@ async fn persist_effects(
 }
 
 /// Ghi đúng một invalidation theo revision đã commit; consumer kiểm lại owner trước khi gửi.
-pub(super) async fn append_rule_invalidation(
+pub(crate) async fn append_rule_invalidation(
     transaction: &mut PgUnitOfWork,
     workspace: Uuid,
     rule: Uuid,

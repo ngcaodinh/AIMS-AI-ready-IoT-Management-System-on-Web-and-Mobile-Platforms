@@ -176,13 +176,13 @@ impl PgUnitOfWork {
             return Ok(None);
         }
         let (attempt, first, late) = self.push_attempt_summary(candidate.key).await?;
-        if late {
-            self.transition_delivery(candidate.key, ("ACCEPTED", None, None), now)
+        if parent.state == "SENDING" {
+            self.recover_expired_intent(candidate.key, &parent, attempt, first, late, now)
                 .await?;
             return Ok(None);
         }
-        if parent.state == "SENDING" {
-            self.recover_expired_intent(candidate.key, &parent, attempt, first, now)
+        if late {
+            self.transition_delivery(candidate.key, ("ACCEPTED", None, None), now)
                 .await?;
             return Ok(None);
         }
@@ -417,20 +417,32 @@ impl PgUnitOfWork {
         ))
     }
 
-    /// UNKNOWN giữ số intent cũ và tính mốc retry; current owner chỉ xử lý sau khi lease hết hạn.
+    /**
+     * Khép intent hết lease thành UNKNOWN trước khi reconcile receipt muộn hoặc tính retry.
+     * Input: key và parent thuộc delivery đang khóa, attempt và first lấy từ ledger,
+     * late cho biết đã có bằng chứng ACCEPTED, now là clock DB sau khi khóa.
+     * Output: trạng thái delivery mới trong transaction hoặc lỗi lưu trữ để caller rollback.
+     */
     async fn recover_expired_intent(
         &mut self,
         key: DeliveryKey,
         parent: &Parent,
         attempt: u8,
         first: Option<DateTime<Utc>>,
+        late: bool,
         now: DateTime<Utc>,
     ) -> Result<(), ApplicationError> {
         let first = first.ok_or(ApplicationError::Unavailable)?;
+        // Intent hết lease có thể đã gửi; giữ UNKNOWN ngay cả khi attempt khác đã được chấp nhận.
         sqlx::query("UPDATE push_delivery_attempts SET outcome='UNKNOWN',observed_at=$5,diagnostic_error_code='ATTEMPT_RESULT_UNKNOWN'
             WHERE workspace_id=$1 AND push_delivery_id=$2 AND attempt_number=$3 AND dispatch_lease_generation=$4 AND outcome='INTENT'")
             .bind(key.workspace_id).bind(key.delivery_id).bind(i32::from(attempt)).bind(parent.lease_generation).bind(now)
             .execute(&mut *self.transaction).await.map_err(storage_error)?;
+        if late {
+            return self
+                .transition_delivery(key, ("ACCEPTED", None, None), now)
+                .await;
+        }
         let settlement = settle_push_attempt(
             PushObservation::Unknown,
             attempt,
@@ -480,7 +492,7 @@ impl PgUnitOfWork {
         now: DateTime<Utc>,
     ) -> Result<(&'static str, Option<&'static str>, Option<DateTime<Utc>>), ApplicationError> {
         let (outcome, reason) = observation_columns(observation.result);
-        let (count, first, _) = self.push_attempt_summary(intent.delivery).await?;
+        let (count, first, late_accepted) = self.push_attempt_summary(intent.delivery).await?;
         if count != intent.attempt {
             return Err(ApplicationError::Unavailable);
         }
@@ -502,15 +514,20 @@ impl PgUnitOfWork {
                 base << attempt.min(2)
             });
         let jitter = jitter % (max_jitter + 1);
-        let settlement = settle_push_attempt(
-            observation.result,
-            intent.attempt,
-            first.ok_or(ApplicationError::Unavailable)?,
-            now,
-            intent.expires_at,
-            observation.retry_after,
-            jitter,
-        );
+        // Lease hiện tại khép attempt của mình, đồng thời giữ bằng chứng FCM đã nhận attempt trước.
+        let settlement = if late_accepted {
+            PushSettlement::Accepted
+        } else {
+            settle_push_attempt(
+                observation.result,
+                intent.attempt,
+                first.ok_or(ApplicationError::Unavailable)?,
+                now,
+                intent.expires_at,
+                observation.retry_after,
+                jitter,
+            )
+        };
         let next = settlement_columns(settlement, reason);
         let next_delay = next
             .2
@@ -573,5 +590,7 @@ fn observation_columns(observation: PushObservation) -> (&'static str, Option<&'
         PushObservation::Transient => ("TRANSIENT_FAILURE", Some("PROVIDER_UNAVAILABLE")),
         PushObservation::Quota => ("TRANSIENT_FAILURE", Some("RATE_LIMITED")),
         PushObservation::Unknown => ("UNKNOWN", Some("ATTEMPT_RESULT_UNKNOWN")),
+        // Ledger đã commit intent, nhưng TTL hết trước network nên không còn lần gửi hợp lệ.
+        PushObservation::ExpiredBeforeSend => ("UNKNOWN", Some("EXPIRED")),
     }
 }

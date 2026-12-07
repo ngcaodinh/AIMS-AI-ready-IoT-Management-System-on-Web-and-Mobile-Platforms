@@ -78,6 +78,18 @@ class Batch3ProviderContract(unittest.TestCase):
         self.assertEqual(test['eventId']['type'], 'null')
         self.assertEqual(test['target']['properties']['type']['const'], 'NOTIFICATION')
 
+    def test_delivery_wake_up_contains_only_scoped_locators(self):
+        """Giữ payload outbox ở hai UUID định vị bản ghi để consumer tra quyền từ DB."""
+        schema = load('schemas/push/delivery-queued.v1.json')
+        expected = {
+            'workspaceId': {'type': 'string', 'format': 'uuid'},
+            'deliveryId': {'type': 'string', 'format': 'uuid'},
+        }
+        self.assertEqual(schema['type'], 'object')
+        self.assertFalse(schema['additionalProperties'])
+        self.assertEqual(set(schema['required']), set(expected))
+        self.assertEqual(schema['properties'], expected)
+
     def test_separation_of_scoped_projections(self):
         """Delivery Admin không thể nhận private inbox IDs hoặc secret; ACK/resolve vẫn gate rõ."""
         schemas = load('openapi/batch3-workspace-reads.v1.json')['components']['schemas']

@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import '../../../core/validation/uuid_validation.dart';
 import '../../../ui/nexa_auth_theme.dart';
 import '../../devices/presentation/device_detail_screen.dart';
+import '../../notifications/data/notification_models.dart';
+import '../../push/data/push_platform_adapter.dart';
 import '../../workspaces/presentation/workspace_create_form.dart';
 import '../../workspaces/presentation/workspace_selection_screen.dart';
 import '../../workspaces/presentation/workspace_selection_state.dart';
@@ -24,6 +26,8 @@ class AppAuthApplication extends StatefulWidget {
   /// Param: onOpenDashboards — callback tùy chọn mở luồng dashboard khi workspace đã xác minh.
   /// Param: workspaceBuilder — dựng luồng dashboard trong workspace hiện hành.
   /// Param: batch3Builder — dựng cài đặt, hộp thư và push trong phiên đã xác minh.
+  /// Param: batch3HostBuilder — dựng `Batch3HostScope` đầy đủ hỗ trợ cold/warm deep link, global profile và switch workspace.
+  /// Param: pushPlatform — cổng lắng nghe thông báo chạm từ nền tảng Android ngay cả trước khi đăng nhập.
   /// Param: rulesBuilder — callback tùy chọn dựng trình soạn thảo RuleDraft (FEAT-TN-023-G).
   const AppAuthApplication({
     super.key,
@@ -31,6 +35,8 @@ class AppAuthApplication extends StatefulWidget {
     this.onOpenDashboards,
     this.workspaceBuilder,
     this.batch3Builder,
+    this.batch3HostBuilder,
+    this.pushPlatform,
     this.rulesBuilder,
   });
   final AppAuthCoordinator coordinator;
@@ -40,6 +46,16 @@ class AppAuthApplication extends StatefulWidget {
   workspaceBuilder;
   final Widget Function(AppSessionState state, VoidCallback close)?
   batch3Builder;
+  final Widget Function(
+    AppSessionState state,
+    Map<Object?, Object?>? pendingPushTap,
+    bool rejectedPushTap,
+    VoidCallback onConsumedPushTap,
+    VoidCallback? onOpenRules,
+    VoidCallback close,
+  )?
+  batch3HostBuilder;
+  final PushPlatformMessagingPort? pushPlatform;
   final Widget Function(AppSessionState session, VoidCallback close)?
   rulesBuilder;
 
@@ -57,6 +73,14 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
   ThemeMode _themeMode = ThemeMode.system;
   ({int epoch, _WorkspacePanel target})? _workspacePanel;
   ({String account, String workspace, _WorkspacePanel target})? _resumeSubflow;
+  int? _globalBatch3SessionGen;
+  ({String account, int sessionGen})? _resumeBatch3;
+  bool _isBackgrounded = false;
+  bool _isResumingAuth = false;
+  String? _wasAuthenticatedUserId;
+  Map<Object?, Object?>? _pendingPushTapData;
+  bool _pendingPushRejectedToInbox = false;
+  StreamSubscription<Map<Object?, Object?>>? _pushTapSubscription;
 
   /// Đóng panel về summary mà không giữ route chứa dữ liệu workspace.
   void _closeWorkspacePanel() {
@@ -64,6 +88,21 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
       _workspacePanel = null;
       _resumeSubflow = null;
     });
+  }
+
+  /// Đóng giao diện Batch 3 hub toàn cục để quay lại picker/summary hiện hành.
+  void _closeBatch3Host() {
+    setState(() {
+      _globalBatch3SessionGen = null;
+      _resumeBatch3 = null;
+      _workspacePanel = null;
+    });
+  }
+
+  /// Xóa hint tap push khỏi RAM ngay sau khi `Batch3HostScope` đã tiếp nhận (không gọi `setState` đồng bộ trong build).
+  void _clearConsumedPushTap() {
+    _pendingPushTapData = null;
+    _pendingPushRejectedToInbox = false;
   }
 
   /// Output: một coordinator duy nhất được composition truyền vào lifetime hiện tại.
@@ -74,11 +113,98 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _coordinator.addListener(_onCoordinatorChanged);
+    _pushTapSubscription = widget.pushPlatform?.notificationTaps.listen(
+      _handleIncomingPushTap,
+    );
+    if (widget.pushPlatform != null) {
+      unawaited(_consumeColdStartPushTap());
+    }
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      _isBackgrounded = true;
       _coordinator.suspend();
     } else {
       unawaited(_coordinator.initialize());
+    }
+  }
+
+  /// Đọc một lần payload push cold-start từ lớp nền tảng Android khi ứng dụng vừa khởi động (`FEAT-TN-047`).
+  Future<void> _consumeColdStartPushTap() async {
+    final port = widget.pushPlatform;
+    if (port == null || !mounted) return;
+    final raw = await port.consumePendingNotificationTap();
+    if (!mounted || raw == null) return;
+    _handleIncomingPushTap(raw);
+  }
+
+  /// Kiểm tra hợp lệ payload push trước khi giữ tối đa 1 hint trong RAM hoặc fallback an toàn về hộp thư.
+  /// Input
+  /// Param: raw — map data thô nhận từ Android/FCM Intent hoặc tap warm-start.
+  void _handleIncomingPushTap(Map<Object?, Object?> raw) {
+    if (!mounted) return;
+    final state = _coordinator.session;
+    final page = _coordinator.page;
+    final epoch = _coordinator.generation;
+    // Nếu Batch3HostScope đang mount và nhận stream trực tiếp thì không giữ trùng thêm ở host.
+    if (_shouldRenderBatch3Host(state, page, epoch)) {
+      return;
+    }
+    final hint = PushNotificationDataHint.tryParseFcmDataMap(raw);
+    setState(() {
+      if (hint == null) {
+        _pendingPushTapData = null;
+        _pendingPushRejectedToInbox = true;
+      } else {
+        // Chỉ giữ 4 trường định danh đã lọc allowlist trong RAM, không giữ text hay URL.
+        _pendingPushTapData = <Object?, Object?>{
+          'schemaVersion': hint.schemaVersion,
+          'notificationId': hint.notificationId,
+          'workspaceId': hint.workspaceId,
+          'routeType': hint.routeType.wireValue,
+        };
+        _pendingPushRejectedToInbox = false;
+      }
+      if (widget.batch3HostBuilder != null &&
+          !_isBackgrounded &&
+          !_isResumingAuth &&
+          state.phase == AppSessionPhase.full &&
+          state.profile != null &&
+          (page == AppAuthPage.workspaces || page == AppAuthPage.summary)) {
+        _globalBatch3SessionGen = state.sessionGeneration;
+        _workspacePanel = null;
+      }
+    });
+  }
+
+  /// Đồng bộ trạng thái phiên và tự động mở Batch 3 sau khi hoàn tất đăng nhập từ cold-start tap.
+  void _onCoordinatorChanged() {
+    final state = _coordinator.session;
+    final page = _coordinator.page;
+    final profile = state.profile;
+    if (state.phase == AppSessionPhase.full && profile != null) {
+      _wasAuthenticatedUserId = profile.userId;
+      if ((_pendingPushTapData != null || _pendingPushRejectedToInbox) &&
+          widget.batch3HostBuilder != null &&
+          !_isBackgrounded &&
+          !_isResumingAuth &&
+          (page == AppAuthPage.workspaces || page == AppAuthPage.summary)) {
+        _globalBatch3SessionGen = state.sessionGeneration;
+        _workspacePanel = null;
+      }
+    } else if (_wasAuthenticatedUserId != null &&
+        (page == AppAuthPage.login ||
+            state.phase == AppSessionPhase.signedOut ||
+            _coordinator.logoutPending)) {
+      // Logout hoặc mất phiên sau khi đã từng đăng nhập: xóa sạch hint push pending và trạng thái Batch 3 cũ.
+      _pendingPushTapData = null;
+      _pendingPushRejectedToInbox = false;
+      _globalBatch3SessionGen = null;
+      _resumeBatch3 = null;
+      _wasAuthenticatedUserId = null;
+    } else if (page == AppAuthPage.login) {
+      _globalBatch3SessionGen = null;
+      _resumeBatch3 = null;
     }
   }
 
@@ -96,6 +222,8 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _coordinator.removeListener(_onCoordinatorChanged);
+    unawaited(_pushTapSubscription?.cancel());
     _coordinator.dispose();
     super.dispose();
   }
@@ -106,11 +234,21 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _isBackgrounded = false;
       unawaited(_resumeWorkspace());
     } else {
+      _isBackgrounded = true;
       final session = _coordinator.session;
       final panel = _workspacePanel;
-      if (panel != null &&
+      if (_globalBatch3SessionGen != null &&
+          _globalBatch3SessionGen == session.sessionGeneration &&
+          session.profile != null) {
+        _resumeBatch3 = (
+          account: session.profile!.userId,
+          sessionGen: session.sessionGeneration,
+        );
+        _globalBatch3SessionGen = null;
+      } else if (panel != null &&
           panel.epoch == _coordinator.generation &&
           panel.target != _WorkspacePanel.batch3 &&
           session.profile != null &&
@@ -125,15 +263,34 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
     }
   }
 
-  /// Recheck phiên và workspace trước khi mở lại luồng dashboard hoặc rule khi quay lại foreground.
+  /// Recheck phiên và workspace trước khi mở lại luồng dashboard, rule hoặc Batch 3 khi quay lại foreground.
   Future<void> _resumeWorkspace() async {
     final previous = _resumeSubflow;
+    final previousBatch3 = _resumeBatch3;
+    _isResumingAuth = true;
     await _coordinator.resume();
+    _isResumingAuth = false;
     if (!mounted ||
-        previous == null ||
-        _resumeSubflow != previous ||
-        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
       return;
+    }
+    if (previousBatch3 != null && _resumeBatch3 == previousBatch3) {
+      _resumeBatch3 = null;
+      final currentSession = _coordinator.session;
+      final currentPage = _coordinator.page;
+      if (currentSession.phase == AppSessionPhase.full &&
+          currentSession.profile?.userId == previousBatch3.account &&
+          currentSession.sessionGeneration == previousBatch3.sessionGen &&
+          (currentPage == AppAuthPage.workspaces ||
+              currentPage == AppAuthPage.summary)) {
+        setState(() {
+          _globalBatch3SessionGen = previousBatch3.sessionGen;
+          _workspacePanel = null;
+        });
+        return;
+      }
+    }
+    if (previous == null || _resumeSubflow != previous) return;
     _resumeSubflow = null;
     if (_coordinator.session.profile?.userId != previous.account ||
         _coordinator.page != AppAuthPage.workspaces)
@@ -154,6 +311,34 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
         target: previous.target,
       );
     });
+  }
+
+  /// Kiểm tra an toàn xem có được phép giữ `Batch3HostScope` đang mở (kể cả trong lúc chuyển workspace A->B) hay không.
+  /// Input
+  /// Param: state — snapshot phiên hiện hành.
+  /// Param: page — route hiện tại do coordinator quyết định.
+  /// Param: epoch — generation giao diện hiện tại.
+  /// Output: true khi hợp lệ để render `Batch3HostScope`.
+  bool _shouldRenderBatch3Host(
+    AppSessionState state,
+    AppAuthPage page,
+    int epoch,
+  ) {
+    if (widget.batch3HostBuilder == null) return false;
+    if (_globalBatch3SessionGen != state.sessionGeneration) return false;
+    if (_isBackgrounded || _isResumingAuth) return false;
+    if (_coordinator.logoutPending || _coordinator.retryAfterSeconds > 0) {
+      return false;
+    }
+    if (_workspaceCreateEpoch == epoch) return false;
+    if (state.profile == null) return false;
+    if (page == AppAuthPage.workspaces || page == AppAuthPage.summary) {
+      return true;
+    }
+    // Giữ scope sống qua pha checking tạm thời khi deep link đổi workspace A -> B trên cùng phiên.
+    return page == AppAuthPage.loading &&
+        state.phase == AppSessionPhase.checking &&
+        state.failure == null;
   }
 
   /// Đổi sáng/tối trong RAM theo Nexa, không thay session hoặc giữ cấu hình account.
@@ -207,6 +392,35 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
             expectedGeneration: epoch,
           );
         },
+      );
+    }
+    if (_shouldRenderBatch3Host(state, page, epoch)) {
+      final VoidCallback? onOpenRules =
+          widget.rulesBuilder != null && state.selectedWorkspace != null
+          ? () {
+              setState(() {
+                _globalBatch3SessionGen = null;
+                _resumeBatch3 = null;
+                _workspacePanel = (
+                  epoch: _coordinator.generation,
+                  target: _WorkspacePanel.rules,
+                );
+              });
+            }
+          : null;
+      return PopScope<Object?>(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, result) {
+          if (!didPop) _closeBatch3Host();
+        },
+        child: widget.batch3HostBuilder!(
+          state,
+          _pendingPushTapData,
+          _pendingPushRejectedToInbox,
+          _clearConsumedPushTap,
+          onOpenRules,
+          _closeBatch3Host,
+        ),
       );
     }
     final panel = _workspacePanel;
@@ -325,6 +539,16 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
           onChangePassword:
               /// Chỉ full mới có route picker, epoch vẫn được kiểm lại lúc bấm.
               () => _coordinator.openPassword(expectedGeneration: epoch),
+          onOpenPreferences: widget.batch3HostBuilder != null
+              /// Cho phép user chưa có hoặc chưa chọn workspace vào Cài đặt múi giờ cá nhân (`RC-PREF-001`).
+              ? () {
+                  if (_coordinator.generation != epoch) return;
+                  setState(() {
+                    _globalBatch3SessionGen = state.sessionGeneration;
+                    _workspacePanel = null;
+                  });
+                }
+              : null,
           onToggleTheme: _toggleTheme,
         ),
         AppAuthPage.summary => AuthStatusScreen(
@@ -410,19 +634,27 @@ class _AppAuthApplicationState extends State<AppAuthApplication>
                 ),
               ),
             _action('session-back', 'Đổi workspace', refresh),
-            if (widget.batch3Builder != null)
+            if (widget.batch3HostBuilder != null ||
+                widget.batch3Builder != null)
               FilledButton.tonal(
                 key: const ValueKey('session-batch3'),
                 onPressed:
                     /// Chỉ mở cài đặt và hộp thư khi callback còn thuộc phiên hiện hành.
                     () {
                       if (_coordinator.generation != epoch) return;
-                      setState(
-                        () => _workspacePanel = (
-                          epoch: epoch,
-                          target: _WorkspacePanel.batch3,
-                        ),
-                      );
+                      if (widget.batch3HostBuilder != null) {
+                        setState(() {
+                          _globalBatch3SessionGen = state.sessionGeneration;
+                          _workspacePanel = null;
+                        });
+                      } else {
+                        setState(
+                          () => _workspacePanel = (
+                            epoch: epoch,
+                            target: _WorkspacePanel.batch3,
+                          ),
+                        );
+                      }
                     },
                 style: FilledButton.styleFrom(
                   minimumSize: const Size(48, 48),

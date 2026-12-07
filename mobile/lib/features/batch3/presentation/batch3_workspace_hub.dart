@@ -9,6 +9,7 @@ import '../../push/presentation/push_installation_coordinator.dart';
 import '../../push/presentation/push_settings_diagnostics_screen.dart';
 import '../../rules_parity/presentation/rule_execution_history_screen.dart';
 import '../../rules_parity/presentation/rule_parity_controller.dart';
+import '../../sync/data/ambiguous_intent_tracker.dart';
 import '../../sync/data/sync_fencing_models.dart';
 import '../../sync/presentation/resume_sync_coordinator.dart';
 
@@ -27,6 +28,11 @@ class Batch3WorkspaceHub extends StatefulWidget {
     required this.onClose,
     this.onToggleTheme,
     this.initialTabIndex = 0,
+    this.ambiguousIntents = const [],
+    this.onReconcileIntent,
+    this.onDismissReconciledIntent,
+    this.onOpenRuleEditor,
+    this.onRefreshWorkspaceSync,
   });
 
   final String? workspaceName;
@@ -39,6 +45,13 @@ class Batch3WorkspaceHub extends StatefulWidget {
   final VoidCallback onClose;
   final VoidCallback? onToggleTheme;
   final int initialTabIndex;
+  final List<AmbiguousIntentDescriptor> ambiguousIntents;
+  final Future<void> Function(AmbiguousIntentDescriptor descriptor)?
+  onReconcileIntent;
+  final Future<void> Function(AmbiguousIntentDescriptor descriptor)?
+  onDismissReconciledIntent;
+  final VoidCallback? onOpenRuleEditor;
+  final VoidCallback? onRefreshWorkspaceSync;
 
   @override
   State<Batch3WorkspaceHub> createState() => _Batch3WorkspaceHubState();
@@ -46,7 +59,47 @@ class Batch3WorkspaceHub extends StatefulWidget {
 
 class _Batch3WorkspaceHubState extends State<Batch3WorkspaceHub> {
   late int _tabIndex = widget.initialTabIndex;
+  int _lastObservedNavGen = 0;
 
+  @override
+  void initState() {
+    super.initState();
+    _lastObservedNavGen = widget.deepLinkCoordinator.navigationGeneration;
+    widget.deepLinkCoordinator.addListener(_onDeepLinkChanged);
+  }
+
+  @override
+  void didUpdateWidget(Batch3WorkspaceHub oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.deepLinkCoordinator, widget.deepLinkCoordinator)) {
+      oldWidget.deepLinkCoordinator.removeListener(_onDeepLinkChanged);
+      _lastObservedNavGen = widget.deepLinkCoordinator.navigationGeneration;
+      widget.deepLinkCoordinator.addListener(_onDeepLinkChanged);
+    }
+    if (widget.initialTabIndex != oldWidget.initialTabIndex) {
+      _tabIndex = widget.initialTabIndex;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.deepLinkCoordinator.removeListener(_onDeepLinkChanged);
+    super.dispose();
+  }
+
+  /// Tự động chuyển sang tab Hộp thư (`MB-15`) khi có thao tác chạm thông báo mới.
+  void _onDeepLinkChanged() {
+    final dl = widget.deepLinkCoordinator;
+    if (dl.navigationGeneration != _lastObservedNavGen &&
+        dl.phase != DeepLinkPhase.idle) {
+      _lastObservedNavGen = dl.navigationGeneration;
+      if (mounted && _tabIndex != 2) {
+        setState(() => _tabIndex = 2);
+      }
+    }
+  }
+
+  /// Dựng các tab và che nội dung workspace khi chu kỳ hiện hành chưa xác nhận quyền.
   @override
   Widget build(BuildContext context) {
     final hasWorkspace =
@@ -74,6 +127,13 @@ class _Batch3WorkspaceHubState extends State<Batch3WorkspaceHub> {
                 : 'Tùy chọn cá nhân (Múi giờ)',
           ),
           actions: [
+            if (widget.onRefreshWorkspaceSync != null)
+              IconButton(
+                key: const ValueKey('batch3-hub-refresh-sync'),
+                tooltip: 'Đồng bộ lại phiên và dữ liệu',
+                icon: const Icon(Icons.sync_rounded),
+                onPressed: widget.onRefreshWorkspaceSync,
+              ),
             if (widget.onToggleTheme != null)
               IconButton(
                 tooltip: 'Đổi giao diện sáng/tối',
@@ -84,6 +144,51 @@ class _Batch3WorkspaceHubState extends State<Batch3WorkspaceHub> {
         ),
         body: Column(
           children: [
+            ListenableBuilder(
+              listenable: widget.deepLinkCoordinator,
+              builder: (context, _) {
+                final fgHint = widget.deepLinkCoordinator.foregroundBannerHint;
+                if (fgHint == null) return const SizedBox.shrink();
+                return Container(
+                  key: const ValueKey('batch3-foreground-push-banner'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  color: Theme.of(context).colorScheme.primaryContainer,
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Có cập nhật mới từ hệ thống IoT (nhấn Xem để mở).',
+                        ),
+                      ),
+                      TextButton(
+                        key: const ValueKey('batch3-foreground-push-view'),
+                        onPressed: () {
+                          final data = widget.deepLinkCoordinator
+                              .consumeForegroundBannerData();
+                          if (data != null) {
+                            widget.deepLinkCoordinator.onNotificationTapped(
+                              data,
+                            );
+                          }
+                        },
+                        child: const Text('Xem'),
+                      ),
+                      IconButton(
+                        key: const ValueKey('batch3-foreground-push-dismiss'),
+                        tooltip: 'Đóng thông báo',
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed:
+                            widget.deepLinkCoordinator.dismissForegroundBanner,
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
             ListenableBuilder(
               listenable: widget.syncCoordinator,
               builder: (context, _) {
@@ -114,28 +219,48 @@ class _Batch3WorkspaceHubState extends State<Batch3WorkspaceHub> {
               },
             ),
             Expanded(
-              child: switch (effectiveIndex) {
-                0 => PreferencesAndSettingsScreen(
-                  controller: widget.preferencesController,
-                  workspaceName: widget.workspaceName,
-                ),
-                1 => PushSettingsDiagnosticsScreen(
-                  pushCoordinator: widget.pushCoordinator,
-                  preferencesController: widget.preferencesController,
-                  workspaceName: widget.workspaceName ?? '',
-                ),
-                2 => NotificationsInboxScreen(
-                  inboxController: widget.inboxController!,
-                  deepLinkCoordinator: widget.deepLinkCoordinator,
-                  displayTimezone:
-                      widget.preferencesController.activeDisplayTimezone,
-                ),
-                _ => RuleExecutionHistoryScreen(
-                  controller: widget.ruleParityController!,
-                  displayTimezone:
-                      widget.preferencesController.activeDisplayTimezone,
-                ),
-              },
+              child: ListenableBuilder(
+                listenable: Listenable.merge([
+                  widget.syncCoordinator,
+                  widget.preferencesController,
+                ]),
+
+                /// Chỉ gắn tab workspace sau khi kiểm tra quyền và tải snapshot hiện hành.
+                builder: (context, _) {
+                  final phase = widget.syncCoordinator.snapshot.phase;
+                  if (hasWorkspace &&
+                      phase != AppSyncPhase.ready &&
+                      phase != AppSyncPhase.partialSync) {
+                    return const SizedBox.shrink();
+                  }
+                  final displayTimezone =
+                      widget.preferencesController.activeDisplayTimezone;
+                  return switch (effectiveIndex) {
+                    0 => PreferencesAndSettingsScreen(
+                      controller: widget.preferencesController,
+                      workspaceName: widget.workspaceName,
+                    ),
+                    1 => PushSettingsDiagnosticsScreen(
+                      pushCoordinator: widget.pushCoordinator,
+                      preferencesController: widget.preferencesController,
+                      workspaceName: widget.workspaceName ?? '',
+                    ),
+                    2 => NotificationsInboxScreen(
+                      inboxController: widget.inboxController!,
+                      deepLinkCoordinator: widget.deepLinkCoordinator,
+                      displayTimezone: displayTimezone,
+                    ),
+                    _ => RuleExecutionHistoryScreen(
+                      controller: widget.ruleParityController!,
+                      displayTimezone: displayTimezone,
+                      ambiguousIntents: widget.ambiguousIntents,
+                      onReconcileIntent: widget.onReconcileIntent,
+                      onDismissReconciledIntent: widget.onDismissReconciledIntent,
+                      onOpenRuleEditor: widget.onOpenRuleEditor,
+                    ),
+                  };
+                },
+              ),
             ),
           ],
         ),

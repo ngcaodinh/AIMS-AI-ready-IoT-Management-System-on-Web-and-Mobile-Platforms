@@ -42,7 +42,15 @@ type DiagnosticsLoadState =
   | { kind: 'loading' }
   | { kind: 'blocked'; message: string }
   | { kind: 'error'; code: string; message: string }
-  | { kind: 'ready'; items: PushDeliveryDiagnosticDto[]; nextCursor: string | null; frozenFrom: string; frozenTo: string };
+  | {
+    kind: 'ready';
+    items: PushDeliveryDiagnosticDto[];
+    nextCursor: string | null;
+    frozenStatus?: PushDeliveryStatus;
+    frozenFrom: string;
+    frozenTo: string;
+    frozenLimit: number;
+  };
 
 // Khoảng mặc định 24 giờ cho trang đầu chẩn đoán delivery khi người dùng không nhập from/to thủ công (FEAT-TN-048 mục 8.5).
 const DIAGNOSTIC_DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -100,6 +108,14 @@ function mapPreferenceApiError(error: unknown): {
       return {
         code: error.code,
         message: 'Giá trị minSeverity hoặc pushEnabled không hợp lệ theo hợp đồng (chỉ nhận INFO, WARNING, CRITICAL).',
+        blocked: false,
+        lostResponse: false,
+      };
+    }
+    if (error.code === 'AUDIT_UNAVAILABLE') {
+      return {
+        code: error.code,
+        message: '503 AUDIT_UNAVAILABLE: Hệ thống kiểm toán tạm gián đoạn; giao dịch cập nhật push preference đã được rollback an toàn.',
         blocked: false,
         lostResponse: false,
       };
@@ -206,6 +222,12 @@ export function PushSettingsDiagnosticsPanel({
   const [diagFrom, setDiagFrom] = useState('');
   const [diagTo, setDiagTo] = useState('');
   const [diagLimit, setDiagLimit] = useState(PUSH_DIAGNOSTIC_DEFAULT_LIMIT);
+  const [appliedDiagFilters, setAppliedDiagFilters] = useState<{
+    status?: PushDeliveryStatus;
+    from?: string;
+    to?: string;
+    limit: number;
+  }>({ limit: PUSH_DIAGNOSTIC_DEFAULT_LIMIT });
   const [diagState, setDiagState] = useState<DiagnosticsLoadState>({ kind: 'idle' });
   const [diagReloadNonce, setDiagReloadNonce] = useState(0);
   const [isLoadingMoreDiag, setIsLoadingMoreDiag] = useState(false);
@@ -218,9 +240,24 @@ export function PushSettingsDiagnosticsPanel({
   const diagGenerationRef = useRef(0);
   const patchAbortRef = useRef<AbortController | null>(null);
   const lastScopeKeyRef = useRef('');
+  const lastDiagScopeKeyRef = useRef('');
   const dirtyPrefRef = useRef(false);
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
 
   const scopeKey = `${session.contextId}:${workspaceId}`;
+
+  /**
+   * Kiểm tra lỗi ranh giới phiên/CSRF 401/409 để đẩy về AuthCoordinator khóa phiên ngay lập tức.
+   * Input
+   * Param: error — ngoại lệ phát sinh từ API push/diagnostic.
+   * Output: true nếu cần đăng xuất/đối soát lại phiên.
+   */
+  function isPushAuthBoundaryError(error: unknown): error is WorkspaceApiError {
+    return error instanceof WorkspaceApiError
+      && [401, 409].includes(error.status)
+      && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'PASSWORD_CHANGE_REQUIRED', 'CSRF_INVALID', 'AUTH_CONTEXT_MISMATCH'].includes(error.code);
+  }
 
   /** Xóa state workspace cũ ngay lập tức khi chuyển A→B hoặc đổi contextId để chống trộn dữ liệu (UI-PUSHPREF-001, RC-PUSHPREF-015). */
   useEffect(() => {
@@ -263,7 +300,7 @@ export function PushSettingsDiagnosticsPanel({
           && [401, 403, 409].includes(error.status)
           && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'PASSWORD_CHANGE_REQUIRED', 'CSRF_INVALID', 'AUTH_CONTEXT_MISMATCH'].includes(error.code)
         ) {
-          onAuthError(error.code);
+          onAuthErrorRef.current(error.code);
           return;
         }
         const mapped = mapPreferenceApiError(error);
@@ -281,12 +318,31 @@ export function PushSettingsDiagnosticsPanel({
       patchAbortRef.current?.abort();
       patchAbortRef.current = null;
     };
-  }, [scopeKey, prefReloadNonce, workspaceId, session, onAuthError]);
+  }, [scopeKey, prefReloadNonce, workspaceId, session]);
 
-  /** Tải trang đầu `GET /api/v1/push-deliveries` chỉ khi role hiện tại là ADMIN, đóng băng range thời gian cho các trang cursor tiếp theo. */
+  /** Tải trang đầu `GET /api/v1/push-deliveries` chỉ khi role hiện tại là ADMIN, đóng băng toàn bộ bộ lọc cho các trang cursor tiếp theo. */
   useEffect(() => {
     diagGenerationRef.current += 1;
     const activeGen = diagGenerationRef.current;
+
+    const diagScopeKey = `${scopeKey}:${workspaceRole}`;
+    if (lastDiagScopeKeyRef.current !== diagScopeKey) {
+      lastDiagScopeKeyRef.current = diagScopeKey;
+      setDiagStatus('');
+      setDiagFrom('');
+      setDiagTo('');
+      setDiagLimit(PUSH_DIAGNOSTIC_DEFAULT_LIMIT);
+      setIsLoadingMoreDiag(false);
+      if (
+        appliedDiagFilters.status
+        || appliedDiagFilters.from
+        || appliedDiagFilters.to
+        || appliedDiagFilters.limit !== PUSH_DIAGNOSTIC_DEFAULT_LIMIT
+      ) {
+        setAppliedDiagFilters({ limit: PUSH_DIAGNOSTIC_DEFAULT_LIMIT });
+        return;
+      }
+    }
 
     if (workspaceRole !== 'ADMIN') {
       setDiagState({ kind: 'idle' });
@@ -296,8 +352,10 @@ export function PushSettingsDiagnosticsPanel({
     const controller = new AbortController();
     setDiagState({ kind: 'loading' });
     const defaults = buildDefaultDiagnosticWindow();
-    const frozenFrom = diagFrom.trim() || defaults.from;
-    const frozenTo = diagTo.trim() || defaults.to;
+    const frozenStatus = appliedDiagFilters.status;
+    const frozenFrom = appliedDiagFilters.from || defaults.from;
+    const frozenTo = appliedDiagFilters.to || defaults.to;
+    const frozenLimit = appliedDiagFilters.limit;
 
     /** Tải danh sách delivery đã redaction cho Admin đúng phạm vi workspace hiện hành. */
     async function loadDiagnostics(): Promise<void> {
@@ -306,10 +364,10 @@ export function PushSettingsDiagnosticsPanel({
           workspaceId,
           session,
           filters: {
-            ...(diagStatus ? { status: diagStatus } : {}),
+            ...(frozenStatus ? { status: frozenStatus } : {}),
             from: frozenFrom,
             to: frozenTo,
-            limit: diagLimit,
+            limit: frozenLimit,
           },
           signal: controller.signal,
         });
@@ -318,18 +376,16 @@ export function PushSettingsDiagnosticsPanel({
           kind: 'ready',
           items: page.items,
           nextCursor: page.nextCursor,
+          frozenStatus,
           frozenFrom,
           frozenTo,
+          frozenLimit,
         });
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
         if (activeGen !== diagGenerationRef.current) return;
-        if (
-          error instanceof WorkspaceApiError
-          && [401, 409].includes(error.status)
-          && ['SESSION_EXPIRED', 'SESSION_REVOKED', 'AUTH_CONTEXT_MISMATCH', 'CSRF_INVALID'].includes(error.code)
-        ) {
-          onAuthError(error.code);
+        if (isPushAuthBoundaryError(error)) {
+          onAuthErrorRef.current(error.code);
           return;
         }
         const mapped = mapDiagnosticsApiError(error);
@@ -345,7 +401,7 @@ export function PushSettingsDiagnosticsPanel({
     return () => {
       controller.abort();
     };
-  }, [scopeKey, workspaceRole, diagReloadNonce, workspaceId, session, onAuthError]);
+  }, [scopeKey, workspaceRole, diagReloadNonce, appliedDiagFilters, workspaceId, session]);
 
   /**
    * Lưu `pushEnabled` và `minSeverity` qua `PATCH /api/v1/me/workspace-notification-preferences` với `If-Match`.
@@ -444,7 +500,7 @@ export function PushSettingsDiagnosticsPanel({
   }
 
   /**
-   * Tải trang chẩn đoán delivery tiếp theo dùng `frozenFrom`/`frozenTo` đã đóng băng ở trang đầu.
+   * Tải trang chẩn đoán delivery tiếp theo dùng `frozenStatus`/`frozenFrom`/`frozenTo`/`frozenLimit` đã đóng băng ở trang đầu.
    * Side effects: nối thêm item đã kiểm tra redaction vào `diagState`.
    */
   async function handleLoadMoreDiagnostics(): Promise<void> {
@@ -452,18 +508,18 @@ export function PushSettingsDiagnosticsPanel({
       return;
     }
     const activeGen = diagGenerationRef.current;
-    const { nextCursor, frozenFrom, frozenTo } = diagState;
+    const { nextCursor, frozenStatus, frozenFrom, frozenTo, frozenLimit } = diagState;
     setIsLoadingMoreDiag(true);
     try {
       const page = await listPushDeliveriesApi({
         workspaceId,
         session,
         filters: {
-          ...(diagStatus ? { status: diagStatus } : {}),
+          ...(frozenStatus ? { status: frozenStatus } : {}),
           from: frozenFrom,
           to: frozenTo,
           cursor: nextCursor,
-          limit: diagLimit,
+          limit: frozenLimit,
         },
       });
       if (activeGen !== diagGenerationRef.current) return;
@@ -478,6 +534,10 @@ export function PushSettingsDiagnosticsPanel({
       });
     } catch (error) {
       if (activeGen !== diagGenerationRef.current) return;
+      if (isPushAuthBoundaryError(error)) {
+        onAuthError(error.code);
+        return;
+      }
       const mapped = mapDiagnosticsApiError(error);
       setDiagState({ kind: 'error', code: mapped.code, message: mapped.message });
     } finally {
@@ -487,9 +547,29 @@ export function PushSettingsDiagnosticsPanel({
     }
   }
 
-  /** Áp dụng bộ lọc mới cho bảng chẩn đoán Admin và đặt lại từ trang đầu. */
+  /**
+   * Áp dụng bộ lọc mới cho bảng chẩn đoán Admin và đặt lại từ trang đầu.
+   * Input
+   * Param: event — sự kiện submit từ biểu mẫu lọc chẩn đoán delivery.
+   */
   function handleApplyDiagnosticFilters(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
+    setAppliedDiagFilters({
+      ...(diagStatus ? { status: diagStatus } : {}),
+      ...(diagFrom.trim() ? { from: diagFrom.trim() } : {}),
+      ...(diagTo.trim() ? { to: diagTo.trim() } : {}),
+      limit: Math.max(1, Math.min(PUSH_DIAGNOSTIC_MAX_LIMIT, diagLimit || PUSH_DIAGNOSTIC_DEFAULT_LIMIT)),
+    });
+    setDiagReloadNonce((prev) => prev + 1);
+  }
+
+  /** Xóa các bộ lọc chẩn đoán và tải lại cửa sổ 24h mặc định. */
+  function handleClearDiagnosticFilters(): void {
+    setDiagStatus('');
+    setDiagFrom('');
+    setDiagTo('');
+    setDiagLimit(PUSH_DIAGNOSTIC_DEFAULT_LIMIT);
+    setAppliedDiagFilters({ limit: PUSH_DIAGNOSTIC_DEFAULT_LIMIT });
     setDiagReloadNonce((prev) => prev + 1);
   }
 
@@ -700,6 +780,7 @@ export function PushSettingsDiagnosticsPanel({
             <div className="push-notice push-notice-info" role="note">
               <strong>Chính sách redaction &amp; giới hạn quan sát:</strong> Chỉ hiển thị metadata vận hành đã lọc (không token, không proof, không recipientId/email, không nội dung tin nhắn, không raw body provider).
               Trạng thái <code>ACCEPTED</code> chỉ xác nhận FCM đã tiếp nhận request, <strong>không</strong> đồng nghĩa OS đã hiển thị banner hoặc người dùng đã đọc (<code>readAt</code>).
+              Kiểm thử <code>POST /api/v1/me/push-test</code> chỉ thực thi từ ứng dụng Android (AppBearer); trạng thái kết quả cá nhân hiển thị ở tab <strong>Hộp thư &amp; Sự kiện (WB-11)</strong>.
             </div>
 
             <form className="push-filters" onSubmit={handleApplyDiagnosticFilters}>
@@ -709,12 +790,18 @@ export function PushSettingsDiagnosticsPanel({
                   id={`${headingId}-status`}
                   className="push-select"
                   value={diagStatus}
-                  onChange={(e) => setDiagStatus(e.target.value as '' | PushDeliveryStatus)}
+                  onChange={
+                    /** Chọn trạng thái PushDelivery cần lọc (tách biệt với reasonCode). */
+                    (e) => setDiagStatus(e.target.value as '' | PushDeliveryStatus)
+                  }
                 >
                   <option value="">Tất cả trạng thái</option>
-                  {PUSH_DELIVERY_STATUSES.map((st) => (
-                    <option key={st} value={st}>{st}</option>
-                  ))}
+                  {PUSH_DELIVERY_STATUSES.map(
+                    /** Render từng trạng thái enum hợp lệ trong danh sách lọc. */
+                    (st) => (
+                      <option key={st} value={st}>{st}</option>
+                    ),
+                  )}
                 </select>
               </div>
               <div className="push-field">
@@ -725,7 +812,10 @@ export function PushSettingsDiagnosticsPanel({
                   type="text"
                   value={diagFrom}
                   placeholder="Để trống = 24h gần nhất"
-                  onChange={(e) => setDiagFrom(e.target.value)}
+                  onChange={
+                    /** Cập nhật mốc bắt đầu UTC trong bộ lọc chẩn đoán. */
+                    (e) => setDiagFrom(e.target.value)
+                  }
                 />
               </div>
               <div className="push-field">
@@ -736,7 +826,10 @@ export function PushSettingsDiagnosticsPanel({
                   type="text"
                   value={diagTo}
                   placeholder="Để trống = hiện tại"
-                  onChange={(e) => setDiagTo(e.target.value)}
+                  onChange={
+                    /** Cập nhật mốc kết thúc UTC trong bộ lọc chẩn đoán. */
+                    (e) => setDiagTo(e.target.value)
+                  }
                 />
               </div>
               <div className="push-field">
@@ -748,12 +841,23 @@ export function PushSettingsDiagnosticsPanel({
                   min={1}
                   max={PUSH_DIAGNOSTIC_MAX_LIMIT}
                   value={diagLimit}
-                  onChange={(e) => setDiagLimit(Math.max(1, Math.min(PUSH_DIAGNOSTIC_MAX_LIMIT, Number(e.target.value) || PUSH_DIAGNOSTIC_DEFAULT_LIMIT)))}
+                  onChange={
+                    /** Giới hạn số dòng chẩn đoán mỗi trang trong khoảng 1–100. */
+                    (e) => setDiagLimit(Math.max(1, Math.min(PUSH_DIAGNOSTIC_MAX_LIMIT, Number(e.target.value) || PUSH_DIAGNOSTIC_DEFAULT_LIMIT)))
+                  }
                 />
               </div>
               <div className="push-filter-submit">
                 <button type="submit" className="push-btn push-btn-secondary" disabled={diagState.kind === 'loading' || offline}>
                   Áp dụng bộ lọc
+                </button>
+                <button
+                  type="button"
+                  className="push-btn push-btn-ghost"
+                  disabled={diagState.kind === 'loading' || offline}
+                  onClick={handleClearDiagnosticFilters}
+                >
+                  Xóa bộ lọc
                 </button>
               </div>
             </form>
@@ -792,8 +896,10 @@ export function PushSettingsDiagnosticsPanel({
                       </tr>
                     </thead>
                     <tbody>
-                      {diagState.items.map((item) => (
-                        <tr key={item.deliveryId}>
+                      {diagState.items.map(
+                        /** Render từng dòng PushDelivery đã redaction theo workspace hiện hành. */
+                        (item) => (
+                          <tr key={item.deliveryId}>
                           <td className="push-mono">{item.deliveryId}</td>
                           <td>
                             <strong>{item.status}</strong>
@@ -823,20 +929,24 @@ export function PushSettingsDiagnosticsPanel({
                               <span className="push-sub">Chưa phát network call</span>
                             ) : (
                               <ul className="push-attempt-list">
-                                {item.attempts.map((attempt) => (
-                                  <li key={attempt.attemptNo}>
+                                {item.attempts.map(
+                                  /** Render từng attempt (tối đa 4) với mã lỗi đã được làm sạch qua `formatSafeDiagnosticCode`. */
+                                  (attempt) => (
+                                    <li key={attempt.attemptNo}>
                                     <span className="push-mono">#{attempt.attemptNo}</span>{' '}
                                     {attempt.httpStatus !== null ? `HTTP ${attempt.httpStatus}` : 'no-HTTP'}
                                     {attempt.errorCode ? ` · ${formatSafeDiagnosticCode(attempt.errorCode)}` : ''}
                                     {attempt.latencyMs !== null ? ` · ${attempt.latencyMs}ms` : ''}
                                     {!attempt.resultKnown ? ' · kết quả chưa xác định' : ''}
                                   </li>
-                                ))}
+                                  ),
+                                )}
                               </ul>
                             )}
                           </td>
                         </tr>
-                      ))}
+                      ),
+                      )}
                     </tbody>
                   </table>
                   {diagState.nextCursor ? (

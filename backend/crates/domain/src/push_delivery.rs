@@ -13,6 +13,7 @@ pub enum PushObservation {
     Transient,
     Quota,
     Unknown,
+    ExpiredBeforeSend,
 }
 
 /// Bước tiếp theo của ledger, dùng cho cùng delivery và không thay trạng thái Notification/Event.
@@ -48,6 +49,7 @@ pub fn settle_push_attempt(
     jitter_ms: u16,
 ) -> PushSettlement {
     match observation {
+        PushObservation::ExpiredBeforeSend => return PushSettlement::Expired,
         PushObservation::Accepted => return PushSettlement::Accepted,
         PushObservation::TokenUnregistered => return PushSettlement::Failed("TOKEN_INVALID"),
         PushObservation::InvalidPayload => return PushSettlement::Failed("PAYLOAD_INVALID"),

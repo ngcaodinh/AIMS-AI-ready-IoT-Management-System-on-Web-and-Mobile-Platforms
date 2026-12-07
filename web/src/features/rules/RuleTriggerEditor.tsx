@@ -619,6 +619,9 @@ export function RuleTriggerEditor({
                   <option key={zone} value={zone} />
                 ))}
               </datalist>
+              <span className="op-hint-line">
+                Múi giờ riêng của lịch Rule (bất biến sau khi publish; không bị thay đổi khi đổi <code>displayTimezone</code> cá nhân).
+              </span>
             </label>
 
             <label className="op-field">

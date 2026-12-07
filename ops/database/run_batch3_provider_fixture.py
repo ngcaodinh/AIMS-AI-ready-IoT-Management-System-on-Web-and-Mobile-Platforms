@@ -340,10 +340,13 @@ async def serve_http(binary, environment, config, receipt, smoke):
             prove_port_closed(port)
 
 
-async def exercise(directory, receipt, session, run_id, serve, smoke, upgrade):
+async def exercise(directory, receipt, session, run_id, serve, smoke, upgrade, target_dir):
     """Provision riêng, chạy kiểm chứng và tháo bridge/container đúng identity đã lưu."""
     environment, docker_path, cargo = tool_environment(directory)
-    if SHARED_TARGET.is_dir():
+    if target_dir is not None:
+        # Dùng volume scratch riêng khi ổ mặc định không đủ chỗ, không đổi cache của worker khác.
+        environment['CARGO_TARGET_DIR'] = str(target_dir.resolve())
+    elif SHARED_TARGET.is_dir():
         # Cache chung theo volume, nhưng giữ artifact/fingerprint riêng theo worktree.
         # Cargo path-dependency cùng tên trong hai checkout có thể lấy nhầm binary khi dùng cùng target root.
         workspace_key = hashlib.sha256(os.fsencode(ROOT.resolve())).hexdigest()[:16]
@@ -394,6 +397,7 @@ def main():
     mode.add_argument('--http-smoke', action='store_true', help='Start a random loopback port, exercise HTTP, then stop.')
     mode.add_argument('--migration-upgrade', action='store_true', help='Verify Batch 3 upgrade and replay without an HTTP listener.')
     parser.add_argument('--port', type=int, default=None, help='Loopback port; default 3000 for Web and random for smoke.')
+    parser.add_argument('--target-dir', type=Path, help='Session-owned Cargo target directory on a scratch volume.')
     args = parser.parse_args()
     serve = None
     if args.serve or args.http_smoke:
@@ -414,7 +418,8 @@ def main():
         directory = Path(work)
         receipt = Receipt(directory, run_id, [], [], session)
         try:
-            asyncio.run(exercise(directory, receipt, session, run_id, serve, args.http_smoke, args.migration_upgrade))
+            asyncio.run(exercise(directory, receipt, session, run_id, serve, args.http_smoke,
+                                 args.migration_upgrade, args.target_dir))
         except KeyboardInterrupt:
             print(json.dumps({'status': 'stopped', 'cleanup': receipt.data['cleanup']}))
             return 0 if receipt.data['cleanup'] == 'verified' else 1

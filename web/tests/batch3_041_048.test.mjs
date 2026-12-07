@@ -6,6 +6,7 @@ import {
   formatUtcInstant,
   normalizeProfileTimezone,
 } from '../src/features/preferences/timezoneFormatter.ts';
+import { formatUtcTimestampInTimezone } from '../src/features/telemetry/telemetryContract.ts';
 import {
   buildPatchProfilePreferencesPayload,
   parseAuditLogsPageDto,
@@ -33,10 +34,13 @@ import {
   parseEventMutationDto,
   parseNotificationDto,
   validateEventResolveReason,
+  validateInboxQueryFilters,
   WB11_BLOCKED_CAPABILITIES,
 } from '../src/features/inbox/inboxContract.ts';
 import {
   ackEventApi,
+  getEventDetailApi,
+  getNotificationDetailApi,
   listEventsApi,
   listNotificationsApi,
   markNotificationReadApi,
@@ -635,5 +639,193 @@ test('041 profile write probe requires an exact PATCH token in 405 Allow and pro
       assert.equal(init.headers['X-Auth-Context-Id'], CONTEXT_A);
       assert.equal(Object.hasOwn(init.headers, 'X-Workspace-Id'), false);
     }
+  },
+);
+
+test('047/038 Web parity: getNotificationDetailApi, getEventDetailApi, pagination filters, and unmounted event ACK/Resolve gate',
+  /** Kiểm chứng hợp đồng 047 GET /notifications/{id}, GET /events/{id}, lọc phân trang và chặn 038 unmounted thành ENDPOINT_UNAVAILABLE. */
+  async () => {
+    assert.throws(
+      () => validateInboxQueryFilters({ from: '2026-12-05T00:00:00Z', to: '2026-12-04T00:00:00Z' }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'QUERY_TOO_LARGE',
+    );
+    assert.throws(
+      () => validateInboxQueryFilters({ limit: 101 }),
+      (err) => err instanceof WorkspaceApiError && err.status === 422,
+    );
+
+    const pushTestNotif = {
+      schemaVersion: 1,
+      notificationId: NOTIFICATION_ID,
+      kind: 'PUSH_TEST',
+      eventId: null,
+      workspaceId: WORKSPACE_A,
+      recipientId: USER_ID,
+      text: 'Kiểm thử thông báo đẩy từ Android',
+      target: { type: 'NOTIFICATION', id: NOTIFICATION_ID },
+      createdAt: '2026-12-06T09:00:00Z',
+      readAt: null,
+      revision: 1,
+      updatedAt: '2026-12-06T09:00:00Z',
+      pushTestStatus: {
+        status: 'ACCEPTED',
+        reasonCode: null,
+        attemptCount: 1,
+        updatedAt: '2026-12-06T09:00:02Z',
+      },
+    };
+    const eventRow = {
+      schemaVersion: 1,
+      eventType: 'THRESHOLD_CROSSED',
+      workspaceId: WORKSPACE_A,
+      eventId: EVENT_ID,
+      episodeKey: 'ep-1',
+      payloadHash: 'hash-1',
+      severity: 'WARNING',
+      state: 'OPEN',
+      ruleId: '00000000-0000-4000-8000-000000000077',
+      deviceId: '00000000-0000-4000-8000-000000000088',
+      createdAt: '2026-12-06T09:00:00Z',
+      acknowledgedAt: null,
+      acknowledgedBy: null,
+      resolvedAt: null,
+      resolvedBy: null,
+      resolutionReason: null,
+      revision: 1,
+      updatedAt: '2026-12-06T09:00:00Z',
+    };
+
+    const calls = mockFetchQueue([
+      jsonResponse({ items: [pushTestNotif], nextCursor: 'cur-notif-2' }, 200),
+      jsonResponse(pushTestNotif, 200),
+      jsonResponse(eventRow, 200),
+      // GET /notifications/{id} khi bị thu hồi quyền hoặc thuộc workspace khác -> 404 ẩn.
+      jsonResponse({ error: { code: 'RESOURCE_NOT_FOUND', message: 'Hidden', details: {}, correlationId: 'c404' } }, 404),
+      // POST /events/{id}/ack chưa mount (empty 404) -> ENDPOINT_UNAVAILABLE.
+      new Response('', { status: 404 }),
+      // POST /events/{id}/resolve chưa mount (405) -> ENDPOINT_UNAVAILABLE.
+      new Response('', { status: 405 }),
+    ]);
+
+    const page = await listNotificationsApi({
+      workspaceId: WORKSPACE_A,
+      session: SESSION_A,
+      currentUserId: USER_ID,
+      from: '2026-12-06T00:00:00Z',
+      to: '2026-12-07T00:00:00Z',
+      limit: 10,
+    });
+    assert.equal(page.nextCursor, 'cur-notif-2');
+    assert.match(calls[0].url, /from=2026-12-06T00%3A00%3A00Z/);
+    assert.match(calls[0].url, /limit=10/);
+
+    const detail = await getNotificationDetailApi({
+      workspaceId: WORKSPACE_A,
+      session: SESSION_A,
+      notificationId: NOTIFICATION_ID,
+      currentUserId: USER_ID,
+    });
+    assert.equal(detail.pushTestStatus?.status, 'ACCEPTED');
+    assert.equal(detail.readAt, null);
+
+    const evDetail = await getEventDetailApi({
+      workspaceId: WORKSPACE_A,
+      session: SESSION_A,
+      eventId: EVENT_ID,
+    });
+    assert.equal(evDetail.eventId, EVENT_ID);
+
+    await assert.rejects(
+      () => getNotificationDetailApi({
+        workspaceId: WORKSPACE_A,
+        session: SESSION_A,
+        notificationId: '00000000-0000-4000-8000-000000000999',
+      }),
+      (err) => err instanceof WorkspaceApiError && err.status === 404 && err.code === 'RESOURCE_NOT_FOUND',
+    );
+    await assert.rejects(
+      () => ackEventApi({ workspaceId: WORKSPACE_A, session: SESSION_A, eventId: EVENT_ID }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'ENDPOINT_UNAVAILABLE',
+    );
+    await assert.rejects(
+      () => resolveEventApi({ workspaceId: WORKSPACE_A, session: SESSION_A, eventId: EVENT_ID, reason: 'Xong' }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'ENDPOINT_UNAVAILABLE',
+    );
+    assert.equal(WB11_BLOCKED_CAPABILITIES.eventAck.status, 'BLOCKED_DEPENDENCY');
+    assert.equal(WB11_BLOCKED_CAPABILITIES.eventResolve.status, 'BLOCKED_DEPENDENCY');
+    assert.equal(WB11_BLOCKED_CAPABILITIES.executionTarget.status, 'BLOCKED_DEPENDENCY');
+  },
+);
+
+test('041/047 telemetry formatter DST parity, unmounted detail routes, and DEVICE/EXECUTION notification targets',
+  /** Kiểm chứng formatUtcTimestampInTimezone giữ DST offset/fallback UTC, route detail chưa mount map ENDPOINT_UNAVAILABLE và parse target DEVICE/EXECUTION. */
+  async () => {
+    const dstBefore = formatUtcTimestampInTimezone('2026-11-01T05:30:00Z', 'America/New_York');
+    const dstAfter = formatUtcTimestampInTimezone('2026-11-01T06:30:00Z', 'America/New_York');
+    assert.notEqual(dstBefore, dstAfter);
+    assert.match(dstBefore, /GMT-4|EDT/);
+    assert.match(dstAfter, /GMT-5|EST/);
+    assert.match(formatUtcTimestampInTimezone('2026-12-03T09:00:00Z', 'Mars/Olympus'), /UTC tạm thời/);
+
+    const deviceTargetNotif = parseNotificationDto({
+      schemaVersion: 1,
+      notificationId: NOTIFICATION_ID,
+      kind: 'EVENT',
+      eventId: EVENT_ID,
+      workspaceId: WORKSPACE_A,
+      recipientId: USER_ID,
+      text: 'Thiết bị mất kết nối',
+      target: { type: 'DEVICE', id: '00000000-0000-4000-8000-000000000088' },
+      createdAt: '2026-12-06T09:00:00Z',
+      readAt: null,
+      revision: 1,
+      updatedAt: '2026-12-06T09:00:00Z',
+    }, WORKSPACE_A, USER_ID);
+    assert.equal(deviceTargetNotif.target.type, 'DEVICE');
+
+    // Notification schema pushTestStatus cho phép bỏ qua reasonCode (không bắt buộc null).
+    const testNoReason = parseNotificationDto({
+      schemaVersion: 1,
+      notificationId: NOTIFICATION_ID,
+      kind: 'PUSH_TEST',
+      eventId: null,
+      workspaceId: WORKSPACE_A,
+      recipientId: USER_ID,
+      text: 'Kiểm thử push',
+      target: { type: 'NOTIFICATION', id: NOTIFICATION_ID },
+      createdAt: '2026-12-06T09:00:00Z',
+      readAt: null,
+      revision: 1,
+      updatedAt: '2026-12-06T09:00:00Z',
+      pushTestStatus: {
+        status: 'PENDING',
+        attemptCount: 0,
+        updatedAt: '2026-12-06T09:00:00Z',
+      },
+    }, WORKSPACE_A, USER_ID);
+    assert.equal(testNoReason.pushTestStatus?.reasonCode, null);
+
+    mockFetchQueue([
+      new Response('', { status: 404 }),
+      new Response('', { status: 405 }),
+    ]);
+
+    await assert.rejects(
+      () => getNotificationDetailApi({
+        workspaceId: WORKSPACE_A,
+        session: SESSION_A,
+        notificationId: NOTIFICATION_ID,
+        currentUserId: USER_ID,
+      }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'ENDPOINT_UNAVAILABLE',
+    );
+    await assert.rejects(
+      () => getEventDetailApi({
+        workspaceId: WORKSPACE_A,
+        session: SESSION_A,
+        eventId: EVENT_ID,
+      }),
+      (err) => err instanceof WorkspaceApiError && err.code === 'ENDPOINT_UNAVAILABLE',
+    );
   },
 );

@@ -271,13 +271,37 @@ class PushSettingsDiagnosticsScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                   ],
-                  FilledButton.tonal(
-                    key: const ValueKey('push-test-send-btn'),
-                    onPressed:
-                        (pushCoordinator.pushTestBusy || !testGate.isReady)
-                        ? null
-                        : pushCoordinator.sendPushTest,
-                    child: const Text('Gửi thông báo kiểm thử (Push Test)'),
+                  if (pushCoordinator.lastPushTestStatus != null) ...[
+                    Text(
+                      'Kết quả test trên server: ${pushCoordinator.lastPushTestStatus!.status.wireValue} · Lần thử: ${pushCoordinator.lastPushTestStatus!.attemptCount}/4'
+                      '${pushCoordinator.lastPushTestStatus!.reasonCode != null ? ' · ${describeSafePushReason(pushCoordinator.lastPushTestStatus!.reasonCode)}' : ''}',
+                      key: const ValueKey('push-test-server-projection'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonal(
+                        key: const ValueKey('push-test-send-btn'),
+                        onPressed:
+                            (pushCoordinator.pushTestBusy || !testGate.isReady)
+                            ? null
+                            : pushCoordinator.sendPushTest,
+                        child: const Text('Gửi thông báo kiểm thử (Push Test)'),
+                      ),
+                      if (pushCoordinator.lastPushTestAdmission != null &&
+                          pushCoordinator.canRefreshPushTestStatus)
+                        OutlinedButton(
+                          key: const ValueKey('push-test-refresh-btn'),
+                          onPressed: pushCoordinator.pushTestBusy
+                              ? null
+                              : pushCoordinator.refreshPushTestStatus,
+                          child: const Text('Làm mới trạng thái test'),
+                        ),
+                    ],
                   ),
                 ],
               ),
@@ -388,13 +412,16 @@ class _CardBox extends StatelessWidget {
         border: Border.all(color: tokens.line),
         boxShadow: tokens.shadow,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(title, style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 10),
-          child,
-        ],
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 10),
+            child,
+          ],
+        ),
       ),
     );
   }

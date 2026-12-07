@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { normalizeProfileTimezone } from '../preferences/timezoneFormatter.ts';
 import type { SessionMetadata } from '../auth/api.ts';
 import type { StreamOutputDto } from '../templates/templateContract.ts';
 import { getDeviceDetailApi, getDevicePresenceSnapshotApi, recoverDeviceBySerialApi } from '../devices/deviceApi.ts';
@@ -50,6 +51,7 @@ interface DashboardWorkbenchProps {
   workspaceId: string;
   workspaceRole: 'ADMIN' | 'USER';
   session: SessionMetadata;
+  displayTimezone?: string;
   onSessionExpired?: () => void;
 }
 
@@ -126,12 +128,42 @@ function formatDashboardError(error: unknown): string {
  * Param: props — ngữ cảnh workspace, vai trò và metadata phiên hiện hành.
  * Output: JSX workbench đầy đủ cho quản lý và vận hành dashboard.
  */
+const DASHBOARD_TIMEZONE_OPTIONS = [
+  'Asia/Ho_Chi_Minh',
+  'Asia/Bangkok',
+  'UTC',
+  'Asia/Tokyo',
+  'Europe/London',
+  'America/New_York',
+];
+
+/**
+ * Đảm bảo múi giờ hồ sơ hiện hành luôn có mặt trong danh sách `<option>` của Dashboard để không rơi nhầm về option đầu tiên.
+ * Input
+ * Param: activeZone — múi giờ IANA đang áp dụng trên dashboard.
+ * Output: danh sách múi giờ hiển thị không trùng lặp.
+ */
+function buildDashboardTimezoneOptions(activeZone: string): string[] {
+  return DASHBOARD_TIMEZONE_OPTIONS.includes(activeZone)
+    ? DASHBOARD_TIMEZONE_OPTIONS
+    : [activeZone, ...DASHBOARD_TIMEZONE_OPTIONS];
+}
+
+/**
+ * Bàn làm việc Dashboard 6 widget (`FEAT-TN-020` / `022`) kèm runtime hiển thị widget,
+ * đồng bộ múi giờ hiển thị hồ sơ WB-12 và kiểm soát revision CAS.
+ * Input
+ * Param: props — `workspaceId`, `workspaceRole`, `session`, `displayTimezone` từ hồ sơ và callback hết phiên.
+ * Output: giao diện quản lý và vận hành dashboard trong phạm vi workspace hiện hành.
+ */
 export function DashboardWorkbench({
   workspaceId,
   workspaceRole,
   session,
+  displayTimezone = 'Asia/Bangkok',
   onSessionExpired,
 }: DashboardWorkbenchProps) {
+  const normalizedInitialTimezone = normalizeProfileTimezone(displayTimezone) ?? 'UTC';
   const [items, setItems] = useState<DashboardListItemDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState<boolean>(false);
@@ -171,8 +203,20 @@ export function DashboardWorkbench({
   const [newGaugeMin, setNewGaugeMin] = useState<string>('0');
   const [newGaugeMax, setNewGaugeMax] = useState<string>('100');
 
-  const [timeZone, setTimeZone] = useState<string>('Asia/Bangkok');
+  const [timeZone, setTimeZone] = useState<string>(normalizedInitialTimezone);
   const [wsStatus, setWsStatus] = useState<WorkspaceRealtimeStatus>('disconnected');
+
+  // Đồng bộ lại múi giờ hiển thị khi hồ sơ WB-12 thay đổi từ tab Hồ sơ cá nhân (`FEAT-TN-041`).
+  useEffect(
+    /** Cập nhật `timeZone` hiển thị của Dashboard khi `displayTimezone` hồ sơ đổi sang giá trị IANA hợp lệ. */
+    () => {
+      const nextNormalized = normalizeProfileTimezone(displayTimezone);
+      if (nextNormalized) {
+        setTimeZone(nextNormalized);
+      }
+    },
+    [displayTimezone],
+  );
   const [realtimeSyncReady, setRealtimeSyncReady] = useState<boolean>(false);
   const [realtimeNotice, setRealtimeNotice] = useState<string | null>(null);
   const [telemetryRefreshNonce, setTelemetryRefreshNonce] = useState<number>(0);
@@ -1319,10 +1363,21 @@ export function DashboardWorkbench({
             )}
             <label className="op-field db-tz-inline">
               <span>Múi giờ</span>
-              <select value={timeZone} onChange={(e) => setTimeZone(e.target.value)}>
-                <option value="Asia/Bangkok">Asia/Bangkok</option>
-                <option value="UTC">UTC</option>
-                <option value="Asia/Tokyo">Asia/Tokyo</option>
+              <select
+                value={timeZone}
+                onChange={
+                  /** Đổi múi giờ hiển thị tạm thời trên Dashboard từ nhãn UTC gốc. */
+                  (e) => setTimeZone(e.target.value)
+                }
+              >
+                {buildDashboardTimezoneOptions(timeZone).map(
+                  /** Render tùy chọn múi giờ IANA cho widget Dashboard. */
+                  (tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ),
+                )}
               </select>
             </label>
           </div>

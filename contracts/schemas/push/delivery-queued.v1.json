@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PUSH_DELIVERY_QUEUED v1 payload",
+  "description": "Outbox wake-up for consumer PUSH_DELIVERY. The consumer resolves the frozen delivery in the named workspace and checks current authorization before each attempt.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["workspaceId", "deliveryId"],
+  "properties": {
+    "workspaceId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "deliveryId": {
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

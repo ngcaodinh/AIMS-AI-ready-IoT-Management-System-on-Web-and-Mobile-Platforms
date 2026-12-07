@@ -31,11 +31,22 @@ interface TelemetryHistoryPanelProps {
 
 const TIMEZONE_OPTIONS = [
   'UTC',
+  'Asia/Ho_Chi_Minh',
   'Asia/Bangkok',
   'Asia/Tokyo',
   'Europe/London',
   'America/New_York',
 ];
+
+/**
+ * Ghép `timeZone` đang chọn vào danh sách `<option>` để select luôn hiển thị đúng mọi múi giờ IANA hợp lệ từ hồ sơ WB-12.
+ * Input
+ * Param: activeZone — múi giờ IANA hiện tại.
+ * Output: mảng múi giờ không trùng lặp.
+ */
+function buildTimezoneOptions(activeZone: string): string[] {
+  return TIMEZONE_OPTIONS.includes(activeZone) ? TIMEZONE_OPTIONS : [activeZone, ...TIMEZONE_OPTIONS];
+}
 
 const SESSION_INVALID_CODES = new Set([
   'SESSION_EXPIRED',
@@ -390,12 +401,21 @@ export function TelemetryHistoryPanel({
 
         <label className="op-field">
           <span>Múi giờ hiển thị</span>
-          <select value={timeZone} onChange={(e) => onTimeZoneChange(e.target.value)}>
-            {TIMEZONE_OPTIONS.map((tz) => (
-              <option key={tz} value={tz}>
-                {tz}
-              </option>
-            ))}
+          <select
+            value={timeZone}
+            onChange={
+              /** Cập nhật múi giờ hiển thị cục bộ cho biểu đồ và nhãn thời gian telemetry (không sửa UTC gốc). */
+              (e) => onTimeZoneChange(e.target.value)
+            }
+          >
+            {buildTimezoneOptions(timeZone).map(
+              /** Render từng lựa chọn múi giờ IANA hợp lệ trong bộ lọc lịch sử. */
+              (tz) => (
+                <option key={tz} value={tz}>
+                  {tz}
+                </option>
+              ),
+            )}
           </select>
         </label>
       </div>

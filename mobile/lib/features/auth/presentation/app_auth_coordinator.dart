@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../data/app_auth_failure.dart';
 import '../data/app_session_repository.dart';
 import '../data/app_session_state.dart';
+import '../data/full_session_profile.dart';
 import '../../devices/presentation/device_detail_state.dart';
 import '../../workspaces/presentation/workspace_selection_state.dart';
 
@@ -349,6 +350,31 @@ final class AppAuthCoordinator extends ChangeNotifier {
         await _repository.selectWorkspace(id);
       },
     );
+  }
+
+  /// Cập nhật `displayTimezone`/`preferencesRevision` sau khi `PATCH /me/preferences` thành công.
+  void updateLocalProfilePreference({
+    required String displayTimezone,
+    required int preferencesRevision,
+  }) => _repository.updateLocalProfilePreference(
+    displayTimezone: displayTimezone,
+    preferencesRevision: preferencesRevision,
+  );
+
+  /// Kiểm tra Membership ACTIVE cho `workspaceId` qua toàn bộ trang `GET /workspaces`.
+  Future<bool> hasActiveWorkspaceAcrossPages(String workspaceId) =>
+      _repository.hasActiveWorkspaceAcrossPages(workspaceId);
+
+  /// Xác thực lại `GET /me` + Membership workspace cho luồng resume Batch 3 (`FEAT-TN-042`).
+  Future<FullSessionProfile?> verifyBatch3SessionAndWorkspace({
+    String? workspaceId,
+  }) => _repository.verifyBatch3SessionAndWorkspace(workspaceId: workspaceId);
+
+  /// Chuyển sang `workspaceId` đích (dùng cho deep link push B khi đang ở A) sau khi đã kiểm quyền.
+  Future<bool> selectWorkspaceAcrossPages(String workspaceId) async {
+    if (_disposed || session.phase != AppSessionPhase.full) return false;
+    _deviceDetailOpened = false;
+    return _repository.selectWorkspaceAcrossPages(workspaceId);
   }
 
   /// Tải lại cũng là đường back từ summary/device/full password; xóa selection bằng request mới.

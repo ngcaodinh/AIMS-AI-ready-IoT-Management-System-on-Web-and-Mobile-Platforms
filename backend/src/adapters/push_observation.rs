@@ -5,7 +5,7 @@ use iot_application::{
     notifications::NotificationTarget,
     push_dispatch::{DispatchObservation, PushHint},
 };
-use iot_domain::push_delivery::PushObservation;
+use iot_domain::{identity::SecretString, push_delivery::PushObservation};
 use serde_json::{Value, json};
 
 /// Tạo đúng bốn string fields từ target server; không gửi resource ID, actor hoặc private text.
@@ -21,6 +21,48 @@ pub fn push_hint_wire(hint: &PushHint) -> Value {
         "schemaVersion":"1","notificationId":hint.notification_id.to_string(),
         "workspaceId":hint.workspace_id.to_string(),"routeType":route
     })
+}
+
+/**
+ * Tạo body HTTP v1 từ intent đã authorize, với nội dung chung và tag ổn định theo Notification.
+ * Input: token hiện hành từ vault, hint đã derive từ ledger và TTL còn lại tính bằng giây.
+ * Output: body nhạy cảm chỉ dùng ở biên transport; None nếu token rỗng hoặc TTL ngoài phạm vi.
+ */
+#[must_use]
+pub fn fcm_request_body(
+    token: &SecretString,
+    hint: &PushHint,
+    ttl_seconds: u32,
+) -> Option<SecretString> {
+    if token.expose().is_empty() || !(1..=3600).contains(&ttl_seconds) {
+        return None;
+    }
+    // Serialize token qua reference để không tạo bản sao rõ trong cây JSON trước khi gửi.
+    #[derive(serde::Serialize)]
+    struct Message<'a> {
+        token: &'a str,
+        data: Value,
+        android: Value,
+    }
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        message: Message<'a>,
+    }
+    let request = Request {
+        message: Message {
+            token: token.expose(),
+            data: push_hint_wire(hint),
+            android: json!({
+                "ttl": format!("{ttl_seconds}s"),
+                "notification": {
+                    "title": "Có cập nhật từ hệ thống IoT",
+                    "body": "Mở ứng dụng để xem",
+                    "tag": hint.notification_id.to_string(),
+                }
+            }),
+        },
+    };
+    serde_json::to_string(&request).ok().map(SecretString::new)
 }
 
 /**
@@ -63,6 +105,8 @@ pub fn classify_fcm_response(
         {
             PushObservation::Accepted
         }
+        // Khi phản hồi 200 thiếu receipt hợp lệ, request vẫn có thể đã được FCM nhận.
+        (200, _) => PushObservation::Unknown,
         (404, Some("UNREGISTERED")) => PushObservation::TokenUnregistered,
         (400, _) => PushObservation::InvalidPayload,
         (401 | 403, _) => PushObservation::ProviderConfiguration,
@@ -128,7 +172,8 @@ mod tests {
         let observed_at = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
         for (status, body, expected) in [
             (200, valid.as_slice(), PushObservation::Accepted),
-            (200, invalid.as_slice(), PushObservation::ProviderProtocol),
+            (200, invalid.as_slice(), PushObservation::Unknown),
+            (200, b"{}", PushObservation::Unknown),
             (
                 400,
                 unregistered.as_slice(),
@@ -148,6 +193,11 @@ mod tests {
                 expected
             );
         }
+        let oversized = vec![b' '; 4097];
+        assert_eq!(
+            classify_fcm_response("fixture", 200, &oversized, None, observed_at, 5).result,
+            PushObservation::Unknown
+        );
     }
 
     /// Kiểm hai dạng Retry-After hợp lệ; giá trị lỗi không lấn mốc backoff đã tính trong policy.

@@ -441,6 +441,19 @@ async fn verify_preferences(
     let noop =
         preference_request(router, actor, csrf, scoped_a, Some((Some("\"1\""), update))).await;
     assert_eq!(noop.2["revision"], 2);
+    // No-op có revision mới và audit riêng, nhưng không ghi một thay đổi eligibility giả.
+    let noop_audit: (bool, Value) = sqlx::query_as(
+        "SELECT (redacted_diff->>'noOp')::boolean,redacted_diff->'diff'
+        FROM audit_events WHERE workspace_id=$1 AND actor_user_id=$2
+          AND event_type='WORKSPACE_PUSH_PREFERENCE_CHANGED'
+          AND redacted_diff->>'revision_after'='2'",
+    )
+    .bind(workspace_a)
+    .bind(actor.user_id)
+    .fetch_one(custodian)
+    .await
+    .unwrap();
+    assert_eq!(noop_audit, (true, json!([])));
     assert_eq!(
         preference_request(router, actor, csrf, scoped_b, None)
             .await
@@ -1354,42 +1367,63 @@ async fn provider_batch3_preferences_compare_and_swap() {
 /// Transport giả lập không dùng network; kiểm lại từ kết nối thứ hai rằng intent đã commit trước send.
 struct ScriptedPush<'a> {
     owner: &'a PgPool,
+    workspace: Uuid,
+    notification: Uuid,
     delivery_id: Uuid,
-    result: iot_platform_backend::domain::push_delivery::PushObservation,
+    attempt: i64,
+    status: u16,
 }
 
-impl iot_platform_backend::application::push_dispatch::PushTransport for ScriptedPush<'_> {
-    /// Nhận đúng payload bốn key và xác nhận ledger thật hiện diện trước khi trả kết quả synthetic.
-    async fn send(
+impl iot_platform_backend::adapters::push_fcm::FcmWorkloadIdentity for &ScriptedPush<'_> {
+    /// Cấp bearer synthetic chỉ dùng qua double HTTP trong tiến trình test.
+    async fn access_token(&self, scope: &str) -> Option<SecretString> {
+        assert_eq!(scope, "https://www.googleapis.com/auth/firebase.messaging");
+        Some(SecretString::new("fixture-bearer".into()))
+    }
+}
+
+impl iot_platform_backend::adapters::push_fcm::FcmHttpClient for &ScriptedPush<'_> {
+    /// Xác minh request và intent đã commit trước khi trả kết quả FCM synthetic.
+    async fn post_once(
         &self,
-        _: &SecretString,
-        hint: &iot_platform_backend::application::push_dispatch::PushHint,
-        ttl_seconds: u32,
-    ) -> iot_platform_backend::application::push_dispatch::DispatchObservation {
-        use iot_platform_backend::application::push_dispatch::DispatchObservation;
+        endpoint: &str,
+        bearer: &SecretString,
+        request: &SecretString,
+    ) -> Option<iot_platform_backend::adapters::push_fcm::FcmHttpResponse> {
+        use iot_platform_backend::adapters::push_fcm::FcmHttpResponse;
+        assert_eq!(
+            endpoint,
+            "https://fcm.googleapis.com/v1/projects/fixture-project/messages:send"
+        );
+        assert!(bearer.expose() == "fixture-bearer");
+        // Đọc ở connection khác để chứng minh intent nhìn thấy trước lúc nhận POST.
         let state: (String, i64) = sqlx::query_as(
             "SELECT d.state,count(a.attempt_number) FROM push_deliveries d
             JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id)
             WHERE d.workspace_id=$1 AND d.push_delivery_id=$2 GROUP BY d.state",
         )
-        .bind(hint.workspace_id)
+        .bind(self.workspace)
         .bind(self.delivery_id)
         .fetch_one(self.owner)
         .await
         .unwrap();
-        assert_eq!(state, ("SENDING".into(), 1));
-        assert!((1..=3600).contains(&ttl_seconds));
+        assert_eq!(state, ("SENDING".into(), self.attempt));
+        let body: Value = serde_json::from_str(request.expose()).expect("FCM request JSON");
         assert_eq!(
-            iot_platform_backend::adapters::push_observation::push_hint_wire(hint),
+            body["message"]["data"],
             json!({"schemaVersion":"1","routeType":"NOTIFICATION",
-            "workspaceId":hint.workspace_id,"notificationId":hint.notification_id})
+            "workspaceId":self.workspace,"notificationId":self.notification})
         );
-        DispatchObservation {
-            result: self.result,
-            http_status: Some(200),
+        assert_eq!(
+            body["message"]["android"]["notification"]["tag"],
+            self.notification.to_string()
+        );
+        assert!(body["message"]["android"].get("collapse_key").is_none());
+        Some(FcmHttpResponse {
+            status: self.status,
+            body: br#"{"name":"projects/fixture-project/messages/synthetic"}"#.to_vec(),
             retry_after: None,
-            latency_ms: Some(20),
-        }
+        })
     }
 }
 
@@ -1399,13 +1433,21 @@ async fn seed_scripted_delivery(
     workspace: Uuid,
     receiver: Uuid,
     installation: Uuid,
+    event: Option<Uuid>,
 ) -> (Uuid, Uuid) {
     let notification = Uuid::new_v4();
     let delivery = Uuid::new_v4();
     let mut tx = owner.begin().await.unwrap();
-    sqlx::query("INSERT INTO notifications(workspace_id,notification_id,recipient_user_id,kind,target_type,created_at)
-        VALUES($1,$2,$3,'PUSH_TEST','NOTIFICATION',clock_timestamp())")
-        .bind(workspace).bind(notification).bind(receiver).execute(&mut *tx).await.unwrap();
+    // Fixture giữ quan hệ Event thật khi kiểm ngưỡng severity; test riêng dùng target tự thân.
+    let (kind, target) = if event.is_some() {
+        ("EVENT", "EVENT")
+    } else {
+        ("PUSH_TEST", "NOTIFICATION")
+    };
+    sqlx::query("INSERT INTO notifications(workspace_id,notification_id,recipient_user_id,kind,target_type,event_id,created_at)
+        VALUES($1,$2,$3,$4,$5,$6,clock_timestamp())")
+        .bind(workspace).bind(notification).bind(receiver).bind(kind).bind(target).bind(event)
+        .execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO push_deliveries(workspace_id,push_delivery_id,notification_id,installation_id,
         recipient_user_id,binding_generation,created_at,expires_at,diagnostic_revision,diagnostic_updated_at,active_session_id_snapshot)
         SELECT n.workspace_id,$3,n.notification_id,$4,n.recipient_user_id,i.binding_generation,
@@ -1428,6 +1470,7 @@ async fn verify_dispatch(
     workspace_b: Uuid,
 ) {
     use iot_platform_backend::{
+        adapters::push_fcm::FcmTransport,
         application::push_dispatch::{DispatchObservation, PushDispatchStore, dispatch_one},
         domain::push_delivery::PushObservation,
     };
@@ -1463,7 +1506,7 @@ async fn verify_dispatch(
     let installation: Uuid = created.1["id"].as_str().unwrap().parse().unwrap();
 
     let (_, suppressed) =
-        seed_scripted_delivery(owner, workspace, actor.user_id, installation).await;
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation, None).await;
     assert!(store.reserve_due().await.unwrap().is_none());
     let suppression: (String, String) = sqlx::query_as(
         "SELECT state,diagnostic_reason_code FROM push_deliveries
@@ -1480,15 +1523,86 @@ async fn verify_dispatch(
     );
     sqlx::query("INSERT INTO workspace_notification_preferences(workspace_id,user_id,enabled,minimum_severity)
         VALUES($1,$2,true,'CRITICAL')").bind(workspace).bind(actor.user_id).execute(owner).await.unwrap();
+    let rule = Uuid::new_v4();
+    let event = Uuid::new_v4();
+    sqlx::query("INSERT INTO rules(workspace_id,rule_id,owner_user_id,name) VALUES($1,$2,$3,'Fixture rule')")
+        .bind(workspace).bind(rule).bind(actor.user_id).execute(owner).await.unwrap();
+    seed_warning_event(owner, workspace, rule, event).await;
+    let (below_threshold, below_threshold_delivery) =
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation, Some(event)).await;
     assert!(store.reserve_due().await.unwrap().is_none());
+    let threshold: (String, String, i64) = sqlx::query_as(
+        "SELECT d.state,d.diagnostic_reason_code,count(a.attempt_number)
+         FROM push_deliveries d LEFT JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id)
+         WHERE d.workspace_id=$1 AND d.push_delivery_id=$2
+         GROUP BY d.state,d.diagnostic_reason_code",
+    )
+    .bind(workspace)
+    .bind(below_threshold_delivery)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        threshold,
+        ("SUPPRESSED".into(), "SUPPRESSED_PREFERENCE".into(), 0)
+    );
+    let inbox = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/notifications/{below_threshold}"))
+                .header("authorization", format!("Bearer {}", actor.token.expose()))
+                .header("x-workspace-id", workspace.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(inbox.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(body["readAt"], Value::Null);
 
     let (notification, delivery_id) =
-        seed_scripted_delivery(owner, workspace, actor.user_id, installation).await;
-    let accepted = ScriptedPush {
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation, None).await;
+    let provider = ScriptedPush {
         owner,
+        workspace,
+        notification,
         delivery_id,
-        result: PushObservation::Accepted,
+        attempt: 1,
+        status: 503,
     };
+    let unavailable = FcmTransport::new("fixture-project".into(), &provider, &provider).unwrap();
+    assert!(dispatch_one(store, vault, &unavailable).await.unwrap());
+    assert!(store.reserve_due().await.unwrap().is_none());
+    // Kiểm mốc backoff đã commit trước khi ép lượt kế tiếp đến hạn trong fixture.
+    let scheduled: bool = sqlx::query_scalar(
+        "SELECT d.state='RETRY_WAIT' AND a.outcome='TRANSIENT_FAILURE'
+           AND a.diagnostic_http_status=503 AND d.next_attempt_at>=a.observed_at+interval '30 seconds'
+         FROM push_deliveries d JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id)
+         WHERE d.workspace_id=$1 AND d.push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(delivery_id)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert!(scheduled);
+    sqlx::query(
+        "UPDATE push_deliveries SET next_attempt_at=clock_timestamp()-interval '1 second'
+        WHERE workspace_id=$1 AND push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(delivery_id)
+    .execute(owner)
+    .await
+    .unwrap();
+    let provider = ScriptedPush {
+        attempt: 2,
+        status: 200,
+        ..provider
+    };
+    let accepted = FcmTransport::new("fixture-project".into(), &provider, &provider).unwrap();
     assert!(dispatch_one(store, vault, &accepted).await.unwrap());
     let state: (String, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as("SELECT d.state,n.read_at FROM push_deliveries d
         JOIN notifications n USING(workspace_id,notification_id) WHERE d.workspace_id=$1 AND d.push_delivery_id=$2 AND n.notification_id=$3")
@@ -1496,7 +1610,7 @@ async fn verify_dispatch(
     assert_eq!(state, ("ACCEPTED".into(), None));
 
     let (_, restarted) =
-        seed_scripted_delivery(owner, workspace, actor.user_id, installation).await;
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation, None).await;
     let first = store.reserve_due().await.unwrap().unwrap();
     assert_eq!(first.attempt, 1);
     assert!(store.reserve_due().await.unwrap().is_none());
@@ -1515,6 +1629,18 @@ async fn verify_dispatch(
         JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id) WHERE d.workspace_id=$1 AND d.push_delivery_id=$2")
         .bind(workspace).bind(restarted).fetch_one(owner).await.unwrap();
     assert_eq!(recovered, ("RETRY_WAIT".into(), "UNKNOWN".into()));
+    // Mô phỏng retry đến hạn để receipt cũ đến trong lúc lease thứ hai đang giữ parent.
+    sqlx::query(
+        "UPDATE push_deliveries SET next_attempt_at=clock_timestamp()-interval '1 second'
+        WHERE workspace_id=$1 AND push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(restarted)
+    .execute(owner)
+    .await
+    .unwrap();
+    let second = store.reserve_due().await.unwrap().unwrap();
+    assert_eq!(second.attempt, 2);
     store
         .settle(
             &first,
@@ -1527,18 +1653,21 @@ async fn verify_dispatch(
         )
         .await
         .unwrap();
-    sqlx::query(
-        "UPDATE push_deliveries SET next_attempt_at=clock_timestamp()-interval '1 second'
-        WHERE workspace_id=$1 AND push_delivery_id=$2",
-    )
-    .bind(workspace)
-    .bind(restarted)
-    .execute(owner)
-    .await
-    .unwrap();
-    assert!(store.reserve_due().await.unwrap().is_none());
-    let reconciled: (String, i64) = sqlx::query_as(
-        "SELECT d.state,count(a.attempt_number) FROM push_deliveries d
+    store
+        .settle(
+            &second,
+            DispatchObservation {
+                result: PushObservation::InvalidPayload,
+                http_status: Some(400),
+                retry_after: None,
+                latency_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    let reconciled: (String, Vec<String>, bool) = sqlx::query_as(
+        "SELECT d.state,array_agg(a.outcome ORDER BY a.attempt_number),
+                bool_or(a.late_accepted_at IS NOT NULL) FROM push_deliveries d
         JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id)
         WHERE d.workspace_id=$1 AND d.push_delivery_id=$2 GROUP BY d.state",
     )
@@ -1547,9 +1676,55 @@ async fn verify_dispatch(
     .fetch_one(owner)
     .await
     .unwrap();
-    assert_eq!(reconciled, ("ACCEPTED".into(), 1));
+    assert_eq!(
+        reconciled,
+        (
+            "ACCEPTED".into(),
+            vec!["UNKNOWN".into(), "PERMANENT_FAILURE".into()],
+            true,
+        )
+    );
+
+    // Receipt đến sau lease nhưng trước recovery phải giữ bằng chứng muộn và khép INTENT.
+    let (_, early_receipt) =
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation, None).await;
+    let intent = store.reserve_due().await.unwrap().unwrap();
+    sqlx::query(
+        "UPDATE push_deliveries SET lease_until=clock_timestamp()-interval '1 second'
+        WHERE workspace_id=$1 AND push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(early_receipt)
+    .execute(owner)
+    .await
+    .unwrap();
+    store
+        .settle(
+            &intent,
+            DispatchObservation {
+                result: PushObservation::Accepted,
+                http_status: Some(200),
+                retry_after: None,
+                latency_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(store.reserve_due().await.unwrap().is_none());
+    let reconciled: (String, String, bool) = sqlx::query_as(
+        "SELECT d.state,a.outcome,a.late_accepted_at IS NOT NULL FROM push_deliveries d
+        JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id)
+        WHERE d.workspace_id=$1 AND d.push_delivery_id=$2",
+    )
+    .bind(workspace)
+    .bind(early_receipt)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert_eq!(reconciled, ("ACCEPTED".into(), "UNKNOWN".into(), true));
+
     let (_, delayed_error) =
-        seed_scripted_delivery(owner, workspace, actor.user_id, installation).await;
+        seed_scripted_delivery(owner, workspace, actor.user_id, installation, None).await;
     let old_token_attempt = store.reserve_due().await.unwrap().unwrap();
     let fresh_token = generate_token();
     let path = format!("/api/v1/me/push-installations/{installation}");
@@ -1591,10 +1766,30 @@ async fn verify_dispatch(
         .unwrap()
         .parse()
         .unwrap();
-    verify_push_test_admission(router, owner, actor, workspace, workspace_b, client).await;
+    let queued =
+        verify_push_test_admission(router, owner, actor, workspace, workspace_b, client).await;
+    // Revoke sau admission thật để kiểm rằng wake-up cũ không cấp quyền tạo intent hoặc gọi FCM.
+    revoke_current_reader(owner, actor, workspace).await;
+    assert!(!dispatch_one(store, vault, &accepted).await.unwrap());
+    let revoked: (String, String, bool, i64) = sqlx::query_as(
+        "SELECT d.state,d.diagnostic_reason_code,n.read_at IS NULL,count(a.attempt_number)
+         FROM notifications n JOIN push_deliveries d USING(workspace_id,notification_id)
+         LEFT JOIN push_delivery_attempts a USING(workspace_id,push_delivery_id)
+         WHERE n.workspace_id=$1 AND n.notification_id=$2
+         GROUP BY d.state,d.diagnostic_reason_code,n.read_at",
+    )
+    .bind(workspace)
+    .bind(queued)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        revoked,
+        ("SUPPRESSED".into(), "WORKSPACE_UNAVAILABLE".into(), true, 0)
+    );
 }
 
-/// Kiểm admission đơn, replay cùng key, cap account A/B và private diagnostic riêng của PUSH_TEST.
+/// Kiểm admission, replay, cap account A/B và status riêng, rồi trả Notification ID để kiểm dispatch.
 async fn verify_push_test_admission(
     router: &Router,
     owner: &PgPool,
@@ -1602,7 +1797,7 @@ async fn verify_push_test_admission(
     workspace: Uuid,
     workspace_b: Uuid,
     client: Uuid,
-) {
+) -> Uuid {
     let key = "batch3-push-test-valid-key";
     // Chặn audit trước lần admit đầu để kiểm cả receipt, cap và target rollback cùng transaction.
     sqlx::query("REVOKE INSERT(audit_event_id) ON public.audit_events FROM iot_repository_probe")
@@ -1631,6 +1826,28 @@ async fn verify_push_test_admission(
           USING(workspace_id,notification_id) WHERE n.workspace_id=$1 AND n.notification_id=$2 GROUP BY n.kind,n.event_id",
     ).bind(workspace).bind(notification).fetch_one(owner).await.unwrap();
     assert_eq!(result, ("PUSH_TEST".into(), None, 1));
+    // Đối chiếu wake-up đã commit với đúng delivery của receipt, kể cả sau replay.
+    let wakeups: Vec<(i32, Value, Uuid)> = sqlx::query_as(
+        "SELECT o.payload_schema_version,o.payload,d.push_delivery_id
+         FROM push_deliveries d JOIN outbox_events o ON
+            o.workspace_id=d.workspace_id AND o.event_key='push-delivery:' || d.push_delivery_id::text
+         JOIN outbox_consumptions c USING(outbox_event_id)
+         WHERE d.workspace_id=$1 AND d.notification_id=$2
+           AND o.event_type='PUSH_DELIVERY_QUEUED' AND c.consumer_code='PUSH_DELIVERY'",
+    )
+    .bind(workspace)
+    .bind(notification)
+    .fetch_all(owner)
+    .await
+    .unwrap();
+    let [(schema_version, payload, delivery)] = wakeups.as_slice() else {
+        panic!("expected exactly one push wake-up");
+    };
+    assert_eq!(*schema_version, 1);
+    assert_eq!(
+        *payload,
+        json!({"workspaceId":workspace,"deliveryId":delivery})
+    );
     let get = router
         .clone()
         .oneshot(
@@ -1675,6 +1892,7 @@ async fn verify_push_test_admission(
         )
     );
     assert_eq!(limited.2["error"]["code"], "RATE_LIMITED");
+    notification
 }
 
 /// Enviar somente client installation ID, workspace e key não secreta pela API fixture de teste.
@@ -1982,11 +2200,7 @@ async fn seed_batch3_reads(owner: &PgPool, fixtures: &Fixtures) -> (Uuid, Uuid, 
         (event_id, notification_id),
         (Uuid::new_v4(), Uuid::new_v4()),
     ] {
-        sqlx::query("INSERT INTO events(workspace_id,event_id,source_kind,source_rule_id,episode_key,severity,
-              title,safe_message,created_at,wire_event_type,wire_payload_digest,wire_updated_at)
-              VALUES($1,$2,'RULE',$3,$4,'WARNING','Fixture title','Fixture message',clock_timestamp(),
-                     'RULE_NOTIFICATION',decode(repeat('ab',32),'hex'),clock_timestamp())")
-            .bind(workspace).bind(event).bind(rule_id).bind(format!("fixture:{event}")).execute(owner).await.unwrap();
+        seed_warning_event(owner, workspace, rule_id, event).await;
         sqlx::query("INSERT INTO notifications(workspace_id,notification_id,recipient_user_id,kind,event_id,target_type,created_at)
               VALUES($1,$2,$3,'EVENT',$4,'EVENT',clock_timestamp())")
             .bind(workspace).bind(notification).bind(user.user_id).bind(event).execute(owner).await.unwrap();
@@ -2001,6 +2215,31 @@ async fn seed_batch3_reads(owner: &PgPool, fixtures: &Fixtures) -> (Uuid, Uuid, 
           FROM notifications WHERE workspace_id=$1 AND notification_id=$2")
         .bind(workspace).bind(notification_id).bind(delivery_id).bind(installation_id).execute(owner).await.unwrap();
     (event_id, notification_id, delivery_id)
+}
+
+/**
+ * Tạo Event WARNING có provenance đầy đủ cho Inbox và kiểm ngưỡng preference.
+ * Input
+ * Param: owner — pool có quyền seed trên PostgreSQL dùng một lần.
+ * Param: workspace — workspace sở hữu Event và Rule.
+ * Param: rule — Rule đã lưu để xác minh quyền đọc nguồn.
+ * Param: event — ID Event synthetic, dùng cả cho episode key duy nhất.
+ */
+async fn seed_warning_event(owner: &PgPool, workspace: Uuid, rule: Uuid, event: Uuid) {
+    // Bind ID theo workspace và ghi provenance hợp lệ để không đi tắt guard của Notification.
+    sqlx::query(
+        "INSERT INTO events(workspace_id,event_id,source_kind,source_rule_id,episode_key,severity,
+          title,safe_message,created_at,wire_event_type,wire_payload_digest,wire_updated_at)
+          VALUES($1,$2,'RULE',$3,$4,'WARNING','Fixture title','Fixture message',clock_timestamp(),
+                 'RULE_NOTIFICATION',decode(repeat('ab',32),'hex'),clock_timestamp())",
+    )
+    .bind(workspace)
+    .bind(event)
+    .bind(rule)
+    .bind(format!("fixture:{event}"))
+    .execute(owner)
+    .await
+    .unwrap();
 }
 
 /// Kiểm quyền, cursor và wire từ cùng các bản ghi fixture đã commit.

@@ -373,14 +373,17 @@ export function RuleActionEditor({
                     max={MAX_RULE_WAIT_SECONDS}
                     step={1}
                     aria-label={`Số giây WAIT ${actionPath}`}
-                    value={Number.isFinite(action.seconds) ? action.seconds : MIN_RULE_WAIT_SECONDS}
+                    value={Number.isFinite(action.seconds) ? action.seconds : ''}
                     disabled={readOnly}
                     onChange={
-                      /** Cập nhật số giây chờ của action WAIT. */
-                      (e) => handleUpdateAction(index, {
-                        ...action,
-                        seconds: Number.parseInt(e.target.value || '0', 10),
-                      })
+                      /** Cập nhật số giây chờ của action WAIT; cho phép xóa trống khi đang gõ lại. */
+                      (e) => {
+                        const raw = e.target.value;
+                        handleUpdateAction(index, {
+                          ...action,
+                          seconds: raw === '' ? Number.NaN : Number.parseInt(raw, 10),
+                        });
+                      }
                     }
                   />
                 </label>

@@ -19,13 +19,34 @@ impl PgIdentityStore {
         &self,
         workspace: Uuid,
     ) -> Result<bool, ApplicationError> {
-        // Claim transaction chỉ giữ outbox, commit trước khi lấy Workspace và các khóa nghiệp vụ.
-        let claim: Option<(Uuid, i64)> = sqlx::query_as(
+        let claim = self
+            .claim_runtime_cancellation(
+                workspace,
+                "RULE_RUNTIME_INVALIDATED",
+                "RULE_RUNTIME_CANCELLATION",
+            )
+            .await?;
+        if let Some((event, lease)) = claim {
+            self.apply_rule_runtime_invalidation(workspace, event, lease)
+                .await
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Claim receipt theo tenant và loại worker cố định, commit trước khi giữ khóa nghiệp vụ.
+    pub(crate) async fn claim_runtime_cancellation(
+        &self,
+        workspace: Uuid,
+        event_type: &str,
+        consumer: &str,
+    ) -> Result<Option<(Uuid, i64)>, ApplicationError> {
+        sqlx::query_as(
             "WITH candidate AS MATERIALIZED (
             SELECT q.outbox_event_id FROM public.outbox_consumptions q
             JOIN public.outbox_events e USING(outbox_event_id)
-            WHERE e.workspace_id=$1 AND e.event_type='RULE_RUNTIME_INVALIDATED'
-              AND q.consumer_code='RULE_RUNTIME_CANCELLATION' AND q.available_at<=clock_timestamp()
+            WHERE e.workspace_id=$1 AND e.event_type=$2
+              AND q.consumer_code=$3 AND q.available_at<=clock_timestamp()
               AND (q.state IN ('PENDING','RETRY_WAIT') OR
                    (q.state='PROCESSING' AND q.lease_until<=clock_timestamp()))
             ORDER BY q.available_at,q.outbox_event_id LIMIT 1 FOR UPDATE OF q SKIP LOCKED
@@ -33,19 +54,15 @@ impl PgIdentityStore {
             lease_generation=lease_generation+1,attempt_count=attempt_count+1,
             lease_until=clock_timestamp()+interval '30 seconds'
           FROM candidate WHERE q.outbox_event_id=candidate.outbox_event_id
-            AND q.consumer_code='RULE_RUNTIME_CANCELLATION'
+            AND q.consumer_code=$3
           RETURNING q.outbox_event_id,q.lease_generation",
         )
         .bind(workspace)
+        .bind(event_type)
+        .bind(consumer)
         .fetch_optional(&self.pool)
         .await
-        .map_err(storage_error)?;
-        if let Some((event, lease)) = claim {
-            self.apply_rule_runtime_invalidation(workspace, event, lease)
-                .await
-        } else {
-            Ok(false)
-        }
+        .map_err(storage_error)
     }
 
     /**

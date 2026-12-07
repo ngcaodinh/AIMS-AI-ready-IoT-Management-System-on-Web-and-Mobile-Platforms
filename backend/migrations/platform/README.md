@@ -6,10 +6,10 @@
 
 | Artifact | Cách dùng |
 | --- | --- |
-| [../platform.sql](../platform.sql) | Một file psql gồm 44 migration, gồm 0030–0038 và 0041–0047; không đăng ký 0039–0040, có target guard, ledger/checksum và transaction từng version |
+| [../platform.sql](../platform.sql) | Một file psql gồm 49 migration, có 0045–0047 của Batch 2A và 0053–0057 của Batch 2B, cùng target guard, ledger checksum và transaction từng version |
 | `0001_identity.sql`…`0026_template_publication_guard.sql`, `0027_workspace_ota_quota.sql`, `0028_device_metadata.sql` | 0001–0006 là bản comment chi tiết để đọc; SQL đã áp giữ byte gốc ở [applied_sql](applied_sql/README.md); runner so token và dùng checksum gốc, không rewrite ledger |
 | [schema.sql](schema.sql) | Schema-only snapshot có mục đích tiếng Việt trước từng bảng và công dụng từng cột; không chứa row/credential hoặc ledger history; chỉ dựng DB trống thay cho numbered migration |
-| [manifest.json](manifest.json) | 97 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ 88 relation catalog |
+| [manifest.json](manifest.json) | 101 bảng public, description bảng/cột và mọi null/default/PK/UK/FK/CHECK/index lấy từ engine, phủ 88 relation catalog |
 
 Verifier đọc [bản chiếu catalog](../../../ops/database/schema-catalog-grains.json) từ Git để lấy tên bảng và grain. Catalog thiết kế `docs/plan/database/schema-catalog.md` là nguồn để reviewer đối chiếu. Checkout chạy verifier chỉ cần bản chiếu. `source.sha256` ghi SHA-256 byte gốc của catalog, còn manifest và evidence ghi thêm SHA-256 bản chiếu sau khi chuẩn hóa LF.
 
@@ -20,6 +20,8 @@ Không dùng snapshot auth ở thư mục cha làm baseline này. `platform.sql`
 Batch 3 dùng các bảng đã có ở 0029. Migration 0041 điền preference thiếu, 0042 thêm dữ liệu registration, 0043 thêm provenance cho projection và 0044 thêm ràng buộc dispatch. Batch 1 dùng 0030–0036; Batch 2A đăng ký 0037–0038. Khi bổ sung version, kiểm cả dựng sạch và nâng cấp từ ledger hiện có; giữ nguyên checksum đã áp và sinh lại bundle, snapshot, manifest, relations và evidence từ registry.
 
 Batch 2A thêm 0045 cho publication bất biến, 0046 cho profile lịch và 0047 cho epoch cùng ý định suspend. 0047 giữ nguyên provenance trống của operation lịch sử. Quyền ghi suspend và xác nhận broker đi qua các cổng kiểm chứng riêng.
+
+Batch 2B thêm lịch sử execution (0053), Event và đích giao nhận (0054), ledger rate và quyền lúc admission (0055), action lease của Command (0056), và private realtime (0057). Các cột provenance mới giữ NULL cho hàng legacy. Runner áp các phiên bản theo thứ tự và giữ checksum của toàn bộ migration Batch 2A.
 
 Ngày13/11/2026,0020 đã áp forward trên DB canonical sau khi đối chiếu19version/checksum trước. Migration mở CHECK sessions/audit_events cho IOS và cập nhật metadata comment, không sửa row. Bundle giữ target/transaction/ledger/advisory-lock guards. Snapshot/manifest/relations đã refresh từ catalog20versions, exact native comments đạt92tables/5views. Lượt này không chạy empty-database rebuild suite của CLI verify. [Evidence và giới hạn](../../../docs/test-reports/FEAT-TN-001-ios-provider-and-policy-2026-11-13.md).
 

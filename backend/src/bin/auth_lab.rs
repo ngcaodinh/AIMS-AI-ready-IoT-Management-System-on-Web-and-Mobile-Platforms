@@ -110,9 +110,23 @@ async fn run_batch2b_workspace(pool: PgPool, workspace: Uuid) -> Result<(), Appl
     let store = iot_platform_backend::postgres::PgIdentityStore::new(pool);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reconcile = tokio::time::interval(Duration::from_secs(30));
+    reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tick.tick().await;
-        store.advance_rule_runtime(workspace).await?;
+        tokio::select! {
+            _ = reconcile.tick() => { store.reconcile_rule_capacity(workspace).await?; }
+            _ = tick.tick() => {
+                store.advance_rule_schedule(
+                    workspace,
+                    iot_platform_backend::adapters::command_action_key::rule_execution_action_keys,
+                ).await?;
+                store.advance_rule_sources(
+                    workspace,
+                    iot_platform_backend::adapters::command_action_key::rule_execution_action_keys,
+                ).await?;
+                store.advance_rule_runtime(workspace).await?;
+            }
+        }
     }
 }
 
@@ -754,7 +768,10 @@ async fn run() -> Result<(), ApplicationError> {
     };
     #[cfg(feature = "integrated-lab")]
     let state = if config.batch2b_workspace.is_some() {
-        state.with_batch2b_realtime_projection().await?
+        state
+            .with_command_admission_fixture()
+            .with_batch2b_realtime_projection()
+            .await?
     } else {
         state
     };
@@ -826,7 +843,7 @@ mod lab_router_tests {
         let state = HttpState::new(pool, [17; 32], "http://localhost:5173")
             .await
             .expect("synthetic router state");
-        let app = attach_measurements(auth_lab_router(state, false), None);
+        let app = attach_measurements(auth_lab_router(state, false, false), None);
 
         for path in [
             "/api/v1/templates?limit=1",

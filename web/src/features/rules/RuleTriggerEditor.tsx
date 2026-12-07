@@ -401,14 +401,17 @@ export function RuleTriggerEditor({
                 min={0}
                 max={MAX_RULE_HOLD_SECONDS}
                 step={1}
-                value={Number.isFinite(trigger.holdSeconds) ? trigger.holdSeconds : 0}
+                value={Number.isFinite(trigger.holdSeconds) ? trigger.holdSeconds : ''}
                 disabled={readOnly}
                 onChange={
-                  /** Cập nhật `holdSeconds` nguyên trong khoảng 0..300. */
-                  (e) => onChange({
-                    ...trigger,
-                    holdSeconds: Number.parseInt(e.target.value || '0', 10),
-                  })
+                  /** Cập nhật `holdSeconds` nguyên trong khoảng 0..300; cho phép xóa trống khi đang nhập. */
+                  (e) => {
+                    const raw = e.target.value;
+                    onChange({
+                      ...trigger,
+                      holdSeconds: raw === '' ? Number.NaN : Number.parseInt(raw, 10),
+                    });
+                  }
                 }
               />
             </label>

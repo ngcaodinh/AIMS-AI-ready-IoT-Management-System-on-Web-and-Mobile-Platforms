@@ -6,9 +6,13 @@ use crate::{
     storage_error,
 };
 use chrono::{DateTime, Utc};
-use iot_application::{error::ApplicationError, rule_evaluation::RuleTriggerIntake};
+use iot_application::{
+    error::ApplicationError,
+    ports::{IdentityStore, IdentityTransaction},
+    rule_evaluation::RuleTriggerIntake,
+};
 use iot_domain::rule_execution::{
-    CapacityDecision, ExecutionRateKind, execution_capacity, rate_bounds,
+    CapacityDecision, ExecutionRateKind, WORKSPACE_EXECUTION_CAP, execution_capacity, rate_bounds,
 };
 use sqlx::{
     Row,
@@ -56,6 +60,42 @@ struct RateRule {
 
 impl PgIdentityStore {
     /**
+     * Đối chiếu quota với execution bền vững sau mất điện hoặc lỗi vận hành.
+     * Param: workspace — tenant của reconciler theo cấu hình.
+     * Output: true nếu sửa drift dưới khóa Workspace/quota; active count vượt cap làm worker fail closed.
+     */
+    pub async fn reconcile_rule_capacity(&self, workspace: Uuid) -> Result<bool, ApplicationError> {
+        let mut tx = self.begin().await?;
+        sqlx::query("SELECT workspace_id FROM public.workspaces WHERE workspace_id=$1 FOR UPDATE")
+            .bind(workspace)
+            .fetch_one(&mut *tx.transaction)
+            .await
+            .map_err(storage_error)?;
+        let quota = tx.lock_execution_capacity(workspace).await?;
+        let count: i32 = sqlx::query_scalar(
+            "SELECT count(*)::integer FROM public.rule_executions
+            WHERE workspace_id=$1 AND state IN ('RUNNING','WAITING')",
+        )
+        .bind(workspace)
+        .fetch_one(&mut *tx.transaction)
+        .await
+        .map_err(storage_error)?;
+        if !(0..=WORKSPACE_EXECUTION_CAP).contains(&i64::from(count)) {
+            return Err(ApplicationError::Unavailable);
+        }
+        let drift = i64::from(count) != quota.recorded;
+        if drift {
+            // Không ghi đè transition đã commit vì admission và trigger delta giữ cùng khóa.
+            sqlx::query("UPDATE public.workspace_runtime_quotas SET active_execution_count=$2,revision=revision+1
+                WHERE workspace_id=$1")
+                .bind(workspace).bind(count)
+                .execute(&mut *tx.transaction).await.map_err(storage_error)?;
+        }
+        tx.commit().await?;
+        Ok(drift)
+    }
+
+    /**
      * Thực hiện một vòng runtime bounded cho tenant của worker, phục hồi từ DB sau restart.
      * Param: workspace — scope do composition worker cấp, không nhận từ user session.
      * Output: true khi có tiến độ đã commit. Mỗi loại việc dùng transaction riêng để giữ lease ngắn.
@@ -63,11 +103,13 @@ impl PgIdentityStore {
      */
     pub async fn advance_rule_runtime(&self, workspace: Uuid) -> Result<bool, ApplicationError> {
         let cancelled = self.advance_rule_runtime_invalidation(workspace).await?;
+        let overridden = self.advance_rule_manual_override(workspace).await?;
         let commands = self.advance_rule_command_results(workspace).await?;
         let local = self.advance_rule_local_action(workspace).await? != WaitProgress::Idle;
         let automation = self.advance_rule_automation(workspace).await?;
         let evidence = self.advance_rule_late_evidence(workspace).await?;
         Ok(cancelled
+            || overridden
             || commands
             || local
             || evidence
@@ -187,17 +229,18 @@ impl PgUnitOfWork {
         if now > candidate.source_expires_at {
             return Ok(ExecutionAdmission::Stale);
         }
-        let skip = if cooldown_until.is_some_and(|until| until > now)
-            && !(candidate.owns_threshold_reservation && matches_reservation)
-        {
-            Some("SKIPPED_COOLDOWN")
-        } else {
-            match execution_capacity(rule_busy, quota.recorded, active_count) {
-                CapacityDecision::Available => None,
-                CapacityDecision::SkippedBusy => Some("SKIPPED_BUSY"),
-                CapacityDecision::SkippedWorkspaceCap => Some("SKIPPED_WORKSPACE_CAP"),
-                CapacityDecision::Reconciling => return Err(ApplicationError::Unavailable),
+        // Một rule đang WAIT giữ slot của chính nó, nên distinct trigger cần receipt SKIPPED_BUSY.
+        let skip = match execution_capacity(rule_busy, quota.recorded, active_count) {
+            CapacityDecision::SkippedBusy => Some("SKIPPED_BUSY"),
+            CapacityDecision::SkippedWorkspaceCap => Some("SKIPPED_WORKSPACE_CAP"),
+            CapacityDecision::Reconciling => return Err(ApplicationError::Unavailable),
+            CapacityDecision::Available
+                if cooldown_until.is_some_and(|until| until > now)
+                    && !(candidate.owns_threshold_reservation && matches_reservation) =>
+            {
+                Some("SKIPPED_COOLDOWN")
             }
+            CapacityDecision::Available => None,
         };
         let rate = if skip.is_none() {
             let rate = self
@@ -278,7 +321,7 @@ impl PgUnitOfWork {
         .map_err(storage_error)?;
         if !candidate.owns_threshold_reservation {
             // Chỉ admission mới trả cooldown chung từ mốc nhận đã khóa, không động vào armed/hold.
-            sqlx::query("UPDATE public.rule_runtime t SET cooldown_until=$4+make_interval(secs=>v.cooldown_seconds),
+            sqlx::query("UPDATE public.rule_runtime t SET cooldown_until=$4::timestamptz+make_interval(secs=>v.cooldown_seconds),
                 runtime_revision=t.runtime_revision+1,cooldown_rule_version_id=NULL,cooldown_trigger_key=NULL,cooldown_generation=NULL
                 FROM public.rule_versions v WHERE (t.workspace_id,t.rule_id,t.current_rule_version_id)
                   =(v.workspace_id,v.rule_id,v.rule_version_id) AND t.workspace_id=$1 AND t.rule_id=$2 AND t.current_rule_version_id=$3")
@@ -401,6 +444,16 @@ impl PgUnitOfWork {
         if changed.rows_affected() != 1 {
             return Err(ApplicationError::Conflict);
         }
+        crate::rule_draft::append_rule_invalidation(
+            self,
+            candidate.workspace,
+            candidate.rule,
+            revision,
+            now,
+            correlation,
+        )
+        .await
+        .map_err(|_| ApplicationError::Unavailable)?;
         let event = self
             .stage_rule_event(
                 candidate.workspace,

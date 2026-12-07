@@ -59,3 +59,13 @@ COMMENT ON COLUMN public.action_executions.result_code IS
     'Nhóm kết quả action FEAT034, không thay trạng thái Command hay ActionExecution.';
 COMMENT ON TABLE public.execution_history_late_evidence IS
     'Chiếu ID và mốc evidence an toàn cùng revision history; purge snapshot không đụng Command ledger.';
+COMMENT ON COLUMN public.execution_history_late_evidence.workspace_id IS
+    'Workspace giữ phạm vi của action và evidence khi đọc lịch sử.';
+COMMENT ON COLUMN public.execution_history_late_evidence.rule_execution_id IS
+    'Execution sở hữu action và snapshot lịch sử đang giữ.';
+COMMENT ON COLUMN public.execution_history_late_evidence.action_position IS
+    'Vị trí từ 0 của action có Command nhận bằng chứng đến trễ.';
+COMMENT ON COLUMN public.execution_history_late_evidence.command_evidence_id IS
+    'Định danh từ Command ledger để replay không chiếu trùng bằng chứng.';
+COMMENT ON COLUMN public.execution_history_late_evidence.received_at IS
+    'Thời điểm backend nhận bằng chứng, dùng sắp lịch sử của action.';

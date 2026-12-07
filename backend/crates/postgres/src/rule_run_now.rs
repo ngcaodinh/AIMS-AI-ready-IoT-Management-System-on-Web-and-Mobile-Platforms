@@ -124,21 +124,22 @@ impl PgIdentityStore {
             .session
             .authorize(&locked.account, proof, now, false)
             .map_err(ApplicationError::from)?;
+        let trigger = object([
+            ("type", "MANUAL".into()),
+            ("ruleVersionId", version.to_string().into()),
+        ]);
         let (execution, reason) = if trace.root_truth != Truth::True {
             let execution = tx
                 .stage_no_match_execution(&intake, &fence, trace, frame.evidence)
                 .await?;
-            tx.stage_no_match_history(&intake, execution).await?;
+            tx.stage_no_match_history(&intake, execution, Some(&trigger))
+                .await?;
             (None, "NO_MATCH".to_owned())
         } else {
             let trace = ConditionTraceDocument::from(trace);
             let definition = tx
                 .execution_definition(workspace, intent.rule, version)
                 .await?;
-            let trigger = object([
-                ("type", "MANUAL".into()),
-                ("ruleVersionId", version.to_string().into()),
-            ]);
             let candidate = VerifiedExecution {
                 workspace,
                 rule: intent.rule,

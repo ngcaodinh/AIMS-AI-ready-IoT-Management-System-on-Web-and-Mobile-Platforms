@@ -33,6 +33,13 @@ ALTER TABLE public.action_executions
 
 COMMENT ON TABLE public.rule_rate_admissions IS
     'Admission ổn định theo rule và loại trong cửa sổ trượt; DB clock được giữ không lùi theo ledger.';
+COMMENT ON COLUMN public.rule_rate_admissions.workspace_id IS 'Tenant của Rule và ngân sách rate.';
+COMMENT ON COLUMN public.rule_rate_admissions.rule_id IS 'Rule được đếm qua mọi phiên bản trong cùng cửa sổ.';
+COMMENT ON COLUMN public.rule_rate_admissions.rule_version_id IS 'Version bất biến đã tạo admission.';
+COMMENT ON COLUMN public.rule_rate_admissions.kind IS 'Loại EXECUTION hoặc COMMAND chọn cap riêng.';
+COMMENT ON COLUMN public.rule_rate_admissions.stable_intent_id IS 'Identity ổn định của trigger hoặc action để replay không tốn thêm rate.';
+COMMENT ON COLUMN public.rule_rate_admissions.episode_generation IS 'Generation runtime tạo admission và liên kết chẩn đoán.';
+COMMENT ON COLUMN public.rule_rate_admissions.admitted_at IS 'Clock DB sau lock và clamp, dùng cửa sổ trượt 60 giây.';
 COMMENT ON COLUMN public.rule_executions.rule_generation_snapshot IS
     'Runtime generation pin khi admission, không cấp quyền cho draft hoặc version đã thay.';
 COMMENT ON COLUMN public.rule_executions.owner_grant_generation_snapshot IS

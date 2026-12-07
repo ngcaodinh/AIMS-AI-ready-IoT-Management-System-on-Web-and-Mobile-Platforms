@@ -64,6 +64,52 @@ pub enum RuleSourceDecision {
 
 impl PgIdentityStore {
     /**
+     * Xử lý tối đa năm head riêng biệt của workspace trong một vòng poll.
+     * Param: workspace — scope tenant cấu hình cho worker.
+     * Param: action_keys — tạo stable action ID theo payload v1.
+     * Output: số source đã ACK; phần còn lại giữ receipt và lease để phục hồi.
+     */
+    pub async fn advance_rule_sources(
+        &self,
+        workspace: Uuid,
+        action_keys: RuleActionKeys,
+    ) -> Result<usize, ApplicationError> {
+        // Chỉ candidate head đã tới hạn, giữ thứ tự nguồn per-device trong routine claim.
+        let candidates: Vec<(Uuid, String)> = sqlx::query_as(
+            "WITH heads AS (
+                SELECT DISTINCT ON (s.device_id,s.source_kind) s.device_id,s.source_kind,
+                    q.available_at,q.state,q.lease_until,s.claimable
+                FROM public.rule_source_order_fixture s
+                JOIN public.outbox_consumptions q USING(outbox_event_id)
+                WHERE s.workspace_id=$1 AND q.state<>'COMPLETED'
+                  AND q.consumer_code=CASE s.source_kind WHEN 'THRESHOLD' THEN 'RULE_THRESHOLD_SOURCE_FIXTURE'
+                       WHEN 'CONNECTIVITY' THEN 'RULE_CONNECTIVITY_SOURCE_FIXTURE' END
+                ORDER BY s.device_id,s.source_kind,s.first_at,s.first_id,s.presence_version,s.outbox_event_id
+            ) SELECT device_id,source_kind FROM heads
+            WHERE claimable AND available_at<=clock_timestamp()
+              AND (state IN ('PENDING','RETRY_WAIT') OR (state='PROCESSING' AND lease_until<=clock_timestamp()))
+            ORDER BY available_at,device_id,source_kind LIMIT 5",
+        )
+        .bind(workspace)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        let mut acknowledged = 0;
+        for (device, kind) in candidates {
+            let kind = match kind.as_str() {
+                "THRESHOLD" => RuleSourceKind::Threshold,
+                "CONNECTIVITY" => RuleSourceKind::Connectivity,
+                _ => return Err(ApplicationError::Unavailable),
+            };
+            acknowledged += usize::from(
+                self.advance_rule_source(workspace, device, kind, action_keys)
+                    .await?,
+            );
+        }
+        Ok(acknowledged)
+    }
+
+    /**
      * Xử lý một source head 2B, reuse lease, fanout và threshold disposition đã commit.
      * Param: workspace, device, kind — scope của worker; routine DB kiểm lại quyền claim.
      * Param: action_keys — hàm tạo stable action ID từ immutable definition.
@@ -389,7 +435,7 @@ impl PgUnitOfWork {
             }
         };
         if action_keys.is_some() {
-            self.stage_no_match_history(&intake, id).await?;
+            self.stage_no_match_history(&intake, id, None).await?;
         }
         self.finish_terminal_source(lease, Some(id)).await
     }
@@ -399,17 +445,19 @@ impl PgUnitOfWork {
         &mut self,
         intake: &RuleTriggerIntake,
         execution: Uuid,
+        trigger: Option<&JsonValue>,
     ) -> Result<(), ApplicationError> {
         let definition = self
             .execution_definition(intake.workspace_id, intake.rule_id, intake.rule_version_id)
             .await?;
         let now: DateTime<Utc> = sqlx::query_scalar("WITH snapshot AS (
-            UPDATE public.rule_execution_snapshots SET definition_snapshot=$3,trigger_snapshot=$3::jsonb->'trigger'
+            UPDATE public.rule_execution_snapshots SET definition_snapshot=$3,
+                trigger_snapshot=coalesce($4::jsonb,$3::jsonb->'trigger')
             WHERE workspace_id=$1 AND rule_execution_id=$2 RETURNING workspace_id,rule_execution_id
           ) UPDATE public.rule_executions e SET history_revision=1,history_updated_at=e.admitted_at
             FROM snapshot s WHERE (e.workspace_id,e.rule_execution_id)=(s.workspace_id,s.rule_execution_id)
               AND e.state='NO_MATCH' AND e.history_revision IS NULL RETURNING e.history_updated_at")
-            .bind(intake.workspace_id).bind(execution).bind(definition)
+            .bind(intake.workspace_id).bind(execution).bind(definition).bind(trigger)
             .fetch_one(&mut *self.transaction).await.map_err(storage_error)?;
         self.stage_execution_wake(intake.workspace_id, execution, now)
             .await

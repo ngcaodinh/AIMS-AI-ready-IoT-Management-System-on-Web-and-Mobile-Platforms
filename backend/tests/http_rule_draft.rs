@@ -794,8 +794,8 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
         assert_eq!(saved["draftRevision"], 1);
         assert_eq!(saved["status"], "DISABLED");
         assert!(saved["activeVersionId"].is_null() && saved["nextRunAt"].is_null());
+        stage(&mut input, "RULE_PREVIEW_BEFORE");
         if manual {
-            stage(&mut input, "RULE_PREVIEW_BEFORE");
             verify_dry_run(
                 &preview_router,
                 &fixture,
@@ -804,8 +804,26 @@ async fn rule_inactive_publication_is_immutable_and_atomic() {
                 draft,
             )
             .await;
-            stage(&mut input, "RULE_PREVIEW_AFTER");
+        } else {
+            let path = format!("/api/v1/rules/{new_rule}/dry-run");
+            let (status, headers, preview) = call(
+                &preview_router,
+                &fixture.owner,
+                101,
+                &path,
+                Method::POST,
+                Some(json!({"versionId":saved["publishedVersionId"],"liveSnapshot":true})),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{preview:?}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(preview["triggerTrace"]["type"], "THRESHOLD");
+            assert_eq!(preview["triggerTrace"]["outcome"], "UNKNOWN");
+            assert_eq!(preview["input"]["pointRefs"], json!([]));
+            assert_eq!(preview["actionTimeline"], json!([]));
         }
+        stage(&mut input, "RULE_PREVIEW_AFTER");
     }
 
     stage(&mut input, "RULE_PUBLISH_DENY_AUDIT");
@@ -1048,13 +1066,26 @@ async fn batch2b_run_wait_notify_and_private_mutations() {
     let router = integrated_lab_batch2b_router(state);
     let run = format!("/api/v1/rules/{}/run", id(701));
     // Kiểm hai HTTP receipt đồng thời dùng cùng idempotency key qua đúng router.
+    let original_key = "batch2b-fixture-key-v1";
     let (first, replay) = tokio::join!(
-        batch2b_run(&router, &fixture.owner, &run, json!({})),
-        batch2b_run(&router, &fixture.owner, &run, json!({}))
+        batch2b_run(&router, &fixture.owner, &run, original_key, json!({})),
+        batch2b_run(&router, &fixture.owner, &run, original_key, json!({}))
     );
     assert_eq!(first.0, StatusCode::ACCEPTED, "{:?}", first.1);
     assert_eq!(first, replay);
     assert_eq!(first.1["status"], "ADMITTED");
+    assert_eq!(
+        batch2b_run(
+            &router,
+            &fixture.owner,
+            &run,
+            original_key,
+            json!({"versionId":id(801)})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
     let execution = first.1["executionId"].as_str().unwrap();
     let detail = format!("/api/v1/executions/{execution}");
     assert_eq!(
@@ -1080,6 +1111,16 @@ async fn batch2b_run_wait_notify_and_private_mutations() {
             .unwrap(),
         WaitProgress::Idle
     );
+    // Các intent khác nhau khi WAIT giữ slot không tạo job hay rate admission mới.
+    for sequence in 0..20 {
+        let key = format!("batch2b-distinct-intent-{sequence:02}");
+        let (status, skipped) = batch2b_run(&router, &fixture.owner, &run, &key, json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{skipped:?}");
+        assert_eq!(
+            skipped,
+            json!({"status":"SKIPPED","reasonCode":"SKIPPED_BUSY"})
+        );
+    }
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let (a, b) = tokio::join!(
         restarted.advance_rule_local_action(workspace),
@@ -1179,12 +1220,18 @@ async fn batch2b_run_wait_notify_and_private_mutations() {
 }
 
 /// Gửi RunNow với key synthetic ổn định qua HTTP và trả đúng receipt đã decode.
-async fn batch2b_run(router: &Router, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+async fn batch2b_run(
+    router: &Router,
+    token: &str,
+    path: &str,
+    key: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let request = Request::post(path)
         .header("x-workspace-id", id(101))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .header("idempotency-key", "batch2b-fixture-key-v1")
+        .header("idempotency-key", key)
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = router.clone().oneshot(request).await.unwrap();

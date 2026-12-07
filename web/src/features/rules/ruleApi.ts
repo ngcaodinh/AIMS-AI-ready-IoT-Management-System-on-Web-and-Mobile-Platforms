@@ -201,6 +201,16 @@ export async function probeRuleMutationCapabilityApi(
       cache: 'no-store',
       signal,
     });
+    if (response.status === 401 || response.status === 409) {
+      let code = response.status === 401 ? 'SESSION_EXPIRED' : 'AUTH_CONTEXT_MISMATCH';
+      try {
+        const parsed = (await response.json()) as { error?: { code?: string }; code?: string };
+        code = parsed?.error?.code ?? parsed?.code ?? code;
+      } catch {
+        // Giữ mã lỗi auth mặc định nếu phản hồi không phải JSON.
+      }
+      throw new WorkspaceApiError(code, response.status);
+    }
     if (response.status === 405) {
       return response.headers
         .get('Allow')
@@ -208,7 +218,10 @@ export async function probeRuleMutationCapabilityApi(
         .some((method) => method.trim().toUpperCase() === 'POST') ?? false;
     }
     return false;
-  } catch {
+  } catch (error) {
+    if (error instanceof WorkspaceApiError) {
+      throw error;
+    }
     return false;
   }
 }

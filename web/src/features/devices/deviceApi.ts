@@ -409,6 +409,16 @@ export async function probeDeviceLifecycleCapabilitiesApi(
         cache: 'no-store',
         signal,
       });
+      if (res.status === 401 || res.status === 409) {
+        let code = res.status === 401 ? 'SESSION_EXPIRED' : 'AUTH_CONTEXT_MISMATCH';
+        try {
+          const parsed = (await res.json()) as { error?: { code?: string }; code?: string };
+          code = parsed?.error?.code ?? parsed?.code ?? code;
+        } catch {
+          // Giữ mã lỗi auth mặc định nếu phản hồi không phải JSON.
+        }
+        throw new WorkspaceApiError(code, res.status);
+      }
       if (res.status === 405) {
         return res.headers
           .get('Allow')
@@ -416,7 +426,10 @@ export async function probeDeviceLifecycleCapabilitiesApi(
           .some((method) => method.trim().toUpperCase() === 'POST') ?? false;
       }
       return false;
-    } catch {
+    } catch (error) {
+      if (error instanceof WorkspaceApiError) {
+        throw error;
+      }
       return false;
     }
   }

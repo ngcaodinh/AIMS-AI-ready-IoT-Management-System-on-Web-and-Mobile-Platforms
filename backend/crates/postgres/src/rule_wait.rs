@@ -135,13 +135,11 @@ impl PgUnitOfWork {
         let job = sqlx::query("SELECT e.rule_version_id,e.rule_generation_snapshot,e.owner_grant_generation_snapshot,
                   e.deadline_at,j.state,j.due_at,j.lease_until,j.lease_generation,d.wait_seconds,d.action_type,
                   d.notification_config->>'message' AS message,a.action_execution_id,e.trigger_key,
-                  to_jsonb(v)->>'name_snapshot' AS version_name
+                  e.owner_user_id_snapshot
             FROM public.rule_executions e JOIN public.action_jobs j USING(workspace_id,rule_execution_id)
             JOIN public.action_executions a USING(workspace_id,rule_execution_id,action_position)
             JOIN public.rule_version_actions d ON (d.workspace_id,d.rule_version_id,d.action_position)
               =(e.workspace_id,e.rule_version_id,j.action_position) AND a.rule_version_id=e.rule_version_id
-            JOIN public.rule_versions v ON (v.workspace_id,v.rule_id,v.rule_version_id)
-              =(e.workspace_id,e.rule_id,e.rule_version_id)
             WHERE e.workspace_id=$1 AND e.rule_execution_id=$2 AND e.rule_id=$3 AND e.owner_user_id_snapshot=$4
               AND j.action_position=$5 AND j.action_position=e.next_action_position
               AND (d.action_type='WAIT' OR ($6 AND d.action_type='NOTIFY' AND j.state='READY'))
@@ -270,7 +268,22 @@ impl PgUnitOfWork {
         authz: i64,
     ) -> Result<WaitProgress, ApplicationError> {
         let message: &str = job.try_get("message").map_err(storage_error)?;
-        let name: Option<&str> = job.try_get("version_name").map_err(storage_error)?;
+        let version = job.try_get("rule_version_id").map_err(storage_error)?;
+        // Chỉ đọc tên pin của version khi template dùng nó, tránh quyền SELECT cả hàng immutable.
+        let name: Option<String> = if message.contains("{{rule.name}}") {
+            sqlx::query_scalar(
+                "SELECT name_snapshot FROM public.rule_versions
+                WHERE workspace_id=$1 AND rule_id=$2 AND rule_version_id=$3",
+            )
+            .bind(locator.workspace)
+            .bind(locator.rule)
+            .bind(version)
+            .fetch_one(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?
+        } else {
+            None
+        };
         let result = if name.is_none() && message.contains("{{rule.name}}") {
             // Version cũ có thể thiếu tên thật; không đọc tên Rule hiện hành để điền vào lịch sử.
             Err(EventProductionError::MessageInvalid)
@@ -279,11 +292,11 @@ impl PgUnitOfWork {
                 locator.workspace,
                 locator.rule,
                 RuleEventIntent::Notify {
-                    rule_version: job.try_get("rule_version_id").map_err(storage_error)?,
+                    rule_version: version,
                     trigger_episode: job.try_get("trigger_key").map_err(storage_error)?,
                     execution: locator.execution,
                     action: job.try_get("action_execution_id").map_err(storage_error)?,
-                    rule_name: name.unwrap_or_default(),
+                    rule_name: name.as_deref().unwrap_or_default(),
                     template: message,
                 },
                 now,
@@ -472,20 +485,52 @@ impl PgUnitOfWork {
                 )
                 .await;
         }
-        let next = sqlx::query("WITH ready AS (
+        // Materialization 033 có thể đã hủy BLOCKED action. CONTINUE tìm bước độc lập tiếp theo;
+        // STOP giữ nguyên action bị override làm nguyên nhân và hủy các bước sau nó.
+        let next: Option<(i32, bool)> = if barrier.is_none() {
+            sqlx::query_as(
+                "SELECT action_position,state='CANCELLED'
+                FROM public.action_executions WHERE workspace_id=$1 AND rule_execution_id=$2
+                  AND action_position>$3 AND (state='BLOCKED'
+                    OR ($4 AND state='CANCELLED' AND result_scope='TARGET'))
+                ORDER BY action_position LIMIT 1",
+            )
+            .bind(locator.workspace)
+            .bind(locator.execution)
+            .bind(locator.position)
+            .bind(policy == FailurePolicy::Stop)
+            .fetch_optional(&mut *self.transaction)
+            .await
+            .map_err(storage_error)?
+        } else {
+            None
+        };
+        if let Some((position, false)) = next {
+            sqlx::query("WITH ready AS (
             UPDATE public.action_executions SET state='READY' WHERE workspace_id=$1 AND rule_execution_id=$2
-              AND action_position=$3+1 AND state='BLOCKED' RETURNING workspace_id,rule_execution_id,action_position
+              AND action_position=$3 AND state='BLOCKED' RETURNING workspace_id,rule_execution_id,action_position
           ) INSERT INTO public.action_jobs(workspace_id,rule_execution_id,action_position,state,due_at)
             SELECT workspace_id,rule_execution_id,action_position,'READY',$4 FROM ready")
-            .bind(locator.workspace).bind(locator.execution).bind(locator.position).bind(now)
-            .execute(&mut *self.transaction).await.map_err(storage_error)?.rows_affected()==1;
-        if next {
-            sqlx::query("UPDATE public.rule_executions SET state='RUNNING',next_action_position=$3+1,
+                .bind(locator.workspace).bind(locator.execution).bind(position).bind(now)
+                .execute(&mut *self.transaction).await.map_err(storage_error)?;
+            sqlx::query("UPDATE public.rule_executions SET state='RUNNING',next_action_position=$6,
                 owner_authorization_version=$5,history_revision=history_revision+1,history_updated_at=GREATEST(history_updated_at,$4)
                 WHERE workspace_id=$1 AND rule_execution_id=$2 AND next_action_position=$3")
-                .bind(locator.workspace).bind(locator.execution).bind(locator.position).bind(now).bind(authz)
+                .bind(locator.workspace).bind(locator.execution).bind(locator.position).bind(now).bind(authz).bind(position)
                 .execute(&mut *self.transaction).await.map_err(storage_error)?;
         } else {
+            if let Some((position, true)) = next {
+                self.cancel_blocked_successors(
+                    ActionLocator {
+                        position,
+                        ..locator
+                    },
+                    now,
+                    "CANCELLED_POLICY_STOP",
+                    "POLICY_PROPAGATION",
+                )
+                .await?;
+            }
             self.settle_execution_timeline(
                 locator.workspace,
                 locator.execution,

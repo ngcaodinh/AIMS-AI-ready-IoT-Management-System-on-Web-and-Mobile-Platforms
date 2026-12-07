@@ -45,6 +45,7 @@ enum ResourceType {
     Rule,
     Event,
     Notification,
+    NotificationFeed,
     Execution,
 }
 
@@ -58,13 +59,17 @@ impl ResourceType {
             Self::Rule => "RULE",
             Self::Event => "EVENT",
             Self::Notification => "NOTIFICATION",
+            Self::NotificationFeed => "NOTIFICATION_FEED",
             Self::Execution => "EXECUTION",
         }
     }
 
-    /// Ba resource của projection Batch 2B cần capability riêng khi subscribe.
+    /// Các resource của projection Batch 2B cần capability riêng khi subscribe.
     const fn is_batch2b(self) -> bool {
-        matches!(self, Self::Event | Self::Notification | Self::Execution)
+        matches!(
+            self,
+            Self::Event | Self::Notification | Self::NotificationFeed | Self::Execution
+        )
     }
 }
 
@@ -485,7 +490,14 @@ impl Subscriptions {
         let Some((resource, event)) = frame else {
             return Ok(None);
         };
-        if !self.resources.contains(&resource) {
+        let direct = self.resources.contains(&resource);
+        // Feed chỉ dùng actor của ticket. Resource phát ra vẫn là Notification thật để client dedupe/refetch.
+        let inbox = resource.resource_type == ResourceType::Notification
+            && self.resources.contains(&Resource {
+                resource_type: ResourceType::NotificationFeed,
+                resource_id: binding.user_id,
+            });
+        if !direct && !inbox {
             return Ok(None);
         }
         let deleted_dashboard = resource.resource_type == ResourceType::Dashboard
@@ -495,6 +507,8 @@ impl Subscriptions {
             .await
         {
             Some(true) => Ok(Some(event)),
+            // Một occurrence của recipient khác là bình thường trên channel nội bộ; không ngắt feed.
+            Some(false) if inbox && !direct => Ok(None),
             Some(false) | None => Err(()),
         }
     }

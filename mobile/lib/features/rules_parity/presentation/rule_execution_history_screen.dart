@@ -374,6 +374,7 @@ class _RuleExecutionHistoryScreenState
         final activeVersionId = _resolveActiveVersionId();
         final nextRunAt = _resolveNextRunAt();
         final isArchived = effectiveStatus == RuleStatus.archived;
+        final needsReview = effectiveStatus == RuleStatus.errorDisabled;
 
         return ListView(
           padding: const EdgeInsets.all(16),
@@ -436,9 +437,9 @@ class _RuleExecutionHistoryScreenState
                   const Text(
                     'Trình mô phỏng đánh giá điều kiện/timeline (`dry-run.v1.json`, luôn gắn `simulation: true`, không phát lệnh thật).',
                   ),
-                  if (effectiveStatus == RuleStatus.errorDisabled)
+                  if (needsReview)
                     const Text(
-                      'Luật đã dừng do cơ chế bảo vệ. Kiểm tra lý do trong lịch sử và sự kiện chẩn đoán trước khi bật lại.',
+                      'Luật đã dừng do cơ chế bảo vệ. Kiểm tra lịch sử và sự kiện chẩn đoán, sau đó xác nhận để chuyển sang DISABLED trước khi bật lại.',
                       key: ValueKey('rule-error-disabled-diagnostic'),
                     ),
                   if (widget.onOpenRuleEditor != null) ...[
@@ -669,7 +670,8 @@ class _RuleExecutionHistoryScreenState
                               (!publishGate.isReady ||
                                   !lifecycleGate.isReady ||
                                   controller.lifecycleBusy ||
-                                  isArchived)
+                                  isArchived ||
+                                  needsReview)
                               ? null
                               : () async {
                                   final updated = await controller.publishRule(
@@ -691,10 +693,12 @@ class _RuleExecutionHistoryScreenState
                               (!lifecycleGate.isReady ||
                                   controller.lifecycleBusy ||
                                   isArchived ||
-                                  publishedVersionId == null)
+                                  (!needsReview && publishedVersionId == null))
                               ? null
                               : () async {
+                                  // Máy chủ chỉ cho phép khôi phục qua DISABLED trước khi bật lại.
                                   final nextEnable =
+                                      !needsReview &&
                                       effectiveStatus != RuleStatus.enabled;
                                   final updated = await controller
                                       .setRuleEnabled(
@@ -709,7 +713,9 @@ class _RuleExecutionHistoryScreenState
                                   }
                                 },
                           child: Text(
-                            effectiveStatus == RuleStatus.enabled
+                            needsReview
+                                ? 'Đã kiểm tra · Chuyển sang DISABLED'
+                                : effectiveStatus == RuleStatus.enabled
                                 ? 'Tắt Rule (Disable)'
                                 : 'Bật Rule (Enable)',
                           ),
@@ -732,7 +738,7 @@ class _RuleExecutionHistoryScreenState
                           onPressed:
                               (!lifecycleGate.isReady ||
                                   controller.runNowBusy ||
-                                  isArchived ||
+                                  effectiveStatus != RuleStatus.enabled ||
                                   activeVersionId == null)
                               ? null
                               : () => _confirmAndRunNow(

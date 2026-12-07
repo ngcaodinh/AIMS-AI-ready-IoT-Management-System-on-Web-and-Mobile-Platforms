@@ -73,6 +73,7 @@ final class Batch3CapabilityRegistry {
           Batch3CapabilityId.pushTest,
           Batch3CapabilityId.notificationsInbox,
           Batch3CapabilityId.workspaceEvents,
+          Batch3CapabilityId.adminAuditLogs,
         },
       );
 

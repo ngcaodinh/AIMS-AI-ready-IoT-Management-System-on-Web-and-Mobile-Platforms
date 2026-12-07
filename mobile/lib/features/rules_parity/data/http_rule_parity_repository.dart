@@ -316,7 +316,19 @@ final class HttpRuleParityRepository implements RuleParityRepository {
       ),
       isCurrent: isCurrent,
     );
-    return RuleRunNowAdmissionDto.fromJson(res.json);
+    try {
+      return RuleRunNowAdmissionDto.fromJson(
+        res.json,
+        requestedVersionId: versionId,
+      );
+    } on FormatException {
+      // Server có thể đã ghi nhận intent dù client không đọc được receipt.
+      throw const Batch3ApiException(
+        code: 'PROTOCOL_ERROR',
+        message: 'Chưa xác minh được phản hồi tiếp nhận RunNow.',
+        outcomeUnknown: true,
+      );
+    }
   }
 
   /// Đọc danh sách lịch sử thực thi (`GET /api/v1/rules/{id}/executions`).

@@ -1051,11 +1051,20 @@ final class RuleRunNowAdmissionDto {
   final String? reasonCode;
 
   /// Giải mã phản hồi RunNow `202`.
-  factory RuleRunNowAdmissionDto.fromJson(Object? value) {
+  factory RuleRunNowAdmissionDto.fromJson(
+    Object? value, {
+    String? requestedVersionId,
+  }) {
     final map = requireClosedJsonObject(
       value,
-      requiredKeys: const {'status', 'versionId'},
-      optionalKeys: const {'executionId', 'triggerId', 'reasonCode'},
+      requiredKeys: const {'status'},
+      optionalKeys: const {
+        'executionId',
+        'triggerId',
+        'versionId',
+        'reasonCode',
+        'correlationId',
+      },
     );
     final status = RuleRunNowStatus.fromWire(map['status']);
     final rawExecId = map['executionId'];
@@ -1068,11 +1077,20 @@ final class RuleRunNowAdmissionDto {
     if (rawReason != null && rawReason is! String) {
       throw const FormatException('INVALID_RUN_NOW_REASON');
     }
+    if (map['correlationId'] != null) requireWireUuid(map['correlationId']);
+    final version = requireWireUuid(
+      map['versionId'] ??
+          (status == RuleRunNowStatus.skipped ? requestedVersionId : null),
+    );
+    if (requestedVersionId != null &&
+        version != requestedVersionId.toLowerCase()) {
+      throw const FormatException('INVALID_RUN_NOW_VERSION');
+    }
     return RuleRunNowAdmissionDto(
       status: status,
-      versionId: requireWireUuid(map['versionId']),
+      versionId: version,
       executionId: executionId,
-      triggerId: rawTrigger == null ? null : requireWireUuid(rawTrigger),
+      triggerId: rawTrigger == null ? null : _executionText(rawTrigger),
       reasonCode: rawReason as String?,
     );
   }
@@ -1180,7 +1198,7 @@ final class ExecutionActionStepDto {
         requiredKeys: const {'evidenceId', 'receivedAt'},
       );
       evidence.add(
-        '${requireWireUuid(row['evidenceId'])} · ${requireWireUtc(row['receivedAt'])}',
+        '${requireWireUuid(row['evidenceId'])} · ${_executionInstant(row['receivedAt'])}',
       );
     }
     return ExecutionActionStepDto(
@@ -1313,8 +1331,8 @@ final class ExecutionDetailDto {
       actionTimeline: List<ExecutionActionStepDto>.unmodifiable(
         rawTimeline.map(ExecutionActionStepDto.fromJson),
       ),
-      createdAtUtc: requireWireUtc(map['createdAt']),
-      updatedAtUtc: requireWireUtc(map['updatedAt']),
+      createdAtUtc: _executionInstant(map['createdAt']),
+      updatedAtUtc: _executionInstant(map['updatedAt']),
       inputSnapshotSummary: rawSnapshot as Map<String, Object?>?,
       reason: rawReason as String?,
     );
@@ -1390,8 +1408,8 @@ final class ExecutionDetailDto {
       actionTimeline: List.unmodifiable(
         timeline.map(ExecutionActionStepDto.fromHistoryWire),
       ),
-      createdAtUtc: requireWireUtc(map['createdAt']),
-      updatedAtUtc: requireWireUtc(map['updatedAt']),
+      createdAtUtc: _executionInstant(map['createdAt']),
+      updatedAtUtc: _executionInstant(map['updatedAt']),
       startedAtUtc: _optionalExecutionInstant(map['startedAt']),
       completedAtUtc: _optionalExecutionInstant(map['completedAt']),
       inputSnapshotSummary: isDetail
@@ -1478,7 +1496,15 @@ String? _optionalExecutionText(Object? value) =>
 
 /// Đọc thời điểm UTC khi server đã ghi mốc thời gian.
 String? _optionalExecutionInstant(Object? value) =>
-    value == null ? null : requireWireUtc(value);
+    value == null ? null : _executionInstant(value);
+
+/// PostgreSQL chiếu timestamptz UTC với +00:00; chuẩn hóa trước khi kiểm tra lịch.
+String _executionInstant(Object? value) {
+  final utc = value is String && value.endsWith('+00:00')
+      ? '${value.substring(0, value.length - 6)}Z'
+      : value;
+  return requireWireUtc(utc);
+}
 
 /// Chặn mã trạng thái hoặc loại hành động ngoài bảng v1.
 String _executionToken(Object? value, Set<String> allowed) {

@@ -25,6 +25,86 @@ const _ticket2 =
     'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 
 void main() {
+  test('private inbox discovery waits for the actor feed ACK and dedupes occurrences', () async {
+    final client = _FakeSubscribableClient();
+    const feed = RealtimeResourceRef(
+      resourceType: RealtimeResourceType.notificationFeed,
+      resourceId: _accountId,
+    );
+    final received = <AppRealtimeSocketEvent>[];
+    final subscription = RealtimeSubscriptionController(
+      workspaceId: _wsId,
+      contextGeneration: 1,
+      createTicket: (_) async => RealtimeTicketResponse(
+        ticket: _ticket1,
+        expiresAt: DateTime.now().toUtc().add(const Duration(minutes: 1)),
+      ),
+      realtimeClient: client,
+      initialResources: const [feed],
+      onSubscribed: (_, __, ___) {},
+      onInvalidation: received.add,
+      onDisconnected: ({required failed, closeCode, errorCode}) {},
+      onPolicyClose: (_) {},
+    );
+    addTearDown(subscription.dispose);
+    subscription.start();
+    await Future<void>.delayed(Duration.zero);
+    final handle = client.handles.single;
+    handle.emit(
+      const AppRealtimeAuthenticatedEvent(
+        workspaceId: _wsId,
+        contextGeneration: 1,
+      ),
+    );
+    final newNotification = AppRealtimeInvalidationEvent(
+      workspaceId: _wsId,
+      contextGeneration: 1,
+      message: RealtimePrivateInvalidationMessage(
+        eventId: _commandId,
+        workspaceId: _wsId,
+        resourceId: _deviceId,
+        occurredAt: DateTime.utc(2026, 12, 4),
+        resourceType: RealtimeResourceType.notification,
+        revision: 1,
+      ),
+    );
+    handle.emit(newNotification);
+    await Future<void>.delayed(Duration.zero);
+    expect(received, isEmpty);
+    final request =
+        jsonDecode(handle.sentFrames.single) as Map<String, Object?>;
+    expect(request['resources'], [
+      {'resourceType': 'NOTIFICATION_FEED', 'resourceId': _accountId},
+    ]);
+    handle.emit(
+      AppRealtimeControlEvent(
+        workspaceId: _wsId,
+        contextGeneration: 1,
+        kind: RealtimeControlKind.subscribeAck,
+        requestId: request['requestId'] as String,
+        resources: const [feed],
+      ),
+    );
+    handle.emit(newNotification);
+    handle.emit(newNotification);
+    handle.emit(
+      AppRealtimeInvalidationEvent(
+        workspaceId: _wsId,
+        contextGeneration: 1,
+        message: RealtimePrivateInvalidationMessage(
+          eventId: _dashboardId,
+          workspaceId: _wsId,
+          resourceId: _deviceId,
+          occurredAt: DateTime.utc(2026, 12, 4),
+          resourceType: RealtimeResourceType.execution,
+          revision: 1,
+        ),
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(received, [newNotification]);
+  });
+
   test(
     'wire builders & parsers enforce resource types, ordered ACK, error, config.updated (UPDATED/DELETED), device.updated, and telemetry.stored revision=null',
     () {

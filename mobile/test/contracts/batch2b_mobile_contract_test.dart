@@ -23,6 +23,23 @@ void main() {
   ) as Map<String, dynamic>;
   final page = fixture['historyPage'] as Map<String, dynamic>;
 
+  test('reads the two provider RunNow receipts without interpreting device success', () {
+    final skipped = RuleRunNowAdmissionDto.fromJson({
+      'status': 'SKIPPED',
+      'reasonCode': 'SKIPPED_BUSY',
+    }, requestedVersionId: version);
+    final admitted = RuleRunNowAdmissionDto.fromJson({
+      'status': 'ADMITTED',
+      'versionId': version,
+      'executionId': execution,
+      'triggerId': 'manual:occurrence-1',
+      'correlationId': workspace,
+    }, requestedVersionId: version);
+    expect(skipped.reasonCode, 'SKIPPED_BUSY');
+    expect(admitted.executionId, execution);
+    expect(admitted.status, RuleRunNowStatus.admitted);
+  });
+
   test('reads a SKIPPED summary without inventing a deadline or timeline', () {
     final item = RuleExecutionsPageDto.fromJson(
       page,
@@ -49,7 +66,7 @@ void main() {
       'trigger': {'type': 'MANUAL'},
       'inputSnapshot': {'inputs': []},
       'conditionTrace': {'decision': 'TRUE'},
-      'deadline': '2026-12-04T02:15:00Z',
+      'deadline': '2026-12-04T02:15:00+00:00',
       'actionTimeline': [
         {
           'index': 0,

@@ -666,7 +666,10 @@ class _Batch3HostScopeState extends State<Batch3HostScope>
           changes: inbox,
           resources: inbox.realtimeResources,
           refresh: inbox.refreshRealtime,
-          clearAccess: inbox.clearRealtimeAccess,
+          clearAccess: () {
+            inbox.clearRealtimeAccess();
+            _deepLinkCoordinator.closeDetailOrCancel();
+          },
           child: PrivateRealtimeScope(
             workspaceId: workspace.id,
             enabled: ready,
